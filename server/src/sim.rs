@@ -166,13 +166,13 @@ pub fn friction(db: &Db, repo: Option<&Path>, days: i64) -> String {
     for r in &timeouts { out += &format!("- {}x {} {}\n", r["n"], s(&r["node"]), s(&r["tool"])); }
 
     // Raw failure traces (Meta-Harness): show actual failing steps from the most recent stalled/dropped tasks.
-    let bad_tasks = db.all("select id, title, status, why from tasks where status in ('needs','dropped') and updated>=? order by updated desc limit 5", args!(since));
+    let bad_tasks = db.all("select id, title, status, why from tasks where status in ('needs','dropped') and coalesce(quote,'')!='Imported session' and updated>=? order by updated desc limit 5", args!(since));
     if !bad_tasks.is_empty() {
         out += "\nRaw failure traces (latest failed/needs tasks):\n";
         for t in &bad_tasks {
             let tid = t["id"].as_i64().unwrap_or(0);
             out += &format!("- Task #{tid} [{}] {}: {}\n", s(&t["status"]), s(&t["title"]), hive_protocol::short(&s(&t["why"]), 140));
-            let mut trace = db.all("select who, text from log where task_id=? and (who in ('gate','hive','needs you') or (who='tool-item' and text like '%\"status\":\"failed\"%')) order by id desc limit 4", args!(tid));
+            let mut trace = db.all("select who, text from log where task_id=? and (who in ('gate','hive','needs you') or (who='tool-item' and text like '%\"status\":\"failed\"%') or (who='tool' and text like '%failed:%')) order by id desc limit 4", args!(tid));
             trace.reverse();
             for step in trace {
                 out += &format!("    [{}] {}\n", s(&step["who"]), hive_protocol::short(&s(&step["text"]), 180));
@@ -270,7 +270,13 @@ mod tests {
         db.run("insert into calls(node, tool, args, status, result, agent_id, at) values('browser-1', 'browser_open', '{}', 'timeout', '', ?, ?)", args!(agent, now()));
         db.run("insert into rules(text, quote, scope, at) values('r1','q1','folder:/a',?),('r2','q2','',?)", args!(now(), now()));
         db.run("insert into sim(problem, what, engine, model, status, at) values('legacy prompt quirk', 'retry regex', 'codex', 'gpt-4o-legacy', 'active', ?)", args!(now()));
+        for _ in 0..5 {
+            db.run("insert into tasks(title, quote, status, at, updated) values('Imported placeholder', 'Imported session', 'dropped', ?, ?)", args!(now(), now() + 1000));
+        }
+        db.run("insert into log(at, agent_id, task_id, who, text) values(?, ?, ?, 'tool', 'mac_shell failed: device unavailable')", args!(now(), agent, tid));
         let report = friction(&db, None, 7);
+        assert!(!report.contains("Imported placeholder"));
+        assert!(report.contains("Task #1 [needs]") && report.contains("mac_shell failed: device unavailable"));
         assert!(report.contains("gpt-6.1-terra") && report.contains("done:true unrecovered failure"));
         assert!(report.contains("Raw failure traces") && report.contains("browser_open"));
         assert!(report.contains("[LOW-USE]") && report.contains("gpt-4o-legacy") && report.contains("folder:=1"));
