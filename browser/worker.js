@@ -1,6 +1,6 @@
 // This browser as a Hive node: it says hello with its tools, runs the calls Hive's agents make, and applies the owner's site
 // rules (their page code) on every page as it loads. It needs nothing else on the computer.
-import { api, conf, joinTailnet, tailnet } from './hive.js';
+import { api, conf, joinLocal, joinTailnet, tailnet } from './hive.js';
 import { start, storage } from './tailnet.js';
 
 const str = (description) => ({ type: 'string', description });
@@ -176,12 +176,17 @@ async function loop() {
   }
 }
 chrome.alarms.create('hive', { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(() => { loop(); pending(); });
+chrome.alarms.onAlarm.addListener(() => { here(); loop(); pending(); });
 chrome.storage.onChanged.addListener((ch) => {
   if (ch.hive?.newValue) loop();
   if (ch.joining?.newValue || ch.tailnet?.newValue?.state === 'Running') pending();
 });
 loop();
+
+// On the Hive Server's own computer the browser joins it by itself, with no Tailscale or sign-in (hive.js joinLocal); the
+// saved pairing then starts the loop.
+async function here() { if (!(await conf())) await joinLocal().catch(() => {}); }
+here();
 
 // This browser's Tailscale, which reaches the Hive Server on its owner's tailnet (tailnet.js). Chrome's runs in offscreen.html, which keeps
 // its state and status through here; Safari's runs here, in its background page, and answers the popup's requests.

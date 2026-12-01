@@ -30,9 +30,12 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--version") => return println!("{}", hive_protocol::VERSION),
         Some("cred") => if let Err(e) = hive_server::cred::main(&args[1..]) { eprintln!("hive-cred: {e}"); std::process::exit(1) } else { return },
-        // Hive Server.app's window (server/mac/) asks for the setup page: its address goes out on stdout, then it's served.
+        // Hive Server.app's window (server/mac/) and the Hive app (desktop/src/local.rs) ask for the setup page: its address goes
+        // out on stdout, then it's served.
         Some("ui") => {
-            hive_server::setup::window(&state, &INSTALL, &|url| { use std::io::Write; println!("{url}"); std::io::stdout().flush().ok(); });
+            let closed = hive_server::setup::window(&state, &INSTALL, &|url| { use std::io::Write; println!("{url}"); std::io::stdout().flush().ok(); });
+            // The Hive app (desktop/src/local.rs) joins the owner's Hive Server elsewhere instead.
+            if closed == hive_server::setup::Closed::Elsewhere { std::process::exit(3) }
             return;
         }
         // Started by a person (a checkout's server, like the owner's VM, is always started by its service).

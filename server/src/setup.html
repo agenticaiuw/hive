@@ -65,7 +65,8 @@ function render(s) {
         ? 'Claude Code is already signed in on this computer: nothing to download or sign in to' : 'Claude Code, with your Claude Pro or Max plan'}</span></div></button>
       <button class="choice" onclick="choose('codex')"><div class="mark codex">G</div><div><b>ChatGPT</b><span>${s.found?.codex
         ? 'Codex is already signed in on this computer: no second sign-in' : 'Codex, with your ChatGPT Plus or Pro plan'}</span></div></button>
-    </div>`;
+    </div>${s.joinable ? `<p class="small" style="margin-top:18px">This computer becomes your Hive Server, where Hive's agents run.
+      Already have one on another computer? <a href="#" onclick="elsewhere(); return false">Connect this computer to it instead</a>.</p>` : ''}`;
   else if (s.step === 'download') {
     const mb = n => Math.round(n / 1048576);
     const pct = s.total ? Math.min(100, 100 * s.done / s.total) : 0;
@@ -92,18 +93,23 @@ function render(s) {
       can use, encrypted from end to end. Sign in to Tailscale, or make a free account, and this window carries on by itself.
       The first time, Tailscale asks a few questions about how you'll use it: any answers work.</p>
       <div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Sign in to Tailscale</a></div>`;
-  else if (s.step === 'done') v.innerHTML = `${logo}<h1>Your Hive Server is running</h1>
-      <p>It starts by itself whenever this computer does, so you can close this window. Next, get Hive on your phone, browser
-      and other computers: each signs in to the same Tailscale account once and finds your Hive Server${s.devices
+  else if (s.step === 'done') v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1>
+      <p>It starts by itself whenever this computer does, so you can close this window.${s.app
+        ? ' Hive on this computer is connected already, and so is the Hive browser extension here once you add it.' : ''}
+      To add your phone or another computer, get Hive there and sign in to the same Tailscale account once: it finds your Hive${s.devices
         ? ` at <b>${esc(s.devices.replace(/^https?:\/\//, ''))}</b>` : ''} by itself.</p>
       <div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a></div>
       <p class="small" style="margin-top:16px">${s.os === 'macos'
-        ? 'Open Hive Server from Applications any time to get back to it.' : s.os === 'windows' ? 'Hive in the Start menu gets you back to it.' : ''}</p>`;
+        ? (s.app ? 'Your dashboard is always at the link above. Press fn to ask Hive from anywhere on this Mac.' : 'Open Hive Server from Applications any time to get back to it.') : s.os === 'windows' ? 'Hive in the Start menu gets you back to it.' : ''}</p>`;
   else if (s.step === 'error') v.innerHTML = `${logo}<h1>Something went wrong</h1><p class="err">${esc(s.message)}</p>
       <div class="row"><button class="go" onclick="retry()">Try again</button></div>`;
 }
 
 function choose(engine) { api('/engine', { engine }).then(poll); }
+function elsewhere() {
+  api('/elsewhere', {}).then(() => { document.getElementById('view').innerHTML = `${logo}<h1>Connecting to your Hive Server</h1>
+    <p>Hive opened Tailscale's sign-in page. Sign in to the same Tailscale account as your Hive Server and this computer joins it. You can close this window.</p>`; });
+}
 function paste() { const c = document.getElementById('code').value.trim(); if (c) { typing = false; api('/paste', { code: c }); } }
 function retry() { shown = ''; api('/retry', {}).then(poll); }
 function poll() { api('/step').then(render).catch(() => {}); }

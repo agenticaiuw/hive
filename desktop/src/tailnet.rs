@@ -11,14 +11,14 @@ use std::time::Duration;
 
 const DOOR: &str = "127.0.0.1:8791";
 
-/// This computer's place in its Hive, with the server swapped for the door.
+/// This computer's place in its Hive, with the server swapped for the door (unless the server is on this computer itself).
 pub fn load() -> Option<hive_protocol::Conf> {
     let mut c = hive_protocol::load("node")?;
-    c.server = format!("http://{DOOR}");
+    if !crate::local::is(&c.server) { c.server = format!("http://{DOOR}"); }
     Some(c)
 }
 
-fn dir() -> PathBuf { hive_protocol::conf_path("node").with_file_name("") }
+pub fn dir() -> PathBuf { hive_protocol::conf_path("node").with_file_name("") }
 
 /// Opens the door to `server` (once per app run), after the owner has signed in to Tailscale if they need to, and returns it
 /// with the server's address. `server` "auto" finds the owner's Hive Server on their tailnet. `login` is told Tailscale's
@@ -58,15 +58,19 @@ pub fn open(server: &str, label: &str, login: &dyn Fn(&str)) -> Result<(String, 
 
 /// Hive's build of the Tailscale helper for this computer, fetched once into ~/.config/hive/bin.
 fn helper() -> Result<PathBuf, String> {
+    fetch(&hive_protocol::tailnet_asset(), "hive-tailnet").map_err(|e| format!("Couldn't download Tailscale: {e}"))
+}
+
+/// A program from Hive's release (`asset`), kept in ~/.config/hive/bin as `name`. It follows the app: a new app fetches the
+/// build made with it.
+pub fn fetch(asset: &str, name: &str) -> Result<PathBuf, String> {
     let bin = dir().join("bin");
-    let exe = bin.join(if cfg!(windows) { "hive-tailnet.exe" } else { "hive-tailnet" });
-    // The helper follows the app: a new app fetches the helper built with it.
-    let stamp = bin.join("hive-tailnet.version");
+    let exe = bin.join(if cfg!(windows) { format!("{name}.exe") } else { name.into() });
+    let stamp = bin.join(format!("{name}.version"));
     if exe.exists() && std::fs::read_to_string(&stamp).unwrap_or_default() == hive_protocol::DEVICES { return Ok(exe) }
-    let name = hive_protocol::tailnet_asset();
-    let r = hive_protocol::release(&name).map_err(|e| format!("Couldn't download Tailscale: {e}"))?;
+    let r = hive_protocol::release(asset)?;
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-    let part = bin.join("hive-tailnet.part");
+    let part = bin.join(format!("{name}.part"));
     std::io::copy(&mut r.into_reader(), &mut std::fs::File::create(&part).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).ok(); }
