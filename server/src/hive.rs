@@ -92,8 +92,7 @@ fn list_values(v: &Value) -> Vec<Value> {
     parsed.as_array().cloned().unwrap_or_default()
 }
 pub fn list(v: &Value) -> Vec<String> {
-    let parsed: Value = match v { Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null), o => o.clone() };
-    parsed.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    list_values(v).iter().filter_map(|x| x.as_str().map(String::from)).collect()
 }
 
 impl Hive {
@@ -437,7 +436,7 @@ impl Hive {
             let mut last = String::new();
             loop {
                 let (method, params) = rx.recv_timeout(Duration::from_secs(240)).map_err(|_| "the planner took too long".to_string())?;
-                if method == "thread/tokenUsage/updated" { self.save_usage(&thread, 0, &params["tokenUsage"]["total"]); }
+                if method == "thread/tokenUsage/updated" { self.db.save_usage(&thread, 0, &params["tokenUsage"]["total"]); }
                 if method == "item/completed" && params["item"]["type"] == "agentMessage" { last = s(&params["item"]["text"]); }
                 if method == "turn/completed" {
                     if let Some(e) = params["turn"]["error"].as_object() { return Err(format!("planner error: {}", s(&e["message"].clone()))); }
@@ -850,10 +849,6 @@ impl Hive {
         self.bump();
     }
 
-    fn save_usage(&self, thread: &str, agent: i64, usage: &Value) {
-        self.db.save_usage(thread, agent, usage);
-    }
-
     fn record_evidence(&self, agent: i64, edited: bool, failed: Option<String>) {
         if agent <= 0 { return; }
         let mut map = self.evidence.lock().unwrap();
@@ -869,7 +864,7 @@ impl Hive {
         let Some(a) = self.db.get("select * from agents where thread=?", args!(thread)) else { return };
         let (agent, task) = (a["id"].as_i64().unwrap_or(0), a["task_id"].as_i64().unwrap_or(0));
         match method {
-            "thread/tokenUsage/updated" => self.save_usage(&thread, agent, &params["tokenUsage"]["total"]),
+            "thread/tokenUsage/updated" => self.db.save_usage(&thread, agent, &params["tokenUsage"]["total"]),
             "turn/started" => { self.turns.lock().unwrap().insert(thread, s(&params["turn"]["id"])); }
             "item/started" | "item/completed" => {
                 let item = &params["item"];
@@ -1300,7 +1295,7 @@ impl Hive {
         let tid = task["id"].as_i64().unwrap_or(0);
         let tools = || {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
-            t.push(crate::claude::end_turn());
+            t.push(json!({ "name": "end_turn", "description": "Say how your turn ended; call it as your turn's last action.", "inputSchema": end_schema() }));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
@@ -1503,10 +1498,13 @@ impl Hive {
 }
 
 /// The final message of every worker turn.
+// Both engines use one completion contract: Codex outputSchema and Claude end_turn.
 fn end_schema() -> Value {
-    let st = json!({ "type": "string" });
+    let st = |d: &str| json!({ "type": "string", "description": d });
     json!({ "type": "object", "additionalProperties": false, "required": ["done", "outcome", "why", "need"],
-        "properties": { "done": { "type": "boolean" }, "outcome": st, "why": st, "need": st } })
+        "properties": { "done": { "type": "boolean", "description": "Every part of what the owner asked for is done." },
+            "outcome": st("When done: what was done."), "why": st("When not done: exactly why you stopped."),
+            "need": st("When not done: exactly what you need from the owner.") } })
 }
 
 fn ended(text: &str) -> Option<Value> {
@@ -1689,18 +1687,20 @@ mod tests {
 
     #[test]
     fn session_usage_replaces_cumulative_totals_without_double_counting() {
+        for value in [json!(["vm", 1, "hive"]), json!("[\"vm\",1,\"hive\"]")] { assert_eq!(list(&value), vec!["vm", "hive"]); }
+        for value in [Value::Null, json!({}), json!("invalid")] { assert!(list(&value).is_empty()); }
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None,
             Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
         hive.db.run("insert into agents(id, kind, role, name, status, at, updated) values(7, 'codex', 'worker', 'w7', 'working', 1, 1)", &[]);
         for total in [100, 120, 120] {
-            hive.save_usage("session", 7, &json!({"totalTokens":total,"inputTokens":90,"outputTokens":30,"cachedInputTokens":50}));
+            hive.db.save_usage("session", 7, &json!({"totalTokens":total,"inputTokens":90,"outputTokens":30,"cachedInputTokens":50}));
         }
-        hive.save_usage("session", 7, &Value::Null);
+        hive.db.save_usage("session", 7, &Value::Null);
         let usage = hive.db.usage_for(7).unwrap();
         assert_eq!(usage["total"], 120);
         assert_eq!(usage["cached"], 50);
         // Orchestrator usage (agent 0) auto-creates its system row and aggregates cleanly.
-        hive.save_usage("orch-1", 0, &json!({"totalTokens":40,"inputTokens":30,"outputTokens":10,"cachedInputTokens":5}));
+        hive.db.save_usage("orch-1", 0, &json!({"totalTokens":40,"inputTokens":30,"outputTokens":10,"cachedInputTokens":5}));
         assert_eq!(hive.db.usage_for(0).unwrap()["total"], 40);
     }
 
@@ -1988,6 +1988,10 @@ mod tests {
     fn completion_gate_checks_execution_evidence_without_deadlocking() {
         let done = json!({ "done": true, "outcome": "fixed", "why": "", "need": "" });
         let not_done = json!({ "done": false, "outcome": "", "why": "blocked", "need": "approval" });
+        let schema = end_schema();
+        assert_eq!(schema["required"], json!(["done", "outcome", "why", "need"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["done"]["type"], "boolean");
         // Pure conversational / 0-action tasks pass straight through.
         assert!(gate_completion(&done, &TurnEvidence::default()).is_none());
         assert!(gate_completion(&not_done, &TurnEvidence { last_failed: Some("err".into()), edited: true, done_checks: 0 }).is_none());
