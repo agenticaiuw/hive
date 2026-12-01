@@ -32,3 +32,28 @@ test('new agent tabs open in the background', async () => {
   });
   await run.browser_open({ tab: 0, url: 'https://example.com' });
 });
+
+function jsHandlers(executeScript) {
+  return vm.runInNewContext(`${source}\nRUN`, {
+    chrome: { scripting: { executeScript } }, setTimeout,
+  });
+}
+
+test('JavaScript fallback awaits expressions and preserves null and missing values', async () => {
+  const run = jsHandlers(async ({ func, args, world }) => {
+    assert.equal(world, "ISOLATED");
+    return [{ result: await func(...args) }];
+  });
+  assert.equal(await run.browser_js({ tab: 12, code: '1+2' }), '3');
+  assert.equal(await run.browser_js({ tab: 12, code: 'Promise.resolve(7)' }), '7');
+  assert.equal(await run.browser_js({ tab: 12, code: 'null' }), 'null');
+  assert.equal(await run.browser_js({ tab: 12, code: 'void 0' }), 'Done (no value).');
+  await assert.rejects(run.browser_js({ tab: 12, code: 'throw new Error("probe")' }), /probe/);
+});
+
+test('JavaScript fallback reports native injection failures and absent results', async () => {
+  for (const result of [[{ error: 'injection blocked' }], [{ result: null }], []]) {
+    const run = jsHandlers(async () => result);
+    await assert.rejects(run.browser_js({ tab: 12, code: '1+2' }), /injection blocked|no JavaScript execution result/);
+  }
+});

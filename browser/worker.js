@@ -37,14 +37,19 @@ async function loaded(tab) {
   return chrome.tabs.get(tab);
 }
 
-/** JavaScript from Hive: as a user script when the owner allows them for Hive, else in the page (which some sites' rules block). */
+/** JavaScript from Hive: as a user script when the owner allows them for Hive, else in the isolated extension world. */
 async function runJs(tab, code) {
   try {
     await chrome.userScripts.getScripts();
   } catch {
-    const [r] = await chrome.scripting.executeScript({ target: { tabId: tab }, world: 'MAIN', func: (c) => (0, eval)(c), args: [code] })
+    const [r] = await chrome.scripting.executeScript({ target: { tabId: tab }, world: 'ISOLATED', func: async (c) => {
+      try { return { value: await (0, eval)(c) }; }
+      catch (e) { return { error: String(e?.message || e) }; }
+    }, args: [code] })
       .catch((e) => { throw new Error(`${e.message}. Turning on "Allow user scripts" for Hive in chrome://extensions lets it run here.`); });
-    return r?.result;
+    if (r?.error || r?.result?.error) throw new Error(String(r.error || r.result.error));
+    if (!r?.result) throw new Error('The browser returned no JavaScript execution result.');
+    return r.result.value;
   }
   const [r] = await chrome.userScripts.execute({ target: { tabId: tab }, js: [{ code }], world: 'USER_SCRIPT' });
   if (r?.error) throw new Error(r.error);
