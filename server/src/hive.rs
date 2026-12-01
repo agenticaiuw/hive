@@ -420,7 +420,8 @@ impl Hive {
             let res = crate::claude::plan(cmd, env, self.planner_cwd(), CLAUDE_PLANNER, &self.prompt("orchestrator").unwrap_or_default(),
                 &plan_schema(&self.kinds()), &self.planner_input(req), mcp_cfg.as_deref());
             self.mcp.lock().unwrap().remove(&token);
-            let plan = res?;
+            let (plan, usage) = res?;
+            if let Some(u) = usage { self.db.save_usage(&format!("claude-plan-{id}"), 0, &u); }
             return Ok(self.apply_plan(id, req, &plan));
         }
         let codex = self.codex()?;
@@ -446,7 +447,7 @@ impl Hive {
                     break;
                 }
             }
-            serde_json::from_str::<Value>(&last).map_err(|e| format!("the planner's answer wasn't JSON ({e})"))
+            crate::claude::parse_json_text(&last)
         })();
         self.watchers.lock().unwrap().remove(&thread);
         let plan = result?;

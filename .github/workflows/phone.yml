@@ -1,12 +1,13 @@
 # Hive, the iPhone app (phone/ios/build.sh): every push and pull request that touches it builds Hive.ipa and
-# tries it on an iPhone simulator. On main it's added to the `latest` release (after each release, and on pushes that only
-# change it, which don't release): on its own here, so a phone build that fails never holds back the server and the other devices.
+# tries it on an iPhone simulator in parallel. On main it's added to the `latest` release (after each release, and on pushes
+# that only change it, which don't release): on its own here, so a phone build that fails never holds back the server and
+# the other devices.
 #
 # On main it's also signed by the owner, for every iPhone registered to their Apple developer account, and published on
 # GitHub Pages: Hive.ipa, the manifest.plist an iPhone installs it from by tapping
 # itms-services://?action=download-manifest&url=https://agenticaiuw.github.io/hive/manifest.plist, and phone.json, from which
 # Hive Server tells installed iPhones about the newer build (phone/src/lib.rs). Run by hand with an iPhone's UDID (the
-# dashboard's "Add this iPhone"), it registers that iPhone first, so the build it makes installs there.
+# dashboard's "Add this iPhone" or the Hub), it registers that iPhone and re-signs the latest Hive.ipa in ~1 min.
 name: phone
 on:
   push:
@@ -30,14 +31,14 @@ jobs:
       # The owner's one secret for it (besides the App Store Connect key the Mac release uses): IOS_CERTIFICATE, their
       # Apple Development certificate (a base64 .p12), and IOS_CERTIFICATE_PASSWORD.
       SIGN: ${{ github.ref == 'refs/heads/main' && secrets.IOS_CERTIFICATE != '' }}
-      # Registering a new iPhone UDID needs no code rebuild or 9-minute simulator test: re-sign the latest Hive.ipa in ~1 min.
+      # Registering a new iPhone UDID needs no code rebuild or simulator test: re-sign the latest Hive.ipa in ~1 min.
       FAST_RESIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.udid != '' }}
     outputs:
       signed: ${{ env.SIGN }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0 # HiveVersion is the last commit to phone/ios, and the build number counts commits
       - if: env.FAST_RESIGN != 'true'
         uses: actions/setup-go@v5
@@ -50,16 +51,29 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - if: env.SIGN != 'true' && inputs.udid != ''
         run: echo "::error::Add the IOS_CERTIFICATE and IOS_CERTIFICATE_PASSWORD secrets, then run this on main again." && exit 1
-      - if: env.SIGN == 'true'
+      # Cache libtailscale.xcframework (Go cross-compile for iOS + Simulator) keyed on its pinned commit rev.
+      - if: env.FAST_RESIGN != 'true'
         uses: actions/cache@v4
+        with:
+          path: target/libtailscale.xcframework
+          key: libtailscale-${{ runner.os }}-${{ runner.arch }}-dacde75057ff350e146505829beff446e6823966
+      # Cache Rust builds (hive-provision + phone/ios/Launcher) and Xcode iphoneos DerivedData.
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/provision
-          key: hive-provision-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'phone/src/bin/hive-provision.rs', 'phone/src/lib.rs') }}
-          restore-keys: hive-provision-${{ runner.os }}-${{ runner.arch }}-
+            target/phone-launcher
+          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'phone/ios/Launcher/Cargo.lock', 'phone/src/bin/hive-provision.rs', 'phone/src/lib.rs', 'phone/ios/Launcher/src/**') }}
+          restore-keys: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-
+      - if: env.FAST_RESIGN != 'true'
+        uses: actions/cache@v4
+        with:
+          path: target/HivePhone/derived
+          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('phone/ios/HivePhone.xcodeproj/**', 'phone/ios/App/**', 'phone/ios/HivePhone/**') }}
+          restore-keys: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-
       # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'
         env:
@@ -106,12 +120,34 @@ jobs:
         run: phone/ios/build.sh
       - uses: actions/upload-artifact@v4
         with: { name: Hive, path: target/Hive.ipa }
-      # Full tool and icon-launch checks; their xcresult and probes are kept below.
-      - if: env.RESIGNED != 'true'
-        timeout-minutes: 20
+      - if: env.SIGN == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with: { path: target/pages }
+
+  # Simulator tool and icon-launch checks run in parallel with `ipa` (skipped on fast UDID re-signs).
+  smoke:
+    if: (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && !(github.event_name == 'workflow_dispatch' && inputs.udid != '')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - uses: actions/cache@v4
+        with:
+          path: target/libtailscale.xcframework
+          key: libtailscale-${{ runner.os }}-${{ runner.arch }}-dacde75057ff350e146505829beff446e6823966
+      - uses: actions/cache@v4
+        with:
+          path: target/HivePhone/sim
+          key: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('phone/ios/HivePhone.xcodeproj/**', 'phone/ios/App/**', 'phone/ios/HivePhone/**') }}
+          restore-keys: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-
+      - timeout-minutes: 15
         run: phone/ios/build.sh test
       # What failed, as annotations: anyone can read those on a public repo, signed in or not, unlike the log.
-      - if: always() && env.RESIGNED != 'true'
+      - if: always()
         run: |
           r=target/HivePhone/smoke.xcresult
           [ -d "$r" ] || { echo "::error title=smoke::no xcresult (the test didn't start)"; exit 0; }
@@ -133,7 +169,7 @@ jobs:
           EOF
       # What iOS said about Hive's window at each step (Probe.swift), one annotation per run: under xcodebuild (smoke) and
       # launched from its icon (icon).
-      - if: always() && env.RESIGNED != 'true'
+      - if: always()
         run: |
           python3 - <<'EOF'
           import glob, json, os
@@ -158,7 +194,7 @@ jobs:
                   out.append(f"{s.get('n')}. {s.get('step')} | app={s.get('app')} delegate={s.get('delegate')} manifest={s.get('sceneManifest')} | {sc} | {w} | taps={s.get('taps')} calls={s.get('calls', [])}")
               say("notice", f"probe {run}", out)
           notes = []
-          for f in ["target/HivePhone/disk-image.txt"] + sorted(glob.glob(f"{d}/host.txt") + glob.glob(f"{d}/std*.txt")):
+          for f in sorted(glob.glob(f"{d}/host.txt") + glob.glob(f"{d}/std*.txt")):
               if not os.path.exists(f):
                   continue
               lines = [l.strip() for l in open(f, errors="replace").read().splitlines() if l.strip()]
@@ -167,7 +203,7 @@ jobs:
               notes += [f"{os.path.basename(f)}: {l}" for l in tail]
           say("notice", "probe host", notes or ["nothing from the host"])
           EOF
-      - if: always() && env.RESIGNED != 'true'
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: smoke
@@ -175,17 +211,23 @@ jobs:
             target/HivePhone/smoke.xcresult
             target/HivePhone/probe
           if-no-files-found: ignore
-      - if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        env:
+
+  # Upload Hive.ipa to the `latest` release only after both `ipa` and `smoke` pass (or `ipa` alone on fast UDID re-signs).
+  release:
+    needs: [ipa, smoke]
+    if: always() && needs.ipa.result == 'success' && (needs.smoke.result == 'success' || needs.smoke.result == 'skipped') && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: Hive, path: target }
+      - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload latest target/Hive.ipa --clobber
-      - if: env.SIGN == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with: { path: target/pages }
+        run: gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
+
   # The signed build on GitHub Pages (Settings > Pages > Source: GitHub Actions), all three files at once.
   pages:
-    needs: ipa
-    if: needs.ipa.outputs.signed == 'true'
+    needs: [ipa, smoke]
+    if: always() && needs.ipa.result == 'success' && (needs.smoke.result == 'success' || needs.smoke.result == 'skipped') && needs.ipa.outputs.signed == 'true'
     runs-on: ubuntu-latest
     permissions: { pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}manifest.plist" }

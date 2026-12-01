@@ -108,11 +108,14 @@ missing() {
 }
 if [ "$1" = test ]; then
   sim=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/ { print $2; exit }')
-  xcrun simctl boot "$sim" 2> /dev/null || true
+  # Boot the simulator in the background while xcodebuild compiles for it.
+  xcrun simctl boot "$sim" 2> /dev/null &
+  boot_pid=$!
   rm -rf $out/smoke.xcresult $out/probe; mkdir -p $out/probe
   docs() { echo "$(xcrun simctl get_app_container "$sim" $id data 2> /dev/null)/Documents"; }
   # 1. Every call the server makes, with the runner started by xcodebuild.
-  xcodebuild build-for-testing $project -destination "id=$sim" -derivedDataPath $out/sim ARCHS=arm64
+  xcodebuild build-for-testing $project -quiet -destination "id=$sim" -derivedDataPath $out/sim ARCHS=arm64
+  wait $boot_pid 2> /dev/null || true
   products=$out/sim/Build/Products/Debug-iphonesimulator
   smoke=$products/HivePhone-Runner.app
   ditto $products/HiveApp.framework $smoke/Frameworks/HiveApp.framework
@@ -172,7 +175,6 @@ if [ "$1" = test ]; then
   done
   echo "waited $t s" >> $out/probe/host.txt
   cp "$(docs)"/probe-icon* $out/probe/ 2> /dev/null || true
-  xcrun simctl spawn "$sim" log show --last 3m --style compact --predicate 'process == "HivePhone-Runner"' > $out/probe/log.txt 2>&1 || true
   # Starting testRun alone is insufficient: the icon launch must retain full
   # screen control and complete its foreground/background/tap probe.
   python3 - "$out/probe/probe-icon.log" <<'PYPROBE' || failed=1
@@ -183,6 +185,9 @@ assert any(s.get("step") == "done" and s.get("taps", 0) >= 3 and not s.get("call
 assert any(s.get("step") == "Settings in front (an agent's action)" and s.get("app") == "background" for s in states), "icon probe could not activate Settings"
 assert any(s.get("step") == "home screen after forty-five seconds" and s.get("app") == "background" for s in states), "icon runner did not retain control in the background"
 PYPROBE
+  if [ -n "$failed" ]; then
+    xcrun simctl spawn "$sim" log show --last 3m --style compact --predicate 'process == "HivePhone-Runner"' > $out/probe/log.txt 2>&1 || true
+  fi
   exit ${failed:-0}
 fi
 xcodebuild build-for-testing $project -quiet -destination generic/platform=iOS -derivedDataPath $out/derived \

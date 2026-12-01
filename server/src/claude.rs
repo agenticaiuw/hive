@@ -140,10 +140,12 @@ impl Parser {
 }
 
 /// The orchestrator planner: one `claude -p` with a JSON schema for its answer and optional read-only MCP tools.
-pub fn plan(cmd: &str, env: &[(String, String)], cwd: &Path, model: (&str, &str), prompt: &str, schema: &Value, input: &str, mcp: Option<&str>) -> Result<Value, String> {
+/// Returns `(plan_json, optional_usage)` so the dashboard can track orchestrator token usage too.
+pub fn plan(cmd: &str, env: &[(String, String)], cwd: &Path, model: (&str, &str), prompt: &str, schema: &Value, input: &str, mcp: Option<&str>) -> Result<(Value, Option<Value>), String> {
     let mut cmd_exec = command(cmd, env, cwd);
     cmd_exec.args(["-p", "--output-format", "json", "--json-schema", &schema.to_string(), "--model", model.0,
-        "--effort", model.1, "--append-system-prompt", prompt, "--strict-mcp-config", "--permission-mode", "plan", "--no-session-persistence", "--settings", NO_HOOKS]);
+        "--effort", model.1, "--append-system-prompt", prompt, "--strict-mcp-config", "--permission-mode", "plan", "--no-session-persistence", "--settings", NO_HOOKS])
+        .stderr(Stdio::piped());
     if let Some(cfg) = mcp { cmd_exec.args(["--mcp-config", cfg]); }
     let mut child = cmd_exec.spawn().map_err(|e| format!("couldn't start Claude Code ({cmd}): {e}"))?;
     // The input goes in as the prompt on stdin, which has no length limit the way a command line does.
@@ -151,20 +153,69 @@ pub fn plan(cmd: &str, env: &[(String, String)], cwd: &Path, model: (&str, &str)
     let input = input.to_string();
     std::thread::spawn(move || { stdin.write_all(input.as_bytes()).ok(); });
     let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
+    let (etx, erx) = mpsc::channel();
     std::thread::spawn(move || { let mut s = String::new(); stdout.read_to_string(&mut s).ok(); tx.send(s).ok(); });
+    std::thread::spawn(move || { let mut s = String::new(); stderr.read_to_string(&mut s).ok(); etx.send(s).ok(); });
     let got = rx.recv_timeout(Duration::from_secs(240));
     child.kill().ok();
     child.wait().ok();
-    planned(&got.map_err(|_| "the planner took too long".to_string())?)
+    let out = got.map_err(|_| "the planner took too long".to_string())?;
+    let err = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    planned(&out).map_err(|e| if out.trim().is_empty() && !err.trim().is_empty() { format!("Claude Code failed: {}", err.trim()) } else { e })
 }
 
-/// The planner's answer from its result: `structured_output`, else its text as JSON.
-fn planned(out: &str) -> Result<Value, String> {
-    let r: Value = serde_json::from_str(out.trim()).map_err(|_| format!("Claude Code said: {}", out.trim()))?;
-    if r["is_error"] == true { return Err(format!("planner error: {}", text_of(&r["result"]))); }
-    if r["structured_output"].is_object() { return Ok(r["structured_output"].clone()); }
-    serde_json::from_str::<Value>(&text_of(&r["result"])).map_err(|e| format!("the planner's answer wasn't JSON ({e})"))
+/// Extracts a JSON value from model text, tolerating ```json code fences if wrapped.
+pub(crate) fn parse_json_text(raw: &str) -> Result<Value, String> {
+    let t = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(t) { return Ok(v); }
+    if let Some(rest) = t.strip_prefix("```") {
+        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
+        let body = body.rsplit_once("```").map(|(b, _)| b).unwrap_or(body).trim();
+        if let Ok(v) = serde_json::from_str::<Value>(body) { return Ok(v); }
+    }
+    serde_json::from_str::<Value>(t).map_err(|e| if t.is_empty() {
+        "the planner returned an empty answer".into()
+    } else {
+        format!("the planner's answer wasn't JSON ({e})")
+    })
+}
+
+fn claude_usage(r: &Value) -> Option<Value> {
+    let u = r.get("usage")?.as_object()?;
+    let input = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let output = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let cached = u.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0)
+        + u.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let total = input + output + cached;
+    (total > 0).then(|| json!({ "totalTokens": total, "inputTokens": input, "outputTokens": output, "cachedInputTokens": cached }))
+}
+
+/// The planner's answer from `claude -p --output-format json`: supports both the single result object
+/// and the newer JSON array of turn events `[system, assistant, ..., result]`, plus NDJSON lines.
+fn planned(out: &str) -> Result<(Value, Option<Value>), String> {
+    let trimmed = out.trim();
+    let parsed: Value = serde_json::from_str(trimmed).or_else(|_| {
+        trimmed.lines().rev().find_map(|l| {
+            let v = serde_json::from_str::<Value>(l.trim()).ok()?;
+            (v["type"] == "result").then_some(v)
+        }).ok_or_else(|| format!("Claude Code said: {trimmed}"))
+    })?;
+    let r = match &parsed {
+        Value::Array(items) => items.iter().rev().find(|v| v["type"] == "result")
+            .or_else(|| items.last())
+            .ok_or_else(|| "Claude Code returned an empty event list".to_string())?,
+        other => other,
+    };
+    let sub = r["subtype"].as_str().unwrap_or("");
+    if r["is_error"] == true || sub.starts_with("error") {
+        let msg = text_of(&r["result"]);
+        return Err(format!("planner error: {}", if msg.is_empty() { sub.to_string() } else { msg }));
+    }
+    let usage = claude_usage(r);
+    if r["structured_output"].is_object() { return Ok((r["structured_output"].clone(), usage)); }
+    parse_json_text(&text_of(&r["result"])).map(|v| (v, usage))
 }
 
 #[cfg(test)]
@@ -209,8 +260,17 @@ mod tests {
 
     #[test]
     fn reads_the_planners_answer() {
-        assert_eq!(planned(r#"{"type":"result","is_error":false,"result":"","structured_output":{"reply":"ok"}}"#), Ok(json!({ "reply": "ok" })));
-        assert_eq!(planned(r#"{"type":"result","is_error":false,"result":"{\"reply\":\"ok\"}"}"#), Ok(json!({ "reply": "ok" })));
+        assert_eq!(planned(r#"{"type":"result","is_error":false,"result":"","structured_output":{"reply":"ok"}}"#).unwrap().0, json!({ "reply": "ok" }));
+        assert_eq!(planned(r#"{"type":"result","is_error":false,"result":"{\"reply\":\"ok\"}"}"#).unwrap().0, json!({ "reply": "ok" }));
+        // Newer Claude Code CLI returns a JSON array of turn events with the result object at the end.
+        let arr = r#"[{"type":"system","subtype":"init"},{"type":"assistant"},{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"reply":"hi"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}]"#;
+        let (plan, usage) = planned(arr).unwrap();
+        assert_eq!(plan, json!({ "reply": "hi" }));
+        assert_eq!(usage.unwrap()["totalTokens"], 115);
+        // Fenced JSON text fallback also parses cleanly.
+        let fenced = r#"[{"type":"result","subtype":"success","is_error":false,"result":"```json\n{\"reply\":\"fenced\"}\n```"}]"#;
+        assert_eq!(planned(fenced).unwrap().0, json!({ "reply": "fenced" }));
         assert!(planned(r#"{"type":"result","is_error":true,"result":"Not logged in"}"#).unwrap_err().contains("Not logged in"));
+        assert!(planned(r#"[{"type":"result","subtype":"error_max_structured_output_retries","is_error":false,"result":""}]"#).unwrap_err().contains("error_max_structured_output_retries"));
     }
 }
