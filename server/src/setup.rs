@@ -365,7 +365,7 @@ pub struct Window { step: std::sync::Mutex<Value>, engine: (std::sync::Mutex<Opt
 impl Ui for Window {
     fn show(&self, v: Value) { *self.step.lock().unwrap() = v; }
     fn engine(&self, found: &Value) -> String {
-        self.show(json!({ "step": "choose", "found": found }));
+        self.show(json!({ "step": "choose", "found": found, "joinable": joinable() }));
         let mut g = self.engine.0.lock().unwrap();
         while g.is_none() { g = self.engine.1.wait(g).unwrap(); }
         g.take().unwrap()
@@ -373,13 +373,21 @@ impl Ui for Window {
     fn pasted(&self) -> Option<String> { self.pasted.lock().unwrap().take() }
 }
 
+/// Opened by the Hive app (desktop/src/local.rs), which can join a Hive Server the owner already has elsewhere instead.
+fn joinable() -> bool { std::env::var_os("HIVE_JOINABLE").is_some() }
+
+/// What setup's window ended with: "elsewhere" when the owner chose to join a Hive Server they already have (only offered
+/// to the Hive app), so this computer isn't set up as one.
+#[derive(Debug, PartialEq)]
+pub enum Closed { Done, Elsewhere }
+
 /// Serves the setup page on this computer only and runs setup behind it; `opened` gets the page's address. Returns when the
 /// page is closed after setup ends (or Hive is already set up and the page is closed).
-pub fn window(state: &Path, install: &'static (dyn Fn(&Path) -> Result<(), String> + Sync), opened: &dyn Fn(&str)) {
+pub fn window(state: &Path, install: &'static (dyn Fn(&Path) -> Result<(), String> + Sync), opened: &dyn Fn(&str)) -> Closed {
     use std::sync::Arc;
     let ui = Arc::new(Window { step: std::sync::Mutex::new(json!({ "step": "checking" })), engine: (std::sync::Mutex::new(None), std::sync::Condvar::new()),
         pasted: std::sync::Mutex::new(None), token: crate::api::random(16), polled: std::sync::Mutex::new(std::time::Instant::now()) });
-    let (quit_tx, quit_rx) = mpsc::channel::<()>();
+    let (quit_tx, quit_rx) = mpsc::channel::<Closed>();
     let flow = {
         let (ui, state) = (ui.clone(), state.to_path_buf());
         move || {
@@ -392,7 +400,8 @@ pub fn window(state: &Path, install: &'static (dyn Fn(&Path) -> Result<(), Strin
             } else { run(&state, &*ui, install) };
             ui.show(match done {
                 Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS,
-                    "devices": crate::tailnet::address(&state) }),
+                    "devices": crate::tailnet::address(&state), "app": joinable(),
+                    "peers": crate::tailnet::peers(&state) }),
                 Err(e) => json!({ "step": "error", "message": e }),
             });
         }
@@ -424,7 +433,26 @@ pub fn window(state: &Path, install: &'static (dyn Fn(&Path) -> Result<(), Strin
                     if ui.step.lock().unwrap()["step"] == "error" { ui.show(json!({ "step": "checking" })); let f = flow.clone(); std::thread::spawn(move || f()); }
                     Res::json(&json!({ "ok": true }))
                 }
-                ("POST", "/closed") => { quit_tx.send(()).ok(); Res::json(&json!({ "ok": true })) }
+                ("POST", "/closed") => { quit_tx.send(Closed::Done).ok(); Res::json(&json!({ "ok": true })) }
+                // Only before anything is set up: once the owner has picked an AI, this computer is their Hive Server.
+                ("POST", "/elsewhere") if joinable() && ui.step.lock().unwrap()["step"] == "choose" => {
+                    quit_tx.send(Closed::Elsewhere).ok();
+                    Res::json(&json!({ "ok": true }))
+                }
+                ("POST", "/pull") if ui.step.lock().unwrap()["step"] == "done" => {
+                    let from = req.json()["from"].as_str().unwrap_or("").trim().to_string();
+                    let retire = req.json()["retire"].as_bool().unwrap_or(true);
+                    match local_server_post("/api/server/pull", "application/json", json!({ "from": from, "retire": retire }).to_string().as_bytes()) {
+                        Ok(v) => Res::json(&v),
+                        Err(e) => Res::err(502, &e),
+                    }
+                }
+                ("POST", "/restore") if ui.step.lock().unwrap()["step"] == "done" => {
+                    match local_server_post("/api/server/restore", "application/x-tar", &req.body) {
+                        Ok(v) => Res::json(&v),
+                        Err(e) => Res::err(400, &e),
+                    }
+                }
                 _ => Res::err(404, "not here"),
             }
         })
@@ -432,11 +460,13 @@ pub fn window(state: &Path, install: &'static (dyn Fn(&Path) -> Result<(), Strin
     std::thread::spawn(move || crate::http::serve(&format!("127.0.0.1:{port}"), handler).ok());
     opened(&format!("http://127.0.0.1:{port}/#{}", ui.token));
     // The page says when it closes; a reload says so too, so quit only if it doesn't come back within a few seconds.
-    while quit_rx.recv().is_ok() {
+    while let Ok(why) = quit_rx.recv() {
+        if why == Closed::Elsewhere { return why }
         let closed = std::time::Instant::now();
         std::thread::sleep(Duration::from_secs(4));
-        if *ui.polled.lock().unwrap() < closed { return }
+        if *ui.polled.lock().unwrap() < closed { return why }
     }
+    Closed::Done
 }
 
 /// Set up already: its engine is here and signed in, and Hive has its address.
@@ -448,6 +478,25 @@ fn ready(state: &Path) -> bool {
 
 /// The dashboard's link on the computer Hive runs on: its local address, since this computer's browser isn't on the tailnet
 /// (only Hive's apps are). It signs in by itself here (api.rs, `owners`).
+fn local_server_post(path: &str, ctype: &str, body: &[u8]) -> Result<Value, String> {
+    let base = dashboard();
+    let base = base.trim_end_matches('/');
+    let login = ureq::post(&format!("{base}/api/login")).timeout(Duration::from_secs(10)).call()
+        .map_err(|e| format!("Hive Server isn't answering yet: {e}"))?;
+    let cookie = login.header("set-cookie").and_then(|c| c.split(';').next()).unwrap_or("").to_string();
+    let r = ureq::post(&format!("{base}{path}")).timeout(Duration::from_secs(300))
+        .set("content-type", ctype).set("cookie", &cookie).send_bytes(body);
+    let text = match r {
+        Ok(r) => r.into_string().unwrap_or_default(),
+        Err(ureq::Error::Status(_, r)) => {
+            let err = r.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&err).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or(err);
+            return Err(msg);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_str(&text).map_err(|_| "Unexpected response from Hive Server.".into())
+}
 pub fn dashboard() -> String {
     format!("http://{}/", std::env::var("HIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8790".into()))
 }

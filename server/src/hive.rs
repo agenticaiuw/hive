@@ -49,6 +49,8 @@ pub struct Hive {
     claudes: Mutex<HashMap<i64, Arc<Claude>>>,
     /// Each running Claude agent's MCP secret, so only its own process calls tools as it.
     mcp: Mutex<HashMap<String, i64>>,
+    /// Set briefly while retiring this server so connected devices learn the new server address.
+    pub moved_to: Mutex<Option<String>>,
 }
 
 /// What Hive's agents and planner run on, with its program and environment (where it's signed in).
@@ -105,6 +107,7 @@ impl Hive {
             rechecked: Mutex::new(HashSet::new()), evidence: Mutex::new(HashMap::new()), last: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()), changed: (Mutex::new(0), Condvar::new()),
             claudes: Mutex::new(HashMap::new()), mcp: Mutex::new(HashMap::new()),
+            moved_to: Mutex::new(None),
         })
     }
 

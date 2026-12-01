@@ -5,12 +5,12 @@ const { test } = require('node:test');
 
 // hive.js as it is, with each way out of the extension recorded: the browser's fetch, and the tailnet's (offscreen.js).
 const source = readFileSync(`${__dirname}/../hive.js`, 'utf8').replace(/^export /gm, '');
-function hive({ peers = [], answers = {}, mobile = false } = {}) {
+function hive({ peers = [], answers = {}, mobile = false, fetch } = {}) {
   const seen = [];
   const stored = {};
   const answer = (url) => answers[url] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
-  const lib = vm.runInNewContext(`${source}\n({ api, tailnet, findServer, joinTailnet })`, {
-    URL, Response, AbortSignal, JSON, crypto,
+  const lib = vm.runInNewContext(`${source}\n({ api, tailnet, findServer, joinTailnet, joinLocal })`, {
+    URL, Response, AbortSignal, JSON, crypto, fetch,
     navigator: mobile ? { userAgent: 'iPhone Safari' } : { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
       storage: { local: { get: async () => stored, set: async (o) => Object.assign(stored, o) } },
@@ -141,4 +141,41 @@ test('iPhone Safari registers its own identifiable browser node', async () => {
   }});
   await lib.joinTailnet();
   assert.equal(stored.hive.name, 'Safari on iPhone');
+});
+
+test('the Hive Server on this computer is reached directly, never through the tailnet', async () => {
+  const direct = [];
+  const fetch = async (url, init) => {
+    direct.push([url, init.method, init.credentials]);
+    const body = url.endsWith('/api/pair/tailnet') ? '{"token":"local-token"}' : '{"ok":true}';
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const { lib, seen, stored } = hive({ fetch });
+  const c = await lib.joinLocal();
+  assert.equal(c.server, 'http://127.0.0.1:8790');
+  assert.equal(c.token, 'local-token');
+  assert.equal(stored.hive.server, 'http://127.0.0.1:8790');
+  await lib.api(c, '/api/node/hello', {});
+  assert.deepEqual(direct, [
+    ['http://127.0.0.1:8790/health', undefined, 'omit'],
+    ['http://127.0.0.1:8790/api/pair/tailnet', 'POST', 'omit'],
+    ['http://127.0.0.1:8790/api/node/hello', 'POST', 'omit'],
+  ]);
+  assert.deepEqual(seen, [], 'nothing went through the tailnet');
+});
+
+test('with no Hive Server on this computer, joining here does nothing', async () => {
+  const { lib, stored } = hive({ fetch: async () => { throw new TypeError('Failed to fetch'); } });
+  assert.equal(await lib.joinLocal(), null);
+  assert.equal(stored.hive, undefined);
+});
+
+test('410 moved_to switches the extension to join the new Hive Server', async () => {
+  const fetch = async () => new Response('{"error":"This Hive Server has moved.","moved_to":"http://hive-1.tail1234.ts.net"}', {
+    status: 410,
+    headers: { 'content-type': 'application/json' },
+  });
+  const { lib, stored } = hive({ fetch });
+  await assert.rejects(() => lib.api({ server: 'http://127.0.0.1:8790', token: 'tok' }, '/api/node/next?id=b1'), /moved/);
+  assert.equal(stored.joining, 'http://hive-1.tail1234.ts.net');
 });

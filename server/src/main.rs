@@ -30,9 +30,34 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--version") => return println!("{}", hive_protocol::VERSION),
         Some("cred") => if let Err(e) = hive_server::cred::main(&args[1..]) { eprintln!("hive-cred: {e}"); std::process::exit(1) } else { return },
-        // Hive Server.app's window (server/mac/) asks for the setup page: its address goes out on stdout, then it's served.
+        Some("export") => {
+            let Some(dest) = args.get(1) else { eprintln!("usage: hive-server export <file.tar>"); std::process::exit(1); };
+            if let Err(e) = hive_server::migrate::export_file(&state, Path::new(dest)) { eprintln!("export failed: {e}"); std::process::exit(1); }
+            println!("Saved Hive backup to {dest}");
+            return;
+        }
+        Some("import") => {
+            let Some(src) = args.get(1) else { eprintln!("usage: hive-server import <file.tar>"); std::process::exit(1); };
+            match hive_server::migrate::import_file(&state, Path::new(src)) {
+                Ok(v) => println!("Restored Hive backup ({} items). Restart Hive Server if it is running.", v["entries"]),
+                Err(e) => { eprintln!("import failed: {e}"); std::process::exit(1); }
+            }
+            return;
+        }
+        Some("retire") => {
+            if let Err(e) = hive_server::migrate::retire(&state, args.get(1).map(String::as_str), false) {
+                eprintln!("retire failed: {e}");
+                std::process::exit(1);
+            }
+            println!("Turned off Hive Server on this computer.");
+            return;
+        }
+        // Hive Server.app's window (server/mac/) and the Hive app (desktop/src/local.rs) ask for the setup page: its address goes
+        // out on stdout, then it's served.
         Some("ui") => {
-            hive_server::setup::window(&state, &INSTALL, &|url| { use std::io::Write; println!("{url}"); std::io::stdout().flush().ok(); });
+            let closed = hive_server::setup::window(&state, &INSTALL, &|url| { use std::io::Write; println!("{url}"); std::io::stdout().flush().ok(); });
+            // The Hive app (desktop/src/local.rs) joins the owner's Hive Server elsewhere instead.
+            if closed == hive_server::setup::Closed::Elsewhere { std::process::exit(3) }
             return;
         }
         // Started by a person (a checkout's server, like the owner's VM, is always started by its service).

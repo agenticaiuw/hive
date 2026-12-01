@@ -1,6 +1,6 @@
 // The toolbar popup: connect this browser to Hive, ask Hive from any page (the request goes to the orchestrator with the
 // page as context) and follow what it's doing, and see the owner's rules for this site.
-import { api, conf, tailnet } from './hive.js';
+import { api, conf, joinLocal, tailnet } from './hive.js';
 
 import { openDashboard } from './dashboard.js';
 
@@ -143,6 +143,8 @@ $('dashboard').onclick = async (event) => {
   catch (err) { $('dashboardNote').textContent = err.message; }
   finally { $('dashboard').ariaBusy = 'false'; }
 };
+// On the Hive Server's own computer, this browser joins it by itself (the worker tries too, every half minute).
+conf().then((c) => c || joinLocal()).catch(() => {});
 checkSession();
 setInterval(checkSession, 15000);
 show();

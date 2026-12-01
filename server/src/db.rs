@@ -262,6 +262,13 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Writes a consistent, self-contained snapshot of the database (safe under WAL mode).
+    pub fn vacuum_into(&self, path: &std::path::Path) -> Result<(), String> {
+        let c = self.0.lock().unwrap();
+        let target = path.to_string_lossy().replace('\'', "''");
+        c.execute_batch(&format!("VACUUM INTO '{target}'")).map_err(|e| e.to_string())
+    }
+
     /// User-visible tables (hides auth tokens and SQLite FTS5 internal shadow tables).
     pub fn tables(&self) -> Vec<String> {
         self.all("select name from sqlite_master where type='table' order by name", &[])

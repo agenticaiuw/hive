@@ -133,6 +133,27 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let b = req.json();
             return Res::json(&json!({ "token": new_token(hive, &format!("{}:{}", s(&b["kind"]), s(&b["name"]))) }));
         }
+        // Moving Hive Server: export portable state or retire this server (owner's own computer, Tailscale account, or logged-in dashboard).
+        ("GET", ["api", "server", "backup"]) => {
+            if !(owners(hive, &req) || authed(hive, &req)) { return Res::err(403, "Only the owner can back up this Hive Server."); }
+            return match crate::migrate::export(&hive.db, &hive.state) {
+                Ok(bytes) => Res::new(200, "application/x-tar", bytes)
+                    .header("Content-Disposition", "attachment; filename=\"hive-backup.tar\""),
+                Err(e) => Res::err(500, &e),
+            };
+        }
+        ("POST", ["api", "server", "retire"]) => {
+            if !(owners(hive, &req) || authed(hive, &req)) { return Res::err(403, "Only the owner can turn off this Hive Server."); }
+            let b = req.json();
+            let moved_to = s(&b["moved_to"]);
+            let dest = if moved_to.trim().is_empty() { None } else { Some(moved_to.trim().to_string()) };
+            *hive.moved_to.lock().unwrap() = Some(dest.clone().unwrap_or_else(|| "auto".into()));
+            hive.bump();
+            return match crate::migrate::retire(&hive.state, dest.as_deref(), true) {
+                Ok(()) => Res::json(&json!({ "ok": true, "moved_to": dest })),
+                Err(e) => Res::err(500, &e),
+            };
+        }
         _ => {}
     }
     if !authed(hive, &req) { return Res::err(401, "Sign in to Hive first."); }
@@ -140,6 +161,39 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let id = |i: usize| parts.get(i).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
     match (m, parts.as_slice()) {
         ("GET", ["api", "me"]) => Res::json(&json!({ "ok": true, "version": hive.version })),
+        ("GET", ["api", "server", "info"]) => Res::json(&json!({
+            "address": crate::tailnet::address(&hive.state),
+            "os": std::env::consts::OS,
+            "engine": hive.engine_name(),
+            "version": hive.version,
+            "peers": crate::tailnet::peers(&hive.state),
+        })),
+        ("POST", ["api", "server", "restore"]) => match crate::migrate::restore(&hive.state, &req.body) {
+            Ok(v) => { crate::migrate::schedule_restart(); Res::json(&v) }
+            Err(e) => Res::err(400, &e),
+        },
+        ("POST", ["api", "server", "pull"]) => {
+            let from = s(&b["from"]);
+            if from.trim().is_empty() { return Res::err(400, "Give the old Hive Server's address."); }
+            let bytes = match crate::tailnet::pull_backup(&hive.state, from.trim()) {
+                Ok(b) => b,
+                Err(e) => return Res::err(502, &e),
+            };
+            let mut res = match crate::migrate::restore(&hive.state, &bytes) {
+                Ok(v) => v,
+                Err(e) => return Res::err(400, &e),
+            };
+            let retire_old = b["retire"].as_bool().unwrap_or(true);
+            if retire_old {
+                match crate::tailnet::retire_peer(&hive.state, from.trim(), crate::tailnet::address(&hive.state).as_deref()) {
+                    Ok(()) => { res["retired_old"] = json!(true); }
+                    Err(e) => { res["retired_old"] = json!(false); res["retire_warning"] = json!(e); }
+                }
+            }
+            res["moved_from"] = json!(from.trim());
+            crate::migrate::schedule_restart();
+            Res::json(&res)
+        }
         ("POST", ["api", "requests"]) => {
             let text = s(&b["text"]);
             if text.trim().is_empty() { return Res::err(400, "Say what you want."); }
@@ -345,6 +399,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             None => Res::err(404, "The VM's screen isn't running."),
         },
         ("POST", ["api", "node", "hello"]) => {
+            if let Some(dest) = hive.moved_to.lock().unwrap().clone() {
+                return Res::new(410, "application/json", json!({ "error": "This Hive Server has moved.", "moved_to": dest }).to_string());
+            }
             let nid = s(&b["id"]);
             // The same device under an id it no longer uses (it joined again) goes once it's been quiet for an hour.
             hive.db.run("delete from nodes where kind=? and name=? and id!=? and display_name is null and seen < ?", args!(s(&b["kind"]), s(&b["name"]), nid.clone(), now() - 3_600_000));
@@ -362,14 +419,22 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({ "ok": true, "version": hive_protocol::DEVICES }))
         }
         ("GET", ["api", "node", "next"]) => {
+            if let Some(dest) = hive.moved_to.lock().unwrap().clone() {
+                return Res::new(410, "application/json", json!({ "error": "This Hive Server has moved.", "moved_to": dest }).to_string());
+            }
             let nid = req.q("id").to_string();
             hive.db.run("update nodes set seen=? where id=?", args!(now(), nid));
             let call = hive.wait_until(25_000, || {
+                if hive.moved_to.lock().unwrap().is_some() { return Some(json!({ "_moved": true })); }
                 let c = hive.db.get("select c.id, c.tool, c.args, t.id as task, t.title from calls c left join agents a on a.id=c.agent_id \
                     left join tasks t on t.id=a.task_id where c.node=? and c.status='queued' order by c.id limit 1", args!(nid))?;
                 hive.db.run("update calls set status='sent' where id=?", args!(c["id"].clone()));
                 Some(c)
             });
+            if call.as_ref().is_some_and(|c| c["_moved"] == true) {
+                let dest = hive.moved_to.lock().unwrap().clone().unwrap_or_else(|| "auto".into());
+                return Res::new(410, "application/json", json!({ "error": "This Hive Server has moved.", "moved_to": dest }).to_string());
+            }
             hive.db.run("update nodes set seen=? where id=?", args!(now(), nid));
             match call {
                 Some(c) => {
@@ -648,6 +713,36 @@ mod tests {
         // Instructions route supports both "worker" and legacy "agent" alias.
         assert_eq!(call("GET", "/api/instructions/worker", &[], Value::Null).1["text"],
             call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]);
+        std::fs::remove_dir_all(state).ok();
+    }
+    #[test]
+    fn server_backup_requires_owner_or_auth_and_hello_returns_410_when_moved() {
+        let state = std::env::temp_dir().join(format!("hive-migrate-api-test-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let hive = Hive::new(crate::db::Db::open(&state.join("hive.db").to_string_lossy()), state.clone(), None,
+            crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), "http://127.0.0.1:8790".into());
+        let key = new_token(&hive, "mac:Mac");
+
+        let unauth = handle(&hive, Req { method: "GET".into(), path: "/api/server/backup".into(),
+            query: Default::default(), headers: Default::default(), body: vec![], peer: "192.0.2.10".into() });
+        assert_eq!(unauth.status, 403);
+
+        let authed_backup = handle(&hive, Req { method: "GET".into(), path: "/api/server/backup".into(),
+            query: Default::default(),
+            headers: [("authorization".into(), format!("Bearer {key}"))].into_iter().collect(),
+            body: vec![], peer: "192.0.2.10".into() });
+        assert_eq!(authed_backup.status, 200);
+        assert_eq!(authed_backup.ctype, "application/x-tar");
+        assert!(authed_backup.body.len() >= 1024);
+
+        *hive.moved_to.lock().unwrap() = Some("http://hive-1.tail1234.ts.net".into());
+        let moved = handle(&hive, Req { method: "POST".into(), path: "/api/node/hello".into(),
+            query: Default::default(),
+            headers: [("authorization".into(), format!("Bearer {key}"))].into_iter().collect(),
+            body: br#"{"id":"m1","kind":"mac","name":"Mac","tools":[]}"#.to_vec(), peer: "127.0.0.1".into() });
+        assert_eq!(moved.status, 410);
+        let v: Value = serde_json::from_slice(&moved.body).unwrap();
+        assert_eq!(v["moved_to"], "http://hive-1.tail1234.ts.net");
         std::fs::remove_dir_all(state).ok();
     }
 }

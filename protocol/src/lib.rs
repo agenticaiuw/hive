@@ -128,8 +128,9 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                         });
                     }
                 }
-                Ok((st, v)) => { eprintln!("hello: {st} {v}"); std::thread::sleep(Duration::from_secs(10)); continue; }
-                Err(e) => { eprintln!("hello: {e}"); std::thread::sleep(Duration::from_secs(10)); continue; }
+                Ok((410, v)) => follow_move(&c, v["moved_to"].as_str()),
+                Ok((st, v)) => { eprintln!("hello: {st} {v}"); check_moved_conf(&c); std::thread::sleep(Duration::from_secs(10)); continue; }
+                Err(e) => { eprintln!("hello: {e}"); check_moved_conf(&c); std::thread::sleep(Duration::from_secs(10)); continue; }
             }
         }
         match call(&c, "GET", &format!("/api/node/next?id={}", c.id), None, 40) {
@@ -144,9 +145,39 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                 });
             }
             Ok((204, _)) => {}
-            Ok((st, v)) => { eprintln!("next: {st} {v}"); std::thread::sleep(Duration::from_secs(5)); }
-            Err(e) => { eprintln!("next: {e}"); std::thread::sleep(Duration::from_secs(5)); }
+            Ok((410, v)) => follow_move(&c, v["moved_to"].as_str()),
+            Ok((st, v)) => { eprintln!("next: {st} {v}"); check_moved_conf(&c); std::thread::sleep(Duration::from_secs(5)); }
+            Err(e) => { eprintln!("next: {e}"); check_moved_conf(&c); std::thread::sleep(Duration::from_secs(5)); }
         }
+    }
+}
+
+/// If the server signaled 410 Gone with `moved_to`, persist the new server address and restart into it.
+fn follow_move(c: &Conf, moved_to: Option<&str>) {
+    let next = moved_to.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()).unwrap_or("auto");
+    let path = conf_path("node");
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d).ok(); }
+    std::fs::write(&path, json!({ "server": next, "token": c.token, "id": c.id }).to_string()).ok();
+    restart_self();
+}
+
+/// When a local server on this computer retires, it rewrites `node.json` to the new server URL; restart to follow it.
+fn check_moved_conf(c: &Conf) {
+    if c.server.trim_end_matches('/') != "http://127.0.0.1:8790" { return; }
+    if let Some(saved) = load("node") {
+        if saved.server.trim_end_matches('/') != "http://127.0.0.1:8790" {
+            restart_self();
+        }
+    }
+}
+
+fn restart_self() {
+    if let Some(app) = app() {
+        std::process::Command::new("open").args(["-n", "-g", "-j"]).arg(app).status().ok();
+        std::process::exit(0);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = restart(exe);
     }
 }
 

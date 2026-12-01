@@ -17,7 +17,8 @@ jobs:
     runs-on: macos-latest
     # Signed with the repo's Developer ID and notarized with its App Store Connect key, here and only here: every Mac downloads
     # this build (Safari runs Hive for Safari only from a notarized app). People download Hive-Mac.dmg (Hive.app alone, to
-    # double-click: it installs itself into Applications and opens); installed apps update from Hive-Mac.zip. The server goes out the same way, as Hive-Server.dmg
+    # double-click: it installs itself into Applications and opens, and sets the Mac up as their Hive Server, which it carries,
+    # the first time); installed apps update from Hive-Mac.zip. The server goes out the same way, as Hive-Server.dmg
     # (and Hive Server.app in hive-server-macos.zip, for older links): macOS warns about malware on any bare program a browser
     # downloads, notarized or not, since only an app can carry its ticket. Servers update from the bare hive-server-macos.
     steps:
@@ -47,7 +48,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain > /dev/null
           id=$(security find-identity -v -p codesigning | awk '/Developer ID Application/ { print $2; exit }')
           notarize() { xcrun notarytool submit "$1" --key key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait | tee notary.log; grep -q "status: Accepted" notary.log; }
-          desktop/mac/bundle.sh out/Hive.app out/hive-macos
+          desktop/mac/bundle.sh out/Hive.app out/hive-macos out/hive-server-macos
           ditto -c -k --keepParent out/Hive.app app.zip && notarize app.zip && xcrun stapler staple out/Hive.app
           ditto -c -k --keepParent out/Hive.app out/Hive-Mac.zip
           codesign -s "$id" -o runtime --timestamp out/hive-server-macos

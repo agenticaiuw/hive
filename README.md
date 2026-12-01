@@ -2,11 +2,68 @@
 
 The club's one project: agents that use your computer, phone and browser the way you do.
 
-**Get Hive:** two downloads. **Hive Server** goes on one computer that stays on and online 24/7 (an old laptop at home, a desktop, or a cloud VM; it's the same): it's where Hive's agents run. **Hive** goes on the devices you use every day (your laptop, browser and phone), which connect to your Hive Server. On Linux, one command fetches the build for its processor: `curl -fLo hive-server https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server`. On a [Mac](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) (one build for Apple and Intel chips) or [Windows](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe), download it and open it: a window (on a Mac, double-click Hive Server in the disk image: it installs itself into Applications and opens) asks whether Hive's agents use Claude or ChatGPT, gets Claude Code or Codex, and signs in to your account. On Linux the same steps run in the terminal. It then has you sign in to a free Tailscale account, built into Hive, so your own devices reach it from anywhere and nobody else can. It starts with the computer from then on (on Linux as its own `hive` user, never root), and gives you your dashboard's link. Then add your devices, each signing in to the same Tailscale account once: the Hive app for [Mac](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg) (drag it into Applications and open it, then allow it under Accessibility when macOS asks: it has no window, pressing fn opens a bar to ask Hive, and Hive for Safari comes inside, turn it on in Safari's Settings, under Extensions, and Control+Shift+H opens it) or [Windows](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe), and the [browser extension](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip) for Chrome, Edge and Brave. The server keeps itself at the latest build, and the apps follow their server.
+## Install
+
+**On a Mac, it's one download.** Get [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it and double-click **Hive**. It moves itself into Applications and opens a setup page in your browser:
+
+1. **Pick the AI** Hive's agents use: Claude (Claude Code) or ChatGPT (Codex). If one is already signed in on this Mac, Hive uses it as it is.
+2. **Sign in** to that account, if you aren't already. Hive downloads Claude Code or Codex for you.
+3. **Sign in to Tailscale**, free and built into Hive. It's how your phone and other computers reach your Hive from anywhere, privately; nothing on this Mac needs it.
+4. When macOS asks, allow Hive under **System Settings → Privacy & Security → Accessibility**, so agents can use the keyboard and mouse.
+
+That's it. This Mac is now your **Hive Server**, where Hive's agents run, and one of its devices. It starts with the Mac, keeps itself updated, and your dashboard is at **http://127.0.0.1:8790**. Hive has no window: press **fn** anywhere to ask it something.
+
+On Windows it's the same: download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe) and open it.
+
+### Browser extension (Chrome, Edge, Brave)
+
+1. Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip) and unzip it somewhere it can stay.
+2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and pick the unzipped folder.
+
+On the computer that runs your Hive, the extension connects by itself: no sign-in. On any other computer, click its icon and sign in to Tailscale.
+
+**Safari:** Hive for Safari comes inside the Mac app. Turn it on in **Safari → Settings → Extensions**; **Control+Shift+H** opens it.
+
+### Your phone and other computers
+
+Install Hive there and sign in to **the same Tailscale account**: it finds your Hive Server by itself. On another Mac or PC, setup's first page asks you to pick an AI; choose **"Connect this computer to it instead"** at the bottom.
+
+**iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, then plug the iPhone into a Mac running Hive once to finish its setup.
+
+### Connect your coding agents (optional)
+
+If you use Claude Code, Codex or Antigravity, run this once, and they save your work as Hive tasks and follow your rules:
+
+```bash
+/Applications/Hive.app/Contents/MacOS/hive connect
+```
+
+It adds Hive's MCP tools and hooks to the settings of all three; add `claude`, `codex` or `antigravity` to set up just one. On Windows use the path of `hive-windows.exe`. See [Adding Hive to your agents](#adding-hive-to-your-agents) for what it sets up.
+
+### A server that's always on (optional)
+
+Hive runs wherever its server runs, so a laptop that sleeps pauses your agents. To keep them working around the clock, put Hive Server on a computer that stays on, such as an old laptop, a desktop or a cloud VM, and install Hive on your laptop as a device that connects to it instead. On Linux, one command fetches the build for its processor and walks you through the same setup in the terminal:
+
+```bash
+curl -fLo hive-server https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server
+```
+
+It runs as its own `hive` user, never root. A Mac or PC that's only a server can use [Hive-Server.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) or [hive-server-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe).
+
+### Move your Hive Server to another device
+
+Start on your laptop, then move Hive to an old computer or cloud VM anytime without losing tasks, rules, memory, files or iPhone pairing:
+
+- **Direct move over Tailscale (no file copying):** Install Hive Server on the new computer and sign in to the same Tailscale account. Setup (and **Dashboard → Nodes → Hive Server**) spots your running Hive and offers a one-click **Move from … here** button, which copies everything over Tailscale, turns off the old server, and points your devices to the new one automatically.
+- **Backup file (works offline or across accounts):** In **Dashboard → Nodes → Hive Server**, click **Download backup** (`hive-backup.tar`) and **Turn off server here**, then click **Restore backup** on the new server's setup page or dashboard. On a headless server, `hive-server export backup.tar`, `hive-server import backup.tar`, and `hive-server retire` do the same thing.
+
+### Updates
+
+Hive Server updates itself to the latest build, and every app follows its server. You never reinstall.
 
 ## How it fits together
 
-- **One brain.** The server is the only place agents run, on whichever computer the owner made their Hive; every computer starts it the same way, and the owner's devices reach it through their own Tailscale network, built in. Codex is signed in there and nowhere else.
+- **One brain.** The server is the only place agents run, on whichever computer the owner made their Hive; every computer starts it the same way. Hive on that computer, and its browser, reach it directly; the owner's other devices reach it through their own Tailscale network, built in. Codex is signed in there and nowhere else.
 - **Every request goes to the orchestrator first**, which answers from available context and routes work to the agent already on that task, or to a new one. Agent progress, answers and requests for input return to the orchestrator chat, labeled with their task. The agent that takes it writes the rules (standing instructions, scoped to everywhere, a node, a site, an app or a folder) and any further tasks, since it has the context; an agent outside Hive (Claude Code, Codex, Cursor, …) does the same with Hive's MCP tools (below).
 - **Agents can claim several tasks** and run them sequentially, with the tools each task needs. Related tasks reuse their project’s agent. A turn ends with done and the outcome, or exactly why it stopped and what the owner must do; there is no "stuck".
 - **Nodes bring their own tools.** A Mac or Windows computer, the iPhone, a browser or a wearable says what agents can do with it when it connects. Tools that share a lock (the Mac's keyboard and mouse, the phone's screen) go to one agent at a time; everything else runs in parallel.

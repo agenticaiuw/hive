@@ -589,8 +589,19 @@ async function render() {
       const tools = await api('api/tools');
       v.innerHTML = sub + tools.map(g => `<div class="card"><b>${esc(g.node)}</b>${g.tools.map(t => `<div><code>${esc(t.name)}</code> <span class="muted">${esc(t.description)}</span></div>`).join('')}</div>`).join('');
     } else {
-      v.innerHTML = sub + (state.nodes.map(n => `<div class="card row"><b>${esc(n.name)}</b><span class="muted" style="flex:1">${esc(n.kind)} · seen ${ago(n.seen)} · ${esc(n.version || '')}</span><button data-id="${esc(n.id)}" data-name="${esc(n.name)}" onclick="renameNode(this.dataset.id, this.dataset.name)">Rename</button> <button data-id="${esc(n.id)}" data-name="${esc(n.name)}" onclick="forget(this.dataset.id, this.dataset.name)">Forget</button></div>`).join('') || '<p class="muted">No devices yet.</p>');
-      const phone = await api('api/phone');
+      const [phone, server] = await Promise.all([api('api/phone'), api('api/server/info').catch(() => ({}))]);
+      const addr = (server.address || '').replace(/^https?:\/\//, '');
+      const peers = Array.isArray(server.peers) ? server.peers : [];
+      v.innerHTML = sub + `<div class="card"><div class="row"><b>Hive Server</b><span class="muted" style="flex:1">${esc([addr, server.os, server.engine, server.version].filter(Boolean).join(' · '))}</span></div>
+        <div class="row" style="margin-top:8px">
+          <a href="api/server/backup" download="hive-backup.tar"><button type="button" class="plain">Download backup</button></a>
+          <button type="button" class="plain" onclick="$('#restore-backup').click()">Restore backup</button>
+          <input id="restore-backup" type="file" accept=".tar" hidden onchange="restoreServer(this)">
+          ${peers.map(p => `<button type="button" data-from="${esc(p)}" onclick="pullServer(this.dataset.from, this)">Move from ${esc(p.replace(/^https?:\/\//, ''))} here</button>`).join('')}
+          <button type="button" class="plain" onclick="retireServer(this)">Turn off server here</button>
+        </div>
+        <p id="server-move-note" class="muted" style="margin:8px 0 0;font-size:13px">To move Hive to another computer or cloud VM, install Hive Server there on the same Tailscale account and click Move there, or download a backup here and restore it on the new server.</p>
+      </div>` + (state.nodes.map(n => `<div class="card row"><b>${esc(n.name)}</b><span class="muted" style="flex:1">${esc(n.kind)} · seen ${ago(n.seen)} · ${esc(n.version || '')}</span><button data-id="${esc(n.id)}" data-name="${esc(n.name)}" onclick="renameNode(this.dataset.id, this.dataset.name)">Rename</button> <button data-id="${esc(n.id)}" data-name="${esc(n.name)}" onclick="forget(this.dataset.id, this.dataset.name)">Forget</button></div>`).join('') || '<p class="muted">No devices yet.</p>');
       v.innerHTML += `<div class="card"><div class="row"><b>iPhone</b><span class="muted" style="flex:1">${phone.connected ? 'Hive Phone is connected' : 'Hive Phone isn\'t connected'} · ${phone.paused ? 'unlocking paused: check the phone, then save the passcode again' : phone.passcode ? 'passcode saved' : 'no passcode saved'}</span></div>
         <div class="row"><input id="pin" type="password" autocomplete="off" placeholder="The iPhone's passcode: Hive may type it at the lock screen"><button onclick="savePin()">Save</button></div>
         ${phone.unregistered.map(u => `<p>An iPhone plugged into your Mac can't install Hive until it's added to your Apple developer account. <b>Add this iPhone</b> copies its UDID and opens GitHub: choose <i>Run workflow</i>, paste it, and run. In about 20 minutes, open ${phone.install ? `<a href="${esc(phone.install)}">this link</a>` : 'the Hive install link'} on that iPhone.</p>
@@ -614,6 +625,41 @@ async function savePrompt(name) { await api(`api/instructions/${name}`, { method
 async function delRule(id) { await api(`api/rules/${id}`, { method: 'DELETE' }); render(); }
 async function addInfo() { await api('api/info', { method: 'POST', body: { key: $('#ikey').value, value: $('#ival').value } }); render(); }
 async function upload() { for (const f of $('#up').files) await api(`api/files?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f }); render(); }
+async function restoreServer(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  if (!confirm(`Restore "${file.name}"? This replaces tasks, rules, memory, files and iPhone pairing on this Hive Server, then restarts it.`)) { input.value = ''; return; }
+  const note = $('#server-move-note');
+  if (note) note.textContent = 'Restoring backup…';
+  try {
+    await api('api/server/restore', { method: 'POST', body: file });
+    if (note) note.textContent = 'Backup restored. Restarting Hive Server…';
+    setTimeout(() => location.reload(), 2500);
+  } catch (e) { if (note) note.textContent = e.message; }
+  finally { input.value = ''; }
+}
+async function pullServer(from, btn) {
+  const label = from.replace(/^https?:\/\//, '');
+  if (!confirm(`Move your Hive from ${label} to this server and turn off the old server?`)) return;
+  if (btn) btn.disabled = true;
+  const note = $('#server-move-note');
+  if (note) note.textContent = `Copying your Hive from ${label} and turning off the old server…`;
+  try {
+    await api('api/server/pull', { method: 'POST', body: { from, retire: true } });
+    if (note) note.textContent = 'Move complete. Restarting Hive Server…';
+    setTimeout(() => location.reload(), 2500);
+  } catch (e) { if (note) note.textContent = e.message; if (btn) btn.disabled = false; }
+}
+async function retireServer(btn) {
+  if (!confirm('Turn off and disable Hive Server on this computer? Make sure you downloaded a backup or moved your Hive to another device first.')) return;
+  if (btn) btn.disabled = true;
+  const note = $('#server-move-note');
+  if (note) note.textContent = 'Turning off Hive Server on this computer…';
+  try {
+    await api('api/server/retire', { method: 'POST', body: {} });
+    if (note) note.textContent = 'Hive Server on this computer has been turned off. This computer will connect to your new server on Tailscale.';
+  } catch (e) { if (note) note.textContent = e.message; if (btn) btn.disabled = false; }
+}
 
 async function refresh(includeChat = true) {
   state = await api('api/state?view=dashboard');

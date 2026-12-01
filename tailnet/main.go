@@ -24,6 +24,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -149,11 +151,96 @@ func serve(s *tsnet.Server, host, to string) {
 			}
 		}
 	}
-	say(map[string]string{"address": "http://" + host})
+	ctlAddr, ctlToken := startControl(s)
+	msg := map[string]string{"address": "http://" + host}
+	if ctlAddr != "" {
+		msg["ctl"] = "http://" + ctlAddr
+		msg["ctl_token"] = ctlToken
+	}
+	say(msg)
 	if err := http.Serve(ln, proxy); err != nil {
 		say(map[string]string{"error": err.Error()})
 		os.Exit(1)
 	}
+}
+
+// startControl opens a localhost-only helper API for hive-server to discover sibling Hive Servers on the owner's tailnet
+// and pull a backup or retire the old server during a move.
+func startControl(s *tsnet.Server) (string, string) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", ""
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		ln.Close()
+		return "", ""
+	}
+	token := hex.EncodeToString(raw)
+	mux := http.NewServeMux()
+	auth := func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer "+token }
+	mux.HandleFunc("/peers", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		lc, err := s.LocalClient()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		st, err := lc.Status(ctx)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		peers := hiveServers(st, s.HTTPClient())
+		if peers == nil {
+			peers = []string{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(peers)
+	})
+	proxyPeer := func(w http.ResponseWriter, r *http.Request, method, param, path string) {
+		if !auth(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		base := strings.TrimRight(r.URL.Query().Get(param), "/")
+		if !isTailnetURL(base) {
+			http.Error(w, "invalid tailnet server", http.StatusBadRequest)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), method, base+path, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := s.HTTPClient().Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if ct := resp.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	}
+	mux.HandleFunc("/backup", func(w http.ResponseWriter, r *http.Request) {
+		proxyPeer(w, r, "GET", "from", "/api/server/backup")
+	})
+	mux.HandleFunc("/retire", func(w http.ResponseWriter, r *http.Request) {
+		proxyPeer(w, r, "POST", "target", "/api/server/retire")
+	})
+	go http.Serve(ln, mux)
+	return ln.Addr().String(), token
 }
 
 // ownerOf is the Tailscale account the server is signed in to.
@@ -195,6 +282,19 @@ func dial(s *tsnet.Server, to, listen string) {
 	if to == "auto" {
 		to = find(s)
 		say(map[string]string{"server": to})
+	} else if !healthy(s.HTTPClient(), to) {
+		// If the saved server moved to another computer (e.g. hive-1.<tailnet>.ts.net), switch to it automatically.
+		if lc, err := s.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			st, err := lc.Status(ctx)
+			cancel()
+			if err == nil {
+				if alt := hiveServer(st, s.HTTPClient()); alt != "" && alt != to {
+					to = alt
+					say(map[string]string{"server": to})
+				}
+			}
+		}
 	}
 	target, err := url.Parse(to)
 	if err != nil || target.Host == "" {

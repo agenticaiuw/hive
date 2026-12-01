@@ -2,7 +2,7 @@
 //! into Hive (tailnet/, `hive-tailnet`), not the public internet. Only the owner's devices can reach it, end-to-end encrypted
 //! by WireGuard, at http://hive.<tailnet>.ts.net. The helper's latest word is kept in `<state>/tailnet.json`.
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -57,7 +57,52 @@ pub fn start(state: PathBuf, addr: String) {
     });
 }
 
-fn note(state: &Path, v: &Value) { std::fs::write(state.join("tailnet.json"), v.to_string()).ok(); }
+fn note(state: &Path, v: &Value) { crate::private(&state.join("tailnet.json"), v.to_string()); }
+
+fn ctl(state: &Path) -> Option<(String, String)> {
+    let v = status(state);
+    Some((v["ctl"].as_str()?.to_string(), v["ctl_token"].as_str()?.to_string()))
+}
+
+/// Other online Hive Servers on the same Tailscale account (excluding this server).
+pub fn peers(state: &Path) -> Vec<String> {
+    let Some((base, token)) = ctl(state) else { return vec![] };
+    ureq::get(&format!("{base}/peers"))
+        .set("authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(12))
+        .call().ok()
+        .and_then(|r| r.into_string().ok())
+        .and_then(|b| serde_json::from_str::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Pulls a portable backup `.tar` directly from another Hive Server on the owner's tailnet.
+pub fn pull_backup(state: &Path, from: &str) -> Result<Vec<u8>, String> {
+    let (base, token) = ctl(state).ok_or_else(|| "Tailscale isn't ready yet; try again in a moment.".to_string())?;
+    let r = ureq::get(&format!("{base}/backup"))
+        .query("from", from)
+        .set("authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(300))
+        .call()
+        .map_err(|e| format!("Couldn't copy Hive from {from}: {e}"))?;
+    let mut bytes = Vec::new();
+    r.into_reader().read_to_end(&mut bytes).map_err(|e| format!("Backup transfer interrupted: {e}"))?;
+    Ok(bytes)
+}
+
+/// Asks an older Hive Server on the same tailnet to turn itself off and point its local devices to `moved_to`.
+pub fn retire_peer(state: &Path, target: &str, moved_to: Option<&str>) -> Result<(), String> {
+    let (base, token) = ctl(state).ok_or_else(|| "Tailscale isn't ready yet.".to_string())?;
+    let body = json!({ "moved_to": moved_to.unwrap_or("") }).to_string();
+    ureq::post(&format!("{base}/retire"))
+        .query("target", target)
+        .set("authorization", &format!("Bearer {token}"))
+        .set("content-type", "application/json")
+        .timeout(Duration::from_secs(20))
+        .send_string(&body)
+        .map_err(|e| format!("Couldn't stop the old server at {target}: {e}"))?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
