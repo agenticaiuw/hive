@@ -1105,10 +1105,9 @@ impl Hive {
         if id == PHONE_ID && !hive_phone::connected() {
             return Err("The iPhone is offline. Hive Phone needs to be open and connected before phone tools can run.".into());
         }
-        // A device that's away for a moment (restarting into an update, its network changing) gets three minutes to come back.
         let here = || self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).filter(|t| *t >= now() - 90_000);
-        if here().is_none() && self.wait_until(180_000, here).is_none() {
-            return Err(format!("The owner's {kind} ({}) hasn't been connected to Hive for over three minutes, so {tool} can't run. Do the task \
+        if here().is_none() {
+            return Err(format!("The owner's {kind} ({}) is offline, so {tool} can't run. Do the task \
                 another way, or end saying it needs to be online.", s(&node["name"])));
         }
         let call = self.db.run("insert into calls(node, tool, args, agent_id, at) values(?,?,?,?,?)", args!(id, tool, args.clone(), agent, now()));
@@ -1615,6 +1614,33 @@ mod tests {
         let error = hive.call_node(&phone, "phone_screenshot", &json!({}), 1, 180).unwrap_err();
         assert!(error.contains("iPhone is offline"));
         assert!(hive.db.all("select * from calls", &[]).is_empty());
+    }
+
+    #[test]
+    fn offline_devices_fail_without_queuing_and_reconnected_devices_run() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None,
+            Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        for kind in ["mac", "browser"] {
+            let node = json!({"id": kind, "kind": kind, "name": "Test device", "seen": now()});
+            hive.db.run("insert into nodes(id,kind,name,seen) values(?,?,?,?)", args!(kind, kind, "Test device", now() - 100_000));
+            let start = Instant::now();
+            let error = hive.call_node(&node, "probe", &json!({}), 1, 0).unwrap_err();
+            assert!(error.contains("is offline"));
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(hive.db.all("select * from calls", &[]).is_empty());
+            hive.db.run("update nodes set seen=? where id=?", args!(now(), kind));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    hive.wait_until(2000, || hive.db.get("select id from calls where node=? and status='queued'", args!(kind)))
+                        .map(|call| {
+                            hive.db.run("update calls set status='done', result='true' where id=?", args!(call["id"].clone()));
+                            hive.bump();
+                        }).expect("online call was queued");
+                });
+                assert_eq!(hive.call_node(&node, "probe", &json!({}), 1, 2).unwrap(), json!(true));
+            });
+            hive.db.run("delete from calls", &[]);
+        }
     }
 
     #[test]
