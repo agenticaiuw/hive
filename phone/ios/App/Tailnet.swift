@@ -38,6 +38,8 @@ final class Tailnet {
         poll()
     }
 
+    func pollNow() { poll() }
+
     private func poll() {
         guard sd >= 0, !polling else { return }
         polling = true
@@ -68,19 +70,67 @@ final class Tailnet {
         if before != (self.state, loginURL, running) { NotificationCenter.default.post(name: Tailnet.changed, object: nil) }
     }
 
+    private static func isHiveServerCandidate(_ name: String) -> Bool {
+        name.hasPrefix("hive") && !name.hasPrefix("hive-app") && !name.hasPrefix("hive-phone") && !name.hasPrefix("hive-browser")
+    }
+
+    /// Sort exact `hive` / `hive-<digits>` servers ahead of arbitrary `hive-*` desktop peers.
+    private static func candidateRank(_ name: String) -> (Int, String) {
+        if name == "hive" { return (0, name) }
+        if name.hasPrefix("hive-"), !name.dropFirst(5).isEmpty, name.dropFirst(5).allSatisfy(\.isNumber) { return (1, name) }
+        if name == "hive-server" || name.hasPrefix("hive-server-") { return (2, name) }
+        return (3, name)
+    }
+
+    private static func peerHosts(_ p: [String: Any], magicDNS: Bool) -> [String] {
+        var out: [String] = []
+        if magicDNS, var dns = p["DNSName"] as? String {
+            if dns.hasSuffix(".") { dns.removeLast() }
+            if !dns.isEmpty { out.append(dns) }
+        }
+        if let ips = p["TailscaleIPs"] as? [String] {
+            for ip in ips where !ip.isEmpty && !ip.contains(":") && !out.contains(ip) { out.append(ip) }
+        }
+        return out
+    }
+
     /// The peers that may be the owner's Hive Server, as hosts to try: online, named hive-something (as Hive Server names
-    /// its node), and not one of these iPhone apps' own nodes.
+    /// its node), and not one of Hive's own client nodes (app, phone, browser).
     static func hives(in status: [String: Any], savedHost: String? = nil) -> [String] {
         // A saved server may temporarily be offline. Keep its selection across reconnects.
         if let savedHost { return [savedHost] }
+        let magicDNS = (status["CurrentTailnet"] as? [String: Any])?["MagicDNSEnabled"] as? Bool ?? true
         let peers = (status["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }
-        return peers.compactMap { p -> (String, String)? in
+        return peers.compactMap { p -> ((Int, String), String)? in
             let name = (p["HostName"] as? String ?? "").lowercased()
-            guard p["Online"] as? Bool == true, name.hasPrefix("hive"), !name.hasPrefix("hive-app"), !name.hasPrefix("hive-phone") else { return nil }
-            var host = p["DNSName"] as? String ?? ""
-            if host.hasSuffix(".") { host.removeLast() }
-            if host.isEmpty { host = (p["TailscaleIPs"] as? [String])?.first ?? "" }
-            return host.isEmpty ? nil : (name, host)
+            guard p["Online"] as? Bool == true, isHiveServerCandidate(name),
+                  let host = peerHosts(p, magicDNS: magicDNS).first else { return nil }
+            return (candidateRank(name), host)
+        }.sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+
+    /// Candidate host lists (DNSName + Tailscale IPv4 fallback) per online Hive peer, so discovery works even when
+    /// MagicDNS is disabled or DNS resolution over SOCKS5 fails.
+    static func hiveTargets(in status: [String: Any], savedHost: String? = nil) -> [[String]] {
+        if let savedHost { return [[savedHost]] }
+        let magicDNS = (status["CurrentTailnet"] as? [String: Any])?["MagicDNSEnabled"] as? Bool ?? true
+        let peers = (status["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }
+        return peers.compactMap { p -> ((Int, String), [String])? in
+            let name = (p["HostName"] as? String ?? "").lowercased()
+            guard p["Online"] as? Bool == true, isHiveServerCandidate(name) else { return nil }
+            let hosts = peerHosts(p, magicDNS: magicDNS)
+            return hosts.isEmpty ? nil : (candidateRank(name), hosts)
+        }.sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+
+    /// Offline Hive Server peer names on the tailnet, so the UI can explain when the server is simply turned off.
+    static func offlineHives(in status: [String: Any]) -> [String] {
+        let peers = (status["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }
+        return peers.compactMap { p -> ((Int, String), String)? in
+            let raw = p["HostName"] as? String ?? ""
+            let name = raw.lowercased()
+            guard p["Online"] as? Bool != true, isHiveServerCandidate(name) else { return nil }
+            return (candidateRank(name), raw)
         }.sorted { $0.0 < $1.0 }.map { $0.1 }
     }
 
@@ -90,7 +140,8 @@ final class Tailnet {
         guard tailscale_loopback(s, &addr, addr.count, &cred, &api) == 0 else { return nil }
         let a = String(cString: addr)
         guard let colon = a.lastIndex(of: ":"), let port = UInt16(a[a.index(after: colon)...]), let p = NWEndpoint.Port(rawValue: port) else { return nil }
-        let proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: NWEndpoint.Host(String(a[..<colon])), port: p))
+        let host = String(a[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: NWEndpoint.Host(host), port: p))
         proxy.applyCredential(username: "tsnet", password: String(cString: cred))
         return proxy
     }

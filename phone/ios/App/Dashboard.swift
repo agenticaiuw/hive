@@ -52,8 +52,8 @@ import WebKit
     static func preview() {
         guard let d = dashboard, Link.shared.pairing == nil else { return }
         d.page = "loading the probe's page"
-        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><h1 style='font-family:system-ui'>Hive</h1>" +
-                             "<p style='font-family:system-ui'>The probe's page, in Hive's web view.</p>", baseURL: nil)
+        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><style>:root{color-scheme:light dark;font-family:system-ui}</style><h1>Hive</h1>" +
+                             "<p>The probe's page, in Hive's web view.</p>", baseURL: nil)
     }
 
     private let status = UILabel()
@@ -80,10 +80,8 @@ import WebKit
             Dashboard.taps += 1
             guard let self else { return }
             self.shown = nil
+            Link.shared.retryNow()
             self.refresh()
-            if !Tailnet.shared.running || Link.shared.pairing == nil {
-                self.status.text = "Dashboard unavailable. \(Link.shared.summary)"
-            }
         }, for: .touchUpInside)
         install.setTitle("Update Hive", for: .normal)
         install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
@@ -111,6 +109,10 @@ import WebKit
         bar.spacing = 4
         bar.setCustomSpacing(8, after: buttons)
         web.navigationDelegate = self
+        // Avoid a glaring white rectangle under the dark-mode header before a dashboard page loads.
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
         for v in [bar, web] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([

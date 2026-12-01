@@ -121,6 +121,14 @@ final class HivePhone: XCTestCase {
               "nodekey:e": {"HostName": "laptop", "DNSName": "laptop.tail1234.ts.net.", "Online": true}}}
             """#.utf8)) as? [String: Any] ?? [:]
         XCTAssertEqual(Tailnet.hives(in: status), ["hive.tail1234.ts.net", "100.101.1.3"])
+        XCTAssertEqual(Tailnet.hiveTargets(in: status), [["hive.tail1234.ts.net", "100.101.1.2"], ["100.101.1.3"]])
+        XCTAssertEqual(Tailnet.offlineHives(in: status), ["hive-2"])
+        let noMagic = try JSONSerialization.jsonObject(with: Data(#"""
+            {"BackendState": "Running", "CurrentTailnet": {"MagicDNSEnabled": false}, "Peer": {
+              "nodekey:a": {"HostName": "hive", "DNSName": "hive.tail1234.ts.net.", "TailscaleIPs": ["100.101.1.2"], "Online": true},
+              "nodekey:b": {"HostName": "hive-browser-1234", "DNSName": "hive-browser-1234.tail1234.ts.net.", "TailscaleIPs": ["100.101.1.9"], "Online": true}}}
+            """#.utf8)) as? [String: Any] ?? [:]
+        XCTAssertEqual(Tailnet.hives(in: noMagic), ["100.101.1.2"])
         let savedHost = "hive-2.tail1234.ts.net"
         XCTAssertEqual(Tailnet.hives(in: status, savedHost: savedHost), [savedHost])
         XCTAssertNotNil(Pairing.checked(["url": "ws://hive.tail1234.ts.net/phone/device", "token": String(repeating: "t", count: 40)]))

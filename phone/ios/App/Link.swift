@@ -50,9 +50,20 @@ import Foundation
         }
     }
 
+    /// Immediate retry triggered by Reload: polls Tailscale and probes for Hive Server right away.
+    func retryNow() {
+        Tailnet.shared.start()
+        Tailnet.shared.pollNow()
+        if pairing == nil || failing {
+            lookForPairing(force: true)
+        } else if socket == nil {
+            connect()
+        }
+    }
+
     /// Unpaired: Tailscale first (signed in from the dashboard), then the Hive Server on it. Failing: it may bring a new
     /// pairing.
-    private func lookForPairing() {
+    private func lookForPairing(force: Bool = false) {
         // The Mac can select a different server over USB while this app is running.
         if let saved = Pairing.load(), saved != pairing {
             adopt(saved)
@@ -61,7 +72,7 @@ import Foundation
         guard pairing == nil || failing else { return }
         if pairing == nil { Tailnet.shared.start() }
         let previous = pairing
-        auto.look(savedHost: previous?.host) { [weak self] found in
+        auto.look(savedHost: previous?.host, force: force) { [weak self] found in
             guard let self, self.pairing == previous, Pairing.load() == previous,
                   (previous == nil || self.failing), found != previous else { return }
             found.save()
@@ -148,8 +159,8 @@ import Foundation
     var summary: String {
         let t = Tailnet.shared
         guard let p = pairing else {
-            return t.running ? "Signed in to Tailscale. Looking for your Hive Server there (on the same Tailscale account)…" :
-                "Sign in with Tailscale (the same account as your Hive Server)."
+            if !t.running { return "Sign in with Tailscale (the same account as your Hive Server)." }
+            return auto.note.isEmpty ? "Signed in to Tailscale. Looking for your Hive Server there (on the same Tailscale account)…" : auto.note
         }
         if !t.running {
             return t.loginURL != nil ? "Your Hive Server is on your tailnet: sign Hive in with Tailscale to reach it." :
