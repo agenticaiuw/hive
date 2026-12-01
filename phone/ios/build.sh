@@ -73,6 +73,10 @@ if [ ! -d $lib ]; then
   mkdir -p $ts/include && cp $ts/tailscale.h $ts/include/
   xcodebuild -create-xcframework -library $ts/libtailscale-ios.a -headers $ts/include -library $ts/libtailscale-ios-sim-arm.a -headers $ts/include -output $lib
 fi
+# module.modulemap points at target/libtailscale/include/tailscale.h; restore it when libtailscale.xcframework came from cache.
+if [ ! -f $ts/include/tailscale.h ]; then
+  mkdir -p $ts/include && cp $lib/ios-arm64/Headers/tailscale.h $ts/include/
+fi
 project="-project phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
 # HiveVersion is the last change to the app (what the phone tells Hive Server); CFBundleVersion only ever goes up, so
 # iOS takes each build as an update of the one installed.
@@ -114,7 +118,8 @@ if [ "$1" = test ]; then
   rm -rf $out/smoke.xcresult $out/probe; mkdir -p $out/probe
   docs() { echo "$(xcrun simctl get_app_container "$sim" $id data 2> /dev/null)/Documents"; }
   # 1. Every call the server makes, with the runner started by xcodebuild.
-  xcodebuild build-for-testing $project -quiet -destination "id=$sim" -derivedDataPath $out/sim ARCHS=arm64
+  # Build for generic iOS Simulator so xcodebuild never stalls waiting for CoreSimulator while simctl boots in parallel.
+  xcodebuild build-for-testing $project -quiet -destination "generic/platform=iOS Simulator" -derivedDataPath $out/sim ARCHS=arm64
   wait $boot_pid 2> /dev/null || true
   products=$out/sim/Build/Products/Debug-iphonesimulator
   smoke=$products/HivePhone-Runner.app
