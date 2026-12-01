@@ -160,21 +160,22 @@ if [ "$1" = test ]; then
       >> $out/probe/host.txt 2>&1 || echo "launch $1 failed: $?" >> $out/probe/host.txt
   }
   launch 1
+  docs_dir=$(docs)
   reopened=0
   for t in $(seq 1 180); do
     sleep 1
     case $t in 5|12|22|28|38) xcrun simctl io "$sim" screenshot $out/probe/host-$t.png > /dev/null 2>&1 || true ;; esac
     # Reopen after the app has demonstrated that it still handles calls in the
     # background, rather than interrupting an unfinished test action at t=30.
-    if [ "$reopened" = 0 ] && grep -q '"step":"home screen after forty-five seconds"' "$(docs)/probe-icon.log" 2> /dev/null; then
+    if [ "$reopened" = 0 ] && grep -q '"step":"home screen after forty-five seconds"' "$docs_dir/probe-icon.log" 2> /dev/null; then
       sleep 2
       launch 2
       reopened=1
     fi
-    if grep -q '"step":"done"' "$(docs)/probe-icon.log" 2> /dev/null; then break; fi
+    if grep -q '"step":"done"' "$docs_dir/probe-icon.log" 2> /dev/null; then break; fi
   done
   echo "waited $t s" >> $out/probe/host.txt
-  cp "$(docs)"/probe-icon* $out/probe/ 2> /dev/null || true
+  cp "$docs_dir"/probe-icon* $out/probe/ 2> /dev/null || true
   # Starting testRun alone is insufficient: the icon launch must retain full
   # screen control and complete its foreground/background/tap probe.
   python3 - "$out/probe/probe-icon.log" <<'PYPROBE' || failed=1
