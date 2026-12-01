@@ -13,6 +13,56 @@ set -e
 cd "$(dirname "$0")/../.."
 ts=target/libtailscale; lib=target/libtailscale.xcframework; out=target/HivePhone
 rev=dacde75057ff350e146505829beff446e6823966
+id=app.hive.xctrunner
+site=https://agenticaiuw.github.io/hive
+
+# Signed by the owner’s Apple Development certificate (HIVE_IOS_IDENTITY, its SHA-1) with the profiles hive-provision made
+# for this build in $out/profiles (phone/src/bin/hive-provision.rs), which list every registered iPhone. Those iPhones
+# install it by tapping its link, and Hive Server tells installed ones when a newer one is out (phone.json): all in
+# target/pages, which phone.yml publishes at $site.
+sign_and_pack() {
+  app=$1; ver=$2; bld=$3
+  rm -rf target/pages
+  if [ -n "$HIVE_IOS_IDENTITY" ]; then
+    find "$app" -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none {}
+    for b in "$app"/PlugIns/*.appex "$app"; do
+      [ -d "$b" ] || continue
+      bid=$(plutil -extract CFBundleIdentifier raw "$b/Info.plist")
+      cp "$out/profiles/$bid.mobileprovision" "$b/embedded.mobileprovision"
+      codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none --entitlements "$out/profiles/$bid.entitlements" "$b"
+    done
+    codesign --verify --deep --strict "$app"
+    mkdir -p target/pages
+    cat > target/pages/manifest.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$site/Hive.ipa</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>$id</string><key>bundle-version</key><string>$bld</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict>
+</dict></array></dict></plist>
+EOF
+    printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","devices":%s}\n' \
+      "$ver" "$bld" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
+  fi
+  (cd "$out" && rm -f ../Hive.ipa && zip -qry ../Hive.ipa Payload) && echo target/Hive.ipa
+  if [ -d target/pages ]; then cp target/Hive.ipa target/pages/; fi
+}
+
+# Fast path for adding a newly registered iPhone UDID: swap provisioning profiles and re-sign an existing Hive.ipa
+# without recompiling Go, Rust or Swift or booting the iPhone Simulator.
+if [ "$1" = resign ]; then
+  ipa=${2:?usage: phone/ios/build.sh resign <Hive.ipa>}
+  [ -n "$HIVE_IOS_IDENTITY" ] || { echo "HIVE_IOS_IDENTITY is required for resign" >&2; exit 1; }
+  rm -rf "$out/Payload" && mkdir -p "$out"
+  ditto -x -k "$ipa" "$out"
+  app=$out/Payload/Hive.app
+  [ -d "$app" ] || { echo "Missing Payload/Hive.app in $ipa" >&2; exit 1; }
+  version=$(plutil -extract HiveVersion raw "$app/Info.plist" 2>/dev/null || git log -1 --format=%h --abbrev=12 -- phone/ios browser tailnet 2>/dev/null || echo dev)
+  build=$(plutil -extract CFBundleVersion raw "$app/Info.plist" 2>/dev/null || git rev-list --count HEAD 2>/dev/null || echo 1)
+  sign_and_pack "$app" "$version" "$build"
+  exit 0
+fi
+
 if [ ! -d $lib ]; then
   [ -d $ts/.git ] || { git init -q $ts && git -C $ts fetch -q --depth 1 https://github.com/tailscale/libtailscale $rev && git -C $ts checkout -q FETCH_HEAD; }
   # A c-archive per platform, with libtailscale's own clang wrappers (its Makefile's iOS targets); Go fetches the
@@ -24,7 +74,6 @@ if [ ! -d $lib ]; then
   xcodebuild -create-xcframework -library $ts/libtailscale-ios.a -headers $ts/include -library $ts/libtailscale-ios-sim-arm.a -headers $ts/include -output $lib
 fi
 project="-project phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-id=app.hive.xctrunner
 # HiveVersion is the last change to the app (what the phone tells Hive Server); CFBundleVersion only ever goes up, so
 # iOS takes each build as an update of the one installed.
 version=$(git log -1 --format=%h --abbrev=12 -- phone/ios browser tailnet 2> /dev/null || echo dev)
@@ -161,32 +210,5 @@ plutil -replace NSBonjourServices -json '["_remotepairing._tcp","_remotepairing-
 rm -rf $app/Frameworks
 ditto $out/derived/Build/Products/Debug-iphoneos/HiveApp.framework $app/Frameworks/HiveApp.framework
 dress $app
-# Signed by the owner’s Apple Development certificate (HIVE_IOS_IDENTITY, its SHA-1) with the profiles hive-provision made
-# for this build in $out/profiles (phone/src/bin/hive-provision.rs), which list every registered iPhone. Those iPhones
-# install it by tapping its link, and Hive Server tells installed ones when a newer one is out (phone.json): all in
-# target/pages, which phone.yml publishes at $site.
-site=https://agenticaiuw.github.io/hive
-rm -rf target/pages
-if [ -n "$HIVE_IOS_IDENTITY" ]; then
-  find $app -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none {}
-  for b in $app/PlugIns/*.appex $app; do
-    bid=$(plutil -extract CFBundleIdentifier raw $b/Info.plist)
-    cp $out/profiles/$bid.mobileprovision $b/embedded.mobileprovision
-    codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none --entitlements $out/profiles/$bid.entitlements $b
-  done
-  codesign --verify --deep --strict $app
-  mkdir -p target/pages
-  cat > target/pages/manifest.plist <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>items</key><array><dict>
-<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$site/Hive.ipa</string></dict></array>
-<key>metadata</key><dict><key>bundle-identifier</key><string>$id</string><key>bundle-version</key><string>$build</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict>
-</dict></array></dict></plist>
-EOF
-  printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","devices":%s}\n' \
-    $version $build $site "$(cat $out/profiles/devices.json)" > target/pages/phone.json
-fi
 echo "From the developer disk image:" $(missing $app) | tee $out/disk-image.txt
-(cd $out && rm -f ../Hive.ipa && zip -qry ../Hive.ipa Payload) && echo target/Hive.ipa
-if [ -d target/pages ]; then cp target/Hive.ipa target/pages/; fi
+sign_and_pack "$app" "$version" "$build"

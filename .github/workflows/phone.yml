@@ -30,6 +30,8 @@ jobs:
       # The owner's one secret for it (besides the App Store Connect key the Mac release uses): IOS_CERTIFICATE, their
       # Apple Development certificate (a base64 .p12), and IOS_CERTIFICATE_PASSWORD.
       SIGN: ${{ github.ref == 'refs/heads/main' && secrets.IOS_CERTIFICATE != '' }}
+      # Registering a new iPhone UDID needs no code rebuild or 9-minute simulator test: re-sign the latest Hive.ipa in ~1 min.
+      FAST_RESIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.udid != '' }}
     outputs:
       signed: ${{ env.SIGN }}
     steps:
@@ -37,13 +39,27 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0 # HiveVersion is the last commit to phone/ios, and the build number counts commits
-      - uses: actions/setup-go@v5
+      - if: env.FAST_RESIGN != 'true'
+        uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
-      - uses: dtolnay/rust-toolchain@stable
+      - if: env.FAST_RESIGN != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+      - if: env.FAST_RESIGN == 'true'
+        uses: dtolnay/rust-toolchain@stable
       - if: env.SIGN != 'true' && inputs.udid != ''
         run: echo "::error::Add the IOS_CERTIFICATE and IOS_CERTIFICATE_PASSWORD secrets, then run this on main again." && exit 1
+      - if: env.SIGN == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/provision
+          key: hive-provision-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'phone/src/bin/hive-provision.rs', 'phone/src/lib.rs') }}
+          restore-keys: hive-provision-${{ runner.os }}-${{ runner.arch }}-
       # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'
         env:
@@ -52,6 +68,7 @@ jobs:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          CARGO_TARGET_DIR: target/provision
         run: |
           k=$RUNNER_TEMP/hive.keychain
           security create-keychain -p hive $k && security set-keychain-settings $k && security unlock-keychain -p hive $k
@@ -65,20 +82,36 @@ jobs:
           echo "HIVE_IOS_IDENTITY=$identity" >> $GITHUB_ENV
           export HIVE_IOS_IDENTITY="$identity"
           cargo run --locked --release -q -p hive-phone --bin hive-provision -- target/HivePhone/profiles app.hive.xctrunner app.hive.xctrunner.loopback app.hive.xctrunner.safari
+      # Fast path when adding a new iPhone UDID: re-sign the already-built latest Hive.ipa with the updated profiles.
+      - name: Re-sign latest Hive.ipa with updated profiles
+        if: env.FAST_RESIGN == 'true' && env.SIGN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p target
+          if gh release download latest -p Hive.ipa -O target/prev-Hive.ipa --clobber; then
+            phone/ios/build.sh resign target/prev-Hive.ipa
+            echo "RESIGNED=true" >> $GITHUB_ENV
+          else
+            echo "::notice::No existing latest/Hive.ipa found; falling back to full build."
+          fi
       - name: Check the pre-XCTest mount backend
+        if: env.RESIGNED != 'true'
         env:
           CARGO_TARGET_DIR: target/phone-launcher
         run: |
           cargo test --locked --manifest-path phone/ios/Launcher/Cargo.toml
           cargo build --locked --release --target aarch64-apple-ios --manifest-path phone/ios/Launcher/Cargo.toml
-      - run: phone/ios/build.sh
+      - if: env.RESIGNED != 'true'
+        run: phone/ios/build.sh
       - uses: actions/upload-artifact@v4
         with: { name: Hive, path: target/Hive.ipa }
       # Full tool and icon-launch checks; their xcresult and probes are kept below.
-      - timeout-minutes: 20
+      - if: env.RESIGNED != 'true'
+        timeout-minutes: 20
         run: phone/ios/build.sh test
       # What failed, as annotations: anyone can read those on a public repo, signed in or not, unlike the log.
-      - if: always()
+      - if: always() && env.RESIGNED != 'true'
         run: |
           r=target/HivePhone/smoke.xcresult
           [ -d "$r" ] || { echo "::error title=smoke::no xcresult (the test didn't start)"; exit 0; }
@@ -100,7 +133,7 @@ jobs:
           EOF
       # What iOS said about Hive's window at each step (Probe.swift), one annotation per run: under xcodebuild (smoke) and
       # launched from its icon (icon).
-      - if: always()
+      - if: always() && env.RESIGNED != 'true'
         run: |
           python3 - <<'EOF'
           import glob, json, os
@@ -134,7 +167,7 @@ jobs:
               notes += [f"{os.path.basename(f)}: {l}" for l in tail]
           say("notice", "probe host", notes or ["nothing from the host"])
           EOF
-      - if: always()
+      - if: always() && env.RESIGNED != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: smoke
