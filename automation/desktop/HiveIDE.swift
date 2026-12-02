@@ -84,11 +84,11 @@ func runAppleEventKit(_ raw: String) {
 // MARK: - Models & Store
 
 struct ProviderInfo: Identifiable { let id, label: String; var signedIn: Bool; var detail: String }
-struct ChatEntry: Identifiable { let id = UUID(); var who, text: String }
+struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String }
 struct LocalThread: Identifiable { let id: Int; let provider, cwd: String; var title: String; var sessionId: String?; var running: Bool; var log: [ChatEntry] }
-struct ProjectItem: Identifiable { var id: String { slug }; let slug, title, path: String }
-struct TaskItem: Identifiable { let id: Int; let title, status, project: String }
-struct RuleItem: Identifiable { let id: Int; let text, scope: String }
+struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
+struct TaskItem: Identifiable, Equatable { let id: Int; let title, status, project: String }
+struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope: String }
 
 @MainActor
 final class IdeStore: ObservableObject {
@@ -131,13 +131,23 @@ final class IdeStore: ObservableObject {
 
     private var nextLocalId = -1
     private var timer: Timer?
-    private let loginPath: String
+    private var loginPath: String
+    private var pollingState = false
+    private var pollingChat = false
 
     init() {
-        let (_, p) = Self.runSync(ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", "echo \"$PATH\""], cwd: NSHomeDirectory(), pathEnv: "")
-        let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.loginPath = trimmed.isEmpty ? "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" : trimmed
-        refreshAll()
+        self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let me = self
+        Task.detached {
+            let (_, p) = Self.runSync(shell, ["-lc", "echo \"$PATH\""], cwd: NSHomeDirectory(), pathEnv: "")
+            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            await MainActor.run {
+                if !trimmed.isEmpty { me.loginPath = trimmed }
+                me.refreshProviders()
+            }
+        }
+        refreshState(); refreshChat(); refreshWorkspace()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
             Task { @MainActor in me.refreshState(); me.refreshChat() }
@@ -197,65 +207,84 @@ final class IdeStore: ObservableObject {
     }
 
     func refreshState() {
+        guard !pollingState else { return }
+        pollingState = true
         Task {
+            defer { pollingState = false }
             if let v = await api("GET", "/api/state?view=dashboard") as? [String: Any] {
                 if let ps = v["projects"] as? [[String: Any]] {
-                    projects = ps.map { .init(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "") }
+                    let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "") }
+                    if next != projects { projects = next }
                 }
                 if let ts = v["tasks"] as? [[String: Any]] {
-                    tasks = ts.prefix(60).map { .init(id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "", status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "") }
+                    let next = ts.prefix(60).map { TaskItem(id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "", status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "") }
+                    if next != tasks { tasks = next }
                 }
                 if let ns = v["nodes"] as? [[String: Any]] {
                     let now = Int64(Date().timeIntervalSince1970 * 1000)
-                    onlineNodes = ns.filter { now - ($0["seen"] as? Int64 ?? 0) < 90_000 }.compactMap { $0["name"] as? String }
+                    let next = ns.filter { now - ($0["seen"] as? Int64 ?? 0) < 90_000 }.compactMap { $0["name"] as? String }
+                    if next != onlineNodes { onlineNodes = next }
                 }
             }
             if sidebarTab == 2, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
-                rules = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { .init(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "") }
+                let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "") }
+                if next != rules { rules = next }
             }
             if sidebarTab == 3, let m = await api("GET", "/api/memory") as? [String: Any] {
-                memoryLines = ["profile", "contacts", "playbooks"].flatMap { sec -> [String] in
+                let next = ["profile", "contacts", "playbooks"].flatMap { sec -> [String] in
                     guard let arr = m[sec] as? [[String: Any]], !arr.isEmpty else { return [] }
                     return ["— \(sec.uppercased()) —"] + arr.prefix(20).map { "\($0["key"] as? String ?? $0["name"] as? String ?? $0["host"] as? String ?? ""): \($0["value"] as? String ?? $0["email"] as? String ?? $0["steps"] as? String ?? "")" }
                 }
+                if next != memoryLines { memoryLines = next }
             }
         }
     }
 
     func refreshChat() {
-        if let tid = selectedChat, tid < 0 { if let lt = localThreads.first(where: { $0.id == tid }) { log = lt.log }; return }
+        if let tid = selectedChat, tid < 0 { if let lt = localThreads.first(where: { $0.id == tid }), lt.log != log { log = lt.log }; return }
         if selectedChat == nil && provider != "hive" { return }
+        guard !pollingChat else { return }
+        pollingChat = true
         let target = selectedChat
         Task {
+            defer { pollingChat = false }
             let rows: [[String: Any]] = if let tid = target {
                 (await api("GET", "/api/tasks/\(tid)?session=1&after=0") as? [String: Any])?["log"] as? [[String: Any]] ?? []
             } else { (await api("GET", "/api/orchestrator?page=recent") as? [[String: Any]]) ?? [] }
             if selectedChat == target && (target != nil || provider == "hive") {
-                log = rows.compactMap { let w = $0["who"] as? String ?? ""; return w == "orchestrator input" ? nil : ChatEntry(who: w, text: $0["text"] as? String ?? "") }
+                let next = rows.enumerated().compactMap { i, row -> ChatEntry? in
+                    let w = row["who"] as? String ?? ""
+                    return w == "orchestrator input" ? nil : ChatEntry(id: i, who: w, text: row["text"] as? String ?? "")
+                }
+                if next != log { log = next }
             }
         }
     }
 
     func refreshWorkspace() {
-        let cwd = activeCwd, pe = loginPath, sel = selectedChange
+        let cwd = activeCwd, pe = loginPath, sel = selectedChange, me = self
         Task.detached {
-            let (_, stOut) = Self.runSync("/bin/sh", ["-lc", "git status --porcelain=v1 -b 2>&1 || true"], cwd: cwd, pathEnv: pe)
+            let (_, stOut) = Self.runSync("/bin/sh", ["-c", "git status --porcelain=v1 -b 2>&1 || true"], cwd: cwd, pathEnv: pe)
             var br = ""; var ch: [(String, String)] = []
             for l in stOut.split(separator: "\n") {
                 if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
                 else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
             }
             let dc = sel.map { "d=$(git diff --no-color HEAD -- '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null); [ -n \"$d\" ] && printf '%s' \"$d\" || sed -n '1,250p' '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null | sed 's/^/+ /'" } ?? "git diff --no-color | head -c 100000"
-            let (_, diff) = Self.runSync("/bin/sh", ["-lc", dc], cwd: cwd, pathEnv: pe)
-            let (_, fls) = Self.runSync("/bin/sh", ["-lc", "(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -maxdepth 3 -not -path '*/.*' -not -path './target/*' | sed 's|^./||') | head -n 300"], cwd: cwd, pathEnv: pe)
+            let (_, diff) = Self.runSync("/bin/sh", ["-c", dc], cwd: cwd, pathEnv: pe)
+            let (_, fls) = Self.runSync("/bin/sh", ["-c", "(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -maxdepth 3 -not -path '*/.*' -not -path './target/*' | sed 's|^./||') | head -n 300"], cwd: cwd, pathEnv: pe)
             let (fBr, fCh, fFl) = (br, ch, fls.split(separator: "\n").map(String.init))
-            await MainActor.run { [weak self] in self?.gitBranch = fBr; self?.gitChanges = fCh; self?.diffText = diff; self?.files = fFl }
+            await MainActor.run { me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; me.files = fFl }
         }
     }
 
     func openFile(_ rel: String) {
         selectedFile = rel
-        filePreview = (try? String(contentsOfFile: (activeCwd as NSString).appendingPathComponent(rel), encoding: .utf8)).map { String($0.prefix(60_000)) } ?? "(unreadable)"
+        let full = (activeCwd as NSString).appendingPathComponent(rel), me = self
+        Task.detached {
+            let text = (try? String(contentsOfFile: full, encoding: .utf8)).map { String($0.prefix(60_000)) } ?? "(unreadable)"
+            await MainActor.run { if me.selectedFile == rel { me.filePreview = text } }
+        }
     }
 
     func addProjectFolder() {
@@ -276,20 +305,20 @@ final class IdeStore: ObservableObject {
         default: nil
         }
         guard let cmd else { statusNote = "Missing git argument."; return }
-        let cwd = activeCwd, pe = loginPath; statusNote = "git \(op)…"
+        let cwd = activeCwd, pe = loginPath, me = self; statusNote = "git \(op)…"
         Task.detached {
-            let (ok, out) = Self.runSync("/bin/sh", ["-lc", cmd], cwd: cwd, pathEnv: pe)
-            await MainActor.run { [weak self] in self?.statusNote = "git \(op) \(ok ? "ok" : "failed"): \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))"; self?.refreshWorkspace() }
+            let (ok, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
+            await MainActor.run { me.statusNote = "git \(op) \(ok ? "ok" : "failed"): \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))"; me.refreshWorkspace() }
         }
     }
 
     func runTerminalCommand() {
         let cmd = termInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !cmd.isEmpty else { return }
         termInput = ""; termLog += "$ \(cmd)\n"
-        let cwd = activeCwd, pe = loginPath
+        let cwd = activeCwd, pe = loginPath, me = self
         Task.detached {
-            let (_, out) = Self.runSync("/bin/sh", ["-lc", cmd], cwd: cwd, pathEnv: pe)
-            await MainActor.run { [weak self] in self?.termLog += out + (out.hasSuffix("\n") ? "" : "\n"); self?.refreshWorkspace() }
+            let (_, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
+            await MainActor.run { me.termLog += out + (out.hasSuffix("\n") ? "" : "\n"); me.refreshWorkspace() }
         }
     }
 
@@ -371,11 +400,11 @@ final class IdeStore: ObservableObject {
     private func sendLocal(_ text: String) {
         let tid: Int, prov: String, cwd: String, sid: String?
         if let cur = selectedChat, cur < 0, let i = localThreads.firstIndex(where: { $0.id == cur }) {
-            localThreads[i].running = true; localThreads[i].log.append(.init(who: "owner", text: text)); log = localThreads[i].log
+            localThreads[i].running = true; localThreads[i].log.append(.init(id: localThreads[i].log.count, who: "owner", text: text)); log = localThreads[i].log
             tid = cur; prov = localThreads[i].provider; cwd = localThreads[i].cwd; sid = localThreads[i].sessionId
         } else {
             let id = nextLocalId; nextLocalId -= 1
-            let lt = LocalThread(id: id, provider: provider, cwd: activeCwd, title: String(text.prefix(36)), sessionId: nil, running: true, log: [.init(who: "owner", text: text)])
+            let lt = LocalThread(id: id, provider: provider, cwd: activeCwd, title: String(text.prefix(36)), sessionId: nil, running: true, log: [.init(id: 0, who: "owner", text: text)])
             localThreads.insert(lt, at: 0); selectedChat = id; log = lt.log; tid = id; prov = provider; cwd = activeCwd; sid = nil
         }
         let m = mode, eff = effort, pe = loginPath, me = self; statusNote = "Running \(prov)…"
@@ -390,7 +419,7 @@ final class IdeStore: ObservableObject {
             p.arguments = Self.localCliArgs(prov: prov, text: text, cwd: cwd, mode: m, effort: eff, sid: sid)
             p.currentDirectoryURL = URL(fileURLWithPath: cwd)
             var env = ProcessInfo.processInfo.environment; env["PATH"] = pe; p.environment = env
-            p.standardOutput = outP; p.standardError = errP
+            p.standardInput = FileHandle.nullDevice; p.standardOutput = outP; p.standardError = errP
             do { try p.run() } catch {
                 await MainActor.run { me.appendLocal(tid, "needs you", error.localizedDescription, true) }
                 return
@@ -422,7 +451,7 @@ final class IdeStore: ObservableObject {
     private func setSession(_ tid: Int, _ sid: String) { if let i = localThreads.firstIndex(where: { $0.id == tid }) { localThreads[i].sessionId = sid } }
     private func appendLocal(_ tid: Int, _ who: String, _ text: String, _ done: Bool = false) {
         if let i = localThreads.firstIndex(where: { $0.id == tid }) {
-            localThreads[i].log.append(.init(who: who, text: text))
+            localThreads[i].log.append(.init(id: localThreads[i].log.count, who: who, text: text))
             if done { localThreads[i].running = false; statusNote = "Done" }
             if selectedChat == tid { log = localThreads[i].log }
         }
@@ -431,7 +460,7 @@ final class IdeStore: ObservableObject {
     private func appendDelta(_ tid: Int, _ d: String) {
         if let i = localThreads.firstIndex(where: { $0.id == tid }) {
             if localThreads[i].log.last?.who == "agent" { localThreads[i].log[localThreads[i].log.count - 1].text += d }
-            else { localThreads[i].log.append(.init(who: "agent", text: d)) }
+            else { localThreads[i].log.append(.init(id: localThreads[i].log.count, who: "agent", text: d)) }
             if selectedChat == tid { log = localThreads[i].log }
         }
     }
@@ -459,9 +488,11 @@ final class IdeStore: ObservableObject {
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: exe); p.arguments = args; p.currentDirectoryURL = URL(fileURLWithPath: cwd)
         if !pathEnv.isEmpty { var e = ProcessInfo.processInfo.environment; e["PATH"] = pathEnv; p.environment = e }
-        p.standardOutput = pipe; p.standardError = pipe
-        do { try p.run(); p.waitUntilExit() } catch { return (false, error.localizedDescription) }
-        return (p.terminationStatus == 0, String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = pipe; p.standardError = pipe
+        do { try p.run() } catch { return (false, error.localizedDescription) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus == 0, String(decoding: data, as: UTF8.self))
     }
 }
 
