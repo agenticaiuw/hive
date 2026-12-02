@@ -8,6 +8,7 @@ mod claude;
 mod codex;
 pub mod cred;
 mod db;
+mod dispatch;
 mod hive;
 mod http;
 #[cfg(target_os = "macos")]
@@ -16,6 +17,7 @@ mod memory;
 pub mod migrate;
 pub mod tailnet;
 mod ops;
+mod planner;
 mod sim;
 mod tools;
 mod vm;

@@ -3,6 +3,7 @@
 //! deduplicates repeated prompt-turn invocations, and attaches recent conversation context from the active harness
 //! transcript so the orchestrator understands references like "it", "these", or quoted messages.
 use crate::mcp::{call, rules, Hive};
+use hive_protocol::transcript::{parse_conversation as conversation, CONTEXT_CHARS};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -198,85 +199,6 @@ fn request(event: &Value) -> Value {
     }
     json!({ "text": event["prompt"], "node": crate::os::KIND,
         "agent": format!("{kind}:{session}"), "context": context })
-}
-
-/// What of the session goes with a prompt: its newest messages, up to CONTEXT_CHARS in all, each cut to MESSAGE_CHARS (a
-/// big tool result), so a long session never outgrows what the orchestrator can read (about a million characters).
-const CONTEXT_CHARS: usize = 200_000;
-const MESSAGE_CHARS: usize = 20_000;
-
-fn extract_user_request(raw: &str) -> String {
-    if let Some(start) = raw.find("<USER_REQUEST>") {
-        let rest = &raw[start + "<USER_REQUEST>".len()..];
-        let body = rest.split("</USER_REQUEST>").next().unwrap_or(rest);
-        return body.trim().to_string();
-    }
-    raw.split("<ADDITIONAL_METADATA>").next().unwrap_or(raw).trim().to_string()
-}
-
-fn text_content(v: &Value) -> String {
-    if let Some(s) = v.as_str() { return s.to_string(); }
-    v.as_array().into_iter().flatten()
-        .filter_map(|b| b["text"].as_str().or(b["input_text"].as_str()).or(b["output_text"].as_str()))
-        .collect::<Vec<_>>().join("\n")
-}
-
-/// Parses Claude Code, Antigravity, and Codex JSONL transcripts into a bounded list of recent `{role, content}` messages.
-fn conversation(raw: &str) -> Value {
-    let mut messages = Vec::new();
-    for line in raw.lines() {
-        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
-        let kind = row["type"].as_str().unwrap_or("");
-        // Claude Code compaction boundary
-        if kind == "system" && row["subtype"] == "compact_boundary" { messages.clear(); continue; }
-        // Antigravity compaction checkpoint
-        if kind == "CHECKPOINT" {
-            messages.clear();
-            let text = row["content"].as_str().unwrap_or("").trim();
-            if !text.is_empty() { messages.push(json!({ "role": "user", "content": text })); }
-            continue;
-        }
-        // Claude Code user/assistant rows
-        if matches!(kind, "user" | "assistant") && row["message"].is_object() {
-            messages.push(row["message"].clone());
-            continue;
-        }
-        // Antigravity user/assistant rows (skip SYSTEM_MESSAGE hook echoes and private thinking)
-        if kind == "USER_INPUT" {
-            let text = extract_user_request(row["content"].as_str().unwrap_or(""));
-            if !text.is_empty() { messages.push(json!({ "role": "user", "content": text })); }
-            continue;
-        }
-        if kind == "PLANNER_RESPONSE" {
-            let text = row["content"].as_str().unwrap_or("").trim();
-            if !text.is_empty() { messages.push(json!({ "role": "assistant", "content": text })); }
-            continue;
-        }
-        // Codex JSONL response_item messages (skip private reasoning)
-        if kind == "response_item" && row["payload"]["type"] == "message" {
-            if let Some(role @ ("user" | "assistant")) = row["payload"]["role"].as_str() {
-                let text = text_content(&row["payload"]["content"]);
-                if !text.trim().is_empty() {
-                    messages.push(json!({ "role": role, "content": text.trim() }));
-                }
-            }
-        }
-    }
-    let (mut kept, mut used) = (Vec::new(), 0);
-    for m in messages.iter().rev() {
-        let text = m.to_string();
-        let m = if text.len() <= MESSAGE_CHARS { m.clone() } else {
-            let mut end = MESSAGE_CHARS;
-            while !text.is_char_boundary(end) { end -= 1; }
-            json!({ "role": m["role"], "content": format!("{}… (cut)", &text[..end]) })
-        };
-        used += text.len().min(MESSAGE_CHARS);
-        if used > CONTEXT_CHARS { break; }
-        kept.push(m);
-    }
-    if kept.len() < messages.len() { kept.push(json!({ "role": "user", "content": format!("({} earlier messages left out)", messages.len() - kept.len()) })); }
-    kept.reverse();
-    json!(kept)
 }
 
 #[cfg(test)]

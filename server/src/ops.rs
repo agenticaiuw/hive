@@ -98,21 +98,125 @@ pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &
 
 // ---- Rules & Info ----
 
-pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
-    hive.db.all("select id, text, scope, code from rules where active=1 order by id", &[]).into_iter()
-        .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, project)).collect()
+fn scope_rank(scope: &str) -> u8 {
+    let s = scope.trim();
+    if s.starts_with("site:") { 0 }
+    else if s.starts_with("app:") { 1 }
+    else if s.starts_with("folder:") { 2 }
+    else if s.starts_with("project:") { 3 }
+    else if s.starts_with("node:") { 4 }
+    else { 5 }
 }
 
-pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> {
-    if text.trim().is_empty() || quote.trim().is_empty() { return Err("give the rule and the owner's exact words".into()); }
+fn normalize_rule(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rule_tokens(text: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &["the", "a", "an", "to", "for", "of", "in", "on", "is", "are", "be", "and", "or", "with", "that", "this", "it"];
+    normalize_rule(text)
+        .split_whitespace()
+        .filter(|w| w.len() > 1 && !STOP.contains(w))
+        .map(String::from)
+        .collect()
+}
+
+pub fn is_duplicate_rule(a: &str, b: &str) -> bool {
+    let (na, nb) = (normalize_rule(a), normalize_rule(b));
+    if na.is_empty() || nb.is_empty() { return false; }
+    if na == nb { return true; }
+    let (ta, tb) = (rule_tokens(a), rule_tokens(b));
+    if ta.len() < 4 || tb.len() < 4 { return false; }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = ta.union(&tb).count() as f64;
+    union > 0.0 && (inter / union) >= 0.78
+}
+
+/// Active rules matching this execution context, ordered from most specific (site/app/folder/project/node) to global.
+pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
+    let mut rows: Vec<Value> = hive.db.all("select id, text, scope, code from rules where active=1 order by id", &[]).into_iter()
+        .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, project)).collect();
+    rows.sort_by_key(|r| (scope_rank(r["scope"].as_str().unwrap_or("")), r["scope"].as_str().unwrap_or("").to_string(), r["id"].as_i64().unwrap_or(0)));
+    rows
+}
+
+/// Format active text rules grouped cleanly by scope (excluding CSS/JS-only site rules enforced automatically by the browser).
+pub fn format_rules_organized(rows: &[Value]) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for r in rows {
+        if !r["code"].is_null() && !s(&r["code"]).trim().is_empty() { continue; }
+        let scope = s(&r["scope"]).trim().to_string();
+        let label = if scope.is_empty() { "global".to_string() } else { scope };
+        let line = format!("- R{} {}", r["id"], s(&r["text"]));
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) {
+            list.push(line);
+        } else {
+            groups.push((label, vec![line]));
+        }
+    }
+    groups.into_iter()
+        .map(|(k, lines)| format!("[{k}]\n{}", lines.join("\n")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn validate_scope(scope: &str) -> Result<String, String> {
     let scope = scope.trim();
     if !(scope.is_empty() || ["project:", "node:", "site:", "app:", "folder:"].iter().any(|p| scope.starts_with(p))) {
         return Err("scope is project:<slug>, node:<kind>, site:<host>, app:<name>, folder:<path>, or empty for everywhere".into());
     }
-    let rid = hive.db.run("insert into rules(text, quote, scope, at) values(?,?,?,?)", args!(text.trim(), quote.trim(), scope, now()));
-    hive.log(0, 0, 0, "hive", &format!("New rule R{rid}: {}", text.trim()));
+    Ok(if scope.starts_with("folder:") {
+        format!("folder:{}", scope.trim_start_matches("folder:").trim().trim_end_matches(&['/', '\\'][..]))
+    } else {
+        scope.to_string()
+    })
+}
+
+pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> {
+    add_rule_replacing(hive, text, quote, scope, 0)
+}
+
+pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
+    let (text, quote) = (text.trim(), quote.trim());
+    if text.is_empty() || quote.is_empty() { return Err("give the rule and the owner's exact words".into()); }
+    let scope = validate_scope(scope)?;
+    if replaces > 0 {
+        hive.db.run("update rules set active=0 where id=?", args!(replaces));
+    }
+    // Prevent duplicate / near-duplicate rules in the same scope: update in place instead of appending a duplicate row.
+    for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
+        if is_duplicate_rule(&s(&row["text"]), text) {
+            let existing_id = row["id"].as_i64().unwrap_or(0);
+            hive.db.run("update rules set text=?, quote=?, at=? where id=?", args!(text, quote, now(), existing_id));
+            hive.log(0, 0, 0, "hive", &format!("Updated rule R{existing_id} (deduped): {text}"));
+            hive.bump();
+            return Ok(existing_id);
+        }
+    }
+    let rid = hive.db.run("insert into rules(text, quote, scope, at) values(?,?,?,?)", args!(text, quote, scope, now()));
+    hive.log(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
     hive.bump();
     Ok(rid)
+}
+
+pub fn update_rule(hive: &Hive, actor: Actor, id: i64, text: Option<&str>, scope: Option<&str>) -> Result<Value, String> {
+    if !actor.is_control_plane() { return Err("Only the owner or orchestrator can edit rules.".into()); }
+    let existing = hive.db.get("select * from rules where id=? and active=1", args!(id))
+        .ok_or_else(|| format!("no active rule R{id}"))?;
+    let next_text = text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&existing["text"]));
+    let next_scope = match scope {
+        Some(sc) => validate_scope(sc)?,
+        None => s(&existing["scope"]),
+    };
+    hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
+    hive.bump();
+    Ok(hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(existing))
 }
 
 pub fn delete_rule(hive: &Hive, actor: Actor, id: i64) -> Result<(), String> {
@@ -284,7 +388,13 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
         return Err("Name the needed node kind (e.g. phone, mac, browser, hive) when kind='capability'.".into());
     }
     if actor.task_id > 0 {
-        let count = hive.db.get("select count(*) as n from messages where from_task=? and to_task=0", args!(actor.task_id))
+        // Count escalations since the last owner/orchestrator intervention (same reset rule as handoff hops),
+        // so recovering after a live grant or owner reply isn't permanently blocked by earlier escalations.
+        let reset_at = hive.db.get(
+            "select coalesce(max(at),0) as at from log where task_id=? and (who='owner' or (who='hive' and text not like 'New task #%'))",
+            args!(actor.task_id),
+        ).and_then(|r| r["at"].as_i64()).unwrap_or(0);
+        let count = hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0);
         if count >= MAX_HELP_PER_TASK {
             return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached for task #{}. Finish or end with done=false if blocked on the owner.", actor.task_id));
@@ -345,5 +455,35 @@ pub fn reinstall(hive: &Hive, actor: Actor, sim_id: i64) -> Result<crate::vm::Re
             if total > 0 { sim::record_eval(&hive.db, sim_id, false, passed, total, 0, &commit); }
             Err((passed, total, commit, e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::hive::Engine;
+
+    #[test]
+    fn dedups_replaces_rescopes_and_organizes_rules() {
+        let state = std::env::temp_dir().join(format!("hive-ops-rules-{}", std::process::id()));
+        let hive = Hive::new(Db::open(":memory:"), state, None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+        let r1 = add_rule(&hive, "Keep Hive harness lean and clean", "keep it lean", "folder:/repo/hive/").unwrap();
+        let r1_dup = add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap();
+        assert_eq!(r1, r1_dup);
+
+        let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
+        let r3 = add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
+        assert_ne!(r2, r3);
+        assert!(hive.db.get("select active from rules where id=?", args!(r2)).unwrap()["active"] == 0);
+
+        let updated = update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap();
+        assert_eq!(updated["scope"], "project:hive");
+
+        let matched = rules_for(&hive, &[], "", "", "", "hive");
+        let text = format_rules_organized(&matched);
+        let proj_pos = text.find("[project:hive]").unwrap();
+        let glob_pos = text.find("[global]").unwrap();
+        assert!(proj_pos < glob_pos, "specific scope rules must appear before global rules:\n{text}");
     }
 }

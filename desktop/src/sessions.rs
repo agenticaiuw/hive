@@ -1,4 +1,5 @@
 //! Incrementally mirror local provider transcripts; acknowledgements advance the cursor.
+use hive_protocol::transcript::text_content as content;
 use serde_json::{json, Value};
 use std::{collections::HashMap, fs, io::{BufRead, BufReader, Seek, SeekFrom}, path::{Path, PathBuf}, time::Duration};
 
@@ -80,10 +81,6 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { if e.file_name() != "subagents" { collect(&p,out); } }
         else if p.extension().is_some_and(|x| x=="jsonl") { out.push(p); }
     }
-}
-fn content(v: &Value) -> String {
-    if let Some(s)=v.as_str() { return s.into() }
-    v.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
 }
 fn event(v: &Value, provider: &str) -> Option<Value> {
     let mut who=""; let mut text=String::new(); let mut status="working";

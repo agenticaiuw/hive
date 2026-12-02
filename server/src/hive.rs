@@ -3,12 +3,11 @@
 //! share a lock are used by one agent at a time.
 use crate::args;
 use crate::claude::{Claude, Out};
-use crate::codex::{tool_result, Codex, Event};
-use crate::db::{now, scope_applies, Db};
-use crate::ops::{self, Actor, Role};
+use crate::codex::{Codex, Event};
+use crate::db::{now, Db};
+use crate::ops;
 use crate::sim;
 use crate::tools;
-use hive_protocol::b64;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,20 +34,20 @@ pub struct Hive {
     events: Mutex<Option<mpsc::Sender<Event>>>,
     loaded: Mutex<HashSet<String>>,
     turns: Mutex<HashMap<String, String>>,
-    watchers: Mutex<HashMap<String, mpsc::Sender<(String, Value)>>>,
+    pub(crate) watchers: Mutex<HashMap<String, mpsc::Sender<(String, Value)>>>,
     nudges: Mutex<HashMap<i64, u32>>,
     /// Agents sent back once to check that what they'd stop for is truly the owner's.
     rechecked: Mutex<HashSet<i64>>,
     /// Per-agent execution evidence for gating premature done=true claims.
     evidence: Mutex<HashMap<i64, TurnEvidence>>,
     last: Mutex<HashMap<i64, String>>,
-    locks: Mutex<HashMap<String, (i64, i64)>>,
+    pub(crate) locks: Mutex<HashMap<String, (i64, i64)>>,
     assignments: Mutex<()>,
     changed: (Mutex<u64>, Condvar),
     /// Claude Code agents' processes while they work, by agent.
     claudes: Mutex<HashMap<i64, Arc<Claude>>>,
     /// Each running Claude agent's MCP secret, so only its own process calls tools as it.
-    mcp: Mutex<HashMap<String, i64>>,
+    pub(crate) mcp: Mutex<HashMap<String, i64>>,
     /// Set briefly while retiring this server so connected devices learn the new server address.
     pub moved_to: Mutex<Option<String>>,
 }
@@ -63,21 +62,21 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
     ("easy", "gpt-6-luna", "low"), ("normal", "gpt-6.1-terra", "low"),
     ("hard", "gpt-6.1-sol", "medium"), ("hardest", "gpt-6-astra", "high"),
 ];
-const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-terra", "low");
+pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-terra", "low");
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
     ("easy", "claude-haiku-5-5", "low"), ("normal", "claude-sonnet-5-5", "medium"),
     ("hard", "claude-opus-5-5", "high"), ("hardest", "claude-opus-5-5", "xhigh"),
 ];
-const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "low");
+pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "low");
 /// Hive's own Claude Code agents; 'claude' is the owner's own sessions outside Hive (Claude Code, Codex, any agent with `hive mcp`),
 /// named after their request's `agent`.
 const CLAUDE_AGENT: &str = "claude-agent";
 /// The iPhone's node (phone/, run by this server); its tools share the lock "<id> touch".
-const PHONE_ID: &str = "phone-iphone";
+pub(crate) const PHONE_ID: &str = "phone-iphone";
 
 use hive_protocol::{short, str_val as s};
 // The local phone relay polls even when the physical phone is disconnected.
-fn node_online(node: &Value) -> bool {
+pub(crate) fn node_online(node: &Value) -> bool {
     node["seen"].as_i64().unwrap_or(0) > now() - 90_000
         && (node["id"] != PHONE_ID || hive_phone::connected())
 }
@@ -89,7 +88,7 @@ fn names(tools: &[Value]) -> String {
     n.join(",")
 }
 
-fn list_values(v: &Value) -> Vec<Value> {
+pub(crate) fn list_values(v: &Value) -> Vec<Value> {
     let parsed: Value = match v { Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null), o => o.clone() };
     parsed.as_array().cloned().unwrap_or_default()
 }
@@ -161,7 +160,7 @@ impl Hive {
 
     // ---- Codex ----
 
-    fn codex(self: &Arc<Self>) -> Result<Arc<Codex>, String> {
+    pub(crate) fn codex(self: &Arc<Self>) -> Result<Arc<Codex>, String> {
         let mut slot = self.codex.lock().unwrap();
         if let Some(c) = slot.as_ref() { if c.alive.load(std::sync::atomic::Ordering::SeqCst) { return Ok(c.clone()); } }
         let Engine::Codex { cmd, env } = &self.engine else { return Err("this Hive runs on Claude Code, not Codex".into()) };
@@ -275,219 +274,7 @@ impl Hive {
         }
     }
 
-    // ---- planning: the orchestrator agent routes requests into projects, rules, worker tasks, and steers ----
-
-    pub fn plan(self: &Arc<Self>, id: i64) {
-        let Some(req) = self.db.get("select * from requests where id=?", args!(id)) else { return };
-        self.log(0, 0, id, "orchestrator input", &self.planner_input(&req));
-        let outcome = self.plan_inner(&req);
-        match outcome {
-            Ok(reply) => {
-                self.db.run("update requests set status='planned', reply=? where id=?", args!(reply, id));
-                self.log(0, 0, id, "hive", &reply);
-            }
-            Err(e) => {
-                self.db.run("update requests set status='failed', reply=? where id=?", args!(format!("Hive couldn't plan this: {e}"), id));
-                self.log(0, 0, id, "hive", &format!("Couldn't plan this request: {e}"));
-            }
-        }
-        self.bump();
-    }
-
-    /// Retrieve original evidence, never inferred preferences. Bounds keep old conversations out of the harness.
-    pub fn history(&self, query: &str, project: &str, before: i64, limit: i64) -> Vec<Value> {
-        self.db.all("select r.id, r.at, r.node, r.text,
-            (select json_group_array(json_object('id', t.id, 'title', t.title, 'project', t.project,
-            'status', t.status, 'outcome', t.outcome)) from tasks t where t.request_id=r.id) as tasks
-            from requests r where r.id<? and (instr(lower(r.text),lower(?))>0 or exists
-            (select 1 from log l where (l.request_id=r.id or l.task_id in (select id from tasks where request_id=r.id)) and l.who='owner' and instr(lower(l.text),lower(?))>0))
-            and (?='' or exists (select 1 from tasks t where t.request_id=r.id and t.project=?))
-            order by r.id desc limit ?", args!(before, query, query, project, project, limit.clamp(1, 20))).into_iter().map(|mut r| {
-            r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
-            r["followups"] = json!(self.db.all("select id, task_id, at, text from log where
-                (request_id=? or task_id in (select id from tasks where request_id=?)) and who='owner' order by id desc limit 20",
-                args!(r["id"].clone(), r["id"].clone())));
-            r
-        }).collect()
-    }
-
-    /// Compact control-plane index for the orchestrator agent: global + request-scoped rules, online nodes,
-    /// project summaries, active tasks, and a 1-line recent request index. Deep details come via `inspect` / `history`.
-    fn planner_input(&self, req: &Value) -> String {
-        let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-        let req_node = s(&req["node"]);
-        let req_nodes = if req_node.is_empty() { vec![] } else { vec![req_node.clone()] };
-        let (site, app, folder, project) = (s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&ctx["project"]));
-
-        let mut t = String::from("The owner's rules:\n");
-        let all_rules = self.db.all("select id, text, scope from rules where active=1 order by id", &[]);
-        let mut hidden_rules = 0usize;
-        for r in &all_rules {
-            let scope = s(&r["scope"]);
-            if scope_applies(&scope, &req_nodes, &site, &app, &folder, &project) {
-                t += &format!("R{} [{}] {}\n", r["id"], scope, s(&r["text"]));
-            } else {
-                hidden_rules += 1;
-            }
-        }
-        if hidden_rules > 0 {
-            t += &format!("(+{hidden_rules} scoped rules loaded per worker; call inspect(kind=\"rules\") if needed)\n");
-        }
-
-        t += if self.repo.is_some() { "\nNodes: vm, hive" } else { "\nNodes: vm" };
-        for n in self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by kind", &[]) {
-            let on = if node_online(&n) { "online" } else { "offline" };
-            t += &format!(", {} ({}, {on})", s(&n["kind"]), s(&n["name"]));
-        }
-
-        let projects = ops::list_projects(self);
-        if !projects.is_empty() {
-            t += "\n\nProjects:\n";
-            for p in projects.iter().take(12) {
-                let sum = s(&p["summary"]);
-                if sum.is_empty() {
-                    t += &format!("- {}\n", s(&p["slug"]));
-                } else {
-                    t += &format!("- {}: {}\n", s(&p["slug"]), short(&sum, 220));
-                }
-            }
-        }
-
-        t += "\n\nOpen tasks:\n";
-        for task in self.db.all("select t.id, t.title, t.status, t.nodes, t.project, t.agent_id, t.depends_on, t.need, a.task_id as on_task from tasks t
-            left join agents a on a.id=t.agent_id where t.status in ('open','queued','working','needs','idle') order by t.id", &[]) {
-            let who = match (task["agent_id"].as_i64(), task["on_task"].as_i64()) {
-                (Some(a), Some(on)) if on != task["id"].as_i64().unwrap_or(0) => format!(", worker {a}, which is on #{on} now"),
-                (Some(a), _) => format!(", worker {a}"),
-                _ => String::new(),
-            };
-            let dep = task["depends_on"].as_i64().filter(|&d| d > 0).map(|d| format!(", depends_on #{d}")).unwrap_or_default();
-            let need = if s(&task["status"]) == "needs" && !s(&task["need"]).is_empty() {
-                format!(", needs: {}", short(&s(&task["need"]), 120))
-            } else { String::new() };
-            t += &format!("#{} [{}] {} (nodes {}, project {}{who}{dep}{need})\n",
-                task["id"], s(&task["status"]), s(&task["title"]), s(&task["nodes"]), s(&task["project"]));
-        }
-
-        let before = req["id"].as_i64().unwrap_or(i64::MAX);
-        let recent = self.db.all("select id, node, text from requests where id<? order by id desc limit 5", args!(before));
-        if !recent.is_empty() {
-            t += "\nRecent requests (use inspect or history for details):\n";
-            for r in recent.iter().rev() {
-                t += &format!("- #{} [{}]: {}\n", r["id"], s(&r["node"]), short(&s(&r["text"]), 140));
-            }
-        }
-
-        t += &format!("\nRequest #{} from {} ({}):\n{}\n", req["id"], req_node, s(&req["agent"]), s(&req["text"]));
-        let raw_ctx = s(&req["context"]);
-        if !raw_ctx.is_empty() && raw_ctx != "null" && raw_ctx != "{}" { t += &format!("Context: {}\n", raw_ctx); }
-        t
-    }
-
-    /// The orchestrator reads (never writes) Hive's own code, so it works in the checkout when this Hive has one.
-    fn planner_cwd(&self) -> &std::path::Path { self.repo.as_deref().unwrap_or(&self.state) }
-
-    fn prompt_key(name: &str) -> &str { if name == "agent" { "worker" } else { name } }
-
-    /// The orchestrator's or worker agents' instructions (PROMPTS): the owner's own, edited on the dashboard's Instructions tab,
-    /// else Hive's (server/orchestrator.md, server/worker.md). Accepts "agent" as a legacy alias for "worker".
-    pub fn prompt(&self, name: &str) -> Option<String> {
-        let key = Self::prompt_key(name);
-        let own = PROMPTS.iter().find(|p| p.0 == key)?.1;
-        let custom = std::fs::read_to_string(self.state.join(format!("{key}.md"))).ok().filter(|t| !t.trim().is_empty())
-            .or_else(|| (key == "worker").then(|| std::fs::read_to_string(self.state.join("agent.md")).ok().filter(|t| !t.trim().is_empty())).flatten());
-        Some(custom.unwrap_or_else(|| own.into()))
-    }
-
-    /// Save the owner's own instructions; empty, or Hive's own, goes back to Hive's.
-    pub fn set_prompt(&self, name: &str, text: &str) -> Result<(), String> {
-        let key = Self::prompt_key(name);
-        let own = PROMPTS.iter().find(|p| p.0 == key).ok_or("There are no such instructions.")?.1;
-        let path = self.state.join(format!("{key}.md"));
-        if key == "worker" { std::fs::remove_file(self.state.join("agent.md")).ok(); }
-        if text.trim().is_empty() || text.trim() == own.trim() { std::fs::remove_file(&path).ok(); return Ok(()); }
-        std::fs::write(&path, text).map_err(|e| format!("Couldn't save them: {e}"))
-    }
-
-    fn plan_inner(self: &Arc<Self>, req: &Value) -> Result<String, String> {
-        let id = req["id"].as_i64().unwrap_or(0);
-        if let Engine::Claude { cmd, env } = &self.engine {
-            let token = crate::api::random(24);
-            let mcp_cfg = if self.local.is_empty() { None } else {
-                self.mcp.lock().unwrap().insert(token.clone(), 0);
-                Some(json!({ "mcpServers": { "hive": { "type": "http", "url": format!("{}/mcp/{token}", self.local) } } }).to_string())
-            };
-            let res = crate::claude::plan(cmd, env, self.planner_cwd(), CLAUDE_PLANNER, &self.prompt("orchestrator").unwrap_or_default(),
-                &plan_schema(&self.kinds()), &self.planner_input(req), mcp_cfg.as_deref());
-            self.mcp.lock().unwrap().remove(&token);
-            let (plan, usage) = res?;
-            if let Some(u) = usage { self.db.save_usage(&format!("claude-plan-{id}"), 0, &u); }
-            return Ok(self.apply_plan(id, req, &plan));
-        }
-        let codex = self.codex()?;
-        let orch_tools: Vec<Value> = tools::orchestrator().iter().map(tools::for_codex).collect();
-        let started = codex.request("thread/start", json!({
-            "model": PLANNER_MODEL.0, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
-            "cwd": self.planner_cwd().to_string_lossy(), "developerInstructions": self.prompt("orchestrator").unwrap_or_default(),
-            "dynamicTools": orch_tools,
-        }), 60)?;
-        let thread = s(&started["thread"]["id"]);
-        let (tx, rx) = mpsc::channel();
-        self.watchers.lock().unwrap().insert(thread.clone(), tx);
-        let result = (|| {
-            codex.request("turn/start", json!({ "threadId": thread, "effort": PLANNER_MODEL.1,
-                "input": [{ "type": "text", "text": self.planner_input(req) }], "outputSchema": plan_schema(&self.kinds()) }), 60)?;
-            let mut last = String::new();
-            loop {
-                let (method, params) = rx.recv_timeout(Duration::from_secs(240)).map_err(|_| "the planner took too long".to_string())?;
-                if method == "thread/tokenUsage/updated" { self.db.save_usage(&thread, 0, &params["tokenUsage"]["total"]); }
-                if method == "item/completed" && params["item"]["type"] == "agentMessage" { last = s(&params["item"]["text"]); }
-                if method == "turn/completed" {
-                    if let Some(e) = params["turn"]["error"].as_object() { return Err(format!("planner error: {}", s(&e["message"].clone()))); }
-                    break;
-                }
-            }
-            crate::claude::parse_json_text(&last)
-        })();
-        self.watchers.lock().unwrap().remove(&thread);
-        let plan = result?;
-        Ok(self.apply_plan(id, req, &plan))
-    }
-
-    pub fn apply_plan(self: &Arc<Self>, id: i64, req: &Value, plan: &Value) -> String {
-        // A session outside Hive (a request with an `agent`) writes its own tasks with `hive mcp`: it has the context the
-        // orchestrator lacks.
-        if !s(&req["agent"]).is_empty() { self.bump(); return s(&plan["reply"]); }
-        for p in plan["projects"].as_array().into_iter().flatten() {
-            if let Err(e) = ops::upsert_project(self, Actor::orchestrator(), &s(&p["slug"]), &s(&p["title"]), &s(&p["summary"]), None) {
-                self.log(0, 0, id, "hive", &format!("Couldn't update project: {e}"));
-            }
-        }
-        for r in plan["rules"].as_array().into_iter().flatten() {
-            if let Err(e) = ops::add_rule(self, &s(&r["text"]), &s(&r["quote"]), &s(&r["scope"])) {
-                self.log(0, 0, id, "hive", &format!("Couldn't save rule: {e}"));
-            }
-        }
-        for g in plan["grant"].as_array().into_iter().flatten() {
-            let tid = g["task"].as_i64().unwrap_or(0);
-            if let Err(e) = ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&g["nodes"])) {
-                self.log(0, tid, id, "hive", &format!("Couldn't grant nodes to task #{tid}: {e}"));
-            }
-        }
-        for t in plan["tasks"].as_array().into_iter().flatten() { self.add_task(id, t); }
-        for t in plan["start"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-            if let Err(e) = self.start_now(t) { self.log(0, t, id, "hive", &format!("Couldn't start task #{t}: {e}")); }
-        }
-        for t in plan["drop"].as_array().into_iter().flatten().filter_map(Value::as_i64) { self.drop_task(t); }
-        for m in plan["messages"].as_array().into_iter().flatten() {
-            let tid = m["task"].as_i64().unwrap_or(0);
-            if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "owner") {
-                self.log(0, tid, id, "hive", &format!("Couldn't pass the message to task #{tid}: {e}"));
-            }
-        }
-        self.bump();
-        s(&plan["reply"])
-    }
+    // Planning lives in server/src/planner.rs; tool dispatch and device locks live in server/src/dispatch.rs.
 
     /// A task for a request, written by the orchestrator or an external session. An external session works on its own tasks;
     /// any other task starts on a fresh worker (unless `continue_worker` is explicitly set).
@@ -616,11 +403,12 @@ impl Hive {
             }
         }
         t += "\nUse `memory` (Tier 1 profile/contacts, Tier 2 verified site playbooks) and `history` on demand. Use `handoff` for bounded coordination with a peer worker in the same project, and `request_help` if you need an extra node capability or orchestrator help.\n";
-        t += "\nThe owner's rules (scoped to this task; follow every one):\n";
-        for r in self.db.all("select id, text, scope from rules where active=1 and (code is null or code='') order by id", &[]) {
-            let scope = s(&r["scope"]);
-            if !scope_applies(&scope, &nodes, &site, &app, &folder, &project) { continue; }
-            t += &if scope.is_empty() { format!("- R{} {}\n", r["id"], s(&r["text"])) } else { format!("- R{} [{scope}] {}\n", r["id"], s(&r["text"])) };
+        t += "\nThe owner's rules (scoped to this task, organized most-specific first; follow every one):\n";
+        let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &project);
+        let formatted_rules = ops::format_rules_organized(&scoped_rules);
+        if !formatted_rules.is_empty() {
+            t += &formatted_rules;
+            t.push('\n');
         }
         if nodes.iter().any(|n| n == "browser") {
             let mut hosts = Vec::new();
@@ -808,14 +596,30 @@ impl Hive {
             return Ok(());
         }
         let text = format!("Message from {from}: {text}");
+        let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
+        let tools_changed = s(&a["tools"]) != want_tools;
         if s(&a["kind"]) == CLAUDE_AGENT {
-            // Mid-turn it's a steer, read once the current tool calls finish; else it starts a turn.
+            // Mid-turn it's a steer, read once the current tool calls finish; if newly granted tools changed,
+            // recycle the process so Claude sees the refreshed MCP tool list and updated system prompt.
+            if tools_changed {
+                if let Some(c) = self.claudes.lock().unwrap().remove(&agent) { c.close(); }
+                self.db.run("update agents set tools=? where id=?", args!(want_tools, agent));
+            }
             let busy = self.claudes.lock().unwrap().get(&agent).is_some_and(|c| c.busy.load(std::sync::atomic::Ordering::SeqCst));
             if !busy { self.nudges.lock().unwrap().remove(&agent); }
             return self.claude_turn(agent, &text);
         }
         let thread = s(&a["thread"]);
         let turn = self.turns.lock().unwrap().get(&thread).cloned();
+        if tools_changed {
+            // Live grant_nodes hot-reload: never steer into a Codex thread missing newly granted dynamicTools.
+            if let Some(turn) = turn {
+                if let Ok(c) = self.codex() { c.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), 30).ok(); }
+                self.turns.lock().unwrap().remove(&thread);
+            }
+            self.nudges.lock().unwrap().remove(&agent);
+            return self.start_turn(agent, &text);
+        }
         if let Some(turn) = turn {
             let steered = self.codex()?.request("turn/steer", json!({ "threadId": thread, "expectedTurnId": turn,
                 "input": [{ "type": "text", "text": text }] }), 30);
@@ -853,7 +657,7 @@ impl Hive {
         self.bump();
     }
 
-    fn record_evidence(&self, agent: i64, edited: bool, failed: Option<String>) {
+    pub(crate) fn record_evidence(&self, agent: i64, edited: bool, failed: Option<String>) {
         if agent <= 0 { return; }
         let mut map = self.evidence.lock().unwrap();
         let ev = map.entry(agent).or_default();
@@ -995,224 +799,6 @@ impl Hive {
         if self.finish(agent, task, e) { Ok(()) } else { Err("Say done with the outcome, or needs with exactly why and what the owner must do.".into()) }
     }
 
-    // ---- locks: tools that share a lock are used by one agent at a time ----
-
-    pub(crate) fn take_lock(&self, name: &str, agent: i64) -> Result<(), String> {
-        let got = self.wait_until(120_000, || {
-            let mut l = self.locks.lock().unwrap();
-            match l.get(name) {
-                Some((holder, _)) if *holder != agent => None,
-                _ => { l.insert(name.to_string(), (agent, now())); Some(()) }
-            }
-        });
-        got.ok_or_else(|| {
-            let holder = self.locks.lock().unwrap().get(name).map(|x| x.0).unwrap_or(0);
-            format!("The {name} is in use by task {}; it frees up when that worker's turn ends. Try again, or handoff to that task.", self.holder(holder))
-        })
-    }
-
-    /// "#12 Its title": the task an agent is on, for lock messages.
-    fn holder(&self, agent: i64) -> String {
-        self.db.get("select t.id, t.title from agents a join tasks t on t.id=a.task_id where a.id=?", args!(agent))
-            .map(|r| format!("#{} {}", r["id"], s(&r["title"]))).unwrap_or_default()
-    }
-
-    /// Lock files in Hive's checkout for a worker, all or none: workers share the checkout, and none edits a file another holds.
-    fn lock_files(&self, files: &[String], agent: i64) -> Result<Value, String> {
-        let root = self.repo.as_ref().map(|r| format!("{}/", r.display())).unwrap_or_default();
-        let files: Vec<String> = files.iter().map(|f| f.trim().strip_prefix(root.as_str()).unwrap_or(f.trim()).trim_start_matches("./").to_string())
-            .filter(|f| !f.is_empty()).collect();
-        if files.is_empty() { return Err("Name the files to lock.".into()); }
-        let mut locks = self.locks.lock().unwrap();
-        if let Some((file, holder)) = files.iter().find_map(|f| locks.get(&format!("file {f}")).filter(|h| h.0 != agent).map(|h| (f.clone(), h.0))) {
-            drop(locks);
-            return Err(format!("{file} is locked by task {}; it frees up when that worker's turn ends. Wait and lock it again, or handoff to that task.", self.holder(holder)));
-        }
-        for f in &files { locks.insert(format!("file {f}"), (agent, now())); }
-        drop(locks);
-        self.bump();
-        Ok(json!(format!("Locked {}. No other worker can lock them until your turn ends.", files.join(", "))))
-    }
-
-    /// An agent's turn ended: its locks go. A Mac whose own pointer and keyboard it may have had goes back to the owner first, and
-    /// its lock with it (unless the agent's next turn has used the Mac since).
-    fn release_all(self: &Arc<Self>, agent: i64) {
-        let (t0, mut macs) = (now(), vec![]);
-        self.locks.lock().unwrap().retain(|lock, v| {
-            if v.0 != agent { return true; }
-            let mac = lock.strip_suffix(" input").and_then(|id| self.db.get("select * from nodes where id=? and kind='mac'", args!(id)));
-            mac.map(|node| macs.push((lock.clone(), node))).is_some()
-        });
-        for (lock, node) in macs {
-            let me = self.clone();
-            std::thread::spawn(move || {
-                me.call_node(&node, "mac_hand_back", &json!({}), agent, 30).ok();
-                me.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent && v.1 <= t0));
-                me.bump();
-            });
-        }
-        self.bump();
-    }
-
-    pub fn locks(&self) -> Value {
-        json!(self.locks.lock().unwrap().iter().map(|(k, v)| json!({ "lock": k, "agent": v.0, "since": v.1 })).collect::<Vec<_>>())
-    }
-
-    // ---- devices: each declares its tools; calls wait in the calls table until the device takes and answers them ----
-
-    /// The device kinds Hive knows, for the orchestrator.
-    pub(crate) fn kinds(&self) -> Vec<String> {
-        let mut k = vec!["vm".to_string()];
-        if self.repo.is_some() { k.push("hive".into()); }
-        k.extend(self.db.all("select distinct kind from nodes order by kind", &[]).iter().map(|r| s(&r["kind"])));
-        k
-    }
-
-    /// Strictly the node kinds granted to this task (defaulting to ["vm"] when unspecified).
-    /// Keeps every worker's tool catalog lean (<15 tools) and enforces least privilege.
-    fn task_kinds(&self, task: &Value) -> Vec<String> {
-        let kinds = list(&task["nodes"]);
-        if kinds.is_empty() { vec!["vm".into()] } else { kinds }
-    }
-
-    /// Tools a worker on these granted node kinds gets: core worker tools + strictly those devices' tools.
-    fn tools_for(&self, kinds: &[String]) -> Vec<Value> {
-        const HIDDEN: &[&str] = &["browser_type_password", "mac_type_password", "windows_type_password", "mac_hand_back", "mac_restore_phone_passcode"];
-        let mut out: Vec<Value> = tools::worker(kinds);
-        let mut names: HashSet<String> = out.iter().map(|t| s(&t["name"])).collect();
-        for n in self.db.all("select kind, tools from nodes order by seen desc", &[]) {
-            if !kinds.contains(&s(&n["kind"])) { continue; }
-            for mut t in list_values(&n["tools"]) {
-                let name = s(&t["name"]);
-                if HIDDEN.contains(&name.as_str()) { continue; }
-                if n["kind"] == "browser" {
-                    t["inputSchema"]["properties"]["browser"] = json!({"type":"string", "description":"Browser device ID from browser_devices. Required when several browsers are online; use the same ID for every call involving its tabs."});
-                }
-                if names.insert(name) { out.push(t); }
-            }
-        }
-        out
-    }
-
-    /// The device that declared this tool (the most recently seen one), and its declaration.
-    fn device_for(&self, tool: &str) -> Option<(Value, Value)> {
-        self.db.all("select id, kind, coalesce(display_name,name) as name, seen, tools from nodes order by seen desc", &[]).into_iter()
-            .find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == tool).map(|t| (n.clone(), t)))
-    }
-
-    pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
-        let (id, kind) = (s(&node["id"]), s(&node["kind"]));
-        if id == PHONE_ID && !hive_phone::connected() {
-            return Err("The iPhone is offline. Hive Phone needs to be open and connected before phone tools can run.".into());
-        }
-        // A device that's away for a moment (restarting into an update, its network changing) gets three minutes to come back.
-        let here = || self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).filter(|t| *t >= now() - 90_000);
-        if here().is_none() && self.wait_until(180_000, here).is_none() {
-            return Err(format!("The owner's {kind} ({}) hasn't been connected to Hive for over three minutes, so {tool} can't run. Do the task \
-                another way, or end saying it needs to be online.", s(&node["name"])));
-        }
-        let call = self.db.run("insert into calls(node, tool, args, agent_id, at) values(?,?,?,?,?)", args!(id, tool, args.clone(), agent, now()));
-        self.bump();
-        let done = self.wait_until(secs * 1000, || {
-            self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"]))
-        });
-        self.db.run("update calls set args='{}' where id=?", args!(call)); // a typed password doesn't stay in the database
-        match done {
-            Some(r) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
-            None => {
-                self.db.run("update calls set status='timeout' where id=?", args!(call));
-                Err(if here().is_none() { format!("The {kind} went offline during {tool} (it may be restarting into an update), so it may not have run: check, then try again.") }
-                    else { format!("The {kind} didn't answer {tool} within {secs}s.") })
-            }
-        }
-    }
-
-    // ---- tool calls from agents (orchestrator read-only tools + worker scoped tools) ----
-
-    fn run_orchestrator_tool(&self, name: &str, a: &Value) -> (bool, String, Vec<String>) {
-        let res: Result<String, String> = match name {
-            "inspect" => ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
-                .map(|v| serde_json::to_string(&v).unwrap_or_default()),
-            "history" => {
-                let before = a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX);
-                Ok(serde_json::to_string(&self.history(&s(&a["query"]), &s(&a["project"]), before, 10)).unwrap_or_default())
-            }
-            "info" => ops::info(self, &s(&a["key"]), &s(&a["value"])),
-            "memory" => ops::memory(self, a).map(|v| serde_json::to_string(&v).unwrap_or_default()),
-            _ => Err(format!("Orchestrator agent is read-only for tool '{name}'; delegate execution to a worker.")),
-        };
-        match res {
-            Ok(text) => (true, text, vec![]),
-            Err(err) => (false, err, vec![]),
-        }
-    }
-
-    fn tool(self: &Arc<Self>, params: &Value) -> Value {
-        let name = s(&params["tool"]);
-        let a = &params["arguments"];
-        let tid = s(&params["threadId"]);
-        if self.watchers.lock().unwrap().contains_key(&tid) {
-            let (ok, text, images) = self.run_orchestrator_tool(&name, a);
-            return tool_result(ok, &text, &images);
-        }
-        let agent_row = self.db.get("select * from agents where thread=?", args!(tid)).unwrap_or(json!({}));
-        let (agent, task) = (agent_row["id"].as_i64().unwrap_or(0), agent_row["task_id"].as_i64().unwrap_or(0));
-        let (ok, text, images) = self.run_tool(&name, a, agent, task);
-        tool_result(ok, &text, &images)
-    }
-
-    /// Cap large inline tool outputs (Context Rot prevention): spill >6,000 chars to files/ and return preview + path.
-    fn cap_tool_output(&self, name: &str, text: String) -> String {
-        let chars = text.chars().count();
-        if chars <= 6_000 { return text; }
-        let path = self.save_file(&format!("{name}-output.txt"), text.as_bytes(), "tool");
-        let preview: String = text.chars().take(5_000).collect();
-        format!("{preview}\n\n[Output truncated: full {chars} chars saved at {}. Inspect with shell/grep/head/tail if needed.]", path.display())
-    }
-
-    /// A tool call, logged, as either engine answers it: whether it worked, its text, and its images (data URLs).
-    fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
-        let id = crate::api::random(12);
-        let arguments = if name.contains("password") { json!({}) } else { a.clone() };
-        let record = |status: &str, output: &str| self.log(agent, task, 0, "tool-item",
-            &json!({"id": id, "type": "mcpToolCall", "tool": name, "arguments": arguments,
-                "status": status, "output": output}).to_string());
-        record("inProgress", "");
-        match self.tool_inner(name, a, agent, task).and_then(|v| {
-            if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }
-        }) {
-            Ok(v) => {
-                if name != "sim" { self.record_evidence(agent, false, None); }
-                let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                for image in &images {
-                    if let Some((header, encoded)) = image.split_once(",") {
-                        let ext = match header {
-                            "data:image/png;base64" => "png",
-                            "data:image/jpeg;base64" => "jpg",
-                            "data:image/webp;base64" => "webp",
-                            _ => continue,
-                        };
-                        if let Some(bytes) = b64::decode(encoded) {
-                            let path = self.save_file(&format!("{name}.{ext}"), &bytes, "agent");
-                            if let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').next()) {
-                                self.log(agent, task, 0, "image", &json!({"url": format!("api/files/{id}"), "tool": name}).to_string());
-                            }
-                        }
-                    }
-                }
-                let raw = if v.is_string() { s(&v) } else { s(&v["text"]) };
-                let text = self.cap_tool_output(name, raw);
-                record("completed", &text);
-                (true, text, images)
-            }
-            Err(e) => {
-                if name != "sim" { self.record_evidence(agent, false, Some(format!("{name}: {}", short(&e, 200)))); }
-                record("failed", &e);
-                (false, e, vec![])
-            }
-        }
-    }
-
     // ---- Claude Code agents (claude.rs): a process per worker while it works, its tools over MCP ----
 
     /// A message into a Claude worker's process (a steer mid-turn, else a new turn), starting the process if it isn't running.
@@ -1238,6 +824,7 @@ impl Hive {
         let thread = s(&a["thread"]);
         if thread.is_empty() { self.log(agent, task["id"].as_i64().unwrap_or(0), 0, "session input", &format!("{}\n\n{CLAUDE_NOTES}", self.instructions(&task))); }
         if !thread.is_empty() { args.extend(["--resume".into(), thread]); }
+        self.db.run("update agents set tools=? where id=?", args!(names(&self.tools_for(&self.task_kinds(&task))), agent));
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let me = self.clone();
         let c = Claude::spawn(cmd, &args, env, &self.cwd(&task), token.clone(), move |c, out| me.claude_out(agent, c, out))
@@ -1307,194 +894,6 @@ impl Hive {
             (true, "Recorded. End your turn now.".into(), vec![])
         }))
     }
-
-    fn require_node(&self, task: i64, node: &str) -> Result<(), String> {
-        if task <= 0 { return Ok(()); }
-        let Some(trow) = self.db.get("select nodes from tasks where id=?", args!(task)) else { return Ok(()); };
-        if self.task_kinds(&trow).iter().any(|k| k == node) { return Ok(()); }
-        Err(format!("Task #{task} is not granted node '{node}'. Call request_help(kind=\"capability\", node=\"{node}\", ...) to ask the orchestrator."))
-    }
-
-    fn tool_inner(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
-        let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
-        match name {
-            "inspect" => {
-                if !actor.is_control_plane() { return Err("Only the orchestrator agent can call inspect; workers use history or request_help.".into()); }
-                return ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
-                    .map(|v| json!(serde_json::to_string(&v).unwrap_or_default()));
-            }
-            "browser_devices" => {
-                self.require_node(task, "browser")?;
-                return Ok(json!(serde_json::to_string(&self.db.all("select id, coalesce(display_name,name) as name, seen from nodes where kind='browser' order by seen desc", &[])).unwrap()));
-            }
-            "handoff" => {
-                let to = a["task"].as_i64().ok_or("give the task id")?;
-                return ops::handoff(self, actor, to, &s(&a["kind"]), &s(&a["text"])).map(|m| json!(m));
-            }
-            "request_help" => {
-                return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &s(&a["node"])).map(|m| json!(m));
-            }
-            "history" => {
-                let before = a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX);
-                let rows = self.history(&s(&a["query"]), &s(&a["project"]), before, 10);
-                return Ok(json!(serde_json::to_string(&rows).unwrap()));
-            }
-            "info" => return ops::info(self, &s(&a["key"]), &s(&a["value"])).map(|m| json!(m)),
-            "memory" => return ops::memory(self, a).map(|v| json!(serde_json::to_string(&v).unwrap_or_default())),
-            "type_password" => {
-                let kind = match s(&a["kind"]).trim().to_ascii_lowercase().as_str() {
-                    "" | "login" => "login",
-                    "card" => "card",
-                    other => return Err(format!("kind must be 'login' or 'card', got '{other}'")),
-                };
-                let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
-                if kind == "card" {
-                    if a["confirmed"] != true {
-                        return Err("Payment card entry is a one-way door: confirm the item, total amount, and card with the owner first, then retry with confirmed=true.".into());
-                    }
-                    if field.trim().is_empty() {
-                        return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
-                    }
-                }
-                if tool.is_empty() {
-                    return if kind == "card" { crate::vm::type_card_field(&site, &field).map(|m| json!(m)) }
-                        else { crate::vm::type_password(&site, &user).map(|m| json!(m)) };
-                }
-                let target = match tool.as_str() {
-                    "browser_type" => "browser_type_password",
-                    "mac_type" | "mac_input" => "mac_type_password",
-                    "windows_type" | "windows_input" => "windows_type_password",
-                    _ => return Err("tool must be browser_type, mac_type/mac_input, or windows_type/windows_input".into()),
-                };
-                let mut args = serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({}));
-                args["kind"] = json!(kind); args["site"] = json!(site); args["username"] = json!(user); args["field"] = json!(field);
-                let r = self.tool_inner(target, &args, agent, task)?;
-                return Ok(if r["error"].is_null() {
-                    if kind == "card" { json!(format!("Typed saved card '{}' field '{field}' with {tool}.", if site.is_empty() { "default" } else { &site })) }
-                    else { json!(format!("Typed the saved password for {site} with {tool}.")) }
-                } else { r });
-            }
-            "lock" => return self.lock_files(&list(&a["files"]), agent),
-            "sim" => {
-                self.require_node(task, "hive")?;
-                return ops::sim_op(self, actor, a);
-            }
-            "reinstall" => {
-                self.require_node(task, "hive")?;
-                return ops::reinstall(self, actor, a["sim_id"].as_i64().unwrap_or(0))
-                    .map(|r| json!(r.message))
-                    .map_err(|(_, _, _, e)| e);
-            }
-            "rule" => return ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"])).map(|r| json!(format!("Saved as R{r}."))),
-            "page_code" => {
-                self.require_node(task, "browser")?;
-                return ops::set_page_code(self, a["rule"].as_i64().unwrap_or(0), &s(&a["css"]), &s(&a["js"])).map(|m| json!(m));
-            }
-            _ => {}
-        }
-        if actor.role == Role::Orchestrator {
-            return Err(format!("Orchestrator agent cannot invoke execution tool '{name}'; dispatch a worker instead."));
-        }
-        let selected = a["browser"].as_str().filter(|id| !id.is_empty());
-        let internal_kind = match name {
-            "browser_type_password" => Some("browser"),
-            "mac_type_password" | "mac_hand_back" => Some("mac"),
-            "windows_type_password" => Some("windows"),
-            _ => None,
-        };
-        let (node, decl) = if name.starts_with("browser_") {
-            let devices = self.db.all("select id, kind, name, seen, tools from nodes where kind='browser' order by seen desc", &[]);
-            let cutoff = now() - 90_000;
-            let online: Vec<Value> = devices.iter().filter(|n| n["seen"].as_i64().unwrap_or(0) > cutoff).cloned().collect();
-            if selected.is_none() && online.len() > 1 {
-                return Err("Choose a browser device ID with browser_devices and pass browser on every call; tab IDs belong to that browser.".into());
-            }
-            let pool = if selected.is_some() || online.is_empty() { devices } else { online };
-            pool.into_iter().filter(|n| selected.is_none_or(|id| n["id"] == id))
-                .find_map(|n| {
-                    list_values(&n["tools"]).into_iter().find(|t| t["name"] == name)
-                        .or_else(|| internal_kind.map(|_| json!({})))
-                        .map(|t| (n, t))
-                })
-        } else if let Some(kind) = internal_kind {
-            self.db.get("select id, kind, name, seen, tools from nodes where kind=? order by seen desc limit 1", args!(kind))
-                .map(|n| {
-                    let decl = list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).unwrap_or(json!({}));
-                    (n, decl)
-                })
-        } else { self.device_for(name) }.ok_or(format!("Hive has no tool called {name}"))?;
-        // Enforce capability boundary at runtime: a worker can only call devices granted to its task.
-        self.require_node(task, &s(&node["kind"]))?;
-        // Mobile Safari and native touch share the same phone, even with two workers: Safari takes the phone node's touch lock.
-        if node["name"] == "Safari on iPhone" { self.take_lock(&format!("{PHONE_ID} touch"), agent)?; }
-        // Screenshots change the Mac driver's shared target; takeover changes its
-        // permission state. They must own the same lock as keyboard and mouse,
-        // including when a connected device advertises an older tool list.
-        let mac_input = node["kind"] == "mac" && matches!(name,
-            "mac_screenshot" | "mac_take_over" | "mac_input" | "mac_click" | "mac_drag" |
-            "mac_scroll" | "mac_key" | "mac_type" | "mac_type_password" | "mac_authenticate");
-        if let Some(lock) = if mac_input { Some("input") } else { decl["lock"].as_str() } {
-            self.take_lock(&format!("{} {lock}", s(&node["id"])), agent)?;
-        }
-        // Files cross with the call: vm_path's bytes go to the device, and a file the device sends back lands in Hive's files.
-        let mut args = if matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password") {
-            let mut safe = json!({ "kind": s(&a["kind"]), "site": s(&a["site"]), "username": s(&a["username"]), "field": s(&a["field"]) });
-            if name == "browser_type_password" { safe["tab"] = a["tab"].clone(); safe["i"] = a["i"].clone(); }
-            safe
-        } else { a.clone() };
-        if let Some(p) = a["vm_path"].as_str() {
-            args["data"] = json!(b64::encode(&std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?));
-        }
-        let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
-        let mut r = self.call_node(&node, name, &args, agent, secs)?;
-        if name == "browser_open" && r["error"].is_null() {
-            let pbs = crate::memory::playbooks_for_host(&self.db, &s(&a["url"]));
-            let hint = crate::memory::format_playbooks_hint(&pbs);
-            if !hint.is_empty() {
-                for p in &pbs {
-                    if let Some(pid) = p["id"].as_i64() { self.db.run("update memory set uses=uses+1 where id=? and tier='playbook'", args!(pid)); }
-                }
-                let base = r["text"].as_str().map(String::from).unwrap_or_else(|| r.to_string());
-                r["text"] = json!(format!("{base}\n\n{hint}"));
-            }
-        }
-        if name == "mac_apple" && r["error"].is_null() {
-            let act = s(&a["action"]);
-            if matches!(act.as_str(), "delete_reminder" | "delete_event") {
-                let ext = s(&a["external_id"]);
-                if !ext.is_empty() {
-                    self.db.run("update tasks set external_ref='' where external_ref like ?", args!(format!("%:{ext}")));
-                }
-            } else if task > 0 {
-                if let Some(ext) = r["external_id"].as_str().filter(|v| !v.is_empty()) {
-                    let kind = r["apple_kind"].as_str().unwrap_or("reminder");
-                    self.db.run("update tasks set external_ref=? where id=?", args!(format!("{kind}:{ext}"), task));
-                }
-            }
-        }
-        if name == "mac_hand_back" || (name == "mac_input" && a["action"] == "hand_back") {
-            let lock = format!("{} input", s(&node["id"]));
-            self.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent));
-            self.bump();
-        }
-        if let (Some(data), Some(fname)) = (r["data"].as_str(), r["name"].as_str()) {
-            let bytes = b64::decode(data).ok_or("the device sent a broken file")?;
-            let path = self.save_file(fname, &bytes, &s(&node["kind"]));
-            r = json!({ "text": format!("{}Saved at {}", r["text"].as_str().map(|t| format!("{t}\n")).unwrap_or_default(), path.display()) });
-        }
-        Ok(r)
-    }
-
-    pub fn save_file(&self, name: &str, data: &[u8], node: &str) -> PathBuf {
-        let clean: String = name.chars().map(|c| if c.is_alphanumeric() || ".-_ ".contains(c) { c } else { '_' }).collect();
-        let id = self.db.run("insert into files(name, size, node, at) values(?,?,?,?)", args!(clean, data.len(), node, now()));
-        let dir = self.state.join("files");
-        std::fs::create_dir_all(&dir).ok();
-        let path = dir.join(format!("{id}-{clean}"));
-        std::fs::write(&path, data).ok();
-        self.bump();
-        path
-    }
 }
 
 /// The final message of every worker turn.
@@ -1511,48 +910,11 @@ fn ended(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text).ok().filter(|v| v["done"].is_boolean())
 }
 
-fn plan_schema(kinds: &[String]) -> Value {
-    let st = json!({ "type": "string" });
-    let int = json!({ "type": "integer" });
-    json!({
-        "type": "object", "additionalProperties": false,
-        "required": ["reply", "tasks", "messages", "grant", "rules", "projects", "start", "drop"],
-        "properties": {
-            "reply": st,
-            "tasks": { "type": "array", "items": { "type": "object", "additionalProperties": false,
-                "required": ["title", "quote", "nodes", "level", "project", "depends_on", "continue_worker", "every"],
-                "properties": { "title": st, "quote": st, "project": st,
-                    "nodes": { "type": "array", "items": { "type": "string", "enum": kinds } },
-                    "level": { "type": "string", "enum": ["easy", "normal", "hard", "hardest"] },
-                    "depends_on": int, "continue_worker": int, "every": int } } },
-            "messages": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["task", "text"],
-                "properties": { "task": int, "text": st } } },
-            "grant": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["task", "nodes"],
-                "properties": { "task": int, "nodes": { "type": "array", "items": { "type": "string", "enum": kinds } } } } },
-            "rules": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["text", "quote", "scope"],
-                "properties": { "text": st, "quote": st, "scope": st } } },
-            "projects": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["slug", "title", "summary"],
-                "properties": { "slug": st, "title": st, "summary": st } } },
-            "start": { "type": "array", "items": int },
-            "drop": { "type": "array", "items": int },
-        }
-    })
-}
-
-/// The orchestrator agent's instructions, Hive's own: the owner edits theirs on the dashboard's Instructions tab (Hive::prompt).
-pub const PLANNER: &str = include_str!("../orchestrator.md");
-
 /// What a worker that's about to stop for the owner hears first.
 const RECHECK: &str = "Before this goes to the owner: is it truly something only they can do (their own decision, a one-way door like \
 sending as them, deleting or paying, or their finger or face)? A tool falling short isn't. If you need an extra device capability not \
 granted to this task (such as phone for 2FA, mac, browser, or hive), call request_help(kind=\"capability\", ...) so the orchestrator can \
 grant it. Then keep going. If it truly is theirs, end the same way again.";
-
-/// What every worker agent hears first, Hive's own: the owner edits theirs on the dashboard's Instructions tab (Hive::prompt).
-pub const WORKER: &str = include_str!("../worker.md");
-
-/// Hive's own instructions by name, which the owner can replace with theirs: the orchestrator agent and worker agents.
-pub const PROMPTS: [(&str, &str); 2] = [("orchestrator", PLANNER), ("worker", WORKER)];
 
 /// Claude Code has no schema for a turn's final message, so its workers end with a tool instead.
 const CLAUDE_NOTES: &str = "Hive's tools (handoff, request_help, history, rule, memory, type_password, and your task's granted device tools) are yours as MCP tools \
@@ -1583,6 +945,7 @@ fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::planner::{plan_schema, PLANNER, PROMPTS};
     #[test]
     fn external_prompt_keeps_source_context_and_cannot_mutate_other_sessions() {
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None,

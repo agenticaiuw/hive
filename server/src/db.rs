@@ -292,7 +292,11 @@ pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folde
             !site.is_empty() && (site == val || site.ends_with(&format!(".{val}")) || site.starts_with(val))
         }
         "app" => !app.is_empty() && app.eq_ignore_ascii_case(val),
-        "folder" => !folder.is_empty() && folder.starts_with(val),
+        "folder" => {
+            let f = folder.trim().trim_end_matches(&['/', '\\'][..]);
+            let v = val.trim_end_matches(&['/', '\\'][..]);
+            !f.is_empty() && !v.is_empty() && (f == v || f.strip_prefix(v).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\')))
+        }
         _ => false,
     }
 }
@@ -311,6 +315,8 @@ mod tests {
         assert!(scope_applies("site:youtube.com", &[], "m.youtube.com", "", "", ""));
         assert!(!scope_applies("site:youtube.com", &[], "", "", "", ""));
         assert!(scope_applies("folder:/Users/x/hive", &[], "", "", "/Users/x/hive/server", ""));
+        assert!(scope_applies("folder:/Users/x/hive/", &[], "", "", "/Users/x/hive", ""));
+        assert!(!scope_applies("folder:/Users/x/hive", &[], "", "", "/Users/x/hive-other", ""));
         assert!(scope_applies("app:Notes", &[], "", "notes", "", ""));
     }
     #[test]

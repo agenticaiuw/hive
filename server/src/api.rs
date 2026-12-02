@@ -317,8 +317,18 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Ok(()) => Res::json(&hive_phone::status(&hive.state)),
             Err(e) => Res::err(409, &e),
         },
-        ("POST", ["api", "rules"]) => match crate::ops::add_rule(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"])) {
+        ("POST", ["api", "rules"]) => match crate::ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)) {
             Ok(rid) => Res::json(&json!({ "id": rid })),
+            Err(e) => Res::err(400, &e),
+        },
+        ("PUT" | "PATCH", ["api", "rules", _]) => match crate::ops::update_rule(
+            hive,
+            crate::ops::Actor::owner(),
+            id(2),
+            b.get("text").and_then(Value::as_str),
+            b.get("scope").and_then(Value::as_str),
+        ) {
+            Ok(r) => Res::json(&r),
             Err(e) => Res::err(400, &e),
         },
         ("PUT", ["api", "nodes", node, "name"]) => {

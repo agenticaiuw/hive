@@ -22,10 +22,20 @@ pub fn call(method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result
     }
 }
 
-/// The owner's rules (the server's rows) as a list for an agent; rules with code are enforced by Hive itself.
+/// The owner's rules (the server's rows) grouped cleanly by scope; rules with code are enforced by Hive itself.
 pub fn rules(rows: &Value) -> String {
-    rows.as_array().into_iter().flatten().filter(|x| x["code"].is_null())
-        .map(|x| format!("- R{} {}", x["id"], x["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for x in rows.as_array().into_iter().flatten().filter(|x| x["code"].is_null() || x["code"].as_str().is_some_and(|c| c.is_empty())) {
+        let sc = x["scope"].as_str().unwrap_or("").trim();
+        let label = if sc.is_empty() { "global" } else { sc }.to_string();
+        let line = format!("- R{} {}", x["id"], x["text"].as_str().unwrap_or(""));
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) { list.push(line); }
+        else { groups.push((label, vec![line])); }
+    }
+    if groups.len() <= 1 {
+        return groups.into_iter().flat_map(|(_, ls)| ls).collect::<Vec<_>>().join("\n");
+    }
+    groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
 }
 
 /// Gives Hive's orchestrator a request, as the hook, `add_task` and `hand_off` all do. `agent` names the session outside Hive
@@ -59,10 +69,11 @@ fn tools() -> Vec<Value> {
             to it). With a request (from hand_off) instead, returns its reply and all routed task outcomes, including completed tasks; with neither, all of the owner's open tasks.",
             json!({ "task": n("The task's id"), "request": n("A request's id, from hand_off") }), &[]),
         tool("add_rule", "Save a standing instruction from the owner (always, never, from now on, a preference) as a Hive rule, which \
-            every agent then follows. Scope it as far as they meant: project:<slug> or folder:<path> for a project, \"\" only when they clearly mean \
-            everything they do (also node:<kind>, site:<host>, app:<name>).",
+            every agent then follows. Scope it as narrowly as they meant: project:<slug>, folder:<path>, node:<kind>, site:<host>, \
+            app:<name>, or \"\" ONLY when they clearly mean every project and app. Pass replaces=<id> when refining an existing rule.",
             json!({ "scope": s("project:<slug>, folder:<path>, node:<kind>, site:<host>, app:<name>, or \"\" for everywhere"),
-                "rule": s("The rule, said plainly"), "quote": s("The owner's exact words") }), &["scope", "rule", "quote"]),
+                "rule": s("The rule, said plainly"), "quote": s("The owner's exact words"),
+                "replaces": n("Optional existing rule id to retire when refining or superseding a rule") }), &["scope", "rule", "quote"]),
         tool("get_rules", "The owner's rules for a folder/project (and this computer): follow every one.",
             json!({ "folder": s("The folder you work in; this session's folder when left out") }), &[]),
         tool("memory", "Read or update Hive's shared 3-tier memory (Tier 1: owner profile & contacts; Tier 2: verified site playbooks; \
@@ -158,7 +169,9 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<String, String
             Ok(out)
         }
         "add_rule" => {
-            let r = hive("POST", "/api/rules", Some(&json!({ "scope": text("scope"), "text": text("rule"), "quote": text("quote") })))?;
+            let mut body = json!({ "scope": text("scope"), "text": text("rule"), "quote": text("quote") });
+            if let Some(rep) = a["replaces"].as_i64().filter(|&n| n > 0) { body["replaces"] = json!(rep); }
+            let r = hive("POST", "/api/rules", Some(&body))?;
             Ok(format!("Rule R{} is saved; every agent follows it now.", r["id"]))
         }
         "get_rules" => {

@@ -390,8 +390,9 @@ function sessionTask(id) { return state.tasks.find(t => t.id === id); }
 function sessionId(id) { return id; }
 function taskCard(t, click = true) {
   const unread = t.latest_message > (seen[`task-${t.id}`] || 0) && chat !== t.id;
+  const proj = t.project ? `<span class="badge" style="font-size:10px;padding:1px 5px">${esc(t.project)}</span>` : '';
   return `<div role="button" tabindex="0" data-session="${t.id}" title="${esc(t.title)}" aria-label="${esc(t.title)} · ${esc(t.status)}${unread ? ' · unread' : ''}" class="card item ${chat === t.id ? 'sel' : ''}" ${click ? `onclick="openChat(${t.id})"` : ''}>
-    <span class="session-state ${esc(t.status)}" aria-label="${esc(t.status)}"></span><span class="session-title">${esc(t.title)}</span>${unread ? '<span class="unread" aria-label="Unread"></span>' : ''}<span class="muted">${t.agent_id ? '#' + t.agent_id : ''}</span></div>`;
+    <span class="session-state ${esc(t.status)}" aria-label="${esc(t.status)}"></span><span class="session-title">${esc(t.title)}</span>${proj}${unread ? '<span class="unread" aria-label="Unread"></span>' : ''}<span class="muted">${t.agent_id ? '#' + t.agent_id : ''}</span></div>`;
 }
 let seen = {};
 try { seen = JSON.parse(localStorage.getItem('hive-seen') || '{}'); } catch {}
@@ -574,8 +575,18 @@ async function render() {
         <textarea id="prompt-${name}" rows="16">${esc(texts[i].text)}</textarea><div class="row"><button onclick="savePrompt('${name}')">Save</button></div></div>`).join('');
     } else {
       const rules = await api('api/rules');
-      v.innerHTML = `${sub}<div class="card row"><input id="rtext" placeholder="New rule" style="flex:3"><input id="rscope" placeholder="Scope: blank, project:slug, site:x.com, app:Notes, folder:/path, node:mac" style="flex:2"><button onclick="addRule()">Add</button></div>
-        ${rules.map(r => `<div class="card row"><b>R${r.id}</b>${r.scope ? `<span class="badge">${esc(r.scope)}</span>` : ''}<span style="flex:1">${esc(r.text)}${r.code ? ' <span class="muted">(page change)</span>' : ''}${r.quote ? `<br><span class="muted">"${esc(r.quote)}"</span>` : ''}</span><button class="plain" onclick="delRule(${r.id})">Remove</button></div>`).join('')}`;
+      const rank = sc => !sc ? 5 : sc.startsWith('site:') ? 0 : sc.startsWith('app:') ? 1 : sc.startsWith('folder:') ? 2 : sc.startsWith('project:') ? 3 : 4;
+      const groups = new Map();
+      for (const r of [...rules].sort((a, b) => rank(a.scope) - rank(b.scope) || String(a.scope||'').localeCompare(String(b.scope||'')) || a.id - b.id)) {
+        const key = (r.scope || '').trim() || 'Global (everywhere)';
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+      }
+      const groupedHtml = [...groups.entries()].map(([scope, list]) => `<details open style="margin-top:10px"><summary style="cursor:pointer;font-weight:600;padding:4px 2px">${esc(scope)} <span class="muted">(${list.length})</span></summary>` +
+        list.map(r => `<div class="card row rule-row" data-rule-text="${esc((r.scope + ' ' + r.text).toLowerCase())}"><b>R${r.id}</b><span style="flex:1">${esc(r.text)}${r.code ? ' <span class="badge">page code</span>' : ''}${r.quote ? `<br><span class="muted">"${esc(r.quote)}"</span>` : ''}</span><button class="plain" onclick="editRule(${r.id}, ${JSON.stringify(r.text)}, ${JSON.stringify(r.scope || '')})">Edit / Scope</button><button class="plain" onclick="delRule(${r.id})">Remove</button></div>`).join('') + `</details>`).join('');
+      v.innerHTML = `${sub}<div class="card row"><input id="rtext" placeholder="New rule" style="flex:3"><input id="rscope" placeholder="Scope: project:slug, folder:/path, site:x.com, app:Notes, node:mac, or blank for global" style="flex:2"><button onclick="addRule()">Add</button></div>
+        <div class="row" style="margin-top:8px"><input id="rfilter" placeholder="Filter ${rules.length} rules by scope or text…" style="flex:1" oninput="const q=this.value.toLowerCase();document.querySelectorAll('.rule-row').forEach(el=>el.style.display=el.dataset.ruleText.includes(q)?'':'none')"></div>
+        ${groupedHtml || '<p class="muted">No rules yet.</p>'}`;
     }
   } else if (tab === 'Memory') {
     const mem = await api('api/memory');
@@ -641,8 +652,52 @@ async function showLiveLog() {
   $('#rows').innerHTML = `<div class="card log">${log.map(l => `<div><span class="muted">${ago(l.at)} ${l.task_id ? '#' + l.task_id : ''}</span> <span class="who">${esc(l.who)}</span>${esc(l.text)}</div>`).join('')}</div>`;
 }
 async function addRule() { await api('api/rules', { method: 'POST', body: { text: $('#rtext').value, scope: $('#rscope').value, quote: $('#rtext').value } }); render(); }
+async function editRule(id, oldText, oldScope) {
+  const scope = prompt(`Scope for R${id} (blank=global, folder:/path, project:slug, site:host, app:name, node:kind):`, oldScope);
+  if (scope === null) return;
+  const text = prompt(`Rule text for R${id}:`, oldText);
+  if (text === null || !text.trim()) return;
+  await api(`api/rules/${id}`, { method: 'PATCH', body: { text: text.trim(), scope: scope.trim() } });
+  render();
+}
 async function savePrompt(name) { await api(`api/instructions/${name}`, { method: 'PUT', body: { text: $(`#prompt-${name}`).value } }); render(); }
 async function delRule(id) { await api(`api/rules/${id}`, { method: 'DELETE' }); render(); }
+// Instant Cmd+K / Ctrl+K command palette (T3-style keyboard switcher across sessions, tasks, and tabs).
+let cmdPal = null, cmdIdx = 0, cmdItems = [];
+function closePalette() { if (cmdPal) { cmdPal.remove(); cmdPal = null; } }
+function paintPalette(q = '') {
+  if (!cmdPal) return;
+  const low = q.trim().toLowerCase();
+  const base = [
+    { label: 'Orchestrator (pinned)', hint: 'Session', run: () => { location.hash = 'Sessions'; openChat(null); } },
+    ...TABS.map(t => ({ label: `Tab: ${t}`, hint: 'Navigate', run: () => { location.hash = t; } })),
+    ...(state?.tasks || []).slice(0, 60).map(t => ({ label: `#${t.id} ${t.title}`, hint: `${t.project ? t.project + ' · ' : ''}${t.status}`, run: () => openTask(t.id) })),
+  ];
+  cmdItems = base.filter(i => !low || i.label.toLowerCase().includes(low) || i.hint.toLowerCase().includes(low)).slice(0, 14);
+  cmdIdx = Math.min(cmdIdx, Math.max(0, cmdItems.length - 1));
+  cmdPal.querySelector('.pal-list').innerHTML = cmdItems.map((it, i) =>
+    `<div class="item ${i === cmdIdx ? 'sel' : ''}" style="padding:8px 10px;border-radius:8px;cursor:pointer;display:flex;justify-content:space-between;gap:8px;background:${i === cmdIdx ? 'rgba(245,158,11,.16)' : 'transparent'}" onmousedown="cmdItems[${i}].run();closePalette()"><span>${esc(it.label)}</span><span class="muted">${esc(it.hint)}</span></div>`
+  ).join('') || '<p class="muted" style="padding:8px">No matches.</p>';
+}
+function openPalette() {
+  if (cmdPal) { closePalette(); return; }
+  cmdPal = document.createElement('div');
+  cmdPal.style.cssText = 'position:fixed;inset:0;z-index:999;background:rgba(0,0,0,.6);display:flex;align-items:flex-start;justify-content:center;padding-top:12vh';
+  cmdPal.innerHTML = `<div class="card" style="width:min(560px,92vw);box-shadow:0 20px 60px rgba(0,0,0,.6)"><input class="pal-in" placeholder="Jump to session, task, or tab… (↑↓ Enter, Esc)" style="width:100%;margin-bottom:8px"><div class="pal-list" style="max-height:52vh;overflow:auto"></div></div>`;
+  cmdPal.addEventListener('click', e => { if (e.target === cmdPal) closePalette(); });
+  document.body.append(cmdPal);
+  const inp = cmdPal.querySelector('.pal-in');
+  inp.focus();
+  inp.oninput = () => { cmdIdx = 0; paintPalette(inp.value); };
+  inp.onkeydown = e => {
+    if (e.key === 'Escape') { closePalette(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx = (cmdIdx + 1) % Math.max(1, cmdItems.length); paintPalette(inp.value); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx = (cmdIdx - 1 + Math.max(1, cmdItems.length)) % Math.max(1, cmdItems.length); paintPalette(inp.value); }
+    else if (e.key === 'Enter' && cmdItems[cmdIdx]) { e.preventDefault(); cmdItems[cmdIdx].run(); closePalette(); }
+  };
+  paintPalette('');
+}
+addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); } });
 async function addInfo() { await api('api/info', { method: 'POST', body: { key: $('#ikey').value, value: $('#ival').value } }); render(); }
 async function upload() { for (const f of $('#up').files) await api(`api/files?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f }); render(); }
 async function restoreServer(input) {

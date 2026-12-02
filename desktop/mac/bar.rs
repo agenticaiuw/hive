@@ -5,11 +5,15 @@
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSFont, NSMenu, NSMenuItem, NSPanel, NSScreen, NSStandardKeyBindingResponding, NSStatusBar, NSTextField, NSTextView,
-    NSVariableStatusItemLength, NSWindowStyleMask, NSWorkspace};
+    NSVariableStatusItemLength, NSWindow, NSWindowStyleMask, NSWorkspace};
 use objc2_foundation::{NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
+
+#[link(name = "WebKit", kind = "framework")]
+extern "C" {}
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
@@ -20,6 +24,11 @@ objc2::define_class!(
     #[thread_kind = MainThreadOnly]
     struct HarnessSetup;
     impl HarnessSetup {
+        #[unsafe(method(openDashboard:))]
+        fn open_dashboard(&self, _sender: Option<&objc2_foundation::NSObject>) {
+            open_native_window();
+        }
+
         #[unsafe(method(connectHarnesses:))]
         fn connect_harnesses(&self, _sender: Option<&objc2_foundation::NSObject>) {
             let mtm = MainThreadMarker::new().unwrap();
@@ -41,8 +50,60 @@ objc2::define_class!(
 struct Bar { panel: Retained<NSPanel>, field: Retained<NSTextField>, answer: Retained<NSTextField> }
 thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
+    static APP_WIN: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static FN_DOWN: Cell<Option<Instant>> = const { Cell::new(None) };
     static APP: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Opens (or brings to front) Hive's native headful macOS window backed by WKWebView pointing at this Hive Server.
+/// Keeps Hive.app strictly a thin native client/device (~15 MB, zero Electron).
+pub fn open_native_window() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        DispatchQueue::main().exec_async(open_native_window);
+        return;
+    };
+    let url_str = crate::tailnet::load()
+        .map(|c| format!("{}/", c.server.trim_end_matches('/')))
+        .unwrap_or_else(|| format!("{}/", crate::local::SERVER));
+    APP_WIN.with(|slot| {
+        if let Some(win) = slot.borrow().as_ref() {
+            win.makeKeyAndOrderFront(None);
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            return;
+        }
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+        let win = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm), rect(120.0, 100.0, 1240.0, 820.0), style, NSBackingStoreType::Buffered, false,
+            )
+        };
+        win.setTitle(&NSString::from_str("Hive"));
+        win.center();
+        unsafe { win.setReleasedWhenClosed(false) };
+        if let (Some(wv_cls), Some(url_cls), Some(req_cls)) = (AnyClass::get(c"WKWebView"), AnyClass::get(c"NSURL"), AnyClass::get(c"NSURLRequest")) {
+            unsafe {
+                let wv: *mut AnyObject = msg_send![wv_cls, alloc];
+                let wv: *mut AnyObject = msg_send![wv, initWithFrame: rect(0.0, 0.0, 1240.0, 820.0)];
+                let mask = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+                let _: () = msg_send![wv, setAutoresizingMask: mask];
+                let ns_url: *mut AnyObject = msg_send![url_cls, URLWithString: &*NSString::from_str(&url_str)];
+                if !ns_url.is_null() {
+                    let req: *mut AnyObject = msg_send![req_cls, requestWithURL: ns_url];
+                    let _: *mut AnyObject = msg_send![wv, loadRequest: req];
+                }
+                if let Some(content) = win.contentView() {
+                    let _: () = msg_send![&*content, addSubview: wv];
+                }
+            }
+        }
+        win.makeKeyAndOrderFront(None);
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        *slot.borrow_mut() = Some(win);
+    });
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect { NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)) }
@@ -76,6 +137,10 @@ pub fn run() {
     }
     let menu = NSMenu::new(mtm);
     let setup: Retained<HarnessSetup> = unsafe { objc2::msg_send![HarnessSetup::alloc(mtm), init] };
+    let open_win = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str("Open Hive"),
+        Some(objc2::sel!(openDashboard:)), &NSString::from_str("o")) };
+    unsafe { open_win.setTarget(Some(&setup)) };
+    menu.addItem(&open_win);
     let connect = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str("Connect agents…"),
         Some(objc2::sel!(connectHarnesses:)), &NSString::from_str("")) };
     unsafe { connect.setTarget(Some(&setup)) };

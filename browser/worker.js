@@ -28,9 +28,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const inTab = async (tab, func, args = []) =>
   (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;
 
+const withTimeout = (promise, ms, label) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms)),
+]);
+
 async function loaded(tab) {
-  for (let t = 0; t < 120; t++) {
-    const x = await chrome.tabs.get(tab);
+  for (let t = 0; t < 60; t++) {
+    let x;
+    try { x = await chrome.tabs.get(tab); } catch { break; }
     if (x.status === 'complete' && !x.pendingUrl) return x;
     await sleep(250);
   }
@@ -59,7 +65,13 @@ async function runJs(tab, code) {
 const RUN = {
   browser_tabs: async () => (await chrome.tabs.query({})).map((t) => `${t.id}${t.active ? ' (front)' : ''}: ${t.title} — ${t.url}`).join('\n'),
   browser_open: async ({ url, tab }) => {
-    const t = tab ? await chrome.tabs.update(tab, { url }) : await chrome.tabs.create({ url, active: false });
+    let t;
+    if (tab) {
+      try { t = await chrome.tabs.update(tab, { url }); }
+      catch { t = await chrome.tabs.create({ url, active: false }); }
+    } else {
+      t = await chrome.tabs.create({ url, active: false });
+    }
     const x = await loaded(t.id);
     return `Tab ${x.id}: ${x.title}\n${x.url}`;
   },
@@ -150,7 +162,7 @@ async function run(c, call) {
   try {
     const f = RUN[call.tool];
     if (!f) throw new Error(`This browser has no tool called ${call.tool}.`);
-    result = await f(call.args || {});
+    result = await withTimeout(Promise.resolve(f(call.args || {})), 45_000, call.tool);
     if (typeof result !== 'object' || result === null) result = { text: String(result) };
   } catch (e) {
     result = { error: String(e?.message || e) };
