@@ -30,6 +30,8 @@ Install Hive there and sign in to **the same Tailscale account**: it finds your 
 
 **iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, then plug the iPhone into a Mac running Hive once to finish its setup.
 
+**Android (11 or newer):** download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) on the phone and open it (allow your browser to install apps when Android asks). Install the Tailscale app and sign in with the same account, then follow Hive's four setup steps: Tailscale, **Connect**, **Turn on phone control** (Settings → Accessibility → Hive), and **Allow in the background**. The phone is then one of your Hive's devices, and the app shows your dashboard. It offers each newer build itself; Android asks you to confirm the install.
+
 ### Connect your coding agents (optional)
 
 If you use Claude Code, Codex or Antigravity, run this once, and they save your work as Hive tasks and follow your rules:
@@ -91,7 +93,8 @@ Folders are organized by **club team** so each team owns a clear, self-contained
 | `automation/desktop/` | Headless macOS/Windows device node (`hive`), Accessibility/input drivers, and `hive mcp` / `hive hook` | Automation |
 | `automation/browser/` | Browser WebExtension engine (Chrome/Edge/Brave/Safari): `browser_*` tools, content script, & tailnet WASM | Automation |
 | `automation/phone/` | iPhone node driver (`hive-phone`) + iOS XCUITest/tunnel engine (`ios/`) | Automation |
-| `product-design/` | All user-facing UIs & brand assets: `web/` (`index.html`, `setup.html`), `desktop/` (`mac/` SwiftUI, `windows/` WPF), `mobile/` (`iphone/` SwiftUI, `android/` reserved), and `browser/` (`popup.html`, `popup.js`, `icon.png`) | Product Design |
+| `product-design/mobile/android/` | The Android phone as a node: the Hive app (Kotlin, no libraries) is the node itself, since Android lets one app use every app through its accessibility service; it shows the dashboard and reaches the Hive Server through the Tailscale app | Automation + Product Design |
+| `product-design/` | All user-facing UIs & brand assets: `web/` (`index.html`, `setup.html`), `desktop/` (`mac/` SwiftUI, `windows/` WPF), `mobile/` (`iphone/` SwiftUI, `android/` the Android app, Kotlin), and `browser/` (`popup.html`, `popup.js`, `icon.png`) | Product Design |
 | `research/` | Agent harness prompts (`orchestrator.md`, `worker.md`) | Research |
 | `hardware/` | Wearable/pendant BLE interface specification (local experiments live in gitignored `wearable/`) | Hardware |
 | `protocol/` | Shared wire protocol (`hive-protocol`) connecting the server and all device nodes | Shared |

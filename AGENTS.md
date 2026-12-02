@@ -3,7 +3,7 @@
 Hive is an open-source, self-evolving personal agent system organized by club team:
 - `cloud/` — Cloud Team (`server/` Rust crate `hive-server`, `tailnet/` Go module, `vm/` systemd & headless screen)
 - `automation/` — Automation Team (`desktop/` Rust crate `hive` + `hive mcp`/`hive hook`, `phone/` Rust crate `hive-phone` + iOS driver, `browser/` WebExtension worker/content scripts)
-- `product-design/` — Product Design Team (all user-facing UIs & assets: `web/` dashboard & onboarding, `desktop/mac/` native macOS SwiftUI + `desktop/windows/` native Windows WPF, `mobile/iphone/` iOS SwiftUI + `mobile/android/` reserved, `browser/` extension popup & icon)
+- `product-design/` — Product Design Team (all user-facing UIs & assets: `web/` dashboard & onboarding, `desktop/mac/` native macOS SwiftUI + `desktop/windows/` native Windows WPF, `mobile/iphone/` iOS SwiftUI + `mobile/android/` Android app (Kotlin; also the phone's node, via its accessibility service), `browser/` extension popup & icon)
 - `research/` — Research Team (`orchestrator.md`, `worker.md`)
 - `hardware/` — Hardware Team (wearable/pendant BLE interface; `/wearable/` stays local & gitignored)
 - `protocol/` — Shared wire protocol (`hive-protocol`)
