@@ -5,7 +5,7 @@ fn main() {
     // What devices download is GitHub's build, so their version comes from the part of this checkout that's on GitHub.
     let base = git(&["merge-base", "HEAD", "origin/main"]);
     let base = if base == "dev" { "HEAD".to_string() } else { base };
-    println!("cargo:rustc-env=HIVE_DEVICES={}", git(&["log", "-1", "--format=%h", "--abbrev=12", &base, "--", ":/desktop", ":/browser", ":/protocol", ":/Cargo.lock"]));
+    println!("cargo:rustc-env=HIVE_DEVICES={}", git(&["log", "-1", "--format=%h", "--abbrev=12", &base, "--", ":/automation/desktop", ":/automation/browser", ":/protocol", ":/Cargo.lock"]));
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../.git/refs/heads");
     println!("cargo:rerun-if-changed=../.git/refs/remotes");

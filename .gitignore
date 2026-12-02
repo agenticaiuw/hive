@@ -1,6 +1,7 @@
 /target/
-# Built by tailnet/wasm.sh.
-/browser/tailnet/
+# Built by cloud/tailnet/wasm.sh.
+/automation/browser/tailnet/
+/wearable/
 .env
 .env.*
 .DS_Store

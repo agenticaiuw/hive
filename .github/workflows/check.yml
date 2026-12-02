@@ -12,9 +12,9 @@ jobs:
       - run: cargo test --workspace
       - run: node --test .github/privacy.test.mjs
       - uses: actions/setup-go@v5
-        with: { go-version-file: tailnet/go.mod, cache-dependency-path: tailnet/go.sum }
+        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       # One Go module: the native hive-tailnet, and the browser extension's build of it.
-      - run: cd tailnet && go vet ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && ./wasm.sh
+      - run: cd cloud/tailnet && go vet ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && ./wasm.sh
   windows:
     runs-on: windows-latest
     steps:

@@ -11,9 +11,9 @@
 name: phone
 on:
   push:
-    paths: [browser/**, tailnet/**, phone/ios/**, phone/src/bin/**, dashboard/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/src/bin/**, product/dashboard/icon.png, .github/workflows/phone.yml]
   pull_request:
-    paths: [browser/**, tailnet/**, phone/ios/**, phone/src/bin/**, dashboard/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/src/bin/**, product/dashboard/icon.png, .github/workflows/phone.yml]
   workflow_run:
     workflows: [release]
     types: [completed]
@@ -66,13 +66,13 @@ jobs:
             ~/.cargo/git/db
             target/provision
             target/phone-launcher
-          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'phone/ios/Launcher/Cargo.lock', 'phone/src/bin/hive-provision.rs', 'phone/src/lib.rs', 'phone/ios/Launcher/src/**') }}
+          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'automation/phone/ios/Launcher/Cargo.lock', 'automation/phone/src/bin/hive-provision.rs', 'automation/phone/src/lib.rs', 'automation/phone/ios/Launcher/src/**') }}
           restore-keys: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-
       - if: env.FAST_RESIGN != 'true'
         uses: actions/cache@v4
         with:
           path: target/HivePhone/derived
-          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('phone/ios/HivePhone.xcodeproj/**', 'phone/ios/App/**', 'phone/ios/HivePhone/**') }}
+          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/App/**', 'automation/phone/ios/HivePhone/**') }}
           restore-keys: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-
       # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'
@@ -104,7 +104,7 @@ jobs:
         run: |
           mkdir -p target
           if gh release download latest -p Hive.ipa -O target/prev-Hive.ipa --clobber; then
-            phone/ios/build.sh resign target/prev-Hive.ipa
+            automation/phone/ios/build.sh resign target/prev-Hive.ipa
             echo "RESIGNED=true" >> $GITHUB_ENV
           else
             echo "::notice::No existing latest/Hive.ipa found; falling back to full build."
@@ -114,10 +114,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/phone-launcher
         run: |
-          cargo test --locked --manifest-path phone/ios/Launcher/Cargo.toml
-          cargo build --locked --release --target aarch64-apple-ios --manifest-path phone/ios/Launcher/Cargo.toml
+          cargo test --locked --manifest-path automation/phone/ios/Launcher/Cargo.toml
+          cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Launcher/Cargo.toml
       - if: env.RESIGNED != 'true'
-        run: phone/ios/build.sh
+        run: automation/phone/ios/build.sh
       - uses: actions/upload-artifact@v4
         with: { name: Hive, path: target/Hive.ipa }
       - if: env.SIGN == 'true'
@@ -142,10 +142,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/HivePhone/sim
-          key: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('phone/ios/HivePhone.xcodeproj/**', 'phone/ios/App/**', 'phone/ios/HivePhone/**') }}
+          key: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/App/**', 'automation/phone/ios/HivePhone/**') }}
           restore-keys: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-
       - timeout-minutes: 15
-        run: phone/ios/build.sh test
+        run: automation/phone/ios/build.sh test
       # What failed, as annotations: anyone can read those on a public repo, signed in or not, unlike the log.
       - if: always()
         run: |

@@ -1,5 +1,5 @@
 [workspace]
-members = ["protocol", "server", "desktop", "phone", "phone/ios/Launcher"]
+members = ["protocol", "cloud/server", "automation/desktop", "automation/phone", "automation/phone/ios/Launcher"]
 resolver = "2"
 
 [workspace.package]

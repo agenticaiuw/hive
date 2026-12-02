@@ -1,13 +1,19 @@
 # Hive — Agent Harness Instructions
 
-Hive is an open-source, self-evolving personal agent system (Rust workspace: `server/`, `desktop/`, `protocol/`, `phone/`; JS browser extension: `browser/`; single-file dashboard: `dashboard/index.html`).
+Hive is an open-source, self-evolving personal agent system organized by club team:
+- `cloud/` — Cloud Team (`server/` Rust crate `hive-server`, `tailnet/` Go module, `vm/` systemd & headless screen)
+- `automation/` — Automation Team (`desktop/` Rust crate `hive`, `phone/` Rust crate `hive-phone` + iOS app, `browser/` WebExtension)
+- `product/` — Product Design Team (`dashboard/index.html`, `setup.html`, assets & UI tests)
+- `research/` — Research Team (`orchestrator.md`, `worker.md`, `sim.jsonl`)
+- `hardware/` — Hardware Team (wearable/pendant BLE interface; `/wearable/` stays local & gitignored)
+- `protocol/` — Shared wire protocol (`hive-protocol`)
 
 ## Architecture & Invariants
 - **Control vs. execution planes:** The orchestrator agent holds the big picture (projects, scoped rules, routing, owner communication) with read-only context; worker agents execute scoped tasks in isolation with strictly their task's granted device tools.
 - **Keep tool count lean (<15 flat tools):** Consolidate primitives with action enums (`mac_input`, `mac_apple`, `memory`, `sim`); spill large tool outputs (>6,000 chars) to disk instead of flooding context.
 - **Three-tier memory:**
-  - **Tier 0** (`server/src/cred.rs`, `systemd-creds`): encrypted logins and payment cards. Never read or print secrets in plain text; payment card entry is a one-way door requiring explicit owner confirmation (`confirmed=true`).
-  - **Tier 1** (`info`, `contacts`) & **Tier 2** (`playbooks`): backed by SQLite FTS5 BM25 (`server/src/memory.rs`) with a secret firewall. Store only stable CSS/ARIA/URL patterns in playbooks (never transient `data-hive` indices).
+  - **Tier 0** (`cloud/server/src/cred.rs`, `systemd-creds`): encrypted logins and payment cards. Never read or print secrets in plain text; payment card entry is a one-way door requiring explicit owner confirmation (`confirmed=true`).
+  - **Tier 1** (`info`, `contacts`) & **Tier 2** (`playbooks`): backed by SQLite FTS5 BM25 (`cloud/server/src/memory.rs`) with a secret firewall. Store only stable CSS/ARIA/URL patterns in playbooks (never transient `data-hive` indices).
 - **Apple Reminders & Calendar SSOT:** Use `mac_apple` (EventKit read-through/write-through) directly; never build a 2-way reminder/calendar mirror in SQLite (store only sidecar `external_id` links in `apple_links`).
 - **Build-to-Delete:** Prefer deleting dead/duplicate code and simplifying over adding layers. Never edit `SPECS.md` and never delete or weaken tests.
 - **Privacy gate:** Never commit owner personal details, real non-example emails, tokens, or `wearable/` local hardware experiments.
@@ -20,9 +26,10 @@ Hive is an open-source, self-evolving personal agent system (Rust workspace: `se
 ```bash
 cargo test --workspace
 node --test .github/privacy.test.mjs
-node --test browser/tests/*.test.cjs
+node --test automation/browser/tests/*.test.cjs
+node product/dashboard/tests/tools.cjs
 ```
 
 ## Club Collaboration & Self-Improvement Governance
 - Keep owner-specific edits local (SQLite rules/memory/local `sim`, `<state>/*.md`, or a local branch + `reinstall`).
-- For generalizable club fixes or subtraction wins, append an anonymized `sim(mode="export")` entry to `server/sim.jsonl`, push a feature branch (`hive/<slug>`), and open a **draft PR** (`gh pr create --draft`). Never push automated self-edits directly to club `main`.
+- For generalizable club fixes or subtraction wins, append an anonymized `sim(mode="export")` entry to `research/sim.jsonl`, push a feature branch (`hive/<slug>`), and open a **draft PR** (`gh pr create --draft`). Never push automated self-edits directly to club `main`.
