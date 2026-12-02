@@ -17,11 +17,31 @@ use objc2_foundation::{
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
+    io::{BufRead, BufReader},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+
+#[derive(Clone, Default)]
+struct ProviderStatus {
+    id: &'static str,
+    label: &'static str,
+    signed_in: bool,
+    detail: String,
+}
+
+#[derive(Clone)]
+struct LocalThread {
+    id: i64,
+    provider: String,
+    title: String,
+    cwd: String,
+    session_id: Option<String>,
+    running: bool,
+    log: Vec<Value>,
+}
 
 #[derive(Clone, Default)]
 struct State {
@@ -33,6 +53,10 @@ struct State {
     planner_usage: Value,
     selected_project: String,
     selected_chat: Option<i64>,
+    provider: String,
+    providers: Vec<ProviderStatus>,
+    local_threads: Vec<LocalThread>,
+    next_local_id: i64,
     sidebar_tab: usize,
     right_tab: usize,
     show_right: bool,
@@ -61,6 +85,8 @@ struct State {
 static STATE: LazyLock<Arc<Mutex<State>>> = LazyLock::new(|| {
     Arc::new(Mutex::new(State {
         show_right: true,
+        provider: "hive".into(),
+        next_local_id: -1,
         mode: "build".into(),
         effort: "default".into(),
         ..Default::default()
@@ -456,13 +482,80 @@ define_class!(
         }
         #[unsafe(method(pickMode:))] fn pick_mode(&self, p: &NSPopUpButton) { STATE.lock().unwrap().mode = if p.indexOfSelectedItem() == 1 { "plan" } else { "build" }.into(); render_all(); }
         #[unsafe(method(pickEffort:))] fn pick_effort(&self, p: &NSPopUpButton) { STATE.lock().unwrap().effort = match p.indexOfSelectedItem() { 1 => "fast", 2 => "deep", _ => "default" }.into(); render_all(); }
-        #[unsafe(method(newThread:))] fn new_thread(&self, _: Option<&NSObject>) { { let mut st = STATE.lock().unwrap(); st.selected_chat = None; st.log_key.clear(); } refresh_chat_async(); render_all(); }
+        #[unsafe(method(pickProvider:))] fn pick_provider(&self, p: &NSPopUpButton) {
+            let prov = match p.indexOfSelectedItem() { 1 => "codex", 2 => "claude", 3 => "antigravity", _ => "hive" };
+            let mut st = STATE.lock().unwrap();
+            st.provider = prov.into();
+            if prov != "hive" && st.selected_chat.is_none_or(|id| id > 0) {
+                st.selected_chat = None;
+                st.log_rows.clear();
+                st.log_key.clear();
+            } else if prov == "hive" && st.selected_chat.is_some_and(|id| id < 0) {
+                st.selected_chat = None;
+                st.log_key.clear();
+            }
+            drop(st);
+            refresh_chat_async();
+            render_all();
+        }
+        #[unsafe(method(useProvider:))] fn use_provider(&self, b: &NSButton) {
+            let prov = match b.tag() { 1 => "codex", 2 => "claude", 3 => "antigravity", _ => "hive" };
+            {
+                let mut st = STATE.lock().unwrap();
+                st.provider = prov.into();
+                st.selected_chat = None;
+                st.log_rows.clear();
+                st.log_key.clear();
+                st.sidebar_tab = 0;
+            }
+            IDE.with(|s| if let Some(u) = s.borrow().as_ref() {
+                u.provider_pop.selectItemAtIndex(b.tag());
+                u.side_seg.setSelectedSegment(0);
+            });
+            refresh_chat_async();
+            layout_ide();
+            render_all();
+        }
+        #[unsafe(method(loginProvider:))] fn login_provider_action(&self, b: &NSButton) {
+            let prov = match b.tag() { 1 => "codex", 2 => "claude", 3 => "antigravity", _ => return };
+            launch_provider_login(prov);
+        }
+        #[unsafe(method(connectAllHarnesses:))] fn connect_all_harnesses(&self, _: Option<&NSObject>) {
+            set_status("Wiring Hive MCP & hooks for Codex, Claude Code, and Antigravity…");
+            std::thread::spawn(|| {
+                let msg = crate::connect::run("all").unwrap_or_else(|e| format!("Connect failed: {e}"));
+                set_status(&hive_protocol::short(&msg.replace('\n', " · "), 110));
+                refresh_providers_now();
+                DispatchQueue::main().exec_async(render_all);
+            });
+        }
+        #[unsafe(method(newThread:))] fn new_thread(&self, _: Option<&NSObject>) { { let mut st = STATE.lock().unwrap(); st.selected_chat = None; st.log_rows.clear(); st.log_key.clear(); } refresh_chat_async(); render_all(); }
         #[unsafe(method(toggleRight:))] fn toggle_right(&self, _: Option<&NSObject>) { { let mut st = STATE.lock().unwrap(); st.show_right = !st.show_right; } layout_ide(); if STATE.lock().unwrap().show_right { refresh_ws_async(); } }
         #[unsafe(method(toggleTerm:))] fn toggle_term(&self, _: Option<&NSObject>) { { let mut st = STATE.lock().unwrap(); st.show_term = !st.show_term; } layout_ide(); }
         #[unsafe(method(syncNow:))] fn sync_now(&self, _: Option<&NSObject>) { refresh_all_async(); }
         #[unsafe(method(switchSidebar:))] fn switch_sidebar(&self, seg: &NSSegmentedControl) { STATE.lock().unwrap().sidebar_tab = seg.selectedSegment().max(0) as usize; refresh_all_async(); render_all(); }
         #[unsafe(method(switchRightTab:))] fn switch_right_tab(&self, seg: &NSSegmentedControl) { STATE.lock().unwrap().right_tab = seg.selectedSegment().max(0) as usize; refresh_ws_async(); render_all(); }
-        #[unsafe(method(selectThread:))] fn select_thread(&self, b: &NSButton) { let picked = STATE.lock().unwrap().thread_ids.get(b.tag() as usize).copied().flatten(); { let mut st = STATE.lock().unwrap(); st.selected_chat = picked; st.log_key.clear(); } refresh_chat_async(); render_all(); }
+        #[unsafe(method(selectThread:))] fn select_thread(&self, b: &NSButton) {
+            let picked = STATE.lock().unwrap().thread_ids.get(b.tag() as usize).copied().flatten();
+            {
+                let mut st = STATE.lock().unwrap();
+                st.selected_chat = picked;
+                st.log_key.clear();
+                match picked {
+                    Some(id) if id < 0 => {
+                        if let Some(lt) = st.local_threads.iter().find(|t| t.id == id).cloned() {
+                            st.provider = lt.provider;
+                            st.log_rows = lt.log;
+                        }
+                    }
+                    _ => {
+                        st.provider = "hive".into();
+                    }
+                }
+            }
+            refresh_chat_async();
+            render_all();
+        }
         #[unsafe(method(sendMessage:))] fn send_message(&self, _: Option<&NSObject>) { send_from_composer(); }
         #[unsafe(method(dropTask:))] fn drop_task(&self, _: Option<&NSObject>) { if let Some(tid) = STATE.lock().unwrap().selected_chat { std::thread::spawn(move || { if let Some(c) = crate::tailnet::load() { let _ = hive_protocol::call(&c, "POST", &format!("/api/tasks/{tid}/drop"), None, 15); } refresh_state_now(); DispatchQueue::main().exec_async(render_all); }); } }
         #[unsafe(method(insertFileRef:))] fn insert_file_ref(&self, _: Option<&NSObject>) { if let Some(p) = { let st = STATE.lock().unwrap(); st.selected_file.clone().or_else(|| st.selected_change.clone()) } { IDE.with(|s| if let Some(u) = s.borrow().as_ref() { let cur = u.composer.string().to_string(); u.composer.setString(&ns(&if cur.is_empty() { format!("@{p} ") } else { format!("{cur} @{p} ") })); }); } }
@@ -479,7 +572,7 @@ define_class!(
             let text = IDE.with(|s| s.borrow().as_ref().map(|u| u.side_in.stringValue().to_string()).unwrap_or_default()); if text.trim().is_empty() { return; }
             IDE.with(|s| if let Some(u) = s.borrow().as_ref() { u.side_in.setStringValue(&ns("")); });
             let (tab, proj) = { let st = STATE.lock().unwrap(); (st.sidebar_tab, st.selected_project.clone()) };
-            std::thread::spawn(move || { if let Some(c) = crate::tailnet::load() { if tab == 1 { let sc = if proj.is_empty() { String::new() } else { format!("project:{proj}") }; let _ = hive_protocol::call(&c, "POST", "/api/rules", Some(&json!({"text":text.trim(),"scope":sc,"quote":text.trim()})), 15); } else if tab == 2 { let (k, v) = text.split_once(':').unwrap_or(("note", &text)); let _ = hive_protocol::call(&c, "POST", "/api/info", Some(&json!({"key":k.trim(),"value":v.trim()})), 15); } } refresh_all_async(); });
+            std::thread::spawn(move || { if let Some(c) = crate::tailnet::load() { if tab == 2 { let sc = if proj.is_empty() { String::new() } else { format!("project:{proj}") }; let _ = hive_protocol::call(&c, "POST", "/api/rules", Some(&json!({"text":text.trim(),"scope":sc,"quote":text.trim()})), 15); } else if tab == 3 { let (k, v) = text.split_once(':').unwrap_or(("note", &text)); let _ = hive_protocol::call(&c, "POST", "/api/info", Some(&json!({"key":k.trim(),"value":v.trim()})), 15); } } refresh_all_async(); });
         }
         #[unsafe(method(deleteRule:))] fn delete_rule(&self, b: &NSButton) { if let Some(&rid) = STATE.lock().unwrap().rule_ids.get(b.tag() as usize) { std::thread::spawn(move || { if let Some(c) = crate::tailnet::load() { let _ = hive_protocol::call(&c, "DELETE", &format!("/api/rules/{rid}"), None, 15); } refresh_all_async(); }); } }
         #[unsafe(method(openWeb:))] fn open_web(&self, _: Option<&NSObject>) { let u = crate::tailnet::load().map(|c| c.server).unwrap_or_else(|| crate::local::SERVER.into()); std::thread::spawn(move || crate::open(&u)); }
@@ -522,6 +615,7 @@ struct IdeUi {
     comp_box: Retained<NSView>,
     comp_scroll: Retained<NSScrollView>,
     composer: Retained<NSTextView>,
+    provider_pop: Retained<NSPopUpButton>,
     at_btn: Retained<NSButton>,
     status_lbl: Retained<NSTextField>,
     send_btn: Retained<NSButton>,
@@ -732,7 +826,10 @@ pub fn open() {
     let sidebar = NSView::initWithFrame(NSView::alloc(mtm), r(0.0, 0.0, 264.0, h - 46.0));
     style_layer(&sidebar, Some(&rgb(0.082, 0.082, 0.098)), None);
     let (side_seg, side_in, side_add, (side_scroll, side_doc)) = (
-        seg(&["Threads", "Rules", "Memory"], sel!(switchSidebar:)),
+        seg(
+            &["Threads", "Accounts", "Rules", "Memory"],
+            sel!(switchSidebar:),
+        ),
         NSTextField::textFieldWithString(&ns(""), mtm),
         btn(
             mtm,
@@ -802,7 +899,7 @@ pub fn open() {
         Some(&rgb(0.10, 0.10, 0.125)),
         Some((&rgb(0.20, 0.20, 0.25), 1.0, 12.0)),
     );
-    let ((comp_scroll, composer), at_btn, status_lbl, send_btn) = (
+    let ((comp_scroll, composer), provider_pop, at_btn, status_lbl, send_btn) = (
         scroll_text(
             mtm,
             r(6.0, 38.0, 720.0, 68.0),
@@ -810,10 +907,15 @@ pub fn open() {
             false,
             &rgb(0.10, 0.10, 0.125),
         ),
+        popup(
+            r(8.0, 6.0, 148.0, 26.0),
+            &["Hive", "Codex", "Claude Code", "Antigravity"],
+            sel!(pickProvider:),
+        ),
         btn(
             mtm,
             "@ File",
-            r(8.0, 6.0, 68.0, 26.0),
+            r(162.0, 6.0, 66.0, 26.0),
             &actions,
             sel!(insertFileRef:),
             0,
@@ -824,7 +926,7 @@ pub fn open() {
             11.5,
             false,
             &rgb(0.55, 0.55, 0.62),
-            r(84.0, 9.0, 540.0, 18.0),
+            r(234.0, 9.0, 390.0, 18.0),
         ),
         btn(
             mtm,
@@ -835,7 +937,13 @@ pub fn open() {
             0,
         ),
     );
-    for v in [&*comp_scroll as &NSView, &at_btn, &status_lbl, &send_btn] {
+    for v in [
+        &*comp_scroll as &NSView,
+        &provider_pop,
+        &at_btn,
+        &status_lbl,
+        &send_btn,
+    ] {
         comp_box.addSubview(v);
     }
     let term_box = NSView::initWithFrame(NSView::alloc(mtm), r(0.0, 0.0, 756.0, 210.0));
@@ -992,6 +1100,7 @@ pub fn open() {
             comp_box,
             comp_scroll,
             composer,
+            provider_pop,
             at_btn,
             status_lbl,
             send_btn,
@@ -1018,6 +1127,10 @@ pub fn open() {
     });
     layout_ide();
     if !POLL.replace(true) {
+        std::thread::spawn(|| {
+            refresh_providers_now();
+            DispatchQueue::main().exec_async(render_all);
+        });
         std::thread::spawn(|| loop {
             refresh_state_now();
             refresh_chat_now();
@@ -1129,7 +1242,7 @@ fn layout_ide() {
         u.sidebar.setFrame(r(0.0, 0.0, side_w, body_h));
         u.side_seg
             .setFrame(r(8.0, body_h - 34.0, side_w - 16.0, 26.0));
-        let show_in = side_tab != 0;
+        let show_in = side_tab == 2 || side_tab == 3;
         u.side_in.setHidden(!show_in);
         u.side_add.setHidden(!show_in);
         if show_in {
@@ -1160,9 +1273,10 @@ fn layout_ide() {
         let (comp_h, cw, hdr_h) = (112.0, center_w - 24.0, 40.0);
         u.comp_box.setFrame(r(12.0, term_h + 10.0, cw, comp_h));
         u.comp_scroll.setFrame(r(6.0, 38.0, cw - 12.0, 68.0));
-        u.at_btn.setFrame(r(8.0, 6.0, 68.0, 26.0));
+        u.provider_pop.setFrame(r(8.0, 6.0, 152.0, 26.0));
+        u.at_btn.setFrame(r(166.0, 6.0, 66.0, 26.0));
         u.status_lbl
-            .setFrame(r(82.0, 9.0, (cw - 180.0).max(60.0), 18.0));
+            .setFrame(r(238.0, 9.0, (cw - 338.0).max(60.0), 18.0));
         u.send_btn.setFrame(r(cw - 94.0, 6.0, 86.0, 26.0));
         u.chat_hdr.setFrame(r(0.0, body_h - hdr_h, center_w, hdr_h));
         u.chat_title
@@ -1273,14 +1387,42 @@ fn render_all() {
             format!("● Server  {}", online.join("  "))
         }));
         if let Some(tid) = snap.selected_chat {
-            let t = snap.tasks.iter().find(|t| t["id"].as_i64() == Some(tid));
-            u.chat_title.setStringValue(&ns(&t
-                .map(|t| format!("#{tid} · {} [{}]", s(&t["title"]), s(&t["status"])))
-                .unwrap_or_else(|| format!("Task #{tid}"))));
-            u.drop_btn
-                .setHidden(t.is_some_and(|t| matches!(s(&t["status"]), "done" | "dropped")));
-            u.chat_meta
-                .setStringValue(&ns(t.map(|t| s(&t["project"])).unwrap_or("")));
+            if tid < 0 {
+                let lt = snap.local_threads.iter().find(|t| t.id == tid);
+                let pname = lt.map(|t| provider_label(&t.provider)).unwrap_or("Local");
+                let status = if lt.is_some_and(|t| t.running) {
+                    "running…"
+                } else {
+                    "ready"
+                };
+                u.chat_title.setStringValue(&ns(&lt
+                    .map(|t| format!("{pname} · {} [{status}]", t.title))
+                    .unwrap_or_else(|| format!("{pname} Thread"))));
+                u.drop_btn.setHidden(true);
+                u.chat_meta
+                    .setStringValue(&ns(lt.map(|t| t.cwd.as_str()).unwrap_or("")));
+            } else {
+                let t = snap.tasks.iter().find(|t| t["id"].as_i64() == Some(tid));
+                u.chat_title.setStringValue(&ns(&t
+                    .map(|t| format!("#{tid} · {} [{}]", s(&t["title"]), s(&t["status"])))
+                    .unwrap_or_else(|| format!("Task #{tid}"))));
+                u.drop_btn
+                    .setHidden(t.is_some_and(|t| matches!(s(&t["status"]), "done" | "dropped")));
+                u.chat_meta
+                    .setStringValue(&ns(t.map(|t| s(&t["project"])).unwrap_or("")));
+            }
+        } else if snap.provider != "hive" {
+            let pname = provider_label(&snap.provider);
+            let pinfo = snap.providers.iter().find(|p| p.id == snap.provider);
+            let badge = match pinfo {
+                Some(p) if p.signed_in => format!("● Signed in ({})", p.detail),
+                Some(p) => format!("○ {}", p.detail),
+                None => "Checking…".into(),
+            };
+            u.chat_title
+                .setStringValue(&ns(&format!("{pname} · New local thread")));
+            u.drop_btn.setHidden(true);
+            u.chat_meta.setStringValue(&ns(&badge));
         } else {
             u.chat_title.setStringValue(&ns("Orchestrator · pinned"));
             u.drop_btn.setHidden(true);
@@ -1291,8 +1433,24 @@ fn render_all() {
                 String::new()
             }));
         }
+        let pidx = match snap.provider.as_str() {
+            "codex" => 1,
+            "claude" => 2,
+            "antigravity" => 3,
+            _ => 0,
+        };
+        if u.provider_pop.indexOfSelectedItem() != pidx {
+            u.provider_pop.selectItemAtIndex(pidx);
+        }
         if !snap.status_note.is_empty() {
             u.status_lbl.setStringValue(&ns(&snap.status_note));
+        } else if !snap.providers.is_empty() {
+            let summary: Vec<String> = snap
+                .providers
+                .iter()
+                .map(|p| format!("{} {}", p.label, if p.signed_in { "✓" } else { "○" }))
+                .collect();
+            u.status_lbl.setStringValue(&ns(&summary.join("  ·  ")));
         }
         let (mut items, mut thread_ids, mut rule_ids) = (
             Vec::<(String, Option<isize>, Sel, bool, bool)>::new(),
@@ -1305,9 +1463,28 @@ fn render_all() {
                 "★ Orchestrator".into(),
                 Some(0),
                 sel!(selectThread:),
-                snap.selected_chat.is_none(),
+                snap.selected_chat.is_none() && snap.provider == "hive",
                 false,
             ));
+            if !snap.local_threads.is_empty() {
+                items.push(("LOCAL THREADS".into(), None, sel!(syncNow:), false, true));
+                for lt in &snap.local_threads {
+                    let tag = thread_ids.len() as isize;
+                    thread_ids.push(Some(lt.id));
+                    let dot = if lt.running { "🟡" } else { "🟢" };
+                    items.push((
+                        format!(
+                            "{dot} [{}] {}",
+                            provider_short(&lt.provider),
+                            hive_protocol::short(&lt.title, 22)
+                        ),
+                        Some(tag),
+                        sel!(selectThread:),
+                        snap.selected_chat == Some(lt.id),
+                        false,
+                    ));
+                }
+            }
             for t in snap
                 .tasks
                 .iter()
@@ -1345,6 +1522,48 @@ fn render_all() {
                 ));
             }
         } else if snap.sidebar_tab == 1 {
+            items.push(("PROVIDERS".into(), None, sel!(syncNow:), false, true));
+            items.push((
+                "🟢 Hive Orchestrator · Use".into(),
+                Some(0),
+                sel!(useProvider:),
+                snap.provider == "hive",
+                false,
+            ));
+            for (tag, id, name) in [
+                (1isize, "codex", "Codex"),
+                (2, "claude", "Claude Code"),
+                (3, "antigravity", "Antigravity"),
+            ] {
+                let p = snap.providers.iter().find(|x| x.id == id);
+                let (dot, detail) = match p {
+                    Some(x) if x.signed_in => ("🟢", x.detail.as_str()),
+                    Some(x) => ("🔴", x.detail.as_str()),
+                    None => ("⚪", "checking…"),
+                };
+                items.push((
+                    format!("{dot} {name} — {}", hive_protocol::short(detail, 22)),
+                    Some(tag),
+                    sel!(useProvider:),
+                    snap.provider == id,
+                    false,
+                ));
+                let act_lbl = if p.is_some_and(|x| x.signed_in) {
+                    format!("   ↻ Re-sign in to {name}")
+                } else {
+                    format!("   → Sign in to {name}")
+                };
+                items.push((act_lbl, Some(tag), sel!(loginProvider:), false, false));
+            }
+            items.push(("SHARED HARNESS".into(), None, sel!(syncNow:), false, true));
+            items.push((
+                "⚡ Wire MCP + Hooks (All)".into(),
+                Some(0),
+                sel!(connectAllHarnesses:),
+                false,
+                false,
+            ));
+        } else if snap.sidebar_tab == 2 {
             for r_it in &snap.rules {
                 let (rid, sc, idx) = (
                     r_it["id"].as_i64().unwrap_or(0),
@@ -1688,6 +1907,492 @@ fn run_ws(action: &str, mut body: Value) -> Result<Value, String> {
     }
 }
 
+fn provider_label(id: &str) -> &'static str {
+    match id {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        "antigravity" => "Antigravity",
+        _ => "Hive",
+    }
+}
+
+fn provider_short(id: &str) -> &'static str {
+    match id {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "antigravity" => "AGY",
+        _ => "Hive",
+    }
+}
+
+fn login_shell_path() -> String {
+    let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    if let Ok(o) = Command::new(&sh).args(["-lc", "echo \"$PATH\""]).output() {
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+}
+
+fn find_cli(name: &str, path_env: &str) -> Option<String> {
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for p in [
+        format!("{home}/.local/bin/{name}"),
+        format!("/opt/homebrew/bin/{name}"),
+        format!("/usr/local/bin/{name}"),
+        format!("{home}/.claude/local/{name}"),
+    ] {
+        if Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn refresh_providers_now() {
+    let path_env = login_shell_path();
+    let home = std::env::var("HOME").unwrap_or_default();
+
+    let codex_bin = find_cli("codex", &path_env);
+    let codex_home = std::env::var("CODEX_HOME").unwrap_or_else(|_| format!("{home}/.codex"));
+    let codex_in = codex_bin.is_some() && Path::new(&codex_home).join("auth.json").is_file();
+    let codex_detail = if codex_in {
+        "Signed in".into()
+    } else if codex_bin.is_some() {
+        "Click to sign in".into()
+    } else {
+        "Not installed".into()
+    };
+
+    let claude_bin = find_cli("claude", &path_env);
+    let (claude_in, claude_detail) = if let Some(ref bin) = claude_bin {
+        let out = Command::new(bin)
+            .args(["auth", "status", "--json"])
+            .env("PATH", &path_env)
+            .output()
+            .ok();
+        let parsed = out
+            .as_ref()
+            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+        if parsed.as_ref().is_some_and(|v| v["loggedIn"] == true) {
+            let plan = parsed
+                .as_ref()
+                .and_then(|v| v["subscriptionType"].as_str())
+                .unwrap_or("signed in");
+            (true, format!("Signed in ({plan})"))
+        } else {
+            (false, "Click to sign in".into())
+        }
+    } else {
+        (false, "Not installed".into())
+    };
+
+    let agy_bin = find_cli("agy", &path_env);
+    let (agy_in, agy_detail) = if let Some(ref bin) = agy_bin {
+        let ver = Command::new(bin)
+            .arg("--version")
+            .env("PATH", &path_env)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let has_state = Path::new(&home)
+            .join(".gemini/antigravity/antigravity_state.pbtxt")
+            .exists()
+            || Path::new(&home)
+                .join(".gemini/antigravity/conversations")
+                .is_dir();
+        if has_state {
+            (
+                true,
+                if ver.is_empty() {
+                    "Signed in".into()
+                } else {
+                    format!("Signed in ({ver})")
+                },
+            )
+        } else {
+            (false, "Click to sign in".into())
+        }
+    } else {
+        (false, "Not installed".into())
+    };
+
+    STATE.lock().unwrap().providers = vec![
+        ProviderStatus {
+            id: "codex",
+            label: "Codex",
+            signed_in: codex_in,
+            detail: codex_detail,
+        },
+        ProviderStatus {
+            id: "claude",
+            label: "Claude Code",
+            signed_in: claude_in,
+            detail: claude_detail,
+        },
+        ProviderStatus {
+            id: "antigravity",
+            label: "Antigravity",
+            signed_in: agy_in,
+            detail: agy_detail,
+        },
+    ];
+}
+
+fn launch_provider_login(prov: &str) {
+    let cmd = match prov {
+        "codex" => "codex login",
+        "claude" => "claude auth login",
+        "antigravity" => "agy",
+        _ => return,
+    };
+    set_status(&format!(
+        "Opening Terminal to sign in to {}…",
+        provider_label(prov)
+    ));
+    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{cmd}\"\nend tell");
+    std::thread::spawn(move || {
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_secs(3));
+            refresh_providers_now();
+            DispatchQueue::main().exec_async(render_all);
+        }
+    });
+}
+
+fn push_local_log(tid: i64, who: &str, text: String) {
+    let mut st = STATE.lock().unwrap();
+    let updated = if let Some(lt) = st.local_threads.iter_mut().find(|t| t.id == tid) {
+        lt.log.push(json!({"who": who, "text": text}));
+        Some(lt.log.clone())
+    } else {
+        None
+    };
+    if let Some(rows) = updated {
+        if st.selected_chat == Some(tid) {
+            st.log_rows = rows;
+        }
+    }
+}
+
+fn append_local_agent_delta(tid: i64, delta: &str) {
+    let mut st = STATE.lock().unwrap();
+    let updated = if let Some(lt) = st.local_threads.iter_mut().find(|t| t.id == tid) {
+        if let Some(last) = lt.log.last_mut().filter(|r| r["who"] == "agent") {
+            let cur = s(&last["text"]).to_string();
+            last["text"] = json!(format!("{cur}{delta}"));
+        } else {
+            lt.log.push(json!({"who": "agent", "text": delta}));
+        }
+        Some(lt.log.clone())
+    } else {
+        None
+    };
+    if let Some(rows) = updated {
+        if st.selected_chat == Some(tid) {
+            st.log_rows = rows;
+        }
+    }
+}
+
+fn run_local_provider_turn(
+    tid: i64,
+    prov: String,
+    cwd: String,
+    mode: String,
+    effort: String,
+    prompt: String,
+) {
+    let path_env = login_shell_path();
+    let bin_name = match prov.as_str() {
+        "codex" => "codex",
+        "claude" => "claude",
+        "antigravity" => "agy",
+        _ => return,
+    };
+    let Some(bin) = find_cli(bin_name, &path_env) else {
+        push_local_log(
+            tid,
+            "needs you",
+            format!(
+                "{} CLI (`{bin_name}`) not found in PATH.",
+                provider_label(&prov)
+            ),
+        );
+        if let Some(lt) = STATE
+            .lock()
+            .unwrap()
+            .local_threads
+            .iter_mut()
+            .find(|t| t.id == tid)
+        {
+            lt.running = false;
+        }
+        set_status(&format!("{bin_name} not installed"));
+        return;
+    };
+    let session_id = STATE
+        .lock()
+        .unwrap()
+        .local_threads
+        .iter()
+        .find(|t| t.id == tid)
+        .and_then(|t| t.session_id.clone());
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("PATH", &path_env)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match prov.as_str() {
+        "codex" => {
+            if let Some(sid) = session_id {
+                cmd.args(["exec", "resume", &sid, "--json", &prompt]);
+            } else {
+                cmd.args(["exec", "--json", "--skip-git-repo-check", "--cd", &cwd]);
+                if mode == "plan" {
+                    cmd.args(["-s", "read-only"]);
+                } else {
+                    cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+                }
+                cmd.arg(&prompt);
+            }
+        }
+        "claude" => {
+            cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose"]);
+            if mode == "plan" {
+                cmd.args(["--permission-mode", "plan"]);
+            } else {
+                cmd.args([
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--dangerously-skip-permissions",
+                ]);
+            }
+            if let Some(sid) = session_id {
+                cmd.args(["--resume", &sid]);
+            }
+        }
+        "antigravity" => {
+            cmd.args(["--output-format", "stream-json"]);
+            if mode == "plan" {
+                cmd.args(["--mode", "plan"]);
+            } else {
+                cmd.args(["--mode", "auto", "--dangerously-skip-permissions"]);
+            }
+            match effort.as_str() {
+                "fast" => {
+                    cmd.args(["--effort", "low"]);
+                }
+                "deep" => {
+                    cmd.args(["--effort", "high"]);
+                }
+                _ => {}
+            }
+            if let Some(sid) = session_id {
+                cmd.args(["--conversation", &sid]);
+            }
+            cmd.args(["--print", &prompt]);
+        }
+        _ => {}
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            push_local_log(
+                tid,
+                "needs you",
+                format!("Failed to start {}: {e}", provider_label(&prov)),
+            );
+            if let Some(lt) = STATE
+                .lock()
+                .unwrap()
+                .local_threads
+                .iter_mut()
+                .find(|t| t.id == tid)
+            {
+                lt.running = false;
+            }
+            set_status("Provider launch failed");
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let err_handle = std::thread::spawn(move || {
+        BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    let mut saw_text = false;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            if !line.trim().is_empty() {
+                push_local_log(tid, "agent", line);
+                saw_text = true;
+                DispatchQueue::main().exec_async(render_all);
+            }
+            continue;
+        };
+        match prov.as_str() {
+            "codex" => {
+                if v["type"] == "thread.started" {
+                    if let Some(sid) = v["thread_id"].as_str() {
+                        if let Some(lt) = STATE
+                            .lock()
+                            .unwrap()
+                            .local_threads
+                            .iter_mut()
+                            .find(|t| t.id == tid)
+                        {
+                            lt.session_id = Some(sid.into());
+                        }
+                    }
+                } else if v["type"] == "item.completed" {
+                    let it = &v["item"];
+                    match s(&it["type"]) {
+                        "agent_message" => {
+                            let t = s(&it["text"]).to_string();
+                            if !t.is_empty() {
+                                push_local_log(tid, "agent", t);
+                                saw_text = true;
+                                DispatchQueue::main().exec_async(render_all);
+                            }
+                        }
+                        "command_execution" | "file_change" => {
+                            push_local_log(tid, "tool-item", it.to_string());
+                            DispatchQueue::main().exec_async(render_all);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "claude" => {
+                if v["type"] == "system" && v["subtype"] == "init" {
+                    if let Some(sid) = v["session_id"].as_str() {
+                        if let Some(lt) = STATE
+                            .lock()
+                            .unwrap()
+                            .local_threads
+                            .iter_mut()
+                            .find(|t| t.id == tid)
+                        {
+                            lt.session_id = Some(sid.into());
+                        }
+                    }
+                } else if v["type"] == "assistant" {
+                    for b in v["message"]["content"].as_array().into_iter().flatten() {
+                        if b["type"] == "text" {
+                            let t = s(&b["text"]).to_string();
+                            if !t.trim().is_empty() {
+                                push_local_log(tid, "agent", t);
+                                saw_text = true;
+                                DispatchQueue::main().exec_async(render_all);
+                            }
+                        } else if b["type"] == "tool_use" {
+                            push_local_log(
+                                tid,
+                                "tool",
+                                format!(
+                                    "{} {}",
+                                    s(&b["name"]),
+                                    hive_protocol::short(&b["input"].to_string(), 140)
+                                ),
+                            );
+                            DispatchQueue::main().exec_async(render_all);
+                        }
+                    }
+                } else if v["type"] == "result" && v["is_error"] == true {
+                    push_local_log(tid, "needs you", s(&v["result"]).to_string());
+                    saw_text = true;
+                    DispatchQueue::main().exec_async(render_all);
+                }
+            }
+            "antigravity" => {
+                if let Some(cid) = v["conversation_id"]
+                    .as_str()
+                    .or_else(|| v["result"]["conversation_id"].as_str())
+                {
+                    if let Some(lt) = STATE
+                        .lock()
+                        .unwrap()
+                        .local_threads
+                        .iter_mut()
+                        .find(|t| t.id == tid)
+                    {
+                        lt.session_id = Some(cid.into());
+                    }
+                }
+                if v["event"] == "step_update" {
+                    let su = &v["step_update"];
+                    if let Some(delta) = su["text_delta"].as_str().filter(|d| !d.is_empty()) {
+                        append_local_agent_delta(tid, delta);
+                        saw_text = true;
+                        DispatchQueue::main().exec_async(render_all);
+                    } else if let Some(st) = su["step_type"].as_str() {
+                        if st != "user_input" && st != "agent_response" && su["state"] == "DONE" {
+                            push_local_log(tid, "tool", format!("Antigravity step: {st}"));
+                            DispatchQueue::main().exec_async(render_all);
+                        }
+                    }
+                } else if v["event"] == "result" && !saw_text {
+                    let resp = s(&v["result"]["response"]).to_string();
+                    if !resp.trim().is_empty() {
+                        push_local_log(tid, "agent", resp);
+                        saw_text = true;
+                        DispatchQueue::main().exec_async(render_all);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ok = child.wait().is_ok_and(|s| s.success());
+    let err_out = err_handle.join().unwrap_or_default();
+    if !ok && !saw_text {
+        let msg = if err_out.trim().is_empty() {
+            format!(
+                "{} exited with an error. Check Accounts tab to sign in.",
+                provider_label(&prov)
+            )
+        } else {
+            err_out.trim().to_string()
+        };
+        push_local_log(tid, "needs you", msg);
+    }
+    if let Some(lt) = STATE
+        .lock()
+        .unwrap()
+        .local_threads
+        .iter_mut()
+        .find(|t| t.id == tid)
+    {
+        lt.running = false;
+    }
+    set_status(&format!("{} ready", provider_label(&prov)));
+    refresh_ws_now();
+    DispatchQueue::main().exec_async(render_all);
+}
+
 fn send_from_composer() {
     let text = IDE
         .with(|s| {
@@ -1705,7 +2410,7 @@ fn send_from_composer() {
     if text.is_empty() {
         return;
     }
-    let (chat, proj, cwd, mode, effort) = {
+    let (chat, proj, cwd, mode, effort, prov) = {
         let st = STATE.lock().unwrap();
         (
             st.selected_chat,
@@ -1713,8 +2418,52 @@ fn send_from_composer() {
             active_cwd(&st),
             st.mode.clone(),
             st.effort.clone(),
+            st.provider.clone(),
         )
     };
+    if prov != "hive" || chat.is_some_and(|id| id < 0) {
+        let (tid, active_prov, thread_cwd) = {
+            let mut st = STATE.lock().unwrap();
+            if let Some(id) = chat.filter(|&id| id < 0) {
+                let found = if let Some(lt) = st.local_threads.iter_mut().find(|t| t.id == id) {
+                    lt.running = true;
+                    lt.log.push(json!({"who": "owner", "text": text}));
+                    Some((id, lt.provider.clone(), lt.cwd.clone(), lt.log.clone()))
+                } else {
+                    None
+                };
+                if let Some((id, p, c, rows)) = found {
+                    st.log_rows = rows;
+                    (id, p, c)
+                } else {
+                    (id, prov.clone(), cwd.clone())
+                }
+            } else {
+                let id = st.next_local_id;
+                st.next_local_id -= 1;
+                let lt = LocalThread {
+                    id,
+                    provider: prov.clone(),
+                    title: hive_protocol::short(&text, 36),
+                    cwd: cwd.clone(),
+                    session_id: None,
+                    running: true,
+                    log: vec![json!({"who": "owner", "text": text})],
+                };
+                st.log_rows = lt.log.clone();
+                st.local_threads.insert(0, lt);
+                st.selected_chat = Some(id);
+                st.log_key = format!("local:{id}");
+                (id, prov.clone(), cwd.clone())
+            }
+        };
+        set_status(&format!("Running {}…", provider_label(&active_prov)));
+        DispatchQueue::main().exec_async(render_all);
+        std::thread::spawn(move || {
+            run_local_provider_turn(tid, active_prov, thread_cwd, mode, effort, text);
+        });
+        return;
+    }
     set_status("Sending…");
     std::thread::spawn(move || {
         let Some(c) = crate::tailnet::load() else {
@@ -1769,12 +2518,13 @@ fn refresh_state_now() {
         st.planner_usage = v["planner_usage"].clone();
     }
     match STATE.lock().unwrap().sidebar_tab {
-        1 => {
+        1 => refresh_providers_now(),
+        2 => {
             if let Ok((200, v)) = hive_protocol::call(&c, "GET", "/api/rules", None, 10) {
                 STATE.lock().unwrap().rules = v.as_array().cloned().unwrap_or_default();
             }
         }
-        2 => {
+        3 => {
             if let Ok((200, v)) = hive_protocol::call(&c, "GET", "/api/memory", None, 10) {
                 STATE.lock().unwrap().memory = v;
             }
@@ -1783,10 +2533,24 @@ fn refresh_state_now() {
     }
 }
 fn refresh_chat_now() {
+    let (sel, prov) = {
+        let st = STATE.lock().unwrap();
+        (st.selected_chat, st.provider.clone())
+    };
+    if let Some(tid) = sel.filter(|&id| id < 0) {
+        let mut st = STATE.lock().unwrap();
+        if let Some(lt) = st.local_threads.iter().find(|t| t.id == tid).cloned() {
+            st.log_rows = lt.log;
+            st.log_key = format!("local:{tid}");
+        }
+        return;
+    }
+    if sel.is_none() && prov != "hive" {
+        return;
+    }
     let Some(c) = crate::tailnet::load() else {
         return;
     };
-    let sel = STATE.lock().unwrap().selected_chat;
     let rows = if let Some(tid) = sel {
         hive_protocol::call(
             &c,
@@ -1805,7 +2569,7 @@ fn refresh_chat_now() {
             .unwrap_or_default()
     };
     let mut st = STATE.lock().unwrap();
-    if st.selected_chat == sel {
+    if st.selected_chat == sel && st.provider == prov {
         st.log_rows = rows;
         st.log_key = format!("{sel:?}");
     }
@@ -1842,6 +2606,7 @@ fn refresh_ws_now() {
 }
 fn refresh_all_async() {
     std::thread::spawn(|| {
+        refresh_providers_now();
         refresh_state_now();
         refresh_chat_now();
         refresh_ws_now();
