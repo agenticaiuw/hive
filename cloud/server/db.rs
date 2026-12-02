@@ -173,10 +173,7 @@ pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folde
 }
 
 pub mod memory {
-    use crate::{
-        args,
-        db::{now, Db},
-    };
+    use crate::db::{now, Db};
     use hive_protocol::{short, str_val as s};
     use serde_json::{json, Value};
 
@@ -713,7 +710,6 @@ pub mod memory {
 
 pub mod ops {
     use crate::{
-        args,
         db::{now, scope_applies},
         hive::{list, Hive},
     };

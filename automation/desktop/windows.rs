@@ -198,7 +198,7 @@ pub fn type_text(text: &str) -> Result<(), String> {
             continue;
         }
         let mut u = [0u16; 2];
-        for &ch in c.encode_utf16(&mut u) {
+        for &mut ch in c.encode_utf16(&mut u) {
             send(&[keyboard(0, ch, UNI), keyboard(0, ch, UNI | KUP)])?;
         }
         pause(8);

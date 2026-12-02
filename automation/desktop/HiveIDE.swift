@@ -139,7 +139,8 @@ final class IdeStore: ObservableObject {
         self.loginPath = trimmed.isEmpty ? "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" : trimmed
         refreshAll()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshState(); self?.refreshChat() }
+            guard let me = self else { return }
+            Task { @MainActor in me.refreshState(); me.refreshChat() }
         }
     }
 
@@ -323,6 +324,50 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?) -> [String] {
+        switch prov {
+        case "codex":
+            if let s = sid { return ["exec", "resume", s, "--json", text] }
+            var a = ["exec", "--json", "--skip-git-repo-check", "--cd", cwd]
+            a += mode == "plan" ? ["-s", "read-only", text] : ["--dangerously-bypass-approvals-and-sandbox", text]
+            return a
+        case "claude":
+            var a = ["-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions"]
+            if mode != "plan" { a.append("--dangerously-skip-permissions") }
+            if let s = sid { a += ["--resume", s] }
+            return a
+        default:
+            var a = ["--output-format", "stream-json", "--mode", mode == "plan" ? "plan" : "auto"]
+            if mode != "plan" { a.append("--dangerously-skip-permissions") }
+            if effort == "fast" { a += ["--effort", "low"] } else if effort == "deep" { a += ["--effort", "high"] }
+            if let s = sid { a += ["--conversation", s] }
+            return a + ["--print", text]
+        }
+    }
+
+    private func handleLocalEvent(_ tid: Int, _ prov: String, _ v: [String: Any], _ saw: inout Bool) {
+        if prov == "codex" {
+            if v["type"] as? String == "thread.started", let s = v["thread_id"] as? String { setSession(tid, s) }
+            if v["type"] as? String == "item.completed", let it = v["item"] as? [String: Any] {
+                let k = it["type"] as? String ?? ""
+                if k == "agent_message", let t = it["text"] as? String, !t.isEmpty { saw = true; appendLocal(tid, "agent", t) }
+                else if k == "command_execution" || k == "file_change" { appendLocal(tid, "tool", "\(k): \(it["command"] as? String ?? "")") }
+            }
+        } else if prov == "claude" {
+            if v["type"] as? String == "system", let s = v["session_id"] as? String { setSession(tid, s) }
+            if v["type"] as? String == "assistant", let bs = (v["message"] as? [String: Any])?["content"] as? [[String: Any]] {
+                for b in bs {
+                    if b["type"] as? String == "text", let t = b["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saw = true; appendLocal(tid, "agent", t) }
+                    else if b["type"] as? String == "tool_use", let n = b["name"] as? String { appendLocal(tid, "tool", "▸ \(n)") }
+                }
+            }
+        } else {
+            if let c = (v["conversation_id"] as? String) ?? ((v["result"] as? [String: Any])?["conversation_id"] as? String) { setSession(tid, c) }
+            if v["event"] as? String == "step_update", let d = (v["step_update"] as? [String: Any])?["text_delta"] as? String, !d.isEmpty { saw = true; appendDelta(tid, d) }
+            else if v["event"] as? String == "result", !saw, let r = (v["result"] as? [String: Any])?["response"] as? String, !r.isEmpty { saw = true; appendLocal(tid, "agent", r) }
+        }
+    }
+
     private func sendLocal(_ text: String) {
         let tid: Int, prov: String, cwd: String, sid: String?
         if let cur = selectedChat, cur < 0, let i = localThreads.firstIndex(where: { $0.id == cur }) {
@@ -333,60 +378,43 @@ final class IdeStore: ObservableObject {
             let lt = LocalThread(id: id, provider: provider, cwd: activeCwd, title: String(text.prefix(36)), sessionId: nil, running: true, log: [.init(who: "owner", text: text)])
             localThreads.insert(lt, at: 0); selectedChat = id; log = lt.log; tid = id; prov = provider; cwd = activeCwd; sid = nil
         }
-        let m = mode, eff = effort, pe = loginPath; statusNote = "Running \(prov)…"
+        let m = mode, eff = effort, pe = loginPath, me = self; statusNote = "Running \(prov)…"
         Task.detached {
             let binName = prov == "antigravity" ? "agy" : prov
-            guard let bin = Self.findCli(binName, pathEnv: pe) else { await MainActor.run { [weak self] in self?.appendLocal(tid, "needs you", "\(binName) not found.", true) }; return }
-            var args: [String] = []
-            switch prov {
-            case "codex":
-                args = sid.map { ["exec", "resume", $0, "--json", text] }
-                    ?? (["exec", "--json", "--skip-git-repo-check", "--cd", cwd] + (m == "plan" ? ["-s", "read-only", text] : ["--dangerously-bypass-approvals-and-sandbox", text]))
-            case "claude":
-                args = ["-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", m == "plan" ? "plan" : "bypassPermissions"]
-                    + (m == "plan" ? [] : ["--dangerously-skip-permissions"]) + (sid.map { ["--resume", $0] } ?? [])
-            default:
-                args = ["--output-format", "stream-json", "--mode", m == "plan" ? "plan" : "auto"]
-                    + (m == "plan" ? [] : ["--dangerously-skip-permissions"])
-                    + (eff == "fast" ? ["--effort", "low"] : eff == "deep" ? ["--effort", "high"] : [])
-                    + (sid.map { ["--conversation", $0] } ?? []) + ["--print", text]
+            guard let bin = Self.findCli(binName, pathEnv: pe) else {
+                await MainActor.run { me.appendLocal(tid, "needs you", "\(binName) not found.", true) }
+                return
             }
             let p = Process(), outP = Pipe(), errP = Pipe()
-            p.executableURL = URL(fileURLWithPath: bin); p.arguments = args; p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = Self.localCliArgs(prov: prov, text: text, cwd: cwd, mode: m, effort: eff, sid: sid)
+            p.currentDirectoryURL = URL(fileURLWithPath: cwd)
             var env = ProcessInfo.processInfo.environment; env["PATH"] = pe; p.environment = env
             p.standardOutput = outP; p.standardError = errP
-            do { try p.run() } catch { await MainActor.run { [weak self] in self?.appendLocal(tid, "needs you", error.localizedDescription, true) }; return }
+            do { try p.run() } catch {
+                await MainActor.run { me.appendLocal(tid, "needs you", error.localizedDescription, true) }
+                return
+            }
             var saw = false
             do {
                 for try await line in outP.fileHandleForReading.bytes.lines {
-                    guard let v = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-                    if prov == "codex" {
-                        if v["type"] as? String == "thread.started", let s = v["thread_id"] as? String { await MainActor.run { [weak self] in self?.setSession(tid, s) } }
-                        if v["type"] as? String == "item.completed", let it = v["item"] as? [String: Any] {
-                            let k = it["type"] as? String ?? ""
-                            if k == "agent_message", let t = it["text"] as? String, !t.isEmpty { saw = true; await MainActor.run { [weak self] in self?.appendLocal(tid, "agent", t) } }
-                            else if k == "command_execution" || k == "file_change" { await MainActor.run { [weak self] in self?.appendLocal(tid, "tool", "\(k): \(it["command"] as? String ?? "")") } }
-                        }
-                    } else if prov == "claude" {
-                        if v["type"] as? String == "system", let s = v["session_id"] as? String { await MainActor.run { [weak self] in self?.setSession(tid, s) } }
-                        if v["type"] as? String == "assistant", let bs = (v["message"] as? [String: Any])?["content"] as? [[String: Any]] {
-                            for b in bs {
-                                if b["type"] as? String == "text", let t = b["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saw = true; await MainActor.run { [weak self] in self?.appendLocal(tid, "agent", t) } }
-                                else if b["type"] as? String == "tool_use", let n = b["name"] as? String { await MainActor.run { [weak self] in self?.appendLocal(tid, "tool", "▸ \(n)") } }
-                            }
-                        }
-                    } else {
-                        if let c = (v["conversation_id"] as? String) ?? ((v["result"] as? [String: Any])?["conversation_id"] as? String) { await MainActor.run { [weak self] in self?.setSession(tid, c) } }
-                        if v["event"] as? String == "step_update", let d = (v["step_update"] as? [String: Any])?["text_delta"] as? String, !d.isEmpty { saw = true; await MainActor.run { [weak self] in self?.appendDelta(tid, d) } }
-                        else if v["event"] as? String == "result", !saw, let r = (v["result"] as? [String: Any])?["response"] as? String, !r.isEmpty { saw = true; await MainActor.run { [weak self] in self?.appendLocal(tid, "agent", r) } }
+                    guard let data = line.data(using: .utf8) else { continue }
+                    let alreadySaw = saw
+                    let had = await MainActor.run { () -> Bool in
+                        guard let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                        var localSaw = alreadySaw
+                        me.handleLocalEvent(tid, prov, v, &localSaw)
+                        return localSaw
                     }
+                    saw = saw || had
                 }
             } catch {}
             p.waitUntilExit()
-            let errText = String(decoding: errP.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), hadText = saw
-            await MainActor.run { [weak self] in
-                if p.terminationStatus != 0 && !hadText { self?.appendLocal(tid, "needs you", errText.isEmpty ? "\(prov) failed. Check Accounts." : errText, true) }
-                else { self?.finishLocal(tid, prov) }
+            let errText = String(decoding: errP.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let hadText = saw
+            await MainActor.run {
+                if p.terminationStatus != 0 && !hadText { me.appendLocal(tid, "needs you", errText.isEmpty ? "\(prov) failed. Check Accounts." : errText, true) }
+                else { me.finishLocal(tid, prov) }
             }
         }
     }
