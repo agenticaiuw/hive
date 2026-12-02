@@ -10,6 +10,9 @@
 #[path = "../mac/apple.rs"]
 mod apple;
 #[cfg(target_os = "macos")]
+#[path = "../mac/ax.rs"]
+mod ax;
+#[cfg(target_os = "macos")]
 #[path = "../mac/bar.rs"]
 mod bar;
 mod common;
@@ -21,6 +24,7 @@ mod local;
 mod sessions;
 mod mcp;
 mod tailnet;
+mod ui;
 #[cfg(target_os = "macos")]
 #[path = "../mac/mac.rs"]
 mod os;

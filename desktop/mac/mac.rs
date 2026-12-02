@@ -69,6 +69,52 @@ extern "C" { fn CFRelease(cf: Ref); }
 enum Target { App { pid: i32, window: u32, at: Point, size: Point }, Mac }
 static TARGET: Mutex<Target> = Mutex::new(Target::Mac);
 
+/// Background app window handle shared with the AXUIElement driver (ax.rs) for fallback clicks/typing.
+#[derive(Clone, Copy)]
+pub struct AppTarget { pub pid: i32, window: u32, at: Point, size: Point }
+
+pub fn read_ui(app: &str, query: &str) -> Result<String, String> { crate::ax::read_ui(app, query) }
+pub fn press_ui(index: usize) -> Result<String, String> { crate::ax::press_ui(index) }
+pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> { crate::ax::set_value_ui(index, text) }
+
+pub fn find_app_target(app: &str) -> Result<(AppTarget, String), String> {
+    let wins = windows(app)?;
+    for (t, desc) in wins {
+        if let Target::App { pid, window, at, size } = t {
+            return Ok((AppTarget { pid, window, at, size }, desc));
+        }
+    }
+    Err(format!("{app} has no window"))
+}
+
+/// Click at screen point `(sx, sy)` without disturbing the owner when targeting a background app window,
+/// or using the Mac's pointer when the owner has handed it over.
+pub fn click_screen_fallback(app: Option<AppTarget>, sx: f64, sy: f64) -> Result<(), String> {
+    let t = match app {
+        Some(a) if sx >= a.at.x && sy >= a.at.y && sx < a.at.x + a.size.x && sy < a.at.y + a.size.y => {
+            Target::App { pid: a.pid, window: a.window, at: a.at, size: a.size }
+        }
+        _ if handed() => Target::Mac,
+        _ => return Err("whole-screen click requires mac_take_over".into()),
+    };
+    let at = Point { x: sx, y: sy };
+    mouse(t, MOVED, at, 0, 0)?;
+    pause(30);
+    mouse(t, 1, at, 0, 1)?;
+    pause(30);
+    mouse(t, 2, at, 0, 1)?;
+    Ok(())
+}
+
+pub fn type_text_fallback(app: Option<AppTarget>, text: &str) -> Result<(), String> {
+    let t = match app {
+        Some(a) => Target::App { pid: a.pid, window: a.window, at: a.at, size: a.size },
+        None if handed() => Target::Mac,
+        None => return Err("whole-screen typing requires mac_take_over".into()),
+    };
+    type_into(t, text)
+}
+
 /// What the last screenshot showed, once macOS lets Hive send events.
 fn target() -> Result<Target, String> {
     if !unsafe { AXIsProcessTrusted() } {
@@ -210,7 +256,10 @@ pub fn key(combo: &str) -> Result<(), String> {
 
 /// Types the characters themselves, whatever the keyboard layout; a new line is the return key.
 pub fn type_text(text: &str) -> Result<(), String> {
-    let t = target()?;
+    type_into(target()?, text)
+}
+
+fn type_into(t: Target, text: &str) -> Result<(), String> {
     for c in text.chars() {
         if c == '\n' { press(t, 36, 0)?; continue; }
         let mut units = [0u16; 2];

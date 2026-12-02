@@ -1,6 +1,7 @@
 //! A Windows computer's screen, mouse and keyboard: screenshots through PowerShell's System.Drawing, input through SendInput.
 //! x/y are pixels in the latest screenshot (the primary screen, at most 1600 wide), whatever the display scaling.
 use crate::common::pause;
+use crate::ui::{self, UiElem, MAX_ITEMS};
 use hive_protocol::b64;
 use serde_json::{json, Value};
 use std::os::windows::process::CommandExt;
@@ -201,6 +202,228 @@ pub fn key(combo: &str) -> Result<(), String> {
     }
 }
 
+// ---- UI Automation ----
+
+struct WinCachedElem {
+    runtime_id: String,
+    elem: UiElem,
+}
+
+struct WinUiCache {
+    hwnd: i64,
+    elems: Vec<WinCachedElem>,
+}
+
+static UI_CACHE: Mutex<WinUiCache> = Mutex::new(WinUiCache { hwnd: 0, elems: Vec::new() });
+
+const UIA_READ_PS: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Name U -Namespace HiveUia -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+[void][HiveUia.U]::SetProcessDPIAware()
+$want = ($env:HIVE_APP + '').Trim().ToLower()
+$root = $null
+if ($want -ne '') {
+  $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($w in $wins) {
+    $pname = ''
+    try { $pname = (Get-Process -Id $w.Current.ProcessId -ErrorAction Stop).ProcessName.ToLower() } catch {}
+    $title = ($w.Current.Name + '').ToLower()
+    if ($pname -eq $want) { $root = $w; break }
+    if ($null -eq $root -and ($pname.Contains($want) -or $title.Contains($want))) { $root = $w }
+  }
+  if ($null -eq $root) { Write-Error "No window matching $env:HIVE_APP"; exit 1 }
+} else {
+  $fg = [HiveUia.U]::GetForegroundWindow()
+  if ($fg -ne [IntPtr]::Zero) { try { $root = [System.Windows.Automation.AutomationElement]::FromHandle($fg) } catch {} }
+  if ($null -eq $root) { $root = [System.Windows.Automation.AutomationElement]::FocusedElement }
+  if ($null -eq $root) { Write-Error 'No foreground window'; exit 1 }
+}
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$items = New-Object System.Collections.ArrayList
+$visited = 0
+$stack = New-Object System.Collections.Stack
+$stack.Push(@($root, 0))
+$containers = @('window','pane','group','document','list','table','tree','custom','toolbar','menubar','titlebar','scrollbar')
+while ($stack.Count -gt 0 -and $visited -lt 1500 -and $items.Count -lt 200) {
+  $pair = $stack.Pop(); $el = $pair[0]; $depth = $pair[1]
+  if ($depth -gt 14) { continue }
+  $visited++
+  try {
+    $c = $el.Current
+    $r = $c.BoundingRectangle
+    if (-not $c.IsOffscreen -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y) -and -not [double]::IsInfinity($r.Width) -and -not [double]::IsNaN($r.Width) -and $r.Width -ge 1 -and $r.Height -ge 1) {
+      $role = ($c.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
+      $label = ($c.Name + '').Trim()
+      $val = ''
+      $acts = @()
+      $pats = $el.GetSupportedPatterns()
+      $hasInvoke = $false; $hasVal = $false
+      foreach ($p in $pats) {
+        $patId = $p.Id
+        if ($patId -eq [System.Windows.Automation.InvokePattern]::Pattern.Id -or $patId -eq [System.Windows.Automation.TogglePattern]::Pattern.Id -or $patId -eq [System.Windows.Automation.SelectionItemPattern]::Pattern.Id) { $hasInvoke = $true }
+        if ($patId -eq [System.Windows.Automation.ValuePattern]::Pattern.Id) { $hasVal = $true }
+      }
+      if ($hasInvoke) { $acts += 'press' }
+      if ($hasVal -and -not $c.IsPassword) {
+        $vp = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+          if (-not $vp.Current.IsReadOnly) { $acts += 'set_value' }
+          $val = ($vp.Current.Value + '').Trim()
+        }
+      }
+      $keep = if ($containers -contains $role) { $hasInvoke -and ($label -ne '' -or $val -ne '') } else { $hasInvoke -or $hasVal -or $label -ne '' -or $val -ne '' }
+      if ($keep) {
+        $rid = ($el.GetRuntimeId() -join ',')
+        [void]$items.Add([pscustomobject]@{
+          rid = $rid; role = $role; label = $label; value = $val; pwd = [bool]$c.IsPassword;
+          x = [math]::Round($r.X); y = [math]::Round($r.Y); w = [math]::Round($r.Width); h = [math]::Round($r.Height);
+          enabled = [bool]$c.IsEnabled; actions = $acts
+        })
+      }
+    }
+    $child = $walker.GetFirstChild($el)
+    $children = New-Object System.Collections.ArrayList
+    while ($null -ne $child) { [void]$children.Add($child); $child = $walker.GetNextSibling($child) }
+    for ($i = $children.Count - 1; $i -ge 0; $i--) { $stack.Push(@($children[$i], $depth + 1)) }
+  } catch {}
+}
+$out = [pscustomobject]@{ title = ($root.Current.Name + ''); pid = $root.Current.ProcessId; hwnd = [int64]$root.Current.NativeWindowHandle; items = $items }
+$out | ConvertTo-Json -Compress -Depth 4"#;
+
+const UIA_ACT_PS: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$hwnd = [IntPtr]([int64]$env:HIVE_HWND)
+$root = if ($hwnd -ne [IntPtr]::Zero) { [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } else { [System.Windows.Automation.AutomationElement]::RootElement }
+$rid = [int[]]($env:HIVE_RID.Split(',') | ForEach-Object { [int]$_ })
+$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::RuntimeIdProperty, $rid)
+$el = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $cond)
+if ($null -eq $el) { Write-Error 'Element no longer found'; exit 2 }
+if ($env:HIVE_OP -eq 'press') {
+  $p = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); 'invoke'; exit 0 }
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle(); 'toggle'; exit 0 }
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select(); 'select'; exit 0 }
+  exit 3
+}
+if ($env:HIVE_OP -eq 'set_value') {
+  try { $el.SetFocus() } catch {}
+  $p = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
+    $p.SetValue($env:HIVE_TEXT); 'value'; exit 0
+  }
+  exit 3
+}"#;
+
+fn parse_uia_items(raw: &str, scale_x: f64, scale_y: f64) -> Result<(String, i64, Vec<WinCachedElem>), String> {
+    let v: Value = serde_json::from_str(raw.trim()).map_err(|e| format!("couldn't parse UI Automation output: {e}"))?;
+    let title = v["title"].as_str().unwrap_or("Window");
+    let pid = v["pid"].as_i64().unwrap_or(0);
+    let hwnd = v["hwnd"].as_i64().unwrap_or(0);
+    let header = if title.is_empty() { format!("App (pid {pid})") } else { format!("App: {title} (pid {pid})") };
+    let mut elems = Vec::new();
+    let arr = match &v["items"] {
+        Value::Array(a) => a.clone(),
+        Value::Object(_) => vec![v["items"].clone()],
+        _ => Vec::new(),
+    };
+    for item in arr.into_iter().take(MAX_ITEMS) {
+        let role = item["role"].as_str().unwrap_or("element").to_string();
+        let is_pwd = item["pwd"].as_bool().unwrap_or(false) || ui::is_sensitive_role(&role, "");
+        let label = ui::clean_text(item["label"].as_str().unwrap_or(""), 80);
+        let value = if is_pwd { String::new() } else { ui::clean_text(item["value"].as_str().unwrap_or(""), 80) };
+        let actions: Vec<String> = match &item["actions"] {
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            Value::String(s) => vec![s.clone()],
+            _ => Vec::new(),
+        };
+        elems.push(WinCachedElem {
+            runtime_id: item["rid"].as_str().unwrap_or("").to_string(),
+            elem: UiElem {
+                role,
+                label,
+                value,
+                x: item["x"].as_f64().unwrap_or(0.0) * scale_x,
+                y: item["y"].as_f64().unwrap_or(0.0) * scale_y,
+                w: item["w"].as_f64().unwrap_or(0.0) * scale_x,
+                h: item["h"].as_f64().unwrap_or(0.0) * scale_y,
+                enabled: item["enabled"].as_bool().unwrap_or(true),
+                actions,
+            },
+        });
+    }
+    Ok((header, hwnd, elems))
+}
+
+pub fn read_ui(app: &str, query: &str) -> Result<String, String> {
+    let (sw, sh) = screen();
+    let (dw, dh) = shot_size();
+    let (sx, sy) = (if sw > 0.0 { dw / sw } else { 1.0 }, if sh > 0.0 { dh / sh } else { 1.0 });
+    let out = powershell(UIA_READ_PS).env("HIVE_APP", app).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "couldn't read Windows UI tree".into() } else { err });
+    }
+    let (header, hwnd, elems) = parse_uia_items(&String::from_utf8_lossy(&out.stdout), sx, sy)?;
+    let summary: Vec<UiElem> = elems.iter().map(|c| c.elem.clone()).collect();
+    let text = ui::format_tree(&header, &summary, query);
+    *UI_CACHE.lock().unwrap() = WinUiCache { hwnd, elems };
+    Ok(text)
+}
+
+pub fn press_ui(index: usize) -> Result<String, String> {
+    let (hwnd, rid, elem) = {
+        let cache = UI_CACHE.lock().unwrap();
+        let Some(entry) = cache.elems.get(index) else {
+            return Err(format!("No cached UI element [{index}] ({} cached). Call windows_input(action=\"read\") first.", cache.elems.len()));
+        };
+        (cache.hwnd, entry.runtime_id.clone(), entry.elem.clone())
+    };
+    if !rid.is_empty() {
+        if let Ok(out) = powershell(UIA_ACT_PS)
+            .env("HIVE_HWND", hwnd.to_string())
+            .env("HIVE_RID", &rid)
+            .env("HIVE_OP", "press")
+            .output()
+        {
+            if out.status.success() {
+                let how = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(format!("Pressed [{index}] {} {:?} via {how}.", elem.role, elem.label));
+            }
+        }
+    }
+    let (cx, cy) = elem.center();
+    click(cx, cy, false, 1)?;
+    Ok(format!("Clicked [{index}] {} {:?} at ({cx:.0}, {cy:.0}).", elem.role, elem.label))
+}
+
+pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
+    let (hwnd, rid, elem) = {
+        let cache = UI_CACHE.lock().unwrap();
+        let Some(entry) = cache.elems.get(index) else {
+            return Err(format!("No cached UI element [{index}] ({} cached). Call windows_input(action=\"read\") first.", cache.elems.len()));
+        };
+        (cache.hwnd, entry.runtime_id.clone(), entry.elem.clone())
+    };
+    if !rid.is_empty() {
+        if let Ok(out) = powershell(UIA_ACT_PS)
+            .env("HIVE_HWND", hwnd.to_string())
+            .env("HIVE_RID", &rid)
+            .env("HIVE_OP", "set_value")
+            .env("HIVE_TEXT", text)
+            .output()
+        {
+            if out.status.success() {
+                return Ok(format!("Set value on [{index}] {} {:?}.", elem.role, elem.label));
+            }
+        }
+    }
+    let (cx, cy) = elem.center();
+    click(cx, cy, false, 1)?;
+    pause(60);
+    type_text(text)?;
+    Ok(format!("Focused and typed into [{index}] {} {:?}.", elem.role, elem.label))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -208,6 +431,20 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::Input>(), if cfg!(target_pointer_width = "64") { 40 } else { 28 });
         assert_eq!(super::named("f12"), Some(0x7B));
         assert_eq!(super::modifier("cmd"), Some(0x5B));
+    }
+
+    #[test]
+    fn parses_uia_json_and_redacts_passwords() {
+        let sample = r#"{"title":"Notepad","pid":42,"hwnd":99,"items":[
+            {"rid":"42,1","role":"edit","label":"Password","value":"supersecret","pwd":true,"x":10,"y":20,"w":100,"h":30,"enabled":true,"actions":["set_value"]},
+            {"rid":"42,2","role":"button","label":"Save","value":"","pwd":false,"x":200,"y":40,"w":60,"h":24,"enabled":true,"actions":["press"]}
+        ]}"#;
+        let (header, hwnd, elems) = super::parse_uia_items(sample, 0.5, 0.5).unwrap();
+        assert_eq!(header, "App: Notepad (pid 42)");
+        assert_eq!(hwnd, 99);
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0].elem.value, "");
+        assert_eq!(elems[1].elem.center(), (115.0, 26.0));
     }
 }
 

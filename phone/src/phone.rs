@@ -9,6 +9,17 @@ pub struct Phone {
     state: PathBuf,
     sid: Mutex<Option<String>>,
     scale: Mutex<Option<f64>>,
+    ui: Mutex<Vec<UiElem>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct UiElem {
+    role: String,
+    label: String,
+    value: String,
+    cx: i64,
+    cy: i64,
+    enabled: bool,
 }
 
 const DOWN: &str = "The iPhone isn't connected to Hive: Hive Phone has to be open on it. The owner needs to open Hive Phone on the iPhone.";
@@ -41,7 +52,7 @@ pub fn wda(path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<V
 
 impl Phone {
     pub fn new(state: PathBuf) -> Phone {
-        Phone { state, sid: Mutex::new(None), scale: Mutex::new(None) }
+        Phone { state, sid: Mutex::new(None), scale: Mutex::new(None), ui: Mutex::new(Vec::new()) }
     }
 
     fn wda(&self, path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> { wda(path, method, body, secs) }
@@ -163,12 +174,47 @@ impl Phone {
         Err("The iPhone hasn't confirmed it's unlocked. Unlocking is paused: the owner checks the phone, then saves the passcode again on the dashboard (Nodes)".into())
     }
 
+    fn tap_point(&self, x: i64, y: i64) -> Result<(), String> {
+        self.touch(vec![
+            json!({ "type": "pointerMove", "duration": 0, "x": x, "y": y }),
+            json!({ "type": "pointerDown", "button": 0 }),
+            json!({ "type": "pause", "duration": 60 }),
+            json!({ "type": "pointerUp", "button": 0 }),
+        ])
+    }
+
+    fn read_ui(&self, query: &str) -> Result<String, String> {
+        let app = self.wda("/wda/activeAppInfo", "GET", None, 15).ok()
+            .and_then(|v| v["value"]["bundleId"].as_str().map(String::from))
+            .unwrap_or_default();
+        let src = self.in_session("/source", "GET", None, 60)?;
+        let xml = src["value"].as_str().unwrap_or("");
+        let elems = parse_ui_tree(xml);
+        let text = format_ui_tree(&app, &elems, query);
+        *self.ui.lock().unwrap() = elems;
+        Ok(text)
+    }
+
+    fn cached_elem(&self, idx: usize) -> Result<UiElem, String> {
+        let ui = self.ui.lock().unwrap();
+        ui.get(idx).cloned().ok_or_else(|| {
+            format!("No cached iPhone UI element [{idx}] ({} cached). Call phone_input(action=\"read\") first.", ui.len())
+        })
+    }
+
+    fn finish_action(&self, msg: &str, want_shot: bool) -> Result<Value, String> {
+        if want_shot {
+            sleep(600);
+            Ok(json!({ "text": msg, "images": [self.screenshot()?] }))
+        } else {
+            sleep(250);
+            let tree = self.read_ui("").unwrap_or_default();
+            Ok(json!({ "text": if tree.is_empty() { msg.to_string() } else { format!("{msg}\n{tree}") } }))
+        }
+    }
+
     pub fn call(&self, tool: &str, a: &Value) -> Result<Value, String> {
         let f = |k: &str| a[k].as_f64().unwrap_or(0.0);
-        let shot = |msg: &str| -> Result<Value, String> {
-            std::thread::sleep(Duration::from_millis(600));
-            Ok(json!({ "text": msg, "images": [self.screenshot()?] }))
-        };
         let op = if tool == "phone_input" { a["action"].as_str().unwrap_or("") } else { tool.strip_prefix("phone_").unwrap_or(tool) };
         match op {
             "unlock" => {
@@ -178,37 +224,166 @@ impl Phone {
                     .map_err(|e| format!("The phone didn't unlock ({e}). Don't retry; stop using the phone and say why."))
             }
             "screenshot" => Ok(json!({ "text": "The iPhone's screen.", "images": [self.screenshot()?] })),
+            "read" => Ok(json!({ "text": self.read_ui(a["query"].as_str().unwrap_or(""))? })),
             "tap" => {
-                let (x, y) = self.points(f("x"), f("y"))?;
-                self.touch(vec![json!({ "type": "pointerMove", "duration": 0, "x": x, "y": y }), json!({ "type": "pointerDown", "button": 0 }),
-                    json!({ "type": "pause", "duration": 60 }), json!({ "type": "pointerUp", "button": 0 })])?;
-                shot("Tapped.")
+                if let Some(idx) = a["index"].as_u64() {
+                    let el = self.cached_elem(idx as usize)?;
+                    self.tap_point(el.cx, el.cy)?;
+                    let want_shot = a["screenshot"].as_bool().unwrap_or(false);
+                    self.finish_action(&format!("Tapped [{idx}] {} {:?}.", el.role, el.label), want_shot)
+                } else {
+                    let (x, y) = self.points(f("x"), f("y"))?;
+                    self.tap_point(x, y)?;
+                    self.finish_action("Tapped.", a["screenshot"].as_bool().unwrap_or(true))
+                }
             }
             "swipe" => {
                 let (ax, ay) = self.points(f("x"), f("y"))?;
                 let (bx, by) = self.points(f("to_x"), f("to_y"))?;
                 self.touch(vec![json!({ "type": "pointerMove", "duration": 0, "x": ax, "y": ay }), json!({ "type": "pointerDown", "button": 0 }),
                     json!({ "type": "pointerMove", "duration": 300, "x": bx, "y": by }), json!({ "type": "pointerUp", "button": 0 })])?;
-                shot("Swiped.")
+                self.finish_action("Swiped.", a["screenshot"].as_bool().unwrap_or(true))
             }
             "type" => {
+                let mut msg = "Typed.".to_string();
+                let mut default_shot = true;
+                if let Some(idx) = a["index"].as_u64() {
+                    let el = self.cached_elem(idx as usize)?;
+                    self.tap_point(el.cx, el.cy)?;
+                    sleep(150);
+                    msg = format!("Typed into [{idx}] {} {:?}.", el.role, el.label);
+                    default_shot = false;
+                }
                 let chars: Vec<String> = a["text"].as_str().unwrap_or("").chars().map(String::from).collect();
                 self.in_session("/wda/keys", "POST", Some(json!({ "value": chars })), 120)?;
-                shot("Typed.")
+                self.finish_action(&msg, a["screenshot"].as_bool().unwrap_or(default_shot))
             }
             "home" => {
                 if self.locked()? { return Err("The iPhone is locked; call phone_unlock first.".into()); }
                 self.wda("/wda/homescreen", "POST", Some(json!({})), 120)?;
-                shot("Home screen.")
+                self.finish_action("Home screen.", a["screenshot"].as_bool().unwrap_or(true))
             }
             "open_app" => {
                 if self.locked()? { return Err("The iPhone is locked; call phone_unlock first.".into()); }
                 self.in_session("/wda/apps/activate", "POST", Some(json!({ "bundleId": a["bundle_id"] })), 120)?;
-                shot("Opened.")
+                self.finish_action("Opened.", a["screenshot"].as_bool().unwrap_or(true))
             }
             _ => Err(format!("no phone tool {tool}")),
         }
     }
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#10;", " ")
+        .replace("&amp;", "&")
+}
+
+fn clean_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws { out.push(' '); prev_ws = true; }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+        if out.chars().count() >= max_chars { break; }
+    }
+    let trimmed = out.trim_end();
+    if raw.trim().chars().count() > max_chars { format!("{trimmed}…") } else { trimmed.to_string() }
+}
+
+/// Parses Runner.swift's `/session/:sid/source` XML into a compact indexed list of visible iPhone UI elements.
+/// Never includes values from `SecureTextField` elements.
+fn parse_ui_tree(xml: &str) -> Vec<UiElem> {
+    const MAX_ELEMS: usize = 160;
+    let mut out = Vec::new();
+    for part in xml.split("<XCUIElementType").skip(1) {
+        if out.len() >= MAX_ELEMS { break; }
+        let header = part.split('>').next().unwrap_or("");
+        let raw_kind = header.split_whitespace().next().unwrap_or("").trim_end_matches('/');
+        let attr = |k: &str| -> String {
+            header.split(&format!(" {k}=\"")).nth(1)
+                .and_then(|v| v.split('"').next())
+                .map(unescape_xml)
+                .unwrap_or_default()
+        };
+        if attr("visible") != "true" { continue; }
+        let x: i64 = attr("x").parse().unwrap_or(0);
+        let y: i64 = attr("y").parse().unwrap_or(0);
+        let w: i64 = attr("width").parse().unwrap_or(0);
+        let h: i64 = attr("height").parse().unwrap_or(0);
+        if w <= 0 || h <= 0 { continue; }
+
+        let is_container = matches!(
+            raw_kind,
+            "Any" | "Application" | "Window" | "Group" | "ScrollView" | "Table" | "CollectionView"
+                | "NavigationBar" | "TabBar" | "Toolbar" | "StatusBar" | "Keyboard" | "WebView"
+                | "LayoutArea" | "LayoutItem" | "ScrollBar"
+        );
+        if is_container { continue; }
+
+        let label_raw = attr("label");
+        let name_raw = attr("name");
+        let label = clean_text(if !label_raw.is_empty() { &label_raw } else { &name_raw }, 80);
+        let sensitive = raw_kind.to_lowercase().contains("secure");
+        let value = if sensitive { String::new() } else { clean_text(&attr("value"), 80) };
+
+        let interactive = matches!(
+            raw_kind,
+            "Button" | "TextField" | "SecureTextField" | "SearchField" | "TextView" | "Link"
+                | "Switch" | "Toggle" | "CheckBox" | "RadioButton" | "Slider" | "Cell" | "Tab"
+                | "MenuItem" | "Icon" | "Key" | "PickerWheel" | "Stepper" | "SegmentedControl"
+        );
+        if !interactive && label.is_empty() && value.is_empty() { continue; }
+        if raw_kind == "Other" && label.is_empty() && value.is_empty() { continue; }
+
+        let role = match raw_kind {
+            "StaticText" => "text".into(),
+            _ => raw_kind.to_lowercase(),
+        };
+        out.push(UiElem {
+            role,
+            label,
+            value,
+            cx: x + w / 2,
+            cy: y + h / 2,
+            enabled: attr("enabled") != "false",
+        });
+    }
+    out
+}
+
+fn format_ui_tree(app: &str, elems: &[UiElem], query: &str) -> String {
+    let q = query.trim().to_lowercase();
+    let header = if app.is_empty() { "iPhone".to_string() } else { format!("iPhone ({app})") };
+    let mut lines = Vec::new();
+    for (i, e) in elems.iter().enumerate() {
+        if !q.is_empty()
+            && !e.role.contains(&q)
+            && !e.label.to_lowercase().contains(&q)
+            && !e.value.to_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let mut line = format!("[{i}] {}", e.role);
+        if !e.label.is_empty() { line.push_str(&format!(" {:?}", e.label)); }
+        if !e.value.is_empty() && e.value != e.label { line.push_str(&format!(" value={:?}", e.value)); }
+        line.push_str(&format!(" @({},{})", e.cx, e.cy));
+        if !e.enabled { line.push_str(" [disabled]"); }
+        lines.push(line);
+    }
+    let summary = if q.is_empty() {
+        format!("{header} — {} elements", lines.len())
+    } else {
+        format!("{header} — {} matching {query:?} (of {} cached)", lines.len(), elems.len())
+    };
+    if lines.is_empty() { format!("{summary}\n(no matching elements)") } else { format!("{summary}\n{}", lines.join("\n")) }
 }
 
 /// The labels of the visible elements in WebDriverAgent's page source, lowercased.
@@ -224,9 +399,36 @@ fn visible_labels(tree: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn reads_visible_labels() {
         let tree = r#"<XCUIElementTypeStaticText type="x" label="Enter Passcode" visible="true"/><XCUIElementTypeButton label="Erase" visible="false"/>"#;
-        assert_eq!(super::visible_labels(tree), "enter passcode ");
+        assert_eq!(visible_labels(tree), "enter passcode ");
+    }
+
+    #[test]
+    fn parses_phone_ui_tree_redacts_secure_and_filters() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><AppiumAUT>
+            <XCUIElementTypeApplication name="Settings" label="Settings" value="" enabled="true" visible="true" x="0" y="0" width="390" height="844">
+                <XCUIElementTypeSearchField name="Search" label="Search" value="Wi&amp;Fi" enabled="true" visible="true" x="16" y="100" width="358" height="36"/>
+                <XCUIElementTypeSecureTextField name="Password" label="Password" value="topsecret" enabled="true" visible="true" x="16" y="150" width="358" height="40"/>
+                <XCUIElementTypeButton name="Continue" label="Continue" value="" enabled="true" visible="true" x="100" y="220" width="190" height="44"/>
+                <XCUIElementTypeButton name="Hidden" label="Hidden" value="" enabled="true" visible="false" x="0" y="0" width="50" height="50"/>
+            </XCUIElementTypeApplication></AppiumAUT>"#;
+        let elems = parse_ui_tree(xml);
+        assert_eq!(elems.len(), 3);
+        assert_eq!(elems[0].role, "searchfield");
+        assert_eq!(elems[0].value, "Wi&Fi");
+        assert_eq!((elems[0].cx, elems[0].cy), (195, 118));
+        assert_eq!(elems[1].role, "securetextfield");
+        assert_eq!(elems[1].value, ""); // password redacted
+        assert_eq!(elems[2].label, "Continue");
+        assert_eq!((elems[2].cx, elems[2].cy), (195, 242));
+
+        let filtered = format_ui_tree("com.apple.Preferences", &elems, "continue");
+        assert!(filtered.contains("1 matching \"continue\" (of 3 cached)"));
+        assert!(filtered.contains("[2] button \"Continue\" @(195,242)"));
+        assert!(!filtered.contains("topsecret"));
     }
 }

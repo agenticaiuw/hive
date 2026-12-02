@@ -25,11 +25,22 @@ fn tools() -> Vec<Value> {
         tool("phone_unlock", "Unlock the iPhone with its saved passcode (Hive types it; you never see it). If it fails, stop using \
             the phone and say why.", json!({}), &[]),
         tool("phone_screenshot", "See the iPhone's screen. x/y in phone_input are pixels in this image.", json!({}), &[]),
-        tool("phone_input", "Interact with the iPhone screen: action=tap(x,y), swipe(x,y,to_x,to_y), type(text; '\\n'=Return), or home (unlocked only). Returns a fresh screenshot.",
-            json!({ "action": s("tap, swipe, type, or home"), "x": n("x in the latest screenshot (tap/swipe)"),
-                "y": n("y in the latest screenshot (tap/swipe)"), "to_x": n("end x (swipe)"), "to_y": n("end y (swipe)"),
-                "text": s("Text to type (type)") }), &["action"]),
-        tool("phone_open_app", "Open an iPhone app by bundle id (e.g. com.apple.mobilesafari).", json!({ "bundle_id": s("Bundle id") }), &["bundle_id"]),
+        tool("phone_input", "Interact with the iPhone screen. Fast UI tree (prefer before screenshots): read(query?) lists indexed visible elements; tap(index) or type(index, text) acts on an element and returns the updated UI tree with no PNG. Also tap(x,y), swipe(x,y,to_x,to_y), type(text; '\\n'=Return), or home (unlocked only); pass screenshot=false on any action to return the UI tree instead of a PNG.",
+            json!({
+                "action": s("read, tap, swipe, type, or home"),
+                "query": s("Optional case-insensitive filter (read)"),
+                "index": n("Element index from action=read (tap, or tap-to-focus before type)"),
+                "x": n("x in the latest screenshot (tap/swipe)"),
+                "y": n("y in the latest screenshot (tap/swipe)"),
+                "to_x": n("end x (swipe)"), "to_y": n("end y (swipe)"),
+                "text": s("Text to type (type)"),
+                "screenshot": { "type": "boolean", "description": "Return a PNG screenshot (default false for read and index-based tap/type, true otherwise)" }
+            }), &["action"]),
+        tool("phone_open_app", "Open an iPhone app by bundle id (e.g. com.apple.mobilesafari). Pass screenshot=false to return the UI tree instead of a PNG.",
+            json!({
+                "bundle_id": s("Bundle id"),
+                "screenshot": { "type": "boolean", "description": "Return a PNG screenshot (default true; false returns UI tree)" }
+            }), &["bundle_id"]),
     ];
     for x in &mut t { x["lock"] = json!("touch"); x["timeout"] = json!(180); }
     t
@@ -135,7 +146,12 @@ mod tests {
     }
     #[test]
     fn consolidated_phone_tools() {
-        let names: Vec<String> = super::tools().into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        let all = super::tools();
+        let names: Vec<String> = all.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         assert_eq!(names, vec!["phone_unlock", "phone_screenshot", "phone_input", "phone_open_app"]);
+        let input = all.iter().find(|t| t["name"] == "phone_input").unwrap();
+        let props = &input["inputSchema"]["properties"];
+        assert!(props["action"]["description"].as_str().unwrap().contains("read"));
+        assert!(props.get("index").is_some() && props.get("query").is_some() && props.get("screenshot").is_some());
     }
 }

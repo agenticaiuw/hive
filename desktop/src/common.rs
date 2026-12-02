@@ -18,17 +18,24 @@ pub fn tools() -> Vec<Value> {
     };
     shot["lock"] = json!("input");
 
-    let actions = if cfg!(target_os = "macos") { "click|drag|scroll|type|key|authenticate|hand_back" } else { "click|drag|scroll|type|key" };
+    let actions = if cfg!(target_os = "macos") {
+        "read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
+    } else {
+        "read|press|set_value|click|drag|scroll|type|key"
+    };
     let mut input = tool(&format!("{k}_input"),
-        &format!("Drive pointer/keyboard on the {on}. action: {actions}. click(x,y,button?,count?), drag(x,y,to_x,to_y), scroll(x,y,dx?,dy?), type(text), key(keys e.g. {}){}.",
+        &format!("Drive UI and input on the {on}. Fast UI tree (prefer before screenshots): read(app?, query?) returns indexed live UI elements; press(index) invokes/clicks an element; set_value(index, text) sets a field's value. Pixel/raw input: action: {actions}. click(x,y,button?,count?), drag(x,y,to_x,to_y), scroll(x,y,dx?,dy?), type(text), key(keys e.g. {}){}.",
             os::KEYS, if cfg!(target_os = "macos") { ", authenticate (types saved Mac login password into focused field after takeover), hand_back (returns pointer/keyboard)" } else { "" }),
         json!({
             "action": s(actions),
+            "app": s("App name for action=read (empty = frontmost app)"),
+            "query": s("Optional case-insensitive filter for action=read"),
+            "index": n("Element index from action=read (for press/set_value)"),
             "x": n("x in latest screenshot"), "y": n("y in latest screenshot"),
             "to_x": n("drag end x"), "to_y": n("drag end y"),
             "dx": n("scroll notches right"), "dy": n("scroll notches down"),
             "button": s("left or right"), "count": n("1 or 2"),
-            "text": s("text to type"), "keys": s("keys joined with +")
+            "text": s("text to type or set"), "keys": s("keys joined with +")
         }), &["action"]);
     input["lock"] = json!("input");
 
@@ -78,6 +85,15 @@ pub fn run(tool: &str, a: &Value) -> Result<Value, String> {
     let op = if op == "input" { a["action"].as_str().unwrap_or("") } else { op };
     match op {
         "screenshot" => os::screenshot(a["app"].as_str().unwrap_or("")),
+        "read" => done(&os::read_ui(a["app"].as_str().unwrap_or(""), a["query"].as_str().unwrap_or(""))?),
+        "press" => {
+            let idx = a["index"].as_u64().ok_or("action=press requires an integer index from action=read")? as usize;
+            done(&os::press_ui(idx)?)
+        }
+        "set_value" => {
+            let idx = a["index"].as_u64().ok_or("action=set_value requires an integer index from action=read")? as usize;
+            done(&os::set_value_ui(idx, a["text"].as_str().unwrap_or(""))?)
+        }
         "click" => { os::click(f("x"), f("y"), a["button"] == "right", a["count"].as_i64().unwrap_or(1).clamp(1, 3))?; done("Clicked.") }
         "drag" => { os::drag(f("x"), f("y"), f("to_x"), f("to_y"))?; done("Dragged.") }
         "scroll" => { os::scroll(f("x"), f("y"), f("dx") as i64, f("dy") as i64)?; done("Scrolled.") }
@@ -149,5 +165,10 @@ mod tests {
         assert_eq!(b64::decode(got["data"].as_str().unwrap()).unwrap(), b"hello");
         std::fs::remove_file(&path).ok();
         assert_eq!(tools().len(), 5 + (cfg!(target_os = "macos") as usize) * 2);
+        let input = tools().into_iter().find(|t| t["name"] == format!("{}_input", os::KIND)).unwrap();
+        let act_desc = input["inputSchema"]["properties"]["action"]["description"].as_str().unwrap();
+        assert!(act_desc.contains("read") && act_desc.contains("press") && act_desc.contains("set_value"), "{act_desc}");
+        assert!(run(&format!("{}_input", os::KIND), &json!({ "action": "press" })).is_err());
+        assert!(run(&format!("{}_input", os::KIND), &json!({ "action": "set_value", "text": "x" })).is_err());
     }
 }
