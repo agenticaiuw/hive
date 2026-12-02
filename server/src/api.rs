@@ -471,7 +471,11 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "sessions", "stream"]) => match crate::sessions::ingest(hive, &b) { Ok(v) => Res::json(&v), Err(e) => Res::err(400, &e) },
         ("GET", ["api", "inbox"]) => {
-            let agent = hive.db.get("select id from agents where kind='claude' and name=?", args!(format!("claude:{}", req.q("session")))).and_then(|r| r["id"].as_i64()).unwrap_or(0);
+            let sid = req.q("session");
+            let agent = hive.db.get(
+                "select id from agents where kind='claude' and name in (?1, 'claude:'||?1, 'codex:'||?1, 'antigravity:'||?1) order by id desc limit 1",
+                args!(sid),
+            ).and_then(|r| r["id"].as_i64()).unwrap_or(0);
             // The session's hook asks on every prompt and tool call: that is how Hive knows an outside session is still working.
             if agent > 0 { hive.external_check_in(agent); }
 

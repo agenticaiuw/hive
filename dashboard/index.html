@@ -285,33 +285,53 @@ let boardSelection = null;
 addEventListener('hashchange', () => { applyHash(location.hash.slice(1)); chat = tab === 'Sessions' && boardSelection !== null ? sessionId(boardSelection) : null; boardSelection = null; chatAfter = 0; tabs(); render(); });
 function openTask(id) { if (tab === 'Sessions') { openChat(id); return; } boardSelection = id; location.hash = 'Sessions'; }
 
-// Adapted from OpenAI Codex's Apache-2.0 terminal history renderer; see codex-rendering.README.md.
 function toolEntry(item) {
-  const active = item.status === 'inProgress', failed = item.status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
-  let title, detail = '', output = item.aggregatedOutput ?? item.output ?? '';
-  if (item.type === 'commandExecution') {
-    const actions = item.commandActions || [];
-    const explored = actions.length && actions.every(a => ['read', 'search', 'listFiles'].includes(a.type));
-    title = explored ? (active ? 'Exploring' : 'Explored') : `${active ? 'Running' : 'Ran'} ${item.command || ''}`;
-    if (explored) detail = actions.map(a => a.type === 'read' ? `Read ${a.name || a.path}` : a.type === 'listFiles' ? `List ${a.path || '.'}` : `Search ${a.query || a.command}${a.path ? ' in ' + a.path : ''}`).join('\n');
-  } else if (item.type === 'fileChange') {
-    title = active ? 'Editing' : 'Edited';
-    detail = (item.changes || []).map(c => c.path).join('\n');
-    output = (item.changes || []).map(c => c.diff || '').join('\n');
-  } else if (item.type === 'webSearch') {
-    title = `${active ? 'Searching' : 'Searched'} ${item.query || ''}`;
-  } else if (item.type === 'imageView') {
-    title = 'Viewed image'; detail = item.path || '';
-  } else {
-    title = active ? 'Calling' : 'Called';
-    detail = `${item.server ? item.server + '.' : ''}${item.tool || ''}(${JSON.stringify(item.arguments ?? {})})`;
-    if (!output && item.result) output = typeof item.result === 'string' ? item.result : JSON.stringify(item.result, null, 2);
-    if (item.error) output = typeof item.error === 'string' ? item.error : JSON.stringify(item.error);
+  const running = item.status === 'inProgress';
+  const failed = item.status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
+  let heading = '', meta = '', body = item.aggregatedOutput ?? item.output ?? '';
+  switch (item.type) {
+    case 'commandExecution': {
+      const steps = Array.isArray(item.commandActions) ? item.commandActions : [];
+      const inspectOnly = steps.length > 0 && steps.every(a => a.type === 'read' || a.type === 'search' || a.type === 'listFiles');
+      heading = inspectOnly
+        ? (running ? 'Inspecting files' : 'Inspected files')
+        : `${running ? 'Running' : 'Ran'} ${item.command || 'command'}`;
+      if (inspectOnly) {
+        meta = steps.map(a => a.type === 'read'
+          ? `Read ${a.name || a.path || ''}`
+          : a.type === 'listFiles'
+            ? `List ${a.path || '.'}`
+            : `Search ${a.query || a.command || ''}${a.path ? ` in ${a.path}` : ''}`).join('\n');
+      }
+      break;
+    }
+    case 'fileChange':
+      heading = running ? 'Updating files' : 'Updated files';
+      meta = (item.changes || []).map(c => c.path).join('\n');
+      body = (item.changes || []).map(c => c.diff || '').join('\n');
+      break;
+    case 'webSearch':
+      heading = `${running ? 'Searching' : 'Searched'} ${item.query || ''}`.trim();
+      break;
+    case 'imageView':
+      heading = 'Image';
+      meta = item.path || '';
+      break;
+    default:
+      heading = running ? 'Calling' : 'Called';
+      meta = `${item.server ? item.server + '.' : ''}${item.tool || 'tool'}(${JSON.stringify(item.arguments ?? {})})`;
+      if (!body && item.result != null) body = typeof item.result === 'string' ? item.result : JSON.stringify(item.result, null, 2);
+      if (item.error != null) body = typeof item.error === 'string' ? item.error : JSON.stringify(item.error);
   }
-  if (failed) title += item.exitCode != null ? ` (exit ${item.exitCode})` : ' (failed)';
-  const lines = String(output).split('\n');
-  const preview = lines.slice(0, 5).join('\n');
-  return `<div class="activity tool-cell${failed ? ' failed' : ''}" data-tool-id="${esc(item.id || '')}" aria-busy="${!!active}"><div class="tool-title"><span aria-hidden="true">•</span> ${esc(title)}</div>${detail ? `<div class="tool-detail">${esc(detail)}</div>` : ''}${output ? `<div class="tool-output">${esc(preview)}</div>${lines.length > 5 ? `<details><summary>+${lines.length - 5} lines</summary><pre>${esc(lines.slice(5).join('\n'))}</pre></details>` : ''}` : ''}</div>`;
+  if (failed) heading += item.exitCode != null ? ` (exit ${item.exitCode})` : ' (failed)';
+  const rows = String(body).split('\n');
+  const head = rows.slice(0, 5).join('\n');
+  const more = rows.length > 5 ? `<details><summary>+${rows.length - 5} lines</summary><pre>${esc(rows.slice(5).join('\n'))}</pre></details>` : '';
+  return `<div class="activity tool-cell${failed ? ' failed' : ''}" data-tool-id="${esc(item.id || '')}" aria-busy="${running}">`
+    + `<div class="tool-title">${esc(heading)}</div>`
+    + (meta ? `<div class="tool-detail">${esc(meta)}</div>` : '')
+    + (body ? `<div class="tool-output">${esc(head)}</div>${more}` : '')
+    + `</div>`;
 }
 function logEntry(l) {
   const time = l.at ? `<time class="message-time" datetime="${new Date(l.at).toISOString()}" title="${esc(new Date(l.at).toLocaleString())}">${esc(new Date(l.at).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}))}</time>` : '';
