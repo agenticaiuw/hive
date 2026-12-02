@@ -1178,8 +1178,10 @@ impl Hive {
             &json!({"id": id, "type": "mcpToolCall", "tool": name, "arguments": arguments,
                 "status": status, "output": output}).to_string());
         record("inProgress", "");
-        match self.tool_inner(name, a, agent, task) {
-            Ok(v) if v["error"].is_null() => {
+        match self.tool_inner(name, a, agent, task).and_then(|v| {
+            if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }
+        }) {
+            Ok(v) => {
                 if name != "sim" { self.record_evidence(agent, false, None); }
                 let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 for image in &images {
@@ -1202,12 +1204,6 @@ impl Hive {
                 let text = self.cap_tool_output(name, raw);
                 record("completed", &text);
                 (true, text, images)
-            }
-            Ok(v) => {
-                let err = s(&v["error"]);
-                if name != "sim" { self.record_evidence(agent, false, Some(format!("{name}: {}", short(&err, 200)))); }
-                record("failed", &err);
-                (false, err, vec![])
             }
             Err(e) => {
                 if name != "sim" { self.record_evidence(agent, false, Some(format!("{name}: {}", short(&e, 200)))); }
