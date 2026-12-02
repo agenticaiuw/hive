@@ -115,42 +115,51 @@ fn main() {
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None => {
             #[cfg(target_os = "macos")]
-            os::install();
-            let paired = hive_protocol::load("node").map(|c| {
-                if local::is(&c.server) {
-                    if local::up() || local::service_installed() {
-                        Ok(c)
-                    } else {
-                        connect_tailnet("auto", Some(c))
+            {
+                os::install();
+                std::thread::spawn(|| loop {
+                    let paired = hive_protocol::load("node").map(|c| {
+                        if local::is(&c.server) {
+                            if local::up() || local::service_installed() {
+                                Ok(c)
+                            } else {
+                                connect_tailnet("auto", Some(c))
+                            }
+                        } else {
+                            let t = c.server.clone();
+                            connect_tailnet(&t, Some(c))
+                        }
+                    });
+                    match paired.unwrap_or_else(join) {
+                        Ok(c) => {
+                            serve(c);
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!("Hive connect retrying: {e}");
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                        }
                     }
-                } else {
-                    let t = c.server.clone();
-                    connect_tailnet(&t, Some(c))
-                }
-            });
-            match paired.unwrap_or_else(join) {
-                #[cfg(target_os = "macos")]
-                Ok(c) => {
-                    std::thread::spawn(move || serve(c));
-                    bar::run()
-                }
-                #[cfg(windows)]
-                Ok(c) => serve(c),
-                Err(e) => {
-                    eprintln!("{e}");
-                    #[cfg(target_os = "macos")]
-                    std::process::Command::new("osascript")
-                        .args([
-                            "-e",
-                            "on run a",
-                            "-e",
-                            "display alert \"Hive couldn't start\" message (item 1 of a)",
-                            "-e",
-                            "end run",
-                            &e,
-                        ])
-                        .status()
-                        .ok();
+                });
+                bar::run()
+            }
+            #[cfg(windows)]
+            {
+                let paired = hive_protocol::load("node").map(|c| {
+                    if local::is(&c.server) {
+                        if local::up() || local::service_installed() {
+                            Ok(c)
+                        } else {
+                            connect_tailnet("auto", Some(c))
+                        }
+                    } else {
+                        let t = c.server.clone();
+                        connect_tailnet(&t, Some(c))
+                    }
+                });
+                match paired.unwrap_or_else(join) {
+                    Ok(c) => serve(c),
+                    Err(e) => eprintln!("{e}"),
                 }
             }
         }
@@ -629,7 +638,11 @@ mod tailnet {
         {
             return Ok(exe);
         }
-        let r = hive_protocol::release(asset)?;
+        let r = match hive_protocol::release(asset) {
+            Ok(r) => r,
+            Err(_) if exe.exists() => return Ok(exe),
+            Err(e) => return Err(e),
+        };
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
         let part = bin.join(format!("{name}.part"));
         std::io::copy(
