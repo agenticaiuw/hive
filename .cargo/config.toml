@@ -1,0 +1,3 @@
+# Use system git CLI for git dependencies (avoids Cargo's bundled libgit2 failing on GitHub HTTP 103 Early Hints).
+[net]
+git-fetch-with-cli = true
