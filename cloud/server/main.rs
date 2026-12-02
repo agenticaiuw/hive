@@ -41,7 +41,7 @@ fn main() {
         }
         Some("export") => {
             let Some(d) = args.get(1) else {
-                die("usage: hive-server export <file.tar>".into());
+                die("usage: hive-server export <file.db>".into());
             };
             if let Err(e) = hive_server::migrate::export_file(&state, Path::new(d)) {
                 die(format!("export failed: {e}"));
@@ -50,25 +50,12 @@ fn main() {
         }
         Some("import") => {
             let Some(s) = args.get(1) else {
-                die("usage: hive-server import <file.tar>".into());
+                die("usage: hive-server import <file.db>".into());
             };
-            match hive_server::migrate::import_file(&state, Path::new(s)) {
-                Ok(v) => {
-                    return println!(
-                        "Restored Hive backup ({} items). Restart Hive Server if running.",
-                        v["entries"]
-                    )
-                }
-                Err(e) => die(format!("import failed: {e}")),
+            if let Err(e) = hive_server::migrate::import_file(&state, Path::new(s)) {
+                die(format!("import failed: {e}"));
             }
-        }
-        Some("retire") => {
-            if let Err(e) =
-                hive_server::migrate::retire(&state, args.get(1).map(String::as_str), false)
-            {
-                die(format!("retire failed: {e}"));
-            }
-            return println!("Turned off Hive Server on this computer.");
+            return println!("Restored Hive backup. Restart Hive Server if running.");
         }
         Some("ui") => {
             if hive_server::setup::window(&state, &INSTALL, &|u| {
@@ -93,13 +80,11 @@ fn main() {
                     "\nHive Server is running.\nDashboard: {link}\nTailnet: {}",
                     hive_server::tailnet::address(&state).unwrap_or_default()
                 )),
-                Err(e) => die(
-                    if cfg!(target_os = "linux") && e.starts_with("Couldn't make") {
-                        format!("\n{e}. Run as root: sudo ./hive-server")
-                    } else {
-                        format!("\n{e}")
-                    },
-                ),
+                Err(e) => die(if cfg!(target_os = "linux") && e.starts_with("Couldn't make") {
+                    format!("\n{e}. Run as root: sudo ./hive-server")
+                } else {
+                    format!("\n{e}")
+                }),
             }
             return;
         }
@@ -107,27 +92,12 @@ fn main() {
     }
     let repo = std::env::var("HIVE_REPO").ok().map(PathBuf::from);
     match hive_server::start(
-        hive_server::Config {
-            state: state.clone(),
-            addr: env("HIVE_ADDR", "127.0.0.1:8790"),
-            repo,
-        },
+        hive_server::Config { state: state.clone(), addr: env("HIVE_ADDR", "127.0.0.1:8790"), repo },
         &say,
     ) {
         Ok(hive) => {
             std::thread::sleep(std::time::Duration::from_secs(5));
-            eprintln!(
-                "Hive is at {}",
-                hive_server::tailnet::address(&state).unwrap_or_default()
-            );
-            #[cfg(target_os = "macos")]
-            if std::env::var_os("HIVE_REPO").is_none() {
-                std::thread::spawn(move || {
-                    hive.join().ok();
-                    std::process::exit(1)
-                });
-                hive_server::menubar::run();
-            }
+            eprintln!("Hive is at {}", hive_server::tailnet::address(&state).unwrap_or_default());
             hive.join().ok();
         }
         Err(e) => eprintln!("{e}"),
@@ -142,70 +112,32 @@ fn open_window(url: &str) {
     {
         use std::os::windows::process::CommandExt;
         let e = Command::new("cmd")
-            .args([
-                "/c",
-                "start",
-                "",
-                "msedge",
-                &format!("--app={url}"),
-                "--window-size=560,720",
-            ])
+            .args(["/c", "start", "", "msedge", &format!("--app={url}"), "--window-size=560,720"])
             .creation_flags(0x0800_0000)
             .status();
         if !e.is_ok_and(|s| s.success()) {
-            Command::new("cmd")
-                .args(["/c", "start", "", url])
-                .creation_flags(0x0800_0000)
-                .status()
-                .ok();
+            Command::new("cmd").args(["/c", "start", "", url]).creation_flags(0x0800_0000).status().ok();
         }
     }
     #[cfg(not(windows))]
     {
-        Command::new(if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        })
-        .arg(url)
-        .status()
-        .ok();
+        Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(url).status().ok();
     }
 }
 
 fn install(state: &Path) -> Result<(), String> {
-    let exe = state.join("bin").join(if cfg!(windows) {
-        "hive-server.exe"
-    } else {
-        "hive-server"
-    });
+    let exe = state.join("bin").join(if cfg!(windows) { "hive-server.exe" } else { "hive-server" });
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     if me != exe {
         std::fs::remove_file(&exe).ok();
-        std::fs::copy(&me, &exe)
-            .map_err(|e| format!("Couldn't copy hive-server into {}: {e}", state.display()))?;
+        std::fs::copy(&me, &exe).map_err(|e| format!("Couldn't copy hive-server: {e}"))?;
     }
-    let ok = |c: &str, a: &[&str]| {
-        Command::new(c)
-            .args(a)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
+    let ok = |c: &str, a: &[&str]| Command::new(c).args(a).output().is_ok_and(|o| o.status.success());
     #[cfg(target_os = "linux")]
     {
         let dir = state.to_string_lossy();
         if !ok("id", &["-u", "hive"])
-            && !ok(
-                "useradd",
-                &[
-                    "--system",
-                    "--home-dir",
-                    &dir,
-                    "--shell",
-                    "/usr/sbin/nologin",
-                    "hive",
-                ],
-            )
+            && !ok("useradd", &["--system", "--home-dir", &dir, "--shell", "/usr/sbin/nologin", "hive"])
         {
             return Err("Run as root: sudo ./hive-server".into());
         }
@@ -220,13 +152,11 @@ fn install(state: &Path) -> Result<(), String> {
             return Err("systemd couldn't start Hive".into());
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let (exe, state) = (exe.display(), state.display());
     #[cfg(target_os = "macos")]
     {
         let p = PathBuf::from(env("HOME", "")).join("Library/LaunchAgents/app.hive.server.plist");
         std::fs::create_dir_all(p.parent().unwrap()).ok();
-        std::fs::write(&p, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>app.hive.server</string><key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-i</string><string>{exe}</string><string>run</string></array><key>EnvironmentVariables</key><dict><key>HIVE_STATE</key><string>{state}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>\n")).map_err(|e| e.to_string())?;
+        std::fs::write(&p, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>app.hive.server</string><key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-i</string><string>{}</string><string>run</string></array><key>EnvironmentVariables</key><dict><key>HIVE_STATE</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>\n", exe.display(), state.display())).map_err(|e| e.to_string())?;
         let ps = p.to_string_lossy();
         ok("launchctl", &["unload", &ps]);
         if !ok("launchctl", &["load", "-w", &ps]) {
@@ -245,13 +175,13 @@ fn install(state: &Path) -> Result<(), String> {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &format!("\"{exe}\" run"),
+                &format!("\"{}\" run", exe.display()),
                 "/f",
             ],
         );
-        Command::new(exe.to_string())
+        Command::new(&exe)
             .arg("run")
-            .env("HIVE_STATE", state.to_string())
+            .env("HIVE_STATE", state)
             .stdin(std::process::Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;

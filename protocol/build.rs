@@ -9,17 +9,10 @@ fn main() {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "dev".into())
     };
-    println!(
-        "cargo:rustc-env=HIVE_GIT={}",
-        git(&["rev-parse", "--short=12", "HEAD"])
-    );
+    println!("cargo:rustc-env=HIVE_GIT={}", git(&["rev-parse", "--short=12", "HEAD"]));
     // What devices download is GitHub's build, so their version comes from the part of this checkout that's on GitHub.
     let base = git(&["merge-base", "HEAD", "origin/main"]);
-    let base = if base == "dev" {
-        "HEAD".to_string()
-    } else {
-        base
-    };
+    let base = if base == "dev" { "HEAD".to_string() } else { base };
     println!(
         "cargo:rustc-env=HIVE_DEVICES={}",
         git(&[

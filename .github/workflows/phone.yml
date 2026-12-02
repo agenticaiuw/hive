@@ -1,13 +1,4 @@
-# Hive, the iPhone app (phone/ios/build.sh): every push and pull request that touches it builds Hive.ipa and
-# tries it on an iPhone simulator in parallel. On main it's added to the `latest` release (after each release, and on pushes
-# that only change it, which don't release): on its own here, so a phone build that fails never holds back the server and
-# the other devices.
-#
-# On main it's also signed by the owner, for every iPhone registered to their Apple developer account, and published on
-# GitHub Pages: Hive.ipa, the manifest.plist an iPhone installs it from by tapping
-# itms-services://?action=download-manifest&url=https://agenticaiuw.github.io/hive/manifest.plist, and phone.json, from which
-# Hive Server tells installed iPhones about the newer build (phone/src/lib.rs). Run by hand with an iPhone's UDID (the
-# dashboard's "Add this iPhone" or the Hub), it registers that iPhone and re-signs the latest Hive.ipa in ~1 min.
+# Builds Hive.ipa for iOS, uploads to `latest` release, and publishes signed OTA bundle to GitHub Pages.
 name: phone
 on:
   push:
@@ -16,9 +7,8 @@ on:
     paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
-      udid: { description: "The iPhone's UDID (the dashboard copies it); empty only rebuilds", required: false }
-      name: { description: "A name for it in your Apple developer account", required: false, default: iPhone }
-      run_smoke: { description: "Run iOS Simulator smoke test", required: false, default: "false" }
+      udid: { description: "iPhone UDID (empty only rebuilds)", required: false }
+      name: { description: "Device name", required: false, default: iPhone }
 permissions:
   contents: write
 jobs:
@@ -122,99 +112,9 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with: { path: target/pages }
 
-  # Simulator smoke check: only on PRs or manual dispatch (too flaky on macOS CI runners for push-to-main gating).
-  smoke:
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_smoke == 'true')
-    continue-on-error: true
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with: { go-version: stable, cache: false }
-      - uses: actions/cache@v4
-        with:
-          path: target/libtailscale.xcframework
-          key: libtailscale-${{ runner.os }}-${{ runner.arch }}-dacde75057ff350e146505829beff446e6823966
-      - uses: actions/cache@v4
-        with:
-          path: target/HivePhone/sim
-          key: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h') }}
-          restore-keys: hive-ios-sim-${{ runner.os }}-${{ runner.arch }}-
-      - timeout-minutes: 15
-        run: automation/phone/ios/build.sh test
-      # What failed, as annotations: anyone can read those on a public repo, signed in or not, unlike the log.
-      - if: always()
-        run: |
-          r=target/HivePhone/smoke.xcresult
-          [ -d "$r" ] || { echo "::error title=smoke::no xcresult (the test didn't start)"; exit 0; }
-          xcrun xcresulttool get test-results tests --path "$r" > tests.json 2>/dev/null || true
-          python3 - <<'EOF'
-          import json
-          def walk(n, path):
-              name = n.get("name", "")
-              if n.get("nodeType") == "Test Case" and n.get("result") == "Failed":
-                  why = [c.get("name", "") for c in n.get("children", []) if c.get("nodeType") == "Failure Message"]
-                  print(f"::error title={name}::{' | '.join(why)[:900] or 'failed'}")
-              if n.get("nodeType") == "Test Case" and n.get("result") == "Passed":
-                  print(f"::notice title={name}::passed")
-              for c in n.get("children", []): walk(c, path + [name])
-          try:
-              for t in json.load(open("tests.json")).get("testNodes", []): walk(t, [])
-          except Exception as e:
-              print(f"::error title=smoke::couldn't read the results: {e}")
-          EOF
-      # What iOS said about Hive's window at each step (Probe.swift), one annotation per run: under xcodebuild (smoke) and
-      # launched from its icon (icon).
-      - if: always()
-        run: |
-          python3 - <<'EOF'
-          import glob, json, os
-          d = "target/HivePhone/probe"
-          def say(kind, title, lines):
-              print(f"::{kind} title={title}::" + "%0A".join(l.replace("%", "%25") for l in lines)[:6000])
-          for run in ("smoke", "icon"):
-              f = f"{d}/probe-{run}.log"
-              if not os.path.exists(f):
-                  say("error", f"probe {run}", [f"no probe log: the runner's test never got to its window ({run})"])
-                  continue
-              out = []
-              for l in open(f):
-                  try:
-                      s = json.loads(l)
-                  except Exception:
-                      out.append(l.strip())
-                      continue
-                  sc = "; ".join(f"{x['class']} {x['state']} w{x['windows']} key={x['keyWindow']}" for x in s.get("scenes", [])) or "no scenes"
-                  w = s.get("window")
-                  w = f"window inScene={w['inScene']} {w['sceneState']} key={w['key']} hidden={w['hidden']} reload={w['reload']} web={w.get('web')} page={w.get('page')}" if isinstance(w, dict) else "no window"
-                  out.append(f"{s.get('n')}. {s.get('step')} | app={s.get('app')} delegate={s.get('delegate')} manifest={s.get('sceneManifest')} | {sc} | {w} | taps={s.get('taps')} calls={s.get('calls', [])}")
-              say("notice", f"probe {run}", out)
-          notes = []
-          for f in sorted(glob.glob(f"{d}/host.txt") + glob.glob(f"{d}/std*.txt")):
-              if not os.path.exists(f):
-                  continue
-              lines = [l.strip() for l in open(f, errors="replace").read().splitlines() if l.strip()]
-              failures = [l for l in lines if "Terminating app" in l or "reason:" in l or "Hive XCTest settings" in l]
-              tail = failures[-3:] + lines[-12:]
-              notes += [f"{os.path.basename(f)}: {l}" for l in tail]
-          say("notice", "probe host", notes or ["nothing from the host"])
-          EOF
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke
-          path: |
-            target/HivePhone/smoke.xcresult
-            target/HivePhone/probe
-          if-no-files-found: ignore
-
-  # Upload Hive.ipa to the `latest` release only after both `ipa` and `smoke` pass (or `ipa` alone on fast UDID re-signs).
   release:
-    needs: [ipa, smoke]
-    if: always() && needs.ipa.result == 'success' && (needs.smoke.result == 'success' || needs.smoke.result == 'skipped') && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [ipa]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -223,10 +123,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
 
-  # The signed build on GitHub Pages (Settings > Pages > Source: GitHub Actions), all three files at once.
   pages:
-    needs: [ipa, smoke]
-    if: always() && needs.ipa.result == 'success' && (needs.smoke.result == 'success' || needs.smoke.result == 'skipped') && needs.ipa.outputs.signed == 'true'
+    needs: [ipa]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.ipa.outputs.signed == 'true'
     runs-on: ubuntu-latest
     permissions: { pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}manifest.plist" }

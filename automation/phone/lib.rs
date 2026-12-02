@@ -45,20 +45,13 @@ pub fn start(state: PathBuf, conf: hive_protocol::Conf) {
 
 pub fn listing(udid: &str) -> String {
     let u = udid.trim().replace('-', "").to_ascii_uppercase();
-    ring::digest::digest(&ring::digest::SHA256, u.as_bytes())
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    ring::digest::digest(&ring::digest::SHA256, u.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn release() -> Value {
     static LAST: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if let Some((_, v)) = last
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < Duration::from_secs(600))
-    {
+    if let Some((_, v)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
         return v.clone();
     }
     let v = ureq::get(&format!("{SITE}/phone.json"))
@@ -84,8 +77,7 @@ fn published_update(r: &Value, version: &str, build: u64) -> Option<String> {
         return None;
     }
     let (want, link) = (r["version"].as_str()?, r["install"].as_str()?);
-    (want.len() >= 7 && !want.starts_with(version) && !version.starts_with(want))
-        .then(|| link.into())
+    (want.len() >= 7 && !want.starts_with(version) && !version.starts_with(want)).then(|| link.into())
 }
 
 pub fn seen(state: &Path, udid: &str) {
@@ -100,10 +92,7 @@ pub fn status(state: &Path) -> Value {
     let r = release();
     let listed = r["devices"].as_array().cloned().unwrap_or_default();
     let known = std::fs::read_to_string(state.join("iphones")).unwrap_or_default();
-    let unreg: Vec<&str> = known
-        .lines()
-        .filter(|u| !listed.contains(&json!(listing(u))))
-        .collect();
+    let unreg: Vec<&str> = known.lines().filter(|u| !listed.contains(&json!(listing(u)))).collect();
     json!({"connected":link::connected(),"passcode":state.join(phone::PASSCODE).exists(),"paused":state.join(phone::PAUSED).exists(),"unregistered":unreg,"register":REGISTER,"install":r["install"]})
 }
 
@@ -113,18 +102,13 @@ pub fn save_passcode(state: &Path, passcode: &str) -> Result<(), String> {
         std::fs::remove_file(state.join(phone::PASSCODE)).ok();
         return Ok(());
     }
-    if !(4..=32).contains(&passcode.len()) || !passcode.bytes().all(|b| (b'!'..=b'~').contains(&b))
-    {
+    if !(4..=32).contains(&passcode.len()) || !passcode.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
         return Err("That isn't a passcode.".into());
     }
-    let dev = phone::wda("/wda/device/info", "GET", None, 30)
-        .map_err(|_| "Open Hive Phone on the iPhone first.")?;
+    let dev = phone::wda("/wda/device/info", "GET", None, 30).map_err(|_| "Open Hive Phone on the iPhone first.")?;
     let f = state.join(phone::PASSCODE);
-    std::fs::write(
-        &f,
-        json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::write(&f, json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string())
+        .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -173,18 +157,13 @@ mod link {
         let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
         {
             let mut g = LINK.lock().unwrap();
-            let l = g
-                .as_mut()
-                .ok_or("phone offline: Hive Phone isn't connected")?;
+            let l = g.as_mut().ok_or("phone offline: Hive Phone isn't connected")?;
             if l.pending.len() >= 4 {
                 return Err("the phone is busy".into());
             }
             l.pending.insert(id, tx);
             l.out
-                .send(
-                    json!({"id":id.to_string(),"method":method,"path":path,"body":body})
-                        .to_string(),
-                )
+                .send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string())
                 .map_err(|_| "phone disconnected")?;
         }
         let r = rx.recv_timeout(Duration::from_secs(secs));
@@ -192,23 +171,14 @@ mod link {
             l.pending.remove(&id);
         }
         r.map_err(|e| {
-            if e == RecvTimeoutError::Timeout {
-                "phone request timed out"
-            } else {
-                "phone disconnected"
-            }
-            .into()
+            if e == RecvTimeoutError::Timeout { "phone request timed out" } else { "phone disconnected" }.into()
         })
     }
 
     pub fn device(mut conn: TcpStream, version: String, build: u64) {
         let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link {
-            id: me,
-            out,
-            pending: HashMap::new(),
-        });
+        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
         let ours = move || LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me);
         std::thread::spawn(move || {
             let mut told = None;
@@ -222,8 +192,7 @@ mod link {
             }
         });
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
-        let (mut buf, mut msg, mut heard, mut chunk) =
-            (Vec::new(), Vec::new(), Instant::now(), vec![0u8; 64 << 10]);
+        let (mut buf, mut msg, mut heard, mut chunk) = (Vec::new(), Vec::new(), Instant::now(), vec![0u8; 64 << 10]);
         let _ = (|| -> Result<(), String> {
             while ours() {
                 while let Ok(t) = rx.try_recv() {
@@ -272,18 +241,9 @@ mod link {
         if let Some(tx) = v["id"]
             .as_str()
             .and_then(|i| i.parse::<u64>().ok())
-            .and_then(|id| {
-                LINK.lock()
-                    .unwrap()
-                    .as_mut()
-                    .and_then(|l| l.pending.remove(&id))
-            })
+            .and_then(|id| LINK.lock().unwrap().as_mut().and_then(|l| l.pending.remove(&id)))
         {
-            tx.send((
-                v["status"].as_u64().unwrap_or(502) as u16,
-                v["body"].as_str().unwrap_or("").into(),
-            ))
-            .ok();
+            tx.send((v["status"].as_u64().unwrap_or(502) as u16, v["body"].as_str().unwrap_or("").into())).ok();
         }
     }
 
@@ -293,10 +253,7 @@ mod link {
         }
         let (len, mut i) = match b[1] & 0x7f {
             126 if b.len() >= 4 => (u16::from_be_bytes([b[2], b[3]]) as usize, 4),
-            127 if b.len() >= 10 => (
-                u64::from_be_bytes(b[2..10].try_into().unwrap()) as usize,
-                10,
-            ),
+            127 if b.len() >= 10 => (u64::from_be_bytes(b[2..10].try_into().unwrap()) as usize, 10),
             126 | 127 => return Ok(None),
             n => (n as usize, 2),
         };
@@ -312,12 +269,7 @@ mod link {
         let (Some(mask), Some(p)) = (mask, b.get(i..i + len)) else {
             return Ok(None);
         };
-        Ok(Some((
-            b[0] & 0x80 != 0,
-            b[0] & 0x0f,
-            p.iter().enumerate().map(|(k, x)| x ^ mask[k % 4]).collect(),
-            i + len,
-        )))
+        Ok(Some((b[0] & 0x80 != 0, b[0] & 0x0f, p.iter().enumerate().map(|(k, x)| x ^ mask[k % 4]).collect(), i + len)))
     }
 
     fn frame(w: &mut dyn Write, op: u8, p: &[u8]) -> std::io::Result<()> {
@@ -343,10 +295,7 @@ mod link {
         use super::*;
         #[test]
         fn accepts_the_rfc_example() {
-            assert_eq!(
-                accept("dGhlIHNhbXBsZSBub25jZQ=="),
-                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-            );
+            assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         }
         #[test]
         fn passes_calls_to_the_phone_and_back() {
@@ -354,9 +303,7 @@ mod link {
             let addr = l.local_addr().unwrap();
             std::thread::spawn(move || device(l.accept().unwrap().0, "dev".into(), 0));
             let mut phone = TcpStream::connect(addr).unwrap();
-            phone
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            phone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             while !connected() {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -380,10 +327,7 @@ mod link {
                 p.write_all(&f).unwrap()
             };
             let (_, op, update, _) = read(&mut phone);
-            assert_eq!(
-                (op, serde_json::from_slice::<Value>(&update).unwrap()),
-                (1, json!({"update": null}))
-            );
+            assert_eq!((op, serde_json::from_slice::<Value>(&update).unwrap()), (1, json!({"update": null})));
             let caller = std::thread::spawn(|| call("GET", "/status", "", 5));
             let (_, op, asked, _) = read(&mut phone);
             let asked: Value = serde_json::from_slice(&asked).unwrap();
@@ -395,10 +339,7 @@ mod link {
                     .to_string()
                     .as_bytes(),
             );
-            assert_eq!(
-                caller.join().unwrap().unwrap(),
-                (200, "{\"value\":{\"ready\":true}}".to_string())
-            );
+            assert_eq!(caller.join().unwrap().unwrap(), (200, "{\"value\":{\"ready\":true}}".to_string()));
             send(&mut phone, 9, b"hi");
             assert_eq!(read(&mut phone).1, 10);
         }
@@ -467,21 +408,12 @@ mod phone {
     }
 
     pub fn wda(path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
-        let res = match link::call(
-            method,
-            path,
-            &body.map(|b| b.to_string()).unwrap_or_default(),
-            secs,
-        ) {
+        let res = match link::call(method, path, &body.map(|b| b.to_string()).unwrap_or_default(), secs) {
             Err(e) => Err(e),
             Ok((st, text)) => {
                 let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
                 if !v["value"]["error"].is_null() {
-                    Err(v["value"]["message"]
-                        .as_str()
-                        .or(v["value"]["error"].as_str())
-                        .unwrap_or("phone error")
-                        .into())
+                    Err(v["value"]["message"].as_str().or(v["value"]["error"].as_str()).unwrap_or("phone error").into())
                 } else if st >= 400 {
                     Err(v["error"].as_str().unwrap_or("phone command failed").into())
                 } else {
@@ -491,28 +423,21 @@ mod phone {
         };
         res.map_err(|f| {
             let l = f.to_lowercase();
-            if ["offline", "disconnected", "not connected", "unavailable"].iter().any(|w| l.contains(w)) { DOWN.into() }
-            else if l.contains("timed out") { format!("iPhone timed out on {method} {path} after {secs}s; inspect screen before retrying.") }
-            else { f.lines().next().unwrap_or("").chars().take(300).collect() }
+            if ["offline", "disconnected", "not connected", "unavailable"].iter().any(|w| l.contains(w)) {
+                DOWN.into()
+            } else if l.contains("timed out") {
+                format!("iPhone timed out on {method} {path} after {secs}s; inspect screen before retrying.")
+            } else {
+                f.lines().next().unwrap_or("").chars().take(300).collect()
+            }
         })
     }
 
     impl Phone {
         pub fn new(state: PathBuf) -> Phone {
-            Phone {
-                state,
-                sid: Mutex::new(None),
-                scale: Mutex::new(None),
-                ui: Mutex::new(Vec::new()),
-            }
+            Phone { state, sid: Mutex::new(None), scale: Mutex::new(None), ui: Mutex::new(Vec::new()) }
         }
-        fn wda(
-            &self,
-            path: &str,
-            method: &str,
-            body: Option<Value>,
-            secs: u64,
-        ) -> Result<Value, String> {
+        fn wda(&self, path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
             wda(path, method, body, secs)
         }
 
@@ -524,25 +449,20 @@ mod phone {
             let sid = match st["sessionId"].as_str() {
                 Some(s) => s.into(),
                 None => {
-                    let m = self.wda("/session", "POST", Some(json!({"capabilities":{"alwaysMatch":{"shouldWaitForQuiescence":false}}})), 60)?;
-                    m["sessionId"]
-                        .as_str()
-                        .or(m["value"]["sessionId"].as_str())
-                        .ok_or("no phone session")?
-                        .to_string()
+                    let m = self.wda(
+                        "/session",
+                        "POST",
+                        Some(json!({"capabilities":{"alwaysMatch":{"shouldWaitForQuiescence":false}}})),
+                        60,
+                    )?;
+                    m["sessionId"].as_str().or(m["value"]["sessionId"].as_str()).ok_or("no phone session")?.to_string()
                 }
             };
             *self.sid.lock().unwrap() = Some(sid.clone());
             Ok(sid)
         }
 
-        fn in_session(
-            &self,
-            path: &str,
-            method: &str,
-            body: Option<Value>,
-            secs: u64,
-        ) -> Result<Value, String> {
+        fn in_session(&self, path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
             let sid = self.session()?;
             match self.wda(&format!("/session/{sid}{path}"), method, body.clone(), secs) {
                 Err(e) if e.to_lowercase().contains("session") => {
@@ -560,9 +480,7 @@ mod phone {
                 .filter(|s| !s.is_empty())
                 .ok_or("no screenshot")?
                 .to_string();
-            if let Some(h) =
-                hive_protocol::b64::decode(&b64[..b64.len().min(44)]).filter(|h| h.len() >= 24)
-            {
+            if let Some(h) = hive_protocol::b64::decode(&b64[..b64.len().min(44)]).filter(|h| h.len() >= 24) {
                 let w_px = u32::from_be_bytes([h[16], h[17], h[18], h[19]]) as f64;
                 if let Some(pw) = self
                     .in_session("/window/size", "GET", None, 30)
@@ -585,9 +503,7 @@ mod phone {
         }
 
         fn locked(&self) -> Result<bool, String> {
-            self.wda("/wda/locked", "GET", None, 30)?["value"]
-                .as_bool()
-                .ok_or("lock state unknown".into())
+            self.wda("/wda/locked", "GET", None, 30)?["value"].as_bool().ok_or("lock state unknown".into())
         }
 
         fn touch(&self, moves: Vec<Value>) -> Result<(), String> {
@@ -600,14 +516,10 @@ mod phone {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .ok_or_else(|| no_entry("No passcode saved on dashboard (Nodes)."))?;
             if self.state.join(PAUSED).exists() {
-                return Err(no_entry(
-                    "Unlocking is paused; re-save passcode on dashboard (Nodes).",
-                ));
+                return Err(no_entry("Unlocking is paused; re-save passcode on dashboard (Nodes)."));
             }
             if self.wda("/wda/device/info", "GET", None, 30)?["value"]["uuid"] != saved["device"] {
-                return Err(no_entry(
-                    "Hive Phone reinstalled; re-save passcode on dashboard.",
-                ));
+                return Err(no_entry("Hive Phone reinstalled; re-save passcode on dashboard."));
             }
             Ok(saved["passcode"].as_str().unwrap_or("").into())
         }
@@ -618,12 +530,8 @@ mod phone {
             }
             let pin = self.passcode()?;
             let find = |q: &str| -> Result<Vec<Value>, String> {
-                Ok(self.in_session(
-                    "/elements",
-                    "POST",
-                    Some(json!({"using":"predicate string","value":q})),
-                    30,
-                )?["value"]
+                Ok(self.in_session("/elements", "POST", Some(json!({"using":"predicate string","value":q})), 30)?
+                    ["value"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default())
@@ -632,10 +540,8 @@ mod phone {
                 self.in_session("/wda/pressButton", "POST", Some(json!({"name":"home"})), 30)?;
                 sleep(400);
                 let sz = self.in_session("/window/size", "GET", None, 30)?;
-                let (w, h) = (
-                    sz["value"]["width"].as_f64().unwrap_or(0.0),
-                    sz["value"]["height"].as_f64().unwrap_or(0.0),
-                );
+                let (w, h) =
+                    (sz["value"]["width"].as_f64().unwrap_or(0.0), sz["value"]["height"].as_f64().unwrap_or(0.0));
                 if !(w > 0.0 && h > 0.0) {
                     return Err(no_entry("No screen size."));
                 }
@@ -657,16 +563,10 @@ mod phone {
                     sleep(200);
                 }
             }
-            if self.wda("/wda/activeAppInfo", "GET", None, 30)?["value"]["bundleId"]
-                != "com.apple.springboard"
-            {
+            if self.wda("/wda/activeAppInfo", "GET", None, 30)?["value"]["bundleId"] != "com.apple.springboard" {
                 return Err(no_entry("Not on system passcode screen."));
             }
-            let labels = visible_labels(
-                self.in_session("/source", "GET", None, 60)?["value"]
-                    .as_str()
-                    .unwrap_or(""),
-            );
+            let labels = visible_labels(self.in_session("/source", "GET", None, 60)?["value"].as_str().unwrap_or(""));
             if NOT_LOCK.iter().any(|w| labels.contains(w))
                 || !(labels.contains("enter passcode") || labels.contains("enter iphone passcode"))
             {
@@ -679,21 +579,11 @@ mod phone {
             let field = fields[0]["ELEMENT"]
                 .as_str()
                 .or(fields[0]["element-6066-11e4-a52e-4f735466cecf"].as_str())
-                .filter(|f| {
-                    !f.is_empty()
-                        && f.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                })
+                .filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .ok_or_else(|| no_entry("Invalid passcode field."))?
                 .to_string();
-            std::fs::write(self.state.join(PAUSED), "")
-                .map_err(|e| no_entry(&format!("Couldn't pause ({e}).")))?;
-            self.in_session(
-                &format!("/element/{field}/value"),
-                "POST",
-                Some(json!({"value":[pin]})),
-                30,
-            )?;
+            std::fs::write(self.state.join(PAUSED), "").map_err(|e| no_entry(&format!("Couldn't pause ({e}).")))?;
+            self.in_session(&format!("/element/{field}/value"), "POST", Some(json!({"value":[pin]})), 30)?;
             for _ in 0..12 {
                 sleep(500);
                 if !self.locked()? {
@@ -701,10 +591,7 @@ mod phone {
                     return Ok(());
                 }
             }
-            Err(
-                "iPhone didn't confirm unlock. Unlocking paused; re-save passcode on dashboard."
-                    .into(),
-            )
+            Err("iPhone didn't confirm unlock. Unlocking paused; re-save passcode on dashboard.".into())
         }
 
         fn tap_point(&self, x: i64, y: i64) -> Result<(), String> {
@@ -722,11 +609,7 @@ mod phone {
                 .ok()
                 .and_then(|v| v["value"]["bundleId"].as_str().map(String::from))
                 .unwrap_or_default();
-            let elems = parse_ui_tree(
-                self.in_session("/source", "GET", None, 60)?["value"]
-                    .as_str()
-                    .unwrap_or(""),
-            );
+            let elems = parse_ui_tree(self.in_session("/source", "GET", None, 60)?["value"].as_str().unwrap_or(""));
             let text = format_ui_tree(&app, &elems, query);
             *self.ui.lock().unwrap() = elems;
             Ok(text)
@@ -734,7 +617,12 @@ mod phone {
 
         fn cached_elem(&self, idx: usize) -> Result<UiElem, String> {
             let ui = self.ui.lock().unwrap();
-            ui.get(idx).cloned().ok_or_else(|| format!("No cached iPhone UI element [{idx}] ({} cached). Call phone_input(action=\"read\") first.", ui.len()))
+            ui.get(idx).cloned().ok_or_else(|| {
+                format!(
+                    "No cached iPhone UI element [{idx}] ({} cached). Call phone_input(action=\"read\") first.",
+                    ui.len()
+                )
+            })
         }
 
         fn finish(&self, msg: &str, shot: bool) -> Result<Value, String> {
@@ -760,13 +648,9 @@ mod phone {
                     let r = self.unlock();
                     *self.sid.lock().unwrap() = None;
                     r.map(|_| json!({"text":"The iPhone is unlocked."}))
-                        .map_err(|e| {
-                            format!("The phone didn't unlock ({e}). Don't retry; stop and say why.")
-                        })
+                        .map_err(|e| format!("The phone didn't unlock ({e}). Don't retry; stop and say why."))
                 }
-                "screenshot" => {
-                    Ok(json!({"text":"The iPhone's screen.","images":[self.screenshot()?]}))
-                }
+                "screenshot" => Ok(json!({"text":"The iPhone's screen.","images":[self.screenshot()?]})),
                 "read" => Ok(json!({"text": self.read_ui(a["query"].as_str().unwrap_or(""))?})),
                 "tap" => {
                     if let Some(i) = a["index"].as_u64() {
@@ -783,10 +667,7 @@ mod phone {
                     }
                 }
                 "swipe" => {
-                    let ((ax, ay), (bx, by)) = (
-                        self.points(f("x"), f("y"))?,
-                        self.points(f("to_x"), f("to_y"))?,
-                    );
+                    let ((ax, ay), (bx, by)) = (self.points(f("x"), f("y"))?, self.points(f("to_x"), f("to_y"))?);
                     self.touch(vec![
                         json!({"type":"pointerMove","duration":0,"x":ax,"y":ay}),
                         json!({"type":"pointerDown","button":0}),
@@ -804,12 +685,7 @@ mod phone {
                         msg = format!("Typed into [{i}] {} {:?}.", e.role, e.label);
                         shot = false;
                     }
-                    let chars: Vec<String> = a["text"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .map(String::from)
-                        .collect();
+                    let chars: Vec<String> = a["text"].as_str().unwrap_or("").chars().map(String::from).collect();
                     self.in_session("/wda/keys", "POST", Some(json!({"value":chars})), 120)?;
                     self.finish(&msg, a["screenshot"].as_bool().unwrap_or(shot))
                 }
@@ -824,12 +700,7 @@ mod phone {
                     if self.locked()? {
                         return Err("iPhone locked; call phone_unlock first.".into());
                     }
-                    self.in_session(
-                        "/wda/apps/activate",
-                        "POST",
-                        Some(json!({"bundleId":a["bundle_id"]})),
-                        120,
-                    )?;
+                    self.in_session("/wda/apps/activate", "POST", Some(json!({"bundleId":a["bundle_id"]})), 120)?;
                     self.finish("Opened.", a["screenshot"].as_bool().unwrap_or(true))
                 }
                 _ => Err(format!("no phone tool {tool}")),
@@ -862,11 +733,7 @@ mod phone {
                 break;
             }
             let hdr = part.split('>').next().unwrap_or("");
-            let kind = hdr
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/');
+            let kind = hdr.split_whitespace().next().unwrap_or("").trim_end_matches('/');
             let attr = |k: &str| {
                 hdr.split(&format!(" {k}=\""))
                     .nth(1)
@@ -909,11 +776,8 @@ mod phone {
             }
             let (lr, nr) = (attr("label"), attr("name"));
             let label = clean_text(if !lr.is_empty() { &lr } else { &nr }, 80);
-            let value = if kind.to_lowercase().contains("secure") {
-                String::new()
-            } else {
-                clean_text(&attr("value"), 80)
-            };
+            let value =
+                if kind.to_lowercase().contains("secure") { String::new() } else { clean_text(&attr("value"), 80) };
             let inter = matches!(
                 kind,
                 "Button"
@@ -940,11 +804,7 @@ mod phone {
                 continue;
             }
             out.push(UiElem {
-                role: if kind == "StaticText" {
-                    "text".into()
-                } else {
-                    kind.to_lowercase()
-                },
+                role: if kind == "StaticText" { "text".into() } else { kind.to_lowercase() },
                 label,
                 value,
                 cx: x + w / 2,
@@ -957,11 +817,7 @@ mod phone {
 
     fn format_ui_tree(app: &str, elems: &[UiElem], query: &str) -> String {
         let q = query.trim().to_lowercase();
-        let hdr = if app.is_empty() {
-            "iPhone".into()
-        } else {
-            format!("iPhone ({app})")
-        };
+        let hdr = if app.is_empty() { "iPhone".into() } else { format!("iPhone ({app})") };
         let lines: Vec<String> = elems
             .iter()
             .enumerate()
@@ -989,11 +845,7 @@ mod phone {
         let sum = if q.is_empty() {
             format!("{hdr} — {} elements", lines.len())
         } else {
-            format!(
-                "{hdr} — {} matching {query:?} (of {} cached)",
-                lines.len(),
-                elems.len()
-            )
+            format!("{hdr} — {} matching {query:?} (of {} cached)", lines.len(), elems.len())
         };
         if lines.is_empty() {
             format!("{sum}\n(no matching elements)")
@@ -1006,12 +858,7 @@ mod phone {
         let mut out = String::new();
         for tag in tree.split("<XCUIElementType").skip(1) {
             let t = tag.split('>').next().unwrap_or("");
-            let attr = |k: &str| {
-                t.split(&format!(" {k}=\""))
-                    .nth(1)
-                    .and_then(|v| v.split('"').next())
-                    .unwrap_or("")
-            };
+            let attr = |k: &str| t.split(&format!(" {k}=\"")).nth(1).and_then(|v| v.split('"').next()).unwrap_or("");
             if attr("visible") == "true" {
                 out += &attr("label").to_lowercase();
                 out.push(' ');
@@ -1035,22 +882,11 @@ mod phone {
             let elems = parse_ui_tree(xml);
             assert_eq!(elems.len(), 3);
             assert_eq!(
-                (
-                    elems[0].role.as_str(),
-                    elems[0].value.as_str(),
-                    elems[0].cx,
-                    elems[0].cy
-                ),
+                (elems[0].role.as_str(), elems[0].value.as_str(), elems[0].cx, elems[0].cy),
                 ("searchfield", "Wi&Fi", 195, 118)
             );
-            assert_eq!(
-                (elems[1].role.as_str(), elems[1].value.as_str()),
-                ("securetextfield", "")
-            );
-            assert_eq!(
-                (elems[2].label.as_str(), elems[2].cx, elems[2].cy),
-                ("Continue", 195, 242)
-            );
+            assert_eq!((elems[1].role.as_str(), elems[1].value.as_str()), ("securetextfield", ""));
+            assert_eq!((elems[2].label.as_str(), elems[2].cx, elems[2].cy), ("Continue", 195, 242));
             let filtered = format_ui_tree("com.apple.Preferences", &elems, "continue");
             assert!(
                 filtered.contains("1 matching \"continue\" (of 3 cached)")
@@ -1072,17 +908,14 @@ pub mod bootstrap {
     static STORE: Mutex<()> = Mutex::new(());
 
     pub fn valid(device: &str) -> bool {
-        (8..=80).contains(&device.len())
-            && device.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+        (8..=80).contains(&device.len()) && device.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
     }
 
     fn path(state: &Path, device: &str) -> Result<PathBuf, &'static str> {
         if !valid(device) {
             Err("Invalid iPhone identifier.")
         } else {
-            Ok(state
-                .join("developer-pairing")
-                .join(format!("{device}.plist")))
+            Ok(state.join("developer-pairing").join(format!("{device}.plist")))
         }
     }
 
@@ -1094,15 +927,9 @@ pub mod bootstrap {
         let value: plist::Value = plist::from_bytes(bytes).map_err(|_| BAD)?;
         let d = value.as_dictionary().ok_or(BAD)?;
         let (seed, pubk, id) = (
-            d.get("private_key")
-                .and_then(plist::Value::as_data)
-                .ok_or(BAD)?,
-            d.get("public_key")
-                .and_then(plist::Value::as_data)
-                .ok_or(BAD)?,
-            d.get("identifier")
-                .and_then(plist::Value::as_string)
-                .ok_or(BAD)?,
+            d.get("private_key").and_then(plist::Value::as_data).ok_or(BAD)?,
+            d.get("public_key").and_then(plist::Value::as_data).ok_or(BAD)?,
+            d.get("identifier").and_then(plist::Value::as_string).ok_or(BAD)?,
         );
         let key = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| BAD)?;
         if key.public_key().as_ref() != pubk || id.is_empty() || id.len() > 128 {
@@ -1154,12 +981,8 @@ pub mod bootstrap {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(&tmp)
-            .map_err(|_| "Couldn't save the pairing identity.")?;
-        f.write_all(bytes)
-            .and_then(|_| f.sync_all())
-            .map_err(|_| "Couldn't save the pairing identity.")?;
+        let mut f = opts.open(&tmp).map_err(|_| "Couldn't save the pairing identity.")?;
+        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|_| "Couldn't save the pairing identity.")?;
         std::fs::rename(tmp, p).map_err(|_| "Couldn't save the pairing identity.")
     }
 
@@ -1171,10 +994,7 @@ pub mod bootstrap {
             let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
             let mut d = plist::Dictionary::new();
             d.insert("private_key".into(), plist::Value::Data(seed.to_vec()));
-            d.insert(
-                "public_key".into(),
-                plist::Value::Data(key.public_key().as_ref().to_vec()),
-            );
+            d.insert("public_key".into(), plist::Value::Data(key.public_key().as_ref().to_vec()));
             d.insert("identifier".into(), "Hive-test".into());
             let mut bytes = vec![];
             plist::to_writer_xml(&mut bytes, &d).unwrap();
@@ -1182,14 +1002,10 @@ pub mod bootstrap {
         }
         #[test]
         fn identity_is_private_and_cannot_be_replaced() {
-            let root =
-                std::env::temp_dir().join(format!("hive-pairing-test-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("hive-pairing-test-{}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
             let device = "00008110-001A2B3C00000000";
-            assert!(
-                load(&root, "../escape").is_err()
-                    && save(&root, device, b"not a credential").is_err()
-            );
+            assert!(load(&root, "../escape").is_err() && save(&root, device, b"not a credential").is_err());
             let original = credential(1);
             save(&root, device, &original).unwrap();
             save(&root, device, &original).unwrap();
@@ -1199,11 +1015,7 @@ pub mod bootstrap {
             {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(
-                    std::fs::metadata(path(&root, device).unwrap())
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
+                    std::fs::metadata(path(&root, device).unwrap()).unwrap().permissions().mode() & 0o777,
                     0o600
                 );
             }

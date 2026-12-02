@@ -18,6 +18,3 @@ tracing = { version = "0.1", features = ["max_level_info", "release_max_level_in
 tokio = { version = "1", features = ["rt", "time"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = "0.3"
-block2 = "0.6"
-dispatch2 = "0.3"

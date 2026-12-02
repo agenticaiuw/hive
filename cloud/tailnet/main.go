@@ -5,8 +5,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -15,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -106,43 +103,8 @@ func serve(s *tsnet.Server, host, to string) {
 			if owner != 0 && who.UserProfile.ID == owner && !who.Node.IsTagged() { r.Header.Set("X-Hive-Tailnet-Owner", "1") }
 		}
 	}
-	msg := map[string]string{"address": "http://" + host}
-	if a, t := startControl(s); a != "" { msg["ctl"], msg["ctl_token"] = "http://"+a, t }
-	say(msg)
+	say(map[string]string{"address": "http://" + host})
 	if err := http.Serve(ln, proxy); err != nil { say(map[string]string{"error": err.Error()}); os.Exit(1) }
-}
-
-func startControl(s *tsnet.Server) (string, string) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil { return "", "" }
-	raw := make([]byte, 24)
-	if _, err := rand.Read(raw); err != nil { ln.Close(); return "", "" }
-	tok, mux := hex.EncodeToString(raw), http.NewServeMux()
-	auth := func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer "+tok }
-	mux.HandleFunc("/peers", func(w http.ResponseWriter, r *http.Request) {
-		if !auth(r) { http.Error(w, "unauthorized", 401); return }
-		lc, err := s.LocalClient(); if err != nil { http.Error(w, err.Error(), 500); return }
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second); defer cancel()
-		st, err := lc.Status(ctx); if err != nil { http.Error(w, err.Error(), 502); return }
-		peers := hiveServers(st, s.HTTPClient()); if peers == nil { peers = []string{} }
-		w.Header().Set("Content-Type", "application/json"); json.NewEncoder(w).Encode(peers)
-	})
-	proxyPeer := func(w http.ResponseWriter, r *http.Request, method, param, path string) {
-		if !auth(r) { http.Error(w, "unauthorized", 401); return }
-		base := strings.TrimRight(r.URL.Query().Get(param), "/")
-		if !isTailnetURL(base) { http.Error(w, "invalid tailnet server", 400); return }
-		req, err := http.NewRequestWithContext(r.Context(), method, base+path, r.Body)
-		if err != nil { http.Error(w, err.Error(), 400); return }
-		if ct := r.Header.Get("Content-Type"); ct != "" { req.Header.Set("Content-Type", ct) }
-		resp, err := s.HTTPClient().Do(req); if err != nil { http.Error(w, err.Error(), 502); return }
-		defer resp.Body.Close()
-		if ct := resp.Header.Get("Content-Type"); ct != "" { w.Header().Set("Content-Type", ct) }
-		w.WriteHeader(resp.StatusCode); io.Copy(w, resp.Body)
-	}
-	mux.HandleFunc("/backup", func(w http.ResponseWriter, r *http.Request) { proxyPeer(w, r, "GET", "from", "/api/server/backup") })
-	mux.HandleFunc("/retire", func(w http.ResponseWriter, r *http.Request) { proxyPeer(w, r, "POST", "target", "/api/server/retire") })
-	go http.Serve(ln, mux)
-	return ln.Addr().String(), tok
 }
 
 func ownerOf(s *tsnet.Server) tailcfg.UserID {
@@ -216,15 +178,6 @@ func hiveServers(st *ipnstate.Status, c *http.Client) []string {
 }
 func hiveServer(st *ipnstate.Status, c *http.Client) string {
 	if s := hiveServers(st, c); len(s) > 0 { return s[0] }; return ""
-}
-func isTailnetURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Host == "" || (u.Port() != "" && u.Port() != "80") { return false }
-	h := strings.ToLower(u.Hostname())
-	if strings.HasSuffix(h, ".ts.net") { return true }
-	ip, err := netip.ParseAddr(h); if err != nil { return false }
-	if ip.Is4() { b := ip.As4(); return b[0] == 100 && b[1] >= 64 && b[1] < 128 }
-	b := ip.As16(); return b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0
 }
 func healthy(c *http.Client, server string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second); defer cancel()

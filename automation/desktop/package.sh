@@ -23,7 +23,13 @@ plist() {
 EOF
 }
 cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-server"
-plist app.hive.mac hive APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
+if [ -n "$CI" ]; then
+  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 automation/desktop/HiveIDE.swift -o "$tmp/ide-$a"; done
+  lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
+else
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
+fi
+plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
 icon=product/icon.png
 mkdir "$tmp/Hive.iconset"
 for s in 16 32 128 256 512; do
@@ -39,6 +45,6 @@ lipo -create -output "$ext/Contents/MacOS/HiveSafari" "$tmp/arm64" "$tmp/x86_64"
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>' >"$tmp/sandbox.plist"
 id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ { print $2; exit }')
 sign() { if [ -n "$id" ]; then codesign -f -s "$id" -o runtime --timestamp "$@" || { [ -z "$CI" ] && codesign -f -s "$id" -o runtime --timestamp=none "$@"; }; else codesign -f -s - "$@"; fi; }
-sign "$new/Contents/MacOS/hive-server"; sign --entitlements "$tmp/sandbox.plist" "$ext"; sign "$new"
+sign "$new/Contents/MacOS/hive"; sign "$new/Contents/MacOS/hive-server"; sign "$new/Contents/MacOS/HiveIDE"; sign --entitlements "$tmp/sandbox.plist" "$ext"; sign "$new"
 rm -rf "$tmp" "$out.old"; [ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
 echo "$out"

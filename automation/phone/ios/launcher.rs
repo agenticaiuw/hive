@@ -1,9 +1,7 @@
 //! iOS Launcher Rust FFI: DDI mount over loopback VPN, on-device Remote Pairing (iOS 27+), and IPv4 reflection.
 use idevice::{
     RsdService,
-    remote_pairing::{
-        RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
-    },
+    remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native},
     rsd::RsdHandshake,
     services::{
         cryptexd::{self, Cryptex1Assets},
@@ -38,55 +36,25 @@ pub enum Failure {
     Runtime = 10,
 }
 
-pub async fn ensure_mounted(
-    port: u16,
-    identity: &Path,
-    assets: &Path,
-    cryptex: bool,
-) -> Result<(), Failure> {
-    let mut id = RpPairingFile::read_from_file(identity)
-        .await
-        .map_err(|_| Failure::Identity)?;
+pub async fn ensure_mounted(port: u16, identity: &Path, assets: &Path, cryptex: bool) -> Result<(), Failure> {
+    let mut id = RpPairingFile::read_from_file(identity).await.map_err(|_| Failure::Identity)?;
     let ep = SocketAddr::from((Ipv4Addr::from(PHONE), port));
     let mut pairing = RemotePairingClient::new(
-        RpPairingSocket::new(
-            TcpStream::connect(ep)
-                .await
-                .map_err(|_| Failure::Unreachable)?,
-        ),
+        RpPairingSocket::new(TcpStream::connect(ep).await.map_err(|_| Failure::Unreachable)?),
         "Hive",
     );
-    pairing
-        .attempt_pair_verify()
-        .await
-        .map_err(|_| Failure::Verification)?;
-    pairing
-        .validate_pairing(&mut id)
-        .await
-        .map_err(|_| Failure::Verification)?;
-    let tport = pairing
-        .create_tcp_listener()
-        .await
-        .map_err(|_| Failure::Tunnel)?;
+    pairing.attempt_pair_verify().await.map_err(|_| Failure::Verification)?;
+    pairing.validate_pairing(&mut id).await.map_err(|_| Failure::Verification)?;
+    let tport = pairing.create_tcp_listener().await.map_err(|_| Failure::Tunnel)?;
     let tunnel = connect_tls_psk_tunnel_native(
-        TcpStream::connect(SocketAddr::new(ep.ip(), tport))
-            .await
-            .map_err(|_| Failure::Tunnel)?,
+        TcpStream::connect(SocketAddr::new(ep.ip(), tport)).await.map_err(|_| Failure::Tunnel)?,
         pairing.encryption_key(),
     )
     .await
     .map_err(|_| Failure::Tunnel)?;
     let (cip, sip, mtu, rsd) = (
-        tunnel
-            .info
-            .client_address
-            .parse()
-            .map_err(|_| Failure::Tunnel)?,
-        tunnel
-            .info
-            .server_address
-            .parse()
-            .map_err(|_| Failure::Tunnel)?,
+        tunnel.info.client_address.parse().map_err(|_| Failure::Tunnel)?,
+        tunnel.info.server_address.parse().map_err(|_| Failure::Tunnel)?,
         usize::from(tunnel.info.mtu),
         tunnel.info.server_rsd_port,
     );
@@ -100,23 +68,13 @@ pub async fn ensure_mounted(
         .await
         .map_err(|_| Failure::Discovery)?;
     if cryptex {
-        if cryptexd::installed_ddi(&mut adp, &mut hs)
-            .await
-            .map_err(|_| Failure::Mount)?
-            .is_some()
-        {
+        if cryptexd::installed_ddi(&mut adp, &mut hs).await.map_err(|_| Failure::Mount)?.is_some() {
             return Ok(());
         }
-        let a = Cryptex1Assets::load(assets)
-            .await
-            .map_err(|_| Failure::Assets)?;
-        cryptexd::install_ddi(&mut adp, &mut hs, &a)
-            .await
-            .map_err(|_| Failure::Mount)?;
+        let a = Cryptex1Assets::load(assets).await.map_err(|_| Failure::Assets)?;
+        cryptexd::install_ddi(&mut adp, &mut hs, &a).await.map_err(|_| Failure::Mount)?;
     } else {
-        let mut mounter = ImageMounter::connect_rsd(&mut adp, &mut hs)
-            .await
-            .map_err(|_| Failure::Mount)?;
+        let mut mounter = ImageMounter::connect_rsd(&mut adp, &mut hs).await.map_err(|_| Failure::Mount)?;
         if has_developer_image(&mounter.copy_devices().await.map_err(|_| Failure::Mount)?) {
             return Ok(());
         }
@@ -129,15 +87,9 @@ pub async fn ensure_mounted(
             .as_unsigned_integer()
             .ok_or(Failure::Discovery)?;
         let (img, cache, man) = (
-            tokio::fs::read(assets.join("Image.dmg"))
-                .await
-                .map_err(|_| Failure::Assets)?,
-            tokio::fs::read(assets.join("Image.dmg.trustcache"))
-                .await
-                .map_err(|_| Failure::Assets)?,
-            tokio::fs::read(assets.join("BuildManifest.plist"))
-                .await
-                .map_err(|_| Failure::Assets)?,
+            tokio::fs::read(assets.join("Image.dmg")).await.map_err(|_| Failure::Assets)?,
+            tokio::fs::read(assets.join("Image.dmg.trustcache")).await.map_err(|_| Failure::Assets)?,
+            tokio::fs::read(assets.join("BuildManifest.plist")).await.map_err(|_| Failure::Assets)?,
         );
         mounter
             .mount_personalized_rsd(&mut adp, &mut hs, img, cache, &man, None, chip)
@@ -169,33 +121,28 @@ pub unsafe extern "C" fn hive_mount_ddi(
     if identity.is_null() || assets.is_null() {
         return Failure::Arguments as i32;
     }
-    let (Ok(id), Ok(assets)) = (unsafe { CStr::from_ptr(identity).to_str() }, unsafe {
-        CStr::from_ptr(assets).to_str()
-    }) else {
+    let (Ok(id), Ok(assets)) =
+        (unsafe { CStr::from_ptr(identity).to_str() }, unsafe { CStr::from_ptr(assets).to_str() })
+    else {
         return Failure::Arguments as i32;
     };
     let (id, assets) = (id.to_owned(), assets.to_owned());
-    let h = std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return Failure::Runtime as i32;
-            };
-            match rt.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(300),
-                    ensure_mounted(port, Path::new(&id), Path::new(&assets), cryptex),
-                )
-                .await
-            }) {
-                Ok(Ok(())) => 0,
-                Ok(Err(e)) => e as i32,
-                Err(_) => Failure::Timeout as i32,
-            }
-        });
+    let h = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return Failure::Runtime as i32;
+        };
+        match rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                ensure_mounted(port, Path::new(&id), Path::new(&assets), cryptex),
+            )
+            .await
+        }) {
+            Ok(Ok(())) => 0,
+            Ok(Err(e)) => e as i32,
+            Err(_) => Failure::Timeout as i32,
+        }
+    });
     match h.map(|t| t.join()) {
         Ok(Ok(c)) => c,
         _ => Failure::Runtime as i32,
@@ -203,18 +150,11 @@ pub unsafe extern "C" fn hive_mount_ddi(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hive_pair_on_device(
-    identity: *const c_char,
-    device: *mut c_char,
-    capacity: usize,
-) -> i32 {
+pub unsafe extern "C" fn hive_pair_on_device(identity: *const c_char, device: *mut c_char, capacity: usize) -> i32 {
     if identity.is_null() || device.is_null() {
         return Failure::Arguments as i32;
     }
-    let Ok(id) = unsafe { CStr::from_ptr(identity) }
-        .to_str()
-        .map(str::to_owned)
-    else {
+    let Ok(id) = unsafe { CStr::from_ptr(identity) }.to_str().map(str::to_owned) else {
         return Failure::Arguments as i32;
     };
     let h = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
@@ -233,11 +173,7 @@ pub unsafe extern "C" fn hive_pair_on_device(
         return Failure::Verification as i32;
     }
     let tmp = format!("{id}.partial");
-    if Path::new(&id).exists()
-        || std::fs::write(&tmp, bytes)
-            .and_then(|_| std::fs::rename(&tmp, &id))
-            .is_err()
-    {
+    if Path::new(&id).exists() || std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &id)).is_err() {
         std::fs::remove_file(&tmp).ok();
         return Failure::Identity as i32;
     }
@@ -252,10 +188,7 @@ fn reflect_ipv4(p: &mut [u8]) -> bool {
     if p.len() < 20 || p[0] >> 4 != 4 {
         return false;
     }
-    let (hdr, len) = (
-        usize::from(p[0] & 15) * 4,
-        usize::from(u16::from_be_bytes([p[2], p[3]])),
-    );
+    let (hdr, len) = (usize::from(p[0] & 15) * 4, usize::from(u16::from_be_bytes([p[2], p[3]])));
     if hdr < 20 || len < hdr || len != p.len() || p[12..16] != HIVE || p[16..20] != PHONE {
         return false;
     }
@@ -284,36 +217,22 @@ mod pair {
     use tokio::net::TcpListener;
 
     pub async fn pair_on_device() -> Result<(Vec<u8>, String), Failure> {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .await
-            .map_err(|_| Failure::Unreachable)?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| Failure::Unreachable)?
-            .port();
-        let id =
-            RpPairingFile::generate(&format!("Hive-{:016x}", RandomState::new().hash_one(port)));
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|_| Failure::Unreachable)?;
+        let port = listener.local_addr().map_err(|_| Failure::Unreachable)?.port();
+        let id = RpPairingFile::generate(&format!("Hive-{:016x}", RandomState::new().hash_one(port)));
         let mut host = PairableHostInfo::generate("Hive", "Mac17,7");
         host.allows_pinless_pairing = true;
         let txt = txt(&host.mdns_txt_records(&id.identifier)).ok_or(Failure::Discovery)?;
         let _ad = bonjour::Advert::new(&id.identifier, port, &txt).ok_or(Failure::Discovery)?;
         loop {
             let (stream, peer) = listener.accept().await.map_err(|_| Failure::Unreachable)?;
-            if !stream
-                .local_addr()
-                .is_ok_and(|l| same_device(peer.ip(), l.ip()))
-            {
+            if !stream.local_addr().is_ok_and(|l| same_device(peer.ip(), l.ip())) {
                 continue;
             }
-            let (mut attempt, mut pairing) = (
-                id.clone(),
-                PairableHost::new(RpPairingSocket::new_device(stream), host.clone()),
-            );
-            if let Ok(Ok(phone)) = tokio::time::timeout(
-                Duration::from_secs(180),
-                pairing.accept(&mut attempt, |_| async {}),
-            )
-            .await
+            let (mut attempt, mut pairing) =
+                (id.clone(), PairableHost::new(RpPairingSocket::new_device(stream), host.clone()));
+            if let Ok(Ok(phone)) =
+                tokio::time::timeout(Duration::from_secs(180), pairing.accept(&mut attempt, |_| async {})).await
             {
                 return Ok((attempt.to_bytes(), phone.remotepairing_udid));
             }
@@ -367,11 +286,8 @@ mod pair {
             pub fn new(name: &str, port: u16, txt: &[u8]) -> Option<Self> {
                 let (n, k, mut svc) = (
                     CString::new(name).ok()?,
-                    CString::new(
-                        idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE
-                            .trim_end_matches(".local."),
-                    )
-                    .ok()?,
+                    CString::new(idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local."))
+                        .ok()?,
                     std::ptr::null_mut(),
                 );
                 let err = unsafe {
@@ -436,14 +352,11 @@ mod pair {
         #[cfg(target_os = "macos")]
         #[test]
         fn advertises_hive_as_a_pairable_host() {
-            let (id, host) = (
-                RpPairingFile::generate("Hive-test-advert"),
-                PairableHostInfo::generate("Hive", "Mac17,7"),
-            );
+            let (id, host) =
+                (RpPairingFile::generate("Hive-test-advert"), PairableHostInfo::generate("Hive", "Mac17,7"));
             let rec = txt(&host.mdns_txt_records(&id.identifier)).unwrap();
             let _ad = bonjour::Advert::new(&id.identifier, 49999, &rec).unwrap();
-            let kind =
-                idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local.");
+            let kind = idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local.");
             let mut lookup = std::process::Command::new("dns-sd")
                 .args(["-L", &id.identifier, kind, "local."])
                 .stdout(std::process::Stdio::piped())
@@ -451,8 +364,7 @@ mod pair {
                 .unwrap();
             std::thread::sleep(Duration::from_secs(3));
             lookup.kill().unwrap();
-            let out =
-                String::from_utf8_lossy(&lookup.wait_with_output().unwrap().stdout).into_owned();
+            let out = String::from_utf8_lossy(&lookup.wait_with_output().unwrap().stdout).into_owned();
             assert!(
                 out.contains(":49999")
                     && out.contains("name=Hive")
@@ -483,26 +395,14 @@ mod tests {
     #[test]
     fn invalid_identity_returns_without_touching_network() {
         let missing = std::ffi::CString::new("/nonexistent/hive-pairing.plist").unwrap();
-        assert_eq!(
-            unsafe { hive_mount_ddi(1, missing.as_ptr(), missing.as_ptr(), false) },
-            Failure::Identity as i32
-        );
+        assert_eq!(unsafe { hive_mount_ddi(1, missing.as_ptr(), missing.as_ptr(), false) }, Failure::Identity as i32);
     }
     #[test]
     fn null_ffi_arguments_fail_without_accessing_device() {
-        assert_eq!(
-            unsafe { hive_mount_ddi(1, std::ptr::null(), std::ptr::null(), false) },
-            Failure::Arguments as i32
-        );
+        assert_eq!(unsafe { hive_mount_ddi(1, std::ptr::null(), std::ptr::null(), false) }, Failure::Arguments as i32);
         let mut device = [0 as c_char; 8];
-        assert_eq!(
-            unsafe { hive_pair_on_device(std::ptr::null(), device.as_mut_ptr(), 8) },
-            Failure::Arguments as i32
-        );
-        assert_eq!(
-            unsafe { hive_pair_on_device(c"x".as_ptr(), std::ptr::null_mut(), 8) },
-            Failure::Arguments as i32
-        );
+        assert_eq!(unsafe { hive_pair_on_device(std::ptr::null(), device.as_mut_ptr(), 8) }, Failure::Arguments as i32);
+        assert_eq!(unsafe { hive_pair_on_device(c"x".as_ptr(), std::ptr::null_mut(), 8) }, Failure::Arguments as i32);
     }
     fn packet() -> Vec<u8> {
         let mut p = vec![0; 40];
@@ -516,11 +416,7 @@ mod tests {
     #[test]
     fn reflection_keeps_ports_payload_and_checksum_sum() {
         let (mut p, orig) = (packet(), packet());
-        let sum = |p: &[u8]| {
-            p.chunks_exact(2)
-                .map(|x| u16::from_be_bytes([x[0], x[1]]) as u32)
-                .sum::<u32>()
-        };
+        let sum = |p: &[u8]| p.chunks_exact(2).map(|x| u16::from_be_bytes([x[0], x[1]]) as u32).sum::<u32>();
         assert!(reflect_ipv4(&mut p));
         assert_eq!(
             (&p[12..16], &p[16..20], &p[20..], sum(&p)),

@@ -13,22 +13,12 @@ pub const SHELL: &str = "PowerShell";
 pub const KEYS: &str = "win+r, ctrl+c, alt+tab, enter, escape, down";
 
 pub fn host() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "PC".into())
+    std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "PC".into())
 }
 fn powershell(script: &str) -> Command {
     let mut c = Command::new("powershell.exe");
-    c.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ])
-    .creation_flags(0x0800_0000);
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(0x0800_0000);
     c
 }
 pub fn shell(cmd: &str) -> Command {
@@ -94,42 +84,13 @@ const UNI: u32 = 4;
 const EXT: u32 = 1;
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: u32) -> Input {
-    Input {
-        kind: 0,
-        data: InputData {
-            mi: MouseInput {
-                dx,
-                dy,
-                data: data as u32,
-                flags,
-                time: 0,
-                extra: 0,
-            },
-        },
-    }
+    Input { kind: 0, data: InputData { mi: MouseInput { dx, dy, data: data as u32, flags, time: 0, extra: 0 } } }
 }
 fn keyboard(vk: u16, scan: u16, flags: u32) -> Input {
-    Input {
-        kind: 1,
-        data: InputData {
-            ki: KeyInput {
-                vk,
-                scan,
-                flags,
-                time: 0,
-                extra: 0,
-            },
-        },
-    }
+    Input { kind: 1, data: InputData { ki: KeyInput { vk, scan, flags, time: 0, extra: 0 } } }
 }
 fn send(inputs: &[Input]) -> Result<(), String> {
-    if unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<Input>() as i32,
-        )
-    } as usize
+    if unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<Input>() as i32) } as usize
         == inputs.len()
     {
         Ok(())
@@ -160,10 +121,7 @@ fn absolute(x: f64, y: f64) -> Result<(i32, i32), String> {
     if x < 0.0 || y < 0.0 || x >= w || y >= h {
         return Err(format!("({x:.0}, {y:.0}) is off screen ({w:.0}x{h:.0})"));
     }
-    Ok((
-        ((x + 0.5) * 65536.0 / w) as i32,
-        ((y + 0.5) * 65536.0 / h) as i32,
-    ))
+    Ok((((x + 0.5) * 65536.0 / w) as i32, ((y + 0.5) * 65536.0 / h) as i32))
 }
 fn move_to(x: f64, y: f64) -> Result<(), String> {
     let (dx, dy) = absolute(x, y)?;
@@ -178,10 +136,7 @@ pub fn screenshot(_app: &str) -> Result<Value, String> {
     let txt = String::from_utf8_lossy(&out.stdout);
     let mut sz = txt.split_whitespace().filter_map(|v| v.parse::<f64>().ok());
     let (Some(w), Some(h)) = (sz.next(), sz.next()) else {
-        return Err(format!(
-            "screenshot failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("screenshot failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     };
     *SHOT.lock().unwrap() = (w, h);
     let data = std::fs::read(&file).map_err(|e| e.to_string())?;
@@ -298,12 +253,7 @@ fn tap(vk: u16, mods: &[u16]) -> Result<(), String> {
     send(&seq)
 }
 pub fn key(combo: &str) -> Result<(), String> {
-    let parts: Vec<String> = combo
-        .replace(' ', "")
-        .split('+')
-        .filter(|p| !p.is_empty())
-        .map(String::from)
-        .collect();
+    let parts: Vec<String> = combo.replace(' ', "").split('+').filter(|p| !p.is_empty()).map(String::from).collect();
     let (mut mods, mut vk) = (Vec::new(), None);
     for (i, p) in parts.iter().enumerate() {
         let low = p.to_lowercase();
@@ -352,10 +302,7 @@ struct WinUiCache {
     hwnd: i64,
     elems: Vec<WinCachedElem>,
 }
-static UI_CACHE: Mutex<WinUiCache> = Mutex::new(WinUiCache {
-    hwnd: 0,
-    elems: Vec::new(),
-});
+static UI_CACHE: Mutex<WinUiCache> = Mutex::new(WinUiCache { hwnd: 0, elems: Vec::new() });
 
 const UIA_READ_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Name U -Namespace HiveUia -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
@@ -375,23 +322,11 @@ if($null -eq $el){exit 2};$p=$null
 if($env:HIVE_OP -eq 'press'){if($el.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$p)){$p.Invoke();'invoke';exit 0};if($el.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$p.Toggle();'toggle';exit 0};if($el.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$p.Select();'select';exit 0};exit 3}
 if($env:HIVE_OP -eq 'set_value'){try{$el.SetFocus()}catch{};if($el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$p) -and -not $p.Current.IsReadOnly){$p.SetValue($env:HIVE_TEXT);'value';exit 0};exit 3}"#;
 
-fn parse_uia_items(
-    raw: &str,
-    sx: f64,
-    sy: f64,
-) -> Result<(String, i64, Vec<WinCachedElem>), String> {
-    let v: Value =
-        serde_json::from_str(raw.trim()).map_err(|e| format!("couldn't parse UIA output: {e}"))?;
-    let (title, pid, hwnd) = (
-        v["title"].as_str().unwrap_or("Window"),
-        v["pid"].as_i64().unwrap_or(0),
-        v["hwnd"].as_i64().unwrap_or(0),
-    );
-    let header = if title.is_empty() {
-        format!("App (pid {pid})")
-    } else {
-        format!("App: {title} (pid {pid})")
-    };
+fn parse_uia_items(raw: &str, sx: f64, sy: f64) -> Result<(String, i64, Vec<WinCachedElem>), String> {
+    let v: Value = serde_json::from_str(raw.trim()).map_err(|e| format!("couldn't parse UIA output: {e}"))?;
+    let (title, pid, hwnd) =
+        (v["title"].as_str().unwrap_or("Window"), v["pid"].as_i64().unwrap_or(0), v["hwnd"].as_i64().unwrap_or(0));
+    let header = if title.is_empty() { format!("App (pid {pid})") } else { format!("App: {title} (pid {pid})") };
     let arr = match &v["items"] {
         Value::Array(a) => a.clone(),
         Value::Object(_) => vec![v["items"].clone()],
@@ -404,10 +339,7 @@ fn parse_uia_items(
             let role = it["role"].as_str().unwrap_or("element").to_string();
             let pwd = it["pwd"].as_bool().unwrap_or(false) || ui::is_sensitive_role(&role, "");
             let actions = match &it["actions"] {
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect(),
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
                 Value::String(s) => vec![s.clone()],
                 _ => vec![],
             };
@@ -416,11 +348,7 @@ fn parse_uia_items(
                 elem: UiElem {
                     role,
                     label: ui::clean_text(it["label"].as_str().unwrap_or(""), 80),
-                    value: if pwd {
-                        String::new()
-                    } else {
-                        ui::clean_text(it["value"].as_str().unwrap_or(""), 80)
-                    },
+                    value: if pwd { String::new() } else { ui::clean_text(it["value"].as_str().unwrap_or(""), 80) },
                     x: it["x"].as_f64().unwrap_or(0.0) * sx,
                     y: it["y"].as_f64().unwrap_or(0.0) * sy,
                     w: it["w"].as_f64().unwrap_or(0.0) * sx,
@@ -436,16 +364,15 @@ fn parse_uia_items(
 
 fn cached_win(index: usize) -> Result<(i64, String, UiElem), String> {
     let c = UI_CACHE.lock().unwrap();
-    let e = c.elems.get(index).ok_or_else(|| format!("No cached UI element [{index}] ({} cached). Call windows_input(action=\"read\") first.", c.elems.len()))?;
+    let e = c.elems.get(index).ok_or_else(|| {
+        format!("No cached UI element [{index}] ({} cached). Call windows_input(action=\"read\") first.", c.elems.len())
+    })?;
     Ok((c.hwnd, e.runtime_id.clone(), e.elem.clone()))
 }
 
 pub fn read_ui(app: &str, query: &str) -> Result<String, String> {
     let ((sw, sh), (dw, dh)) = (screen(), shot_size());
-    let out = powershell(UIA_READ_PS)
-        .env("HIVE_APP", app)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = powershell(UIA_READ_PS).env("HIVE_APP", app).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -481,10 +408,7 @@ pub fn press_ui(index: usize) -> Result<String, String> {
     }
     let (cx, cy) = elem.center();
     click(cx, cy, false, 1)?;
-    Ok(format!(
-        "Clicked [{index}] {} {:?} at ({cx:.0}, {cy:.0}).",
-        elem.role, elem.label
-    ))
+    Ok(format!("Clicked [{index}] {} {:?} at ({cx:.0}, {cy:.0}).", elem.role, elem.label))
 }
 
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
@@ -498,10 +422,7 @@ pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
             .output()
         {
             if out.status.success() {
-                return Ok(format!(
-                    "Set value on [{index}] {} {:?}.",
-                    elem.role, elem.label
-                ));
+                return Ok(format!("Set value on [{index}] {} {:?}.", elem.role, elem.label));
             }
         }
     }
@@ -509,24 +430,14 @@ pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     click(cx, cy, false, 1)?;
     pause(60);
     type_text(text)?;
-    Ok(format!(
-        "Focused and typed into [{index}] {} {:?}.",
-        elem.role, elem.label
-    ))
+    Ok(format!("Focused and typed into [{index}] {} {:?}.", elem.role, elem.label))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn keys_and_layout() {
-        assert_eq!(
-            std::mem::size_of::<super::Input>(),
-            if cfg!(target_pointer_width = "64") {
-                40
-            } else {
-                28
-            }
-        );
+        assert_eq!(std::mem::size_of::<super::Input>(), if cfg!(target_pointer_width = "64") { 40 } else { 28 });
         assert_eq!(super::named("f12"), Some(0x7B));
         assert_eq!(super::modifier("cmd"), Some(0x5B));
     }
