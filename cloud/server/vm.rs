@@ -759,7 +759,7 @@ pub mod setup {
         }
     }
 
-    const PAGE: &str = include_str!("../../product/setup.html");
+    const PAGE: &str = include_str!("../../product-design/web/setup.html");
     pub struct Window {
         step: Mutex<Value>,
         engine: (Mutex<Option<String>>, Condvar),
@@ -831,7 +831,7 @@ pub mod setup {
                 match (req.method.as_str(), req.path.as_str()) {
                     ("GET", "/") => Res::new(200, "text/html; charset=utf-8", PAGE),
                     ("GET", "/icon.png") => {
-                        Res::new(200, "image/png", include_bytes!("../../product/icon.png").as_slice())
+                        Res::new(200, "image/png", include_bytes!("../../product-design/icon.png").as_slice())
                     }
                     (_, _) if !ok => Res::err(403, "Forbidden"),
                     ("GET", "/step") => {

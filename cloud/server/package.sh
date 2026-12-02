@@ -11,7 +11,7 @@ out=${1:-target/Hive Server.app}; bin=${2:-target/release/hive-server}
 new="$out.new"; tmp=$(mktemp -d); ver="1.$(git rev-list --count HEAD 2>/dev/null || echo 0)"
 rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
 cp "$bin" "$new/Contents/MacOS/hive-server"
-for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos13 cloud/server/App.swift -o "$tmp/$a"; done
+for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos13 product-design/desktop/ServerApp.swift -o "$tmp/$a"; done
 lipo -create -output "$new/Contents/MacOS/Hive Server" "$tmp/arm64" "$tmp/x86_64"
 cat >"$new/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,7 +24,7 @@ cat >"$new/Contents/Info.plist" <<EOF
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 EOF
-icon=product/icon.png
+icon=product-design/icon.png
 mkdir "$tmp/Hive.iconset"
 for s in 16 32 128 256 512; do
   sips -z $s $s "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}.png" >/dev/null

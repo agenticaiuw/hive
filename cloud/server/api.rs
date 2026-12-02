@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-const DASHBOARD: &str = include_str!("../../product/index.html");
-const ICON: &[u8] = include_bytes!("../../product/icon.png");
+const DASHBOARD: &str = include_str!("../../product-design/web/index.html");
+const ICON: &[u8] = include_bytes!("../../product-design/icon.png");
 const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#161412","theme_color":"#161412","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
 fn s(v: &Value) -> String {
@@ -98,7 +98,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     match (m, parts.as_slice()) {
         ("GET", [""]) => return Res::new(200, "text/html; charset=utf-8", DASHBOARD),
         ("GET", ["figtree.woff2"]) => {
-            return Res::new(200, "font/woff2", include_bytes!("../../product/figtree.woff2").as_slice())
+            return Res::new(200, "font/woff2", include_bytes!("../../product-design/figtree.woff2").as_slice())
         }
         ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),

@@ -37,7 +37,7 @@ build_safari() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.hive.xctrunner.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive for Safari</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>18.0</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html automation/browser/icon.png "$dest/"
+  cp automation/browser/*.js automation/browser/*.html product-design/browser/* "$dest/"
   [ -f automation/browser/tailnet.wasm ] && cp automation/browser/tailnet.wasm "$dest/"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
@@ -104,14 +104,14 @@ fi
 [ -f $ts/include/tailscale.h ] || { mkdir -p $ts/include && cp $lib/ios-arm64/Headers/tailscale.h $ts/include/; }
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser cloud/tailnet 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/mobile product-design/browser cloud/tailnet 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {
   for p in $1/Info.plist $1/PlugIns/*.xctest/Info.plist; do plutil -replace CFBundleIdentifier -string $id $p; done
   for p in $1/Info.plist $1/PlugIns/*.appex/Info.plist; do [ -f "$p" ] && { plutil -replace CFBundleVersion -string $build $p; plutil -replace CFBundleShortVersionString -string 1.0 $p; }; done
   plutil -replace CFBundleDisplayName -string Hive $1/Info.plist; plutil -replace UILaunchScreen -json '{}' $1/Info.plist; plutil -replace HiveVersion -string $version $1/Info.plist
-  sips -z 120 120 product/icon.png --out $1/AppIcon60x60@2x.png >/dev/null; cp product/icon.png $1/AppIcon60x60@3x.png
+  sips -z 120 120 product-design/icon.png --out $1/AppIcon60x60@2x.png >/dev/null; cp product-design/icon.png $1/AppIcon60x60@3x.png
   plutil -replace CFBundleIcons -json '{"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60x60"]}}' $1/Info.plist
   find $1 -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s - --timestamp=none {} 2>/dev/null
   [ -d "$1/PlugIns/HiveSafari.appex" ] && codesign -f -s - --timestamp=none "$1/PlugIns/HiveSafari.appex"

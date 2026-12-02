@@ -88,10 +88,10 @@ Folders are organized by **club team** so each team owns a clear, self-contained
 | `cloud/server/` | The brain (`hive-server`): orchestrator, workers, SQLite DB, memory, HTTP API, setup, credentials | Cloud |
 | `cloud/tailnet/` | Built-in Tailscale (`hive-tailnet` Go binary + WASM build for browsers) | Cloud |
 | `cloud/vm/` | Self-contained VM installer, systemd service, and headless screen (`install.sh`) | Cloud |
-| `automation/desktop/` | Native Rust + AppKit macOS desktop IDE & Windows client (`hive`), `hive mcp` / `hive hook` | Automation |
-| `automation/browser/` | Browser WebExtension node (Chrome/Edge/Brave/Safari): `browser_*` tools & site rules | Automation |
-| `automation/phone/` | iPhone node driver (`hive-phone`) + native iOS app (`ios/`) | Automation |
-| `product/` | Web dashboard (`index.html`), onboarding setup (`setup.html`), assets, and UI tests | Product Design |
+| `automation/desktop/` | Headless macOS/Windows device node (`hive`), Accessibility/input drivers, and `hive mcp` / `hive hook` | Automation |
+| `automation/browser/` | Browser WebExtension engine (Chrome/Edge/Brave/Safari): `browser_*` tools, content script, & tailnet WASM | Automation |
+| `automation/phone/` | iPhone node driver (`hive-phone`) + iOS XCUITest/tunnel engine (`ios/`) | Automation |
+| `product-design/` | All user-facing UIs & brand assets: `web/` (`index.html`, `setup.html`), `desktop/` (`HiveIDE.swift`, `ServerApp.swift`), `mobile/` (`App.swift`), and `browser/` (`popup.html`, `popup.js`, `icon.png`) | Product Design |
 | `research/` | Agent harness prompts (`orchestrator.md`, `worker.md`) | Research |
 | `hardware/` | Wearable/pendant BLE interface specification (local experiments live in gitignored `wearable/`) | Hardware |
 | `protocol/` | Shared wire protocol (`hive-protocol`) connecting the server and all device nodes | Shared |

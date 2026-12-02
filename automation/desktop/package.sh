@@ -24,20 +24,20 @@ EOF
 }
 cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-server"
 if [ -n "$CI" ]; then
-  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 automation/desktop/HiveIDE.swift -o "$tmp/ide-$a"; done
+  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 product-design/desktop/HiveIDE.swift -o "$tmp/ide-$a"; done
   lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" product-design/desktop/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
 plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
-icon=product/icon.png
+icon=product-design/icon.png
 mkdir "$tmp/Hive.iconset"
 for s in 16 32 128 256 512; do
   sips -z $s $s "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}.png" >/dev/null
   [ $s -lt 512 ] && sips -z $((s * 2)) $((s * 2)) "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$tmp/Hive.iconset" -o "$new/Contents/Resources/Hive.icns"
-cp -R automation/browser/ "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/SPECS.md"
+cp -R automation/browser/. product-design/browser/. "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/SPECS.md"
 plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"
 echo 'import Foundation' >"$tmp/Safari.swift"
 for a in arm64 x86_64; do swiftc -O -parse-as-library -application-extension -module-name HiveSafari -target $a-apple-macos13 "$tmp/Safari.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$tmp/$a"; done
