@@ -3,6 +3,13 @@ name = "hive-protocol"
 edition.workspace = true
 version.workspace = true
 
+[lib]
+path = "lib.rs"
+
+[[test]]
+name = "harness"
+path = "harness.rs"
+
 [dependencies]
 serde_json = "1"
 ureq = "2"

@@ -1,11 +1,95 @@
 #!/bin/bash
-# Install or update Hive on the VM (as root, from the checkout in /opt/hive).
+# Self-contained VM installer for Hive Server (`sudo cloud/vm/install.sh`) and headless desktop (`sudo cloud/vm/install.sh screen`).
 set -euo pipefail
+
+if [ "${1:-}" = "screen" ]; then
+  user=ubuntu; home=/home/ubuntu
+  as_user() { runuser -u "$user" -- "$@"; }
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+    openbox tint2 xfce4-terminal x11-xserver-utils x11vnc adwaita-icon-theme humanity-icon-theme python3 x11-apps xdotool
+  cat >/usr/local/bin/vm-xvfb <<'EOF'
+#!/bin/sh
+auth=/home/ubuntu/.Xauthority-99; umask 077
+rm -f "$auth"; xauth -q -f "$auth" add :99 . "$(mcookie)"
+exec Xvfb :99 -screen 0 1440x900x24 -nolisten tcp -auth "$auth"
+EOF
+  cat >/usr/local/bin/vm-desktop <<'EOF'
+#!/bin/sh
+export DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99 HOME=/home/ubuntu
+xsetroot -solid "#1e2229"; (sleep 3; xsetroot -solid "#1e2229") &
+(while :; do tint2; sleep 2; done) &
+exec openbox
+EOF
+  cat >/usr/local/bin/vm-chrome <<'EOF'
+#!/bin/sh
+exec </dev/null >/dev/null 2>&1
+[ "$(id -u)" = 0 ] && exec runuser -u ubuntu -- "$0" "$@"
+export DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99 HOME=/home/ubuntu
+exec /opt/chromium/chrome --user-data-dir=/home/ubuntu/.config/vm-chrome --no-first-run --no-default-browser-check --password-store=basic --window-position=0,0 --window-size=1440,900 "$@"
+EOF
+  cat >/usr/local/bin/vm-screen-share <<'EOF'
+#!/bin/sh
+exec /usr/bin/x11vnc -display :99 -auth /home/ubuntu/.Xauthority-99 -localhost -rfbport 5901 -passwdfile /home/ubuntu/.vnc/vm-screen.passwd -shared -forever -noxdamage -quiet -o /home/ubuntu/.vnc/vm-screen.log
+EOF
+  cat >/usr/local/bin/vm-shot <<'EOF'
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { deflateSync, crc32 } from 'node:zlib';
+const run = (c, a, env) => execFileSync(c, a, { env, maxBuffer: 256 << 20, stdio: ['ignore', 'pipe', 'pipe'] });
+const env = { ...process.env, DISPLAY: ':99', XAUTHORITY: '/home/ubuntu/.Xauthority-99' };
+let target = ['-root'];
+if (process.argv.includes('--window')) { try { const id = run('xdotool', ['getactivewindow'], env).toString().trim(); if (/^\d+$/.test(id)) target = ['-id', id, '-frame']; } catch {} }
+const xwd = run('xwd', ['-silent', ...target], env), f = (i) => xwd.readUInt32BE(i * 4);
+const [hs, fmt, w, h, bo, bpp, bpl, rm, gm, bm, cols] = [0, 2, 4, 5, 7, 11, 12, 14, 15, 16, 19].map(f);
+if (fmt !== 2 || bpp !== 32) process.exit(1);
+const sh = (m) => 31 - Math.clz32(m & -m), [rs, gs, bs] = [rm, gm, bm].map(sh), start = hs + cols * 12, row = w * 3 + 1, raw = Buffer.alloc(row * h);
+for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+  const px = bo === 0 ? xwd.readUInt32LE(start + y * bpl + x * 4) : xwd.readUInt32BE(start + y * bpl + x * 4), o = y * row + 1 + x * 3;
+  raw[o] = (px & rm) >>> rs; raw[o + 1] = (px & gm) >>> gs; raw[o + 2] = (px & bm) >>> bs;
+}
+const ck = (t, d) => { const b = Buffer.concat([Buffer.from(t, 'latin1'), d]), o = Buffer.alloc(b.length + 8); o.writeUInt32BE(d.length, 0); b.copy(o, 4); o.writeUInt32BE(crc32(b), b.length + 4); return o; };
+const ih = Buffer.alloc(13); ih.writeUInt32BE(w, 0); ih.writeUInt32BE(h, 4); ih[8] = 8; ih[9] = 2;
+process.stdout.write(Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), ck('IHDR', ih), ck('IDAT', deflateSync(raw)), ck('IEND', Buffer.alloc(0))]));
+EOF
+  chmod 755 /usr/local/bin/vm-xvfb /usr/local/bin/vm-desktop /usr/local/bin/vm-chrome /usr/local/bin/vm-screen-share /usr/local/bin/vm-shot
+  printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile vm-chrome /opt/chromium/chrome flags=(unconfined) {\n  userns,\n}\n' >/etc/apparmor.d/vm-chrome
+  apparmor_parser -r /etc/apparmor.d/vm-chrome
+  for s in "vm-xvfb:network.target:5" "vm-desktop:vm-xvfb.service:10" "vm-screen-share:vm-xvfb.service:10"; do
+    IFS=: read -r n after sec <<< "$s"
+    printf '[Unit]\nDescription=%s\nAfter=%s\nStartLimitIntervalSec=0\n[Service]\nUser=ubuntu\nGroup=ubuntu\nExecStart=/usr/local/bin/%s\nRestart=always\nRestartSec=%s\n[Install]\nWantedBy=multi-user.target\n' "$n" "$after" "$n" "$sec" >"/etc/systemd/system/$n.service"
+  done
+  as_user mkdir -p "$home/.config/tint2" "$home/.config/openbox" "$home/.local/share/applications" "$home/.vnc"
+  printf '[Desktop Entry]\nType=Application\nName=Chrome\nExec=/usr/local/bin/vm-chrome\nIcon=/usr/share/icons/Humanity/apps/48/internet-web-browser.svg\n' >"$home/.local/share/applications/hive-chrome.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Terminal\nExec=xfce4-terminal --working-directory=/home/ubuntu\nIcon=/usr/share/icons/Humanity/apps/48/utilities-terminal.svg\n' >"$home/.local/share/applications/hive-terminal.desktop"
+  printf 'rounded = 0\nbackground_color = #15181d 100\nrounded = 4\nbackground_color = #2b313b 100\npanel_items = LTC\npanel_size = 100%% 36\npanel_background_id = 1\npanel_position = bottom center horizontal\nlauncher_item_app = %s/.local/share/applications/hive-terminal.desktop\nlauncher_item_app = %s/.local/share/applications/hive-chrome.desktop\ntask_text = 1\ntask_icon = 1\ntask_active_background_id = 2\ntime1_format = %%H:%%M\n' "$home" "$home" >"$home/.config/tint2/tint2rc"
+  python3 - /etc/xdg/openbox/rc.xml "$home/.config/openbox/rc.xml" <<'PY'
+import re, sys
+rules = '<applications><application class="*hrom*"><decor>no</decor><maximized>yes</maximized></application><application class="Xfce4-terminal"><position force="no"><x>center</x><y>center</y></position><size><width>960</width><height>600</height></size></application></applications>'
+rc = re.sub(r'<applications>.*?</applications>', lambda _: rules, open(sys.argv[1]).read(), count=1, flags=re.S)
+open(sys.argv[2], 'w').write(re.sub(r'(<desktops>.*?<number>)\d+(</number>)', r'\g<1>1\2', rc, count=1, flags=re.S))
+PY
+  chown -R "$user:$user" "$home/.config/tint2" "$home/.config/openbox" "$home/.local/share/applications"
+  [ -s "$home/.vnc/vm-screen.passwd" ] || as_user sh -c 'umask 077; tr -dc A-Za-z0-9 </dev/urandom | head -c 8 > "$0"; echo >> "$0"' "$home/.vnc/vm-screen.passwd"
+  systemctl daemon-reload && systemctl enable --now vm-xvfb vm-screen-share vm-desktop
+  exit 0
+fi
+
 cd /opt/hive
 export CARGO_TARGET_DIR=/opt/hive/target PATH=/usr/local/cargo/bin:/root/.cargo/bin:$PATH RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/root/.cargo
 cargo build --release -p hive-server
-install -m 644 cloud/vm/hive-server.service /etc/systemd/system/
-install -m 755 cloud/vm/hive-cred /usr/local/bin/hive-cred
-systemctl daemon-reload
-systemctl enable --now hive-server
-systemctl restart hive-server
+printf '#!/bin/sh\nexec sudo /opt/hive/target/release/hive-server cred "$@"\n' >/usr/local/bin/hive-cred && chmod 755 /usr/local/bin/hive-cred
+cat >/etc/systemd/system/hive-server.service <<'EOF'
+[Unit]
+Description=Hive's server, the one brain
+After=network-online.target
+[Service]
+Environment=HIVE_ADDR=127.0.0.1:8800 HIVE_STATE=/var/lib/hive HIVE_REPO=/opt/hive HOME=/root
+Environment=PATH=/root/.local/bin:/root/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/root/.cargo
+ExecStart=/opt/hive/target/release/hive-server
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl enable --now hive-server && systemctl restart hive-server

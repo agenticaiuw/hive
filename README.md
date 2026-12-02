@@ -81,18 +81,20 @@ The connector configures Claude Code, Codex, Gemini CLI and Antigravity. For T3 
 
 ## Where things are
 
-Folders follow the parts of Hive, not the club's teams: parts last longer than team lineups, and one team often looks after several parts.
+Folders are organized by **club team** so each team owns a clear, self-contained slice of Hive:
 
-| Folder | What it is | Looked after by |
+| Folder | What it is | Team |
 |---|---|---|
-| `protocol/` | The one agreement between the server and everything that connects to it, and the Rust library nodes use to speak it | Cloud, with every team that uses it |
-| `server/` | The brain, its own download (`hive-server`): orchestrator, agents, database, API | Cloud |
-| `vm/` | How the VM runs Hive: its services, installer and screen | Cloud |
-| `dashboard/` | The dashboard the server shows at `/` | Product Design |
-| `desktop/` | The Hive app for Mac and Windows (`hive`, no window; fn's type bar on a Mac): the computer as a node (screen, mouse, keyboard, shell, files); also every agent's way into Hive (`hive mcp`, `hive hook`) | Automation |
-| `browser/` | The browser extension as a node: agents use the owner's browser, site rules apply on every page, any page can ask Hive; Tailscale built in (`tailnet/wasm.sh`) reaches the Hive Server on its owner's tailnet | Automation |
-| `tailnet/` | Tailscale built into Hive (`hive-tailnet`, Go): how a Hive Server, on a laptop or a cloud VM, is reached by its owner's own devices, privately and encrypted, with nobody installing Tailscale; the browser extension's is the same module, built for the browser (`wasm.go`) | Cloud |
-| `phone/` | The iPhone as a node: the Hive app (`ios/`) dials in to the server over a WebSocket and shows the dashboard (it reaches the Hive Server through Tailscale built in), and the server runs the phone's tools (this crate), on any computer | Automation |
+| `cloud/server/` | The brain (`hive-server`): orchestrator, workers, SQLite DB, memory, HTTP API, setup, credentials | Cloud |
+| `cloud/tailnet/` | Built-in Tailscale (`hive-tailnet` Go binary + WASM build for browsers) | Cloud |
+| `cloud/vm/` | Self-contained VM installer, systemd service, and headless screen (`install.sh`) | Cloud |
+| `automation/desktop/` | Native Rust + AppKit macOS desktop IDE & Windows client (`hive`), `hive mcp` / `hive hook` | Automation |
+| `automation/browser/` | Browser WebExtension node (Chrome/Edge/Brave/Safari): `browser_*` tools & site rules | Automation |
+| `automation/phone/` | iPhone node driver (`hive-phone`) + native iOS app (`ios/`) | Automation |
+| `product/` | Web dashboard (`index.html`), onboarding setup (`setup.html`), assets, and UI tests | Product Design |
+| `research/` | Agent harness prompts (`orchestrator.md`, `worker.md`) | Research |
+| `hardware/` | Wearable/pendant BLE interface specification (local experiments live in gitignored `wearable/`) | Hardware |
+| `protocol/` | Shared wire protocol (`hive-protocol`) connecting the server and all device nodes | Shared |
 
 A folder appears with its first code: a new device, like Hardware's wearable, is a new top-level folder that speaks `protocol/`, and the server doesn't change for it.
 

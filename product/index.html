@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hive</title>
+<link rel="icon" href="icon.png">
+<style>
+:root { --bg:#0d0d0f; --panel:#16161a; --line:#27272e; --fg:#f4f4f6; --muted:#9a9aa6; --gold:#f59e0b; --green:#22c55e; --red:#ef4444; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,system-ui,"Segoe UI",sans-serif; }
+header { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:2; }
+header b { color:var(--gold); font-size:16px; }
+nav { display:flex; gap:6px; margin-left:auto; }
+button, input, textarea { font:inherit; color:var(--fg); background:#1d1d22; border:1px solid var(--line); border-radius:8px; padding:7px 10px; }
+button { cursor:pointer; }
+button.primary { background:var(--gold); color:#111; border-color:var(--gold); font-weight:600; }
+button.active { border-color:var(--gold); color:var(--gold); }
+main { max-width:960px; margin:0 auto; padding:14px; display:grid; gap:12px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.pill { display:inline-flex; gap:6px; align-items:center; font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); color:var(--muted); }
+.dot { width:7px; height:7px; border-radius:50%; background:var(--muted); }
+.dot.on { background:var(--green); }
+.dot.needs { background:var(--red); }
+.dot.working { background:var(--gold); }
+.list { display:grid; gap:8px; }
+.task { cursor:pointer; }
+.task:hover { border-color:#3a3a45; }
+.muted { color:var(--muted); font-size:12px; }
+pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; background:#101014; padding:10px; border-radius:8px; max-height:360px; overflow:auto; }
+.compose { display:flex; gap:8px; }
+.compose textarea { flex:1; min-height:44px; resize:vertical; }
+img.screen { max-width:100%; border-radius:8px; border:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <b>Hive</b>
+  <span id="nodes" class="row"></span>
+  <nav>
+    <button data-tab="tasks" class="active">Tasks</button>
+    <button data-tab="rules">Rules</button>
+    <button data-tab="memory">Memory</button>
+    <button data-tab="screen">VM</button>
+  </nav>
+</header>
+<main>
+  <form id="ask" class="card compose">
+    <textarea id="prompt" placeholder="Tell Hive what to do…"></textarea>
+    <button class="primary" type="submit">Send</button>
+  </form>
+  <section id="view"></section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const api = (p, body) => fetch(p, {
+  method: body ? 'POST' : 'GET',
+  headers: body ? { 'content-type': 'application/json' } : {},
+  body: body ? JSON.stringify(body) : undefined,
+}).then(r => r.json());
+
+let tab = 'tasks', state = null, selectedTask = null, taskLog = [];
+
+async function load() {
+  const me = await api('/api/me').catch(() => null);
+  if (!me || me.error) { await fetch('/api/login', { method: 'POST' }); }
+  state = await api('/api/state');
+  if (selectedTask) {
+    const r = await api(`/api/log?task=${selectedTask}`).catch(() => ({ rows: [] }));
+    taskLog = r.rows || [];
+  }
+  render();
+}
+
+function renderNodes() {
+  const now = Date.now();
+  const nodes = (state?.nodes || []).map(n => {
+    const on = (n.seen || 0) > now - 90000;
+    return `<span class="pill"><i class="dot ${on ? 'on' : ''}"></i>${esc(n.name || n.id)}</span>`;
+  });
+  $('#nodes').innerHTML = nodes.join('') || '<span class="muted">No nodes</span>';
+}
+
+function renderTasks() {
+  const tasks = (state?.tasks || []).slice().sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  if (selectedTask) {
+    const t = tasks.find(x => x.id === selectedTask);
+    const lines = taskLog.map(l => `[${l.who}] ${l.text}`).join('\n');
+    return `<div class="card">
+      <div class="row">
+        <button onclick="selectedTask=null;render()">← Back</button>
+        <b>#${t?.id || selectedTask} ${esc(t?.title || '')}</b>
+        <span class="pill">${esc(t?.status || '')}</span>
+        <button onclick="dropTask(${selectedTask})">Drop</button>
+      </div>
+      ${t?.need ? `<p class="muted">Needs you: ${esc(t.need)}</p>` : ''}
+      <pre>${esc(lines || 'No logs yet.')}</pre>
+      <div class="compose" style="margin-top:8px">
+        <input id="reply" placeholder="Reply to this task…">
+        <button class="primary" onclick="replyTask(${selectedTask})">Reply</button>
+      </div>
+    </div>`;
+  }
+  const active = tasks.filter(t => ['needs','working','open','queued'].includes(t.status));
+  const recent = tasks.filter(t => !active.includes(t)).slice(0, 20);
+  const card = t => `<div class="card task" onclick="openTask(${t.id})">
+    <div class="row">
+      <i class="dot ${t.status === 'needs' ? 'needs' : t.status === 'working' ? 'working' : 'on'}"></i>
+      <b>#${t.id} ${esc(t.title)}</b>
+      <span class="pill">${esc(t.status)}</span>
+      ${t.project ? `<span class="pill">${esc(t.project)}</span>` : ''}
+    </div>
+    ${t.need ? `<div class="muted" style="margin-top:4px">Needs: ${esc(t.need)}</div>` : ''}
+    ${t.outcome ? `<div class="muted" style="margin-top:4px">${esc(t.outcome.slice(0, 180))}</div>` : ''}
+  </div>`;
+  return `<div class="list">${active.map(card).join('')}${recent.map(card).join('') || '<p class="muted">No tasks yet.</p>'}</div>`;
+}
+
+function renderRules() {
+  const rules = (state?.rules || []).filter(r => r.active !== 0);
+  return `<div class="card list">
+    <div class="row">
+      <input id="r-text" placeholder="Standing rule…" style="flex:1">
+      <input id="r-scope" placeholder="scope (e.g. project:hive)">
+      <button class="primary" onclick="addRule()">Add</button>
+    </div>
+    ${rules.map(r => `<div class="row" style="justify-content:space-between;border-top:1px solid var(--line);padding-top:6px">
+      <div><b>R${r.id}</b> ${r.scope ? `<span class="pill">${esc(r.scope)}</span>` : ''} ${esc(r.text)}</div>
+      <button onclick="delRule(${r.id})">×</button>
+    </div>`).join('') || '<p class="muted">No active rules.</p>'}
+  </div>`;
+}
+
+function renderMemory() {
+  const rows = state?.memory || [];
+  return `<div class="card list">${rows.map(m => `<div style="border-top:1px solid var(--line);padding-top:6px">
+    <span class="pill">${esc(m.tier)}</span> <b>${esc(m.key || m.host || m.name || '')}</b>
+    <div class="muted">${esc(m.value || m.steps || m.notes || '')}</div>
+  </div>`).join('') || '<p class="muted">No saved memory entries.</p>'}</div>`;
+}
+
+function renderScreen() {
+  return `<div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <b>VM Screen</b>
+      <button onclick="render()">Refresh</button>
+    </div>
+    <img class="screen" src="/api/vm/screen?t=${Date.now()}" alt="VM screen">
+  </div>`;
+}
+
+function render() {
+  renderNodes();
+  $('#view').innerHTML = tab === 'tasks' ? renderTasks()
+    : tab === 'rules' ? renderRules()
+    : tab === 'memory' ? renderMemory()
+    : renderScreen();
+}
+
+async function openTask(id) { selectedTask = id; await load(); }
+async function replyTask(id) {
+  const text = $('#reply')?.value.trim(); if (!text) return;
+  await api(`/api/tasks/${id}/message`, { text });
+  await load();
+}
+async function dropTask(id) { await api(`/api/tasks/${id}/drop`, {}); selectedTask = null; await load(); }
+async function addRule() {
+  const text = $('#r-text')?.value.trim(), scope = $('#r-scope')?.value.trim();
+  if (!text) return;
+  await api('/api/rules', { text, quote: text, scope });
+  await load();
+}
+async function delRule(id) { await fetch(`/api/rules/${id}`, { method: 'DELETE' }); await load(); }
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+  render();
+});
+
+$('#ask').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('#prompt').value.trim(); if (!text) return;
+  $('#prompt').value = '';
+  await api('/api/requests', { text, node: 'dashboard' });
+  await load();
+};
+
+load();
+setInterval(() => { if (tab !== 'screen') load(); }, 4000);
+</script>
+</body>
+</html>

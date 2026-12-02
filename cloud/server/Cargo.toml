@@ -3,6 +3,13 @@ name = "hive-server"
 edition.workspace = true
 version.workspace = true
 
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "hive-server"
+path = "main.rs"
+
 [dependencies]
 serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }

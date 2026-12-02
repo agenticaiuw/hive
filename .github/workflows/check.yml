@@ -5,16 +5,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        # The privacy test reads every commit message; on a pull request it reads the branch's own commits, not the
-        # merge commit GitHub makes to test it, which nobody in the repo wrote.
         with: { fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
       - run: cargo build --workspace
       - run: cargo test --workspace
       - run: node --test .github/privacy.test.mjs
+      - run: node --test automation/browser/browser.test.cjs
       - uses: actions/setup-go@v5
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      # One Go module: the native hive-tailnet, and the browser extension's build of it.
-      - run: cd cloud/tailnet && go vet ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && ./wasm.sh
+      - run: cd cloud/tailnet && go vet ./... && go test ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .
   windows:
     runs-on: windows-latest
     steps:

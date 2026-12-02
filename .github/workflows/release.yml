@@ -29,7 +29,9 @@ jobs:
       # Hive for Safari takes in browser/.
       - uses: actions/setup-go@v5
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: cloud/tailnet/wasm.sh
+      - run: |
+          (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
+          cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
       - run: |
           cargo build --release -p hive -p hive-server --target aarch64-apple-darwin
           cargo build --release -p hive -p hive-server --target x86_64-apple-darwin
@@ -48,11 +50,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain > /dev/null
           id=$(security find-identity -v -p codesigning | awk '/Developer ID Application/ { print $2; exit }')
           notarize() { xcrun notarytool submit "$1" --key key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait | tee notary.log; grep -q "status: Accepted" notary.log; }
-          automation/desktop/mac/bundle.sh out/Hive.app out/hive-macos out/hive-server-macos
+          automation/desktop/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
           ditto -c -k --keepParent out/Hive.app app.zip && notarize app.zip && xcrun stapler staple out/Hive.app
           ditto -c -k --keepParent out/Hive.app out/Hive-Mac.zip
           codesign -s "$id" -o runtime --timestamp out/hive-server-macos
-          cloud/server/mac/bundle.sh "out/Hive Server.app" out/hive-server-macos
+          cloud/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
           mkdir s && cp -R out/hive-server-macos "out/Hive Server.app" s/ && ditto -c -k s server.zip && notarize server.zip
           xcrun stapler staple "out/Hive Server.app"
           ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
@@ -89,7 +91,7 @@ jobs:
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
       - run: cargo build --release -p hive -p hive-server
       - shell: bash
-        run: automation/desktop/windows/package.sh out && cloud/server/windows/package.sh out
+        run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: out }
   linux:
@@ -129,8 +131,10 @@ jobs:
       # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed: it's large.
       - uses: actions/setup-go@v5
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: cloud/tailnet/wasm.sh
-      - run: cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'tailnet/*' && zip -q ../../out/Hive-Browser.zip tailnet/tailnet.wasm tailnet/wasm_exec.js
+      - run: |
+          (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
+          cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
+      - run: cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs'
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |

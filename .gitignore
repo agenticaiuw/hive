@@ -1,6 +1,7 @@
 /target/
-# Built by cloud/tailnet/wasm.sh.
-/automation/browser/tailnet/
+/automation/browser/tailnet.wasm
+/automation/browser/wasm_exec.js
+/automation/phone/ios/HivePhone.xcodeproj/xcshareddata/
 /wearable/
 .env
 .env.*

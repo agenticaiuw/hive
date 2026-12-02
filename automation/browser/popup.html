@@ -1,33 +1,16 @@
 <!doctype html>
-<meta charset="utf-8">
-<title>Hive</title>
+<meta charset="utf-8"><title>Hive</title>
 <style>
-  :root { color-scheme: light dark; --line: #8884; --muted: #888; }
-  body { width: 340px; margin: 0; padding: 12px; font: 13px/1.4 -apple-system, system-ui, sans-serif; }
-  h1 { font-size: 14px; margin: 0 0 8px; }
-  input, textarea { box-sizing: border-box; width: 100%; margin: 0 0 6px; padding: 6px; font: inherit; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
-  textarea { height: 64px; resize: vertical; }
-  button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); cursor: pointer; }
-  ul { margin: 4px 0 0; padding-left: 18px; }
-  #rules li { margin-bottom: 6px; }
-  #rules button { margin-left: 8px; }
-  .muted { color: var(--muted); }
-  [hidden] { display: none; }
-  footer { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+:root{color-scheme:light dark;--line:#8884;--muted:#888}
+body{width:340px;margin:0;padding:12px;font:13px/1.4 -apple-system,system-ui,sans-serif}
+input,textarea{box-sizing:border-box;width:100%;margin:0 0 6px;padding:6px;font:inherit;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}
+textarea{height:64px;resize:vertical}button{font:inherit;padding:5px 12px;border-radius:6px;border:1px solid var(--line);cursor:pointer}
+ul{margin:4px 0 0;padding-left:18px}#rules li{margin-bottom:6px}#rules button{margin-left:8px}.muted{color:var(--muted)}[hidden]{display:none}
+footer{border-top:1px solid var(--line);margin-top:12px;padding-top:8px}
 </style>
-<div id="pair">
-  <p id="server" class="muted"></p>
-  <button id="join" hidden>Sign in with Tailscale</button>
-  <p id="pairNote" role="status"></p>
-  <a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a>
-  <button id="discover" hidden>Find another Hive server</button>
-  <div id="serverChoices"></div>
-</div>
+<div id="pair"><p id="server" class="muted"></p><button id="join" hidden>Sign in with Tailscale</button><p id="pairNote" role="status"></p><a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a><button id="discover" hidden>Find another Hive server</button><div id="serverChoices"></div></div>
 <div id="main" hidden>
-  <form id="ask">
-    <textarea id="text" placeholder="Ask Hive about this page, or anything"></textarea>
-    <button>Send</button> <span id="reply" class="muted"></span>
-  </form>
+  <form id="ask"><textarea id="text" placeholder="Ask Hive about this page, or anything"></textarea><button>Send</button> <span id="reply" class="muted"></span></form>
   <div id="workBox" hidden><ul id="work"></ul><p class="muted">Sending again about this goes to the same agent; anything else starts a new one.</p></div>
   <div id="rulesBox" hidden><p><b>Rules on <span id="site"></span></b></p><ul id="rules"></ul><p id="rulesNote" role="status"></p></div>
 </div>
