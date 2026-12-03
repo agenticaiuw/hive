@@ -4,7 +4,7 @@
 /* Hive's look, as in the dashboard: warm ink, cream text, honey for the one main action, Inter throughout. Dark only. */
 @font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
 :root{color-scheme:dark;--bg:#14110f;--surface:#1c1916;--surface-2:#25211d;--fg:#f6f1e6;--muted:#b5ada2;--faint:#8a8277;--honey:#f0b43a;--honey-hover:#f6c358;--ink:#1d1404;--link:#e8c58c;--alert:#f08a6c;--line:#2d2924;--line-strong:#48413a;--good:#8fc79a}
-*{box-sizing:border-box}[hidden]{display:none!important}
+*{box-sizing:border-box;scrollbar-width:none}::-webkit-scrollbar{display:none}[hidden]{display:none!important}
 body{width:360px;margin:0;padding:14px;background:var(--bg);color:var(--fg);font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
 button,textarea{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{color:var(--link);text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent);text-underline-offset:3px}a:hover{text-decoration-color:currentColor}
 :focus-visible{outline:2px solid var(--honey);outline-offset:2px;border-radius:6px}
@@ -16,8 +16,7 @@ button,textarea{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{co
 #pairNote,#rulesNote,#dashboardNote{font-size:13px;color:var(--muted)}#serverChoices{display:flex;flex-wrap:wrap;gap:6px}#serverChoices:empty{display:none}
 #serverChoices button{min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);font-size:13.5px;font-weight:550}
 #main{display:grid;gap:12px}#pair:not([hidden])+#main:not([hidden]){margin-top:12px}
-.box{display:flex;align-items:flex-end;gap:8px;padding:8px 8px 8px 14px;border-radius:20px;background:var(--surface);border:1px solid var(--line-strong);transition:border-color .12s,box-shadow .12s}
-.box:focus-within{border-color:var(--honey);box-shadow:0 0 0 3px rgb(240 180 58 / .16)}
+.box{display:flex;align-items:flex-end;gap:8px;padding:8px 8px 8px 14px;border-radius:20px;background:var(--surface);border:1px solid var(--line-strong);cursor:text}
 .box textarea{flex:1;min-width:0;height:52px;padding:0;margin:4px 0;border:0;outline:0;resize:none;background:none;font-size:15px;line-height:22px}.box textarea::placeholder{color:var(--faint)}
 #send{flex:none;width:32px;height:32px;padding:0;border:0;border-radius:50%;background:var(--honey);color:var(--ink);display:grid;place-items:center}#send:hover{background:var(--honey-hover)}#send svg{width:15px;height:15px}
 #reply{white-space:pre-wrap;overflow-wrap:anywhere}
