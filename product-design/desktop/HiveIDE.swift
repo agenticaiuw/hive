@@ -745,7 +745,7 @@ struct Sidebar: View {
             }
             .padding(.horizontal, 10).frame(height: 32)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(finding ? Ink.honey : Ink.line))
-            .padding(.horizontal, 12).padding(.top, 42).padding(.bottom, 8)
+            .padding(.horizontal, 12).padding(.top, 38).padding(.bottom, 8)
             .background { Button("") { finding = true }.keyboardShortcut("k", modifiers: .command).opacity(0) }
             ScrollView { LazyVStack(alignment: .leading, spacing: 1) { threads }.padding(.horizontal, 8).padding(.bottom, 12) }.scrollIndicators(.never)
             Hair()
@@ -801,7 +801,7 @@ struct TopBar: View {
                 IconButton(icon: "sidebar.right", help: "Changes and files", on: s.showRight) { s.toggleChanges() }
                 IconButton(icon: "terminal", help: "Terminal", on: s.showTerm) { s.showTerm.toggle() }
             }
-        }.padding(.horizontal, 22).frame(height: 52)
+        }.padding(.horizontal, 22).padding(.top, 24).frame(height: 60)  // clear of the hidden title bar, which stays free for dragging the window
     }
 }
 
@@ -1021,7 +1021,7 @@ struct FolderPane: View {
                     HStack(spacing: 5) { Image(systemName: "arrow.triangle.branch").font(.system(size: 11.5, weight: .medium)); Text(s.gitBranch.isEmpty ? "Branch" : s.gitBranch).font(inter(12.5)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
                 }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-            }.padding(.horizontal, 12).frame(height: 52)
+            }.padding(.horizontal, 12).padding(.top, 24).frame(height: 60)
             if s.rightTab == 0 { changes } else { files }
         }.background(Ink.side)
     }
