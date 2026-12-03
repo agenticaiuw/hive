@@ -976,7 +976,7 @@ struct Composer: View {
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(focus ? Ink.honey : Ink.strong))
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
         }
         .frame(maxWidth: 760).padding(.horizontal, 28).padding(.bottom, 20).frame(maxWidth: .infinity)
         .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true }
@@ -1255,6 +1255,13 @@ enum HiveEntry {
 
 struct HiveIDEApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    // Hive's own icon in the menu bar, at menu-bar size.
+    static let menuIcon: NSImage = {
+        let icon = NSApp.applicationIconImage ?? NSImage()
+        return NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            NSBezierPath(roundedRect: rect, xRadius: 4.5, yRadius: 4.5).addClip(); icon.draw(in: rect); return true
+        }
+    }()
     var body: some Scene {
         WindowGroup("Hive") { ContentView(s: IdeStore.shared).frame(minWidth: 900, minHeight: 600) }
             .defaultSize(width: 1240, height: 800).windowStyle(.hiddenTitleBar)
@@ -1269,8 +1276,8 @@ struct HiveIDEApp: App {
                     Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")
                 }
             }
-        MenuBarExtra("Hive", systemImage: "hexagon.fill") {
+        MenuBarExtra {
             Button("Open Hive") { NSApp.activate(ignoringOtherApps: true) }; Divider(); Button("Quit Hive") { NSApp.terminate(nil) }
-        }
+        } label: { Image(nsImage: Self.menuIcon) }
     }
 }
