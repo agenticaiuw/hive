@@ -4,13 +4,15 @@
 # to phone.yml alone, so they don't cancel a release on its way.
 name: release
 on:
+  # Build signed, notarized artifacts from a review branch without publishing a release.
+  workflow_dispatch:
   push:
     branches: [main]
     paths-ignore: [automation/phone/**, product-design/mobile/**, .github/workflows/phone.yml]
 permissions:
   contents: write
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   mac:
@@ -124,6 +126,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: tailnet, path: out }
   publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [mac, windows, linux, tailnet]
     runs-on: ubuntu-latest
     steps:

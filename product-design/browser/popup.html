@@ -28,10 +28,11 @@ button,textarea{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{co
 .spin{flex:none;align-self:center;width:12px;height:12px;border-radius:50%;border:1.5px solid var(--line-strong);border-top-color:var(--honey);animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px;font-size:12.5px;color:var(--faint)}
 #host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#dashboardNote{flex-basis:100%}
+.attachment{display:inline-flex;align-items:center;gap:5px;margin:3px;padding:5px;border:1px solid var(--line);border-radius:8px;font-size:12px;overflow-wrap:anywhere}.attachment img{width:40px;height:40px;object-fit:cover}.attachment button{background:none;border:0}.row[role=button]{cursor:pointer}
 </style>
 <div id="pair"><img id="logo" src="icon.png" alt="" hidden><p id="server"></p><button id="join" class="btn primary" hidden>Sign in with Tailscale</button><p id="pairNote" role="status"></p><a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a><button id="discover" class="btn" hidden>Find another Hive server</button><div id="serverChoices"></div></div>
 <div id="main" hidden>
-  <form id="ask" class="box"><textarea id="text" placeholder="Ask Hive about this page…" aria-label="Message" autofocus></textarea><button id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></form>
+  <div id="attachments"></div><input id="files" type="file" multiple hidden><form id="ask" class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="text" placeholder="Ask Orchestrator about this page…" aria-label="Message" autofocus></textarea><button id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></form>
   <p id="reply" role="status"></p>
   <div id="workBox" hidden><div id="work" class="card"></div></div>
   <div id="rulesBox" hidden><div class="label">Rules on <span id="site"></span></div><div id="rules" class="card"></div><p id="rulesNote" role="status"></p></div>

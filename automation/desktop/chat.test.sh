@@ -1,0 +1,42 @@
+#!/bin/sh
+# Exercise the native editor and chat attribution on macOS without driving the owner's UI.
+set -eu
+cd "$(dirname "$0")/../.."
+testdir=$(mktemp -d)
+trap 'rm -rf "$testdir"' EXIT
+sed '/^@main$/d' product-design/desktop/HiveIDE.swift > "$testdir/ChatTests.swift"
+cat >> "$testdir/ChatTests.swift" <<'SWIFT'
+@main
+struct ChatTests {
+    @MainActor static func main() {
+        _ = NSApplication.shared
+        let editor = ChatTextView()
+        var sent = 0
+        editor.submit = { sent += 1 }
+        editor.string = "first line"
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        func enter(_ modifiers: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        }
+        editor.keyDown(with: enter(.shift))
+        precondition(editor.string == "first line\n", "Shift+Enter must insert a newline")
+        precondition(sent == 0, "Shift+Enter must not send")
+        editor.keyDown(with: enter([]))
+        precondition(sent == 1, "Enter must send once")
+        let rows: [[String: Any]] = [
+            ["who": "owner", "text": "Owner reply"],
+            ["who": "orchestrator", "text": "Orchestrator instruction"],
+            ["who": "session input", "text": "Original full instructions"],
+            ["who": "model input", "text": "Worker turn input"],
+        ]
+        let entries = IdeStore.entries(rows, inTask: true)
+        precondition(entries.count == 4, "Worker inputs must remain visible")
+        precondition(entries[1].who == "orchestrator", "Orchestrator must retain attribution")
+        let newWorker = IdeStore.entries([["who": "hive", "text": "New task #42: Inspect", "task_id": 42, "task_title": "Inspect"]], inTask: false)
+        precondition(newWorker[0].task == 42, "New worker must retain its chat link")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link")
+    }
+}
+SWIFT
+swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir/ChatTests.swift" -o "$testdir/chat-tests"
+"$testdir/chat-tests"

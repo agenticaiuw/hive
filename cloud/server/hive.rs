@@ -217,7 +217,7 @@ impl Hive {
 
     pub fn log(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
         let body =
-            if matches!(who, "tool-item" | "orchestrator input") { text.to_string() } else { short(text, 20000) };
+            if matches!(who, "tool-item" | "orchestrator input" | "session input" | "model input") { text.to_string() } else { short(text, 20000) };
         self.db.run(
             "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
             args!(now(), agent, task, request, who, body),
@@ -391,9 +391,9 @@ impl Hive {
             t += &format!("Project: {proj}\n");
         }
         for e in
-            self.db.all("select text from log where task_id=? and who='owner' order by id", args!(task["id"].clone()))
+            self.db.all("select who,text from log where task_id=? and who in ('owner','orchestrator') order by id", args!(task["id"].clone()))
         {
-            t += &format!("\nOwner follow-up: {}\n", s(&e["text"]));
+            t += &format!("\n{} follow-up: {}\n", if e["who"] == "owner" { "Owner" } else { "Orchestrator" }, s(&e["text"]));
         }
         for m in self.db.all(
             "select from_task, kind, text from messages where to_task=? and kind!='inbox' order by id limit 10",
@@ -2011,7 +2011,7 @@ pub mod planner {
             }
             for m in plan["messages"].as_array().into_iter().flatten() {
                 let tid = m["task"].as_i64().unwrap_or(0);
-                if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "owner") {
+                if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "orchestrator") {
                     self.log(0, tid, id, "hive", &format!("Couldn't pass the message to task #{tid}: {e}"));
                 }
             }
@@ -2071,6 +2071,24 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn orchestrator_messages_keep_their_author_in_logs_inbox_and_resumed_context() {
+        let hive = mk(None);
+        hive.db.run("insert into requests(id,text) values(1,'Please inspect')", &[]);
+        hive.db.run("insert into agents(id,kind,task_id) values(1,'claude',1)", &[]);
+        hive.db.run("insert into tasks(id,request_id,agent_id,title) values(1,1,1,'Inspect')", &[]);
+        hive.apply_plan(1, &json!({}), &json!({"messages":[{"task":1,"text":"Pause while connectivity is repaired"}]}));
+        let row = hive.db.get("select who,text from log where task_id=1", &[]).unwrap();
+        assert_eq!(row["who"], "orchestrator");
+        let inbox = hive.db.get("select text from messages where to_task=1", &[]).unwrap();
+        assert!(s(&inbox["text"]).starts_with("From orchestrator"));
+        let task = hive.db.get("select * from tasks where id=1", &[]).unwrap();
+        assert!(hive.instructions(&task).contains("Orchestrator follow-up: Pause"));
+        assert!(!hive.instructions(&task).contains("Owner follow-up: Pause"));
+        hive.message_task(1, 0, "My direct reply", "owner").unwrap();
+        assert!(hive.instructions(&task).contains("Owner follow-up: My direct reply"));
     }
 
     #[test]

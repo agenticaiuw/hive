@@ -71,6 +71,9 @@ impl Db {
         ] {
             c.execute_batch(sql).ok();
         }
+        // Only planner-dispatched worker messages carried a request ID. Direct owner
+        // replies use request_id=0. Repair their historical attribution as well.
+        c.execute_batch("update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0").expect("repair message authors");
         let db = Db(Mutex::new(c));
         crate::memory::sync_fts(&db);
         db

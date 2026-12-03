@@ -2,6 +2,7 @@ import AppKit
 import EventKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - EventKit Helper (`HiveIDE apple <json>`)
 
@@ -97,7 +98,7 @@ enum Page { case chat, rules, knowledge, devices, accounts }
 final class IdeStore: ObservableObject {
     static let shared = IdeStore()
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle"]
-    nonisolated static let hidden: Set<String> = ["orchestrator input", "model input", "session input", "session configuration", "tool result"]
+    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result"]
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var nodes: [NodeItem] = []
@@ -409,17 +410,28 @@ final class IdeStore: ObservableObject {
         }
     }
 
-    func send() {
-        let text = composer.trimmingCharacters(in: .whitespacesAndNewlines); guard !text.isEmpty else { return }; composer = ""
-        if runTarget == "local" || (selectedChat ?? 0) < 0 { sendLocal(text); return }
-        let bodyText = mode == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider; statusNote = ""
-        Task {
-            let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                     else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 170) }
-            if ok == nil { flash("Can’t reach Hive") }
-            refreshState(); refreshChat()
+    func send(_ draft: String, files: [URL]) async -> Bool {
+        let local = runTarget == "local" || (selectedChat ?? 0) < 0
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider
+        var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
+        for url in files {
+            let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url),
+                  let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                  let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": data.base64EncodedString()], timeout: 120) as? [String: Any],
+                  let path = result["path"] as? String else { flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false }
+            parts.append("Attachment: \(local ? url.path : path)")
         }
+        let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        guard !text.isEmpty else { return false }
+        if local { sendLocal(text); return true }
+        let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
+        statusNote = ""
+        let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
+                 else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 30) }
+        if ok == nil { flash("Can’t reach Hive; your draft is saved") }
+        refreshState(); refreshChat(); return ok != nil
     }
 
     nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?) -> [String] {
@@ -654,7 +666,7 @@ extension IdeStore {
         case .accounts: return "Accounts"
         case .chat:
             if let id = selectedChat { return id < 0 ? localThreads.first(where: { $0.id == id })?.title ?? "" : task?.title ?? "Task #\(id)" }
-            return runTarget == "local" ? projects.first(where: { $0.slug == selectedProject })?.title ?? "This Mac" : "Hive"
+            return runTarget == "local" ? projects.first(where: { $0.slug == selectedProject })?.title ?? "This Mac" : "Orchestrator"
         }
     }
     var waiting: Bool {
@@ -768,7 +780,7 @@ struct Sidebar: View {
         if !q.isEmpty {
             ForEach(Array(s.tasks.filter { $0.title.lowercased().contains(q) }.prefix(60))) { row($0) }
         } else {
-            SideRow(title: "Hive", logo: true, on: s.page == .chat && s.selectedChat == nil && s.runTarget == "all") { s.openHive() }
+            SideRow(title: "Orchestrator", logo: true, on: s.page == .chat && s.selectedChat == nil && s.runTarget == "all") { s.openHive() }
             if !needs.isEmpty { SectionLabel(text: "Needs you", count: needs.count); ForEach(needs) { row($0) } }
             if !working.isEmpty { SectionLabel(text: "Working"); ForEach(working) { row($0) } }
             SectionLabel(text: "On this Mac")
@@ -814,12 +826,27 @@ struct TopBar: View {
 
 struct Workspace: View {
     @ObservedObject var s: IdeStore
+    @State private var files: [URL] = []
+    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { files.append(url) } } }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) || provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
+                let type = provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) ? UTType.png : UTType.tiff
+                provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                    guard let data else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent("chat-\(UUID().uuidString).\(type.preferredFilenameExtension ?? "png")")
+                    do { try data.write(to: url); DispatchQueue.main.async { files.append(url) } } catch { DispatchQueue.main.async { s.statusNote = "Couldn't read dropped picture" } }
+                }
+            }
+        }; return true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ChatView(s: s)
-            Composer(s: s)
+            Composer(s: s, files: $files)
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
-        }
+        }.onDrop(of: [UTType.fileURL, .png, .tiff], isTargeted: nil, perform: acceptDrop)
     }
 }
 
@@ -851,15 +878,20 @@ struct MessageView: View, Equatable {
     let openTask: (Int) -> Void
     static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e }
     var body: some View {
-        if e.who.hasPrefix("owner") {
+        if ["session input", "model input"].contains(e.who) {
+            DisclosureGroup(e.who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input") {
+                Text(e.text).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(inter(13)).foregroundStyle(Ink.muted)
+        } else if e.who.hasPrefix("owner") {
             Text(e.text).font(inter(14.5)).lineSpacing(3).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 9)
                 .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 560, alignment: .trailing).frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 7) {
                 if e.task > 0 {
-                    Button { openTask(e.task) } label: { Text(e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(.plain)
+                    Button { openTask(e.task) } label: { Text(e.text.hasPrefix("New task #") ? "Open worker #\(e.task) · \(e.tag)" : e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(.plain)
                 } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
                 else if e.who == "needs you" { Text("Needs you").font(inter(13, .semibold)).foregroundStyle(Ink.alert) }
+                if ["hive", "orchestrator"].contains(e.who) { Text("Orchestrator").font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                 ForEach(Array(Prose.blocks(e.text).enumerated()), id: \.offset) { _, b in
                     if b.code {
                         ScrollView(.horizontal, showsIndicators: false) { Text(b.text).font(mono(12.5)).foregroundStyle(Ink.muted).textSelection(.enabled).padding(12) }
@@ -932,19 +964,66 @@ struct ChatView: View {
     }
 }
 
+final class ChatTextView: NSTextView {
+    var submit: () -> Void = {}
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 && !hasMarkedText() {
+            if event.modifierFlags.contains(.shift) { insertNewline(nil) } else { submit() }
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+struct ChatEditor: NSViewRepresentable {
+    @Binding var text: String
+    let submit: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView(); let view = ChatTextView()
+        view.unregisterDraggedTypes()
+        view.isRichText = false; view.drawsBackground = false; view.font = .systemFont(ofSize: 15); view.textColor = .labelColor
+        view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        view.setAccessibilityLabel("Message"); view.delegate = context.coordinator
+        scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.documentView = view
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let view = scroll.documentView as? ChatTextView else { return }
+        if view.string != text { view.string = text }
+        view.submit = submit
+    }
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ChatEditor
+        init(_ parent: ChatEditor) { self.parent = parent }
+        func textDidChange(_ notification: Notification) { if let view = notification.object as? NSTextView { parent.text = view.string } }
+    }
+}
+
 struct Composer: View {
     @ObservedObject var s: IdeStore
     @State private var draft = ""
+    @Binding var files: [URL]
+    @State private var sending = false
     @FocusState private var focus: Bool
 
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" }
-    private var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Hive to work in \(s.title)…" : "Ask Hive…" }
+    private var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Orchestrator to work in \(s.title)…" : "Ask Orchestrator…" }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var summary: String {
         [s.inFolder ? s.providers.first(where: { $0.id == s.provider })?.label : nil, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
     }
-    private func send() { guard !blank else { return }; s.composer = draft; draft = ""; s.send() }
+    private func send() {
+        guard !blank && !sending else { return }
+        let text = draft, batch = files; sending = true
+        Task { if await s.send(text, files: batch) { if draft == text { draft = "" }; files.removeAll { batch.contains($0) } }; sending = false }
+    }
+    private func chooseFiles() {
+        let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
+        panel.begin { response in if response == .OK { files.append(contentsOf: panel.urls) } }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -965,14 +1044,20 @@ struct Composer: View {
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
             }
             VStack(spacing: 4) {
-                TextField(prompt, text: $draft, axis: .vertical).textFieldStyle(.plain).font(inter(15)).lineLimit(1...10).focused($focus).onSubmit(send).padding(.trailing, 6)
+                if !files.isEmpty {
+                    ScrollView(.horizontal) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in
+                        HStack { Text(url.lastPathComponent).font(inter(12)); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
+                    } } }
+                }
+                ChatEditor(text: $draft, submit: send).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 6) {
+                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
                     options
                     Spacer()
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(.plain).disabled(blank).help("Send")
+                    }.buttonStyle(.plain).disabled(blank || sending).help("Send")
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)

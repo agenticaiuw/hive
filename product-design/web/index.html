@@ -108,11 +108,12 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
   #menu { display:block; } .top { padding-left:18px; padding-right:14px; min-height:54px; } .col { padding-left:18px; padding-right:18px; } #ask { padding-left:12px; padding-right:12px; }
   .row b { width:112px; }
 }
+.attachment{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;margin:4px;border:1px solid var(--line-strong);border-radius:12px;font-size:13px;overflow-wrap:anywhere}.attachment img{width:44px;height:44px;object-fit:cover;border-radius:6px}.attachment button{padding:4px}.worker-link{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;border:1px solid var(--line-strong);border-radius:12px;color:var(--link)}.input-record{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:16px}.input-record summary{cursor:pointer;color:var(--muted)}
 </style>
 </head>
 <body>
 <aside>
-  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Hive</span></button>
+  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Orchestrator</span></button>
   <label class="find"><input id="find" type="search" placeholder="Search" aria-label="Search tasks" autocomplete="off"><kbd>⌘K</kbd></label>
   <nav id="threads"></nav>
   <div class="foot">
@@ -126,20 +127,21 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 <main>
   <header class="top">
     <button id="menu" aria-label="Menu"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6.5h14M3 13.5h14"/></svg></button>
-    <h1 id="title">Hive</h1><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
+    <h1 id="title">Orchestrator</h1><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
   </header>
   <div id="scroll"><div class="col" id="view"></div></div>
   <form id="ask">
     <div id="inbox"></div>
     <div id="need" hidden></div>
-    <div class="box"><textarea id="prompt" rows="1" placeholder="Ask Hive…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
+    <div id="attachments"></div><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask Orchestrator…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
     <div id="note" role="status"></div>
   </form>
 </main>
-<script>
+<script type="module">
+import { attachments, sendsOnEnter } from './chat.js';
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const HIDDEN = new Set(['orchestrator input', 'model input', 'session input', 'session configuration', 'tool result']);
+const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result']);
 const STEPS = new Set(['tool-item', 'tool', 'gate']);
 const ACTIVE = ['working', 'open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', queued: 'Queued', done: 'Done', dropped: 'Dropped' };
@@ -175,7 +177,7 @@ function renderSide() {
   let html;
   if (q) html = state.tasks.filter(t => t.title.toLowerCase().includes(q)).slice(0, 60).map(t => t.status === 'needs' || ACTIVE.includes(t.status) ? live(t) : past(t)).join('');
   else html = group('Needs you', needs, live, true) + group('Working', active, live) + group('Recent', rest.slice(0, shown), past)
-    + (rest.length > shown ? `<button class="item" onclick="shown+=80;renderSide()"><span>Show more</span></button>` : '');
+    + (rest.length > shown ? `<button class="item" onclick="showMore()"><span>Show more</span></button>` : '');
   $('#home').classList.toggle('on', view === 'chat' && !chat); $('#menu').classList.toggle('alert', needs.length > 0);
   document.querySelectorAll('.foot .item').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   if (html === sideSig) return;
@@ -184,7 +186,7 @@ function renderSide() {
 
 function renderTop() {
   const t = view === 'chat' && chat ? task() : null;
-  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Task #${chat}` : 'Hive') : TITLES[view];
+  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Task #${chat}` : 'Orchestrator') : TITLES[view];
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !(t.status === 'needs' || ACTIVE.includes(t.status));
   $('#need').hidden = !t?.need || t.status !== 'needs'; $('#need').textContent = t?.need || '';
@@ -192,7 +194,7 @@ function renderTop() {
   const waiting = view === 'chat' && !chat ? state.tasks.filter(x => x.status === 'needs') : [];
   $('#inbox').innerHTML = waiting.slice(0, 2).map(x => `<button type="button" class="ask" onclick="go('chat',${x.id})"><b>${esc(x.title)}</b><span>${esc(x.need || 'Needs you')}</span></button>`).join('')
     + (waiting.length > 2 ? `<button type="button" class="btn" onclick="document.body.classList.add('menu')">${waiting.length - 2} more need you</button>` : '');
-  $('#ask').hidden = view !== 'chat'; $('#prompt').placeholder = chat ? 'Reply…' : 'Ask Hive…';
+  $('#ask').hidden = view !== 'chat'; $('#prompt').placeholder = chat ? 'Reply…' : 'Ask Orchestrator…';
   $('#view').classList.toggle('wide', view === 'screen');
 }
 
@@ -226,7 +228,10 @@ function message(r) {
     return r.steps.length === 1 ? `<div class="step">${esc(r.steps[0].label)}</div>`
       : `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${r.steps.length} steps</summary>${lines}</details>`;
   }
+  if (['session input', 'model input'].includes(r.who)) return `<details class="input-record"><summary>${r.who === 'session input' ? 'Worker instructions · Orchestrator' : 'Worker turn input'}</summary><pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`;
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<a class="shot" href="${u}" target="_blank"><img src="${u}" loading="lazy" alt=""></a>`; } catch { return ''; }
+  const worker = !chat && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
+  if (worker) return `<button class="worker-link" onclick="go('chat',${r.task_id})">Open worker #${r.task_id} · ${esc(r.task_title || r.text)}</button>`;
   let text = r.text.replace(/<!--[\s\S]*?-->/g, '').trim();
   if (r.who.startsWith('owner')) return `<div class="msg me"><div>${esc(text)}</div></div>`;
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Needs you</span>' : '';
@@ -236,7 +241,8 @@ function message(r) {
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
     tag = `<button class="tag${done ? ' ok' : ''}" onclick="go('chat',${r.task_id})">${esc(r.task_title || `Task #${r.task_id}`)}</button>`;
   }
-  return `<div class="msg">${tag}${md(text)}</div>`;
+  const author = ['hive', 'orchestrator'].includes(r.who) ? 'Orchestrator' : r.who === 'handoff' ? 'Worker handoff' : 'Worker';
+  return `<div class="msg"><div class="label">${author}</div>${tag}${md(text)}</div>`;
 }
 
 function renderChat(stick) {
@@ -321,16 +327,25 @@ async function delRule(btn, id) {
 }
 
 const note = t => { $('#note').textContent = t; };
-const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim(); };
+const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = sending || (!b.value.trim() && !files.count); };
+let sending = false;
+const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
+$('#attach').onclick = () => $('#files').click();
 $('#prompt').oninput = grow;
-$('#prompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
+$('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = async e => {
   e.preventDefault();
-  const box = $('#prompt'), text = box.value.trim(); if (!text) return;
-  box.value = ''; grow(); note('');
-  try { await (chat ? api(`/api/tasks/${chat}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' })); await loadChat(true); }
-  catch (err) { box.value = text; grow(); note(err.message); }
+  const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat;
+  if (sending || (!draft.trim() && !batch.length)) return;
+  sending = true; grow(); note(batch.length ? 'Uploading attachments…' : '');
+  try {
+    const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
+    await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' }));
+    if (box.value === draft) box.value = ''; files.clear(batch); note(''); await loadChat(true);
+  } catch (err) { note(err.message); }
+  finally { sending = false; grow(); }
 };
+Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
 $('#menu').onclick = () => document.body.classList.add('menu');
@@ -353,10 +368,12 @@ async function tick() {
 async function start() {
   try { await api('/api/me'); }
   catch { try { await api('/api/login', {}); } catch (e) { $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return setTimeout(start, 5000); } }
+  const linkedTask = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (linkedTask) chat = linkedTask;
   renderTop(); await tick(); setInterval(tick, 4000);
   if (!matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
   fetch('/api/vm/screen').then(r => { $('.foot [data-view=screen]').hidden = !r.ok; }).catch(() => {});
 }
+addEventListener('hashchange', () => { const id = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (id) go('chat', id); });
 start();
 </script>
 </body>

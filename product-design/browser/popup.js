@@ -1,5 +1,6 @@
 // Toolbar popup: ask Hive about the current page, manage site rules, reconnect via Tailscale, and open the dashboard.
 import { api, conf, joinLocal, tailnet } from './hive.js';
+import { attachments, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
 
 const desktop = 'http://127.0.0.1:8791/';
@@ -20,16 +21,17 @@ async function desktopMatches(id, origin) {
 async function dashboardTab(root) {
   return (await chrome.tabs.query({ currentWindow: true })).find(t => { if (!t.url) return false; const u = new URL(t.url); return u.origin + u.pathname === root; });
 }
-async function openDashboard(c) {
+async function openDashboard(c, task = 0) {
+  const hash = task ? `#task=${task}` : '';
   const root = new URL('/', c.server).href;
-  if (await healthy(root)) { const tab = await dashboardTab(root); return tab ? chrome.tabs.update(tab.id, { active: true }) : chrome.tabs.create({ url: root }); }
+  if (await healthy(root)) { const tab = await dashboardTab(root); return tab ? chrome.tabs.update(tab.id, { active: true, url: root + hash }) : chrome.tabs.create({ url: root + hash }); }
   if (await healthy(desktop)) {
     const existing = await dashboardTab(desktop), tab = existing || await chrome.tabs.create({ url: desktop, active: false });
     let keep = false;
     try {
       for (let i = 0; i < 30 && (await chrome.tabs.get(tab.id)).status !== 'complete'; i++) await new Promise(res => setTimeout(res, 100));
       const [check] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: desktopMatches, args: [c.id, new URL(desktop).origin] });
-      if (check?.result) { await chrome.tabs.update(tab.id, { active: true }); keep = true; return; }
+      if (check?.result) { await chrome.tabs.update(tab.id, { active: true, url: desktop + hash }); keep = true; return; }
     } finally { if (!existing && !keep) await chrome.tabs.remove(tab.id).catch(() => {}); }
   }
   throw new Error('To open this dashboard, connect this computer to the same Tailscale network or open its paired Hive desktop app.');
@@ -39,17 +41,22 @@ async function show() {
   const c = await conf(); $('main').hidden = !c; if (!c) return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   let site = ''; try { site = /^https?:$/.test(new URL(tab.url).protocol) ? new URL(tab.url).hostname : ''; } catch {}
+  let sending = false;
+  const files = attachments({ root: document.body, picker: $('files'), list: $('attachments'), upload: (name, data) => api(c, `/api/files?node=browser&name=${encodeURIComponent(name)}`, { data }), error: message => { $('reply').textContent = message; } });
+  $('attach').onclick = () => $('files').click();
   $('ask').onsubmit = async (e) => {
-    e.preventDefault(); const text = $('text').value.trim(); if (!text) return;
-    $('reply').textContent = 'Sending…';
+    e.preventDefault(); const draft = $('text').value, batch = files.snapshot(); if (sending || (!draft.trim() && !batch.length)) return;
+    sending = true; $('send').disabled = true; $('reply').textContent = 'Sending…';
     try {
+      const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
       const r = await api(c, '/api/requests?wait=1', { text, node: `${c.name} (browser)`, context: { browser: c.id, ...(site ? { site, url: tab.url, title: tab.title } : {}) } });
-      $('reply').textContent = r.reply || 'Hive has it.'; $('text').value = '';
+      $('reply').textContent = r.reply || 'Orchestrator has it.'; if ($('text').value === draft) $('text').value = ''; files.clear(batch);
       await chrome.storage.local.set({ last: (r.tasks || []).map((t) => t.id) }); work(c);
     } catch (err) { $('reply').textContent = err.message; }
+    finally { sending = false; $('send').disabled = false; }
   };
   work(c); setInterval(() => work(c), 3000);
-  $('text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('ask').requestSubmit(); } };
+  $('text').onkeydown = (e) => { if (sendsOnEnter(e)) { e.preventDefault(); $('ask').requestSubmit(); } };
   if (site) {
     const rules = (await api(c, `/api/rules?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
     $('site').textContent = site;
@@ -74,7 +81,9 @@ async function work(c) {
   $('work').replaceChildren(...tasks.map(({ task, log }) => {
     const last = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text;
     const row = document.createElement('div'), body = document.createElement('span');
-    row.className = 'row'; body.textContent = task.title;
+    row.className = 'row'; body.textContent = `Open worker #${task.id} · ${task.title}`; row.role = 'button'; row.tabIndex = 0;
+    row.onclick = () => openDashboard(c, task.id).catch(e => { $('reply').textContent = e.message; });
+    row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
     if (last) body.append(Object.assign(document.createElement('small'), { textContent: last.slice(0, 240) }));
     if (task.status === 'working') row.append(Object.assign(document.createElement('i'), { className: 'spin' }));
     row.append(body); return row;

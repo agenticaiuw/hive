@@ -28,7 +28,7 @@ public static class Program
 }
 
 sealed record ProviderInfo(string Id, string Label, bool SignedIn, string Detail);
-sealed record ChatEntry(string Who, string Text);
+sealed record ChatEntry(string Who, string Text, int Task = 0);
 sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project);
 sealed record RuleItem(int Id, string Text, string Scope);
@@ -350,15 +350,19 @@ public sealed class MainWindow : Window
         var compBorder = new Border { Background = PanelBrush, BorderBrush = BorderBrushCol, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(10) };
         var compStack = new StackPanel();
         _composer.Height = 64;
-        _composer.KeyDown += async (_, e) =>
+        _composer.PreviewKeyDown += async (_, e) =>
         {
-            if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
             {
                 e.Handled = true;
                 await SendAsync();
             }
         };
+        compStack.Children.Add(_attachmentList);
         compStack.Children.Add(_composer);
+        AllowDrop = true;
+        PreviewDragOver += (_, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effects = DragDropEffects.Copy; e.Handled = true; } };
+        PreviewDrop += (_, e) => { if (e.Data.GetData(DataFormats.FileDrop) is string[] paths) { AttachFiles(paths); e.Handled = true; } };
 
         var compRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
         StyleCombo(_targetBox);
@@ -394,6 +398,9 @@ public sealed class MainWindow : Window
             if (!string.IsNullOrEmpty(f)) _composer.Text += (string.IsNullOrEmpty(_composer.Text) ? "" : " ") + $"@{f} ";
         };
         leftComp.Children.Add(atFileBtn);
+        var attachBtn = MakeBtn("Attach", small: true);
+        attachBtn.Click += (_, _) => { var picker = new OpenFileDialog { Multiselect = true }; if (picker.ShowDialog() == true) AttachFiles(picker.FileNames); };
+        leftComp.Children.Add(attachBtn);
 
         var sendBtn = MakeBtn("Send ↵", accent: true);
         sendBtn.Click += async (_, _) => await SendAsync();
@@ -753,7 +760,7 @@ public sealed class MainWindow : Window
                 {
                     var w = r?["who"]?.GetValue<string>() ?? "";
                     var txt = (r?["text"]?.GetValue<string>() ?? "").Trim();
-                    if (w != "orchestrator input" && !string.IsNullOrEmpty(txt)) next.Add(new ChatEntry(w, txt));
+                    if (w != "orchestrator input" && !string.IsNullOrEmpty(txt)) next.Add(new ChatEntry(w, txt, r?["task_id"]?.GetValue<int>() ?? 0));
                 }
                 var sig = $"{target}|{next.Count}|{(next.Count > 0 ? next[^1].Text.Length : 0)}";
                 if (sig != _lastChatSig)
@@ -962,25 +969,67 @@ public sealed class MainWindow : Window
         await RefreshProvidersAsync();
     }
 
+    private readonly List<string> _attachments = [];
+    private readonly WrapPanel _attachmentList = new();
+    private bool _sending;
+    private void AttachFiles(IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            if (!File.Exists(path)) continue;
+            if (new FileInfo(path).Length > 25 * 1024 * 1024) { SetStatus("Attachments must be 25 MB or smaller"); continue; }
+            _attachments.Add(path);
+        }
+        RenderAttachments();
+    }
+    private void RenderAttachments()
+    {
+        _attachmentList.Children.Clear();
+        foreach (var path in _attachments.ToArray())
+        {
+            var button = MakeBtn(Path.GetFileName(path) + " ×", small: true);
+            button.ToolTip = "Remove attachment";
+            button.Click += (_, _) => { _attachments.Remove(path); RenderAttachments(); };
+            _attachmentList.Children.Add(button);
+        }
+    }
+
     private async Task SendAsync()
     {
-        var text = _composer.Text.Trim();
-        if (string.IsNullOrEmpty(text)) return;
-        _composer.Text = "";
-        if (_runTarget == "local" || _selectedChat is < 0)
-        {
-            await SendLocalAsync(text);
-            return;
-        }
-        var bodyText = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
+        var draft = _composer.Text;
+        var batch = _attachments.ToArray();
+        if (_sending || (string.IsNullOrWhiteSpace(draft) && batch.Length == 0)) return;
         var tid = _selectedChat;
-        SetStatus("Sending to Orchestrator…");
-        var ok = tid is > 0
-            ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = bodyText }, 30)
-            : await ApiAsync("POST", "/api/requests?wait=1", new { text = bodyText, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 170);
-        SetStatus(ok != null ? "Sent" : "Server unreachable (switch to This Folder to run locally)");
-        await RefreshStateAsync();
-        await RefreshChatAsync();
+        var local = _runTarget == "local" || tid is < 0;
+        _sending = true;
+        try
+        {
+            var parts = new List<string> { draft.Trim() };
+            foreach (var path in batch)
+            {
+                if (new FileInfo(path).Length > 25 * 1024 * 1024) throw new IOException("Attachments must be 25 MB or smaller");
+                var data = Convert.ToBase64String(await File.ReadAllBytesAsync(path));
+                var uploaded = await ApiAsync("POST", $"/api/files?node=windows&name={Uri.EscapeDataString(Path.GetFileName(path))}", new { data }, 120);
+                var remote = uploaded?["path"]?.GetValue<string>() ?? throw new IOException($"Couldn't attach {Path.GetFileName(path)}");
+                parts.Add($"Attachment: {(local ? path : remote)}");
+            }
+            var text = string.Join("\n\n", parts.Where(p => !string.IsNullOrEmpty(p)));
+            if (local) await SendLocalAsync(text);
+            else
+            {
+                var bodyText = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
+                var ok = tid is > 0
+                    ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = bodyText }, 30)
+                    : await ApiAsync("POST", "/api/requests", new { text = bodyText, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 30);
+                if (ok == null) throw new IOException("Can't reach Hive; your draft is saved");
+            }
+            if (_composer.Text == draft) _composer.Text = "";
+            foreach (var path in batch) _attachments.Remove(path);
+            RenderAttachments(); SetStatus("Sent");
+            await RefreshStateAsync(); await RefreshChatAsync();
+        }
+        catch (Exception e) { SetStatus(e.Message); }
+        finally { _sending = false; }
     }
 
     private async Task SendLocalAsync(string text)
@@ -1345,6 +1394,17 @@ public sealed class MainWindow : Window
         }
         foreach (var entry in _log)
         {
+            if (_selectedChat == null && entry.Task > 0 && entry.Text.StartsWith("New task #"))
+            {
+                var open = MakeBtn($"Open worker #{entry.Task} · {entry.Text}", small: true);
+                open.Click += async (_, _) => { _selectedChat = entry.Task; _lastChatSig = ""; UpdateChatHeader(); RenderSidebar(); await RefreshChatAsync(); };
+                _chatStack.Children.Add(open); continue;
+            }
+            if (entry.Who is "session input" or "model input")
+            {
+                _chatStack.Children.Add(new Expander { Header = entry.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = new TextBox { Text = entry.Text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap } });
+                continue;
+            }
             var isOwner = entry.Who.StartsWith("owner", StringComparison.OrdinalIgnoreCase);
             var card = new Border
             {
@@ -1356,7 +1416,7 @@ public sealed class MainWindow : Window
             var stack = new StackPanel();
             stack.Children.Add(new TextBlock
             {
-                Text = entry.Who.ToUpperInvariant(),
+                Text = entry.Who is "hive" or "orchestrator" ? "Orchestrator" : entry.Who.ToUpperInvariant(),
                 FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = isOwner ? OrangeBrush : entry.Who == "needs you" ? RedBrush : entry.Who == "tool" ? MutedBrush : BlueBrush,

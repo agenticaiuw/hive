@@ -100,6 +100,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["inter.woff2"]) => {
             return Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
         }
+        ("GET", ["chat.js"]) => return Res::new(200, "text/javascript", include_str!("../../product-design/browser/chat.js")),
         ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),
         ("GET", ["health"]) => return Res::json(&json!({"ok":true,"version":hive.version})),
@@ -183,13 +184,13 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
             hive.wait_until(170_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
             let r = hive.db.get("select * from requests where id=?", args!(rid)).unwrap_or(json!({}));
-            let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who='owner')", args!(rid));
+            let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(rid));
             let c = &b["context"];
             let rules = ops::rules_for(hive, &[s(&b["node"])], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
             Res::json(&json!({"id":rid,"status":r["status"],"reply":r["reply"],"tasks":tasks,"rules":rules}))
         }
         ("GET", ["api", "requests", _]) => match hive.db.get("select id,status,reply from requests where id=?", args!(id(2))) {
-            Some(r) => Res::json(&json!({"request":r,"tasks":hive.db.all("select id,title,status,outcome,why,need from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who='owner')", args!(id(2)))})),
+            Some(r) => Res::json(&json!({"request":r,"tasks":hive.db.all("select id,title,status,outcome,why,need from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(id(2)))})),
             None => Res::err(404, "There is no such request."),
         },
         ("GET", ["api", "instructions", name]) => match hive.prompt(name) { Some(t) => Res::json(&json!({"text":t})), None => Res::err(404, "No such instructions.") },
@@ -240,7 +241,16 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
-        ("POST", ["api", "files"]) => Res::json(&json!({"path": hive.save_file(if req.q("name").is_empty() { "upload" } else { req.q("name") }, &req.body, if req.q("node").is_empty() { "dashboard" } else { req.q("node") }).to_string_lossy()})),
+        ("POST", ["api", "files"]) => {
+            // JSON/base64 also works over the browser extension's string-only tailnet transport.
+            let data = if req.headers.get("content-type").is_some_and(|v| v.starts_with("application/json")) {
+                match hive_protocol::b64::decode(&s(&b["data"])) { Some(d) => d, None => return Res::err(400, "Invalid attachment data") }
+            } else { req.body.clone() };
+            if data.len() > 25 * 1024 * 1024 { return Res::err(413, "Attachments must be 25 MB or smaller"); }
+            let path = hive.save_file(if req.q("name").is_empty() { "upload" } else { req.q("name") }, &data, if req.q("node").is_empty() { "dashboard" } else { req.q("node") });
+            if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) { return Res::err(500, "Couldn't save attachment"); }
+            Res::json(&json!({"path":path.to_string_lossy()}))
+        },
         ("GET", ["api", "files", _]) => match hive.db.get("select * from files where id=?", args!(id(2))) {
             Some(f) => match std::fs::read(hive.state.join("files").join(format!("{}-{}", id(2), s(&f["name"])))) { Ok(d) => Res::new(200, mime(&s(&f["name"])), d).header("Content-Disposition", &format!("inline; filename=\"{}\"", s(&f["name"]))), Err(_) => Res::err(404, "file gone") },
             None => Res::err(404, "no such file"),
@@ -354,6 +364,42 @@ mod tests {
             body: body.to_vec(),
             peer: peer.into(),
         }
+    }
+
+    #[test]
+    fn attachments_roundtrip_binary_and_json_with_safe_names() {
+        let (hive, state) = test_hive("attachments", true);
+        let key = new_token(&hive, "test");
+        let auth = format!("Bearer {key}");
+        let bytes = b"\x00\xffpicture\n";
+        for (body, ctype) in [(bytes.to_vec(), "application/octet-stream"), (json!({"data":hive_protocol::b64::encode(bytes)}).to_string().into_bytes(), "application/json")] {
+            let r = handle(&hive, req("POST", "/api/files", &[("name", "../photo.png")], &[("authorization", &auth), ("content-type", ctype)], &body, "127.0.0.1"));
+            assert_eq!(r.status, 200);
+            let value: Value = serde_json::from_slice(&r.body).unwrap();
+            let path = std::path::PathBuf::from(value["path"].as_str().unwrap());
+            assert_eq!(path.parent(), Some(state.join("files").as_path()));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let bad = handle(&hive, req("POST", "/api/files", &[], &[("authorization", &auth), ("content-type", "application/json")], br#"{"data":"%%%"}"#, "127.0.0.1"));
+        assert_eq!(bad.status, 400);
+        let denied = handle(&hive, req("POST", "/api/files", &[], &[], bytes, "192.0.2.1"));
+        assert_eq!(denied.status, 401);
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn historical_planner_messages_are_not_owner_replies() {
+        let (hive, state) = test_hive("authors", false);
+        hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
+        hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,0,'owner','Owner reply')", &[]);
+        hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')", &[]);
+        drop(hive);
+        let db = crate::db::Db::open(&state.join("hive.db").to_string_lossy());
+        let rows = db.all("select who from log order by id", &[]);
+        assert_eq!(rows[0]["who"], "orchestrator");
+        assert_eq!(rows[1]["who"], "owner");
+        assert_eq!(rows[2]["who"], "owner via mac");
+        drop(db); std::fs::remove_dir_all(state).ok();
     }
 
     #[test]
