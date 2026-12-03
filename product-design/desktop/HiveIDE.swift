@@ -305,7 +305,12 @@ final class IdeStore: ObservableObject {
     }
 
     // Moving between chats and pages.
-    func openHive() { page = .chat; runTarget = "all"; selectedChat = nil; log = []; refreshChat() }
+    func openHive() { page = .chat; runTarget = "all"; selectedProject = ""; selectedChat = nil; log = []; refreshChat() }
+    // A note in the top bar that clears itself.
+    private func flash(_ text: String) {
+        statusNote = text
+        Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
+    }
     func open(task id: Int) { page = .chat; runTarget = "all"; selectedChat = id; log = []; refreshChat() }
     func open(local lt: LocalThread) {
         page = .chat; runTarget = "local"; provider = lt.provider; selectedChat = lt.id; log = lt.log
@@ -371,7 +376,7 @@ final class IdeStore: ObservableObject {
         let cwd = activeCwd, pe = loginPath, me = self; statusNote = "\(op)…"
         Task.detached {
             let (ok, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
-            await MainActor.run { me.statusNote = ok ? "" : String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90)); me.refreshWorkspace() }
+            await MainActor.run { me.statusNote = ""; if !ok { me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))) }; me.refreshWorkspace() }
         }
     }
 
@@ -400,7 +405,7 @@ final class IdeStore: ObservableObject {
         statusNote = "Connecting…"
         Task.detached {
             let (_, out) = Self.runSync(bin, ["connect", "all"], cwd: NSHomeDirectory(), pathEnv: "")
-            await MainActor.run { [weak self] in self?.statusNote = String(out.replacingOccurrences(of: "\n", with: " · ").prefix(110)); self?.refreshProviders() }
+            await MainActor.run { [weak self] in self?.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " · ").prefix(110))); self?.refreshProviders() }
         }
     }
 
@@ -412,7 +417,7 @@ final class IdeStore: ObservableObject {
         Task {
             let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
                      else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 170) }
-            statusNote = ok != nil ? "" : "Can’t reach Hive"
+            if ok == nil { flash("Can’t reach Hive") }
             refreshState(); refreshChat()
         }
     }
@@ -921,7 +926,7 @@ struct ChatView: View {
           .defaultScrollAnchor(.bottom).scrollIndicators(.never)
           // A new message (or another chat) brings the end into view; a poll that changes nothing leaves your place alone.
           .onChange(of: s.log.last) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-          .onChange(of: s.selectedChat) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: s.selectedChat) { _, _ in opened = []; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
         }
         .overlay { if list.isEmpty && !s.waiting { Logo(size: 56) } }
     }
