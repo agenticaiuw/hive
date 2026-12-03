@@ -1827,7 +1827,7 @@ pub mod planner {
                 args!(before, query, query, query, project, project, limit.clamp(1, 20)),
             ).into_iter().map(|mut r| {
                 r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
-                r["followups"] = json!(self.db.all("select id,task_id,at,text from log where (request_id=? or task_id in (select id from tasks where request_id=?)) and who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
+                r["followups"] = json!(self.db.all("select id,task_id,at,text from log where request_id=? and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=? and l.who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
                 r
             }).collect()
         }
@@ -2080,17 +2080,19 @@ mod tests {
             hive.db.run("insert into requests(id,text) values(?,?)", args!(id, text));
             hive.db.run("insert into tasks(id,request_id,project) values(?,?,?)", args!(id, id, project));
         }
-        for (request, task, who) in [(2, 0, "owner"), (99, 3, "owner"), (4, 4, "worker")] {
+        for (request, task, who) in [(2, 2, "owner"), (99, 3, "owner"), (4, 4, "worker")] {
             hive.db.run("insert into log(request_id,task_id,who,text) values(?,?,?,'Needle followup')", args!(request, task, who));
         }
         let rows = hive.history("NEEDLE", "alpha", i64::MAX, 10);
         assert_eq!(rows.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![3, 2, 1]);
         assert_eq!(rows[0]["followups"][0]["task_id"], 3);
+        assert_eq!(rows[1]["followups"].as_array().unwrap().len(), 1);
         assert_eq!(hive.history("needle", "alpha", 3, 1)[0]["id"], 2);
         assert!(hive.history("absent", "", i64::MAX, 10).is_empty());
         for sql in [
             "explain query plan select 1 from log where request_id=2 and who='owner'",
             "explain query plan select 1 from tasks t join log l on l.task_id=t.id where t.request_id=3 and l.who='owner'",
+            "explain query plan select id,task_id,at,text from log where request_id=3 and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=3 and l.who='owner' order by id desc limit 20",
         ] {
             let plan = hive.db.all(sql, &[]);
             assert!(plan.iter().all(|r| !s(&r["detail"]).starts_with("SCAN")), "{plan:?}");
