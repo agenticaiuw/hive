@@ -64,7 +64,7 @@ public sealed class MainWindow : Window {
     private readonly List<ProjectItem> _projects = [];
     private readonly List<TaskItem> _tasks = [];
     private readonly List<RuleItem> _rules = [];
-    private readonly List<string> _memoryLines = [], _onlineNodes = [], _files = [];
+    private List<string> _memoryLines = [], _onlineNodes = [], _files = [];
     private readonly List<LocalThread> _localThreads = [];
     private List<ProviderInfo> _providers = [new("codex", "Codex", true, false, false, "Checking…"), new("claude", "Claude Code", true, false, false, "Checking…"), new("antigravity", "Antigravity", true, false, false, "Checking…")];
     private List<ChatEntry> _log = [];
