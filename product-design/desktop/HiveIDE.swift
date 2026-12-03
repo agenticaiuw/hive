@@ -83,7 +83,12 @@ func runAppleEventKit(_ raw: String) {
 
 // MARK: - Models & Store
 
-struct ProviderInfo: Identifiable { let id, label: String; var signedIn: Bool; var detail: String }
+struct ProviderInfo: Identifiable {
+    let id, label: String
+    var installed = true, signedIn = false, isDefault = false
+    var detail = "", loginUrl = "", loginCode = "", loginError = ""
+    var needsCode = false, pending = false
+}
 struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = "" }
 struct LocalThread: Identifiable { let id: Int; let provider, cwd: String; var title: String; var sessionId: String?; var running: Bool; var log: [ChatEntry] }
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
@@ -106,10 +111,11 @@ final class IdeStore: ObservableObject {
     @Published var facts: [Fact] = []
     @Published var page = Page.chat
     @Published var providers: [ProviderInfo] = [
-        .init(id: "codex", label: "Codex", signedIn: false, detail: "Checking…"),
-        .init(id: "claude", label: "Claude Code", signedIn: false, detail: "Checking…"),
-        .init(id: "antigravity", label: "Antigravity", signedIn: false, detail: "Checking…"),
+        .init(id: "codex", label: "Codex", detail: "Checking…"),
+        .init(id: "claude", label: "Claude Code", detail: "Checking…"),
+        .init(id: "antigravity", label: "Antigravity", detail: "Checking…"),
     ]
+    @Published var authCodes: [String: String] = [:]
     @Published var localThreads: [LocalThread] = []
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
@@ -181,42 +187,35 @@ final class IdeStore: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method; req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return try? JSONSerialization.jsonObject(with: data)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return nil }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = try? JSONSerialization.jsonObject(with: data)
+        if code == 200 { return obj }
+        if let err = (obj as? [String: Any])?["error"] as? String, !err.isEmpty { flash(err) }
+        return nil
     }
 
     func refreshAll() { refreshProviders(); refreshState(); refreshChat(); refreshWorkspace() }
 
-    func refreshProviders() {
-        let pe = loginPath
-        Task.detached {
-            let home = NSHomeDirectory(), fm = FileManager.default
-            let cBin = Self.findCli("codex", pathEnv: pe), cIn = cBin != nil && fm.fileExists(atPath: "\(home)/.codex/auth.json")
-            let codex = ProviderInfo(id: "codex", label: "Codex", signedIn: cIn, detail: cIn ? "Signed in" : (cBin != nil ? "Click Sign in" : "Not installed"))
-            let clBin = Self.findCli("claude", pathEnv: pe)
-            var clIn = false, clDet = clBin != nil ? "Click Sign in" : "Not installed"
-            if let b = clBin {
-                let (ok, out) = Self.runSync(b, ["auth", "status", "--json"], cwd: home, pathEnv: pe)
-                if ok, let j = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any], (j["loggedIn"] as? Bool) == true {
-                    clIn = true; clDet = "Signed in (\(j["subscriptionType"] as? String ?? "active"))"
-                }
-            }
-            let aBin = Self.findCli("agy", pathEnv: pe)
-            var aIn = false, aDet = aBin != nil ? "Click Sign in" : "Not installed"
-            if let b = aBin {
-                let (_, ver) = Self.runSync(b, ["--version"], cwd: home, pathEnv: pe)
-                if fm.fileExists(atPath: "\(home)/.gemini/antigravity/antigravity_state.pbtxt") || fm.fileExists(atPath: "\(home)/.gemini/antigravity/conversations") {
-                    aIn = true; let v = ver.trimmingCharacters(in: .whitespacesAndNewlines); aDet = v.isEmpty ? "Signed in" : "Signed in (\(v))"
-                }
-            }
-            let list = [codex, ProviderInfo(id: "claude", label: "Claude Code", signedIn: clIn, detail: clDet), ProviderInfo(id: "antigravity", label: "Antigravity", signedIn: aIn, detail: aDet)]
-            await MainActor.run { [weak self] in
-                guard let me = self else { return }
-                me.providers = list
-                if list.first(where: { $0.id == me.provider })?.signedIn != true, let ready = list.first(where: \.signedIn) { me.provider = ready.id }
-            }
+    private func applyAccounts(_ v: Any?) {
+        guard let j = v as? [String: Any], let arr = j["accounts"] as? [[String: Any]] else { return }
+        let list: [ProviderInfo] = arr.map { a in
+            let l = a["login"] as? [String: Any] ?? [:]
+            return ProviderInfo(
+                id: a["id"] as? String ?? "", label: a["label"] as? String ?? "",
+                installed: a["installed"] as? Bool ?? false, signedIn: a["signed_in"] as? Bool ?? false,
+                isDefault: a["default"] as? Bool ?? false, detail: a["detail"] as? String ?? "",
+                loginUrl: l["url"] as? String ?? "", loginCode: l["code"] as? String ?? "",
+                loginError: l["error"] as? String ?? "", needsCode: l["needs_code"] as? Bool ?? false,
+                pending: (l["state"] as? String) == "pending"
+            )
         }
+        providers = list
+        if list.first(where: { $0.id == provider })?.signedIn != true,
+           let pick = list.first(where: { $0.isDefault && $0.signedIn }) ?? list.first(where: \.signedIn) { provider = pick.id }
     }
+
+    func refreshProviders() { Task { applyAccounts(await api("GET", "/api/accounts")) } }
 
     func refreshState() {
         guard !pollingState else { return }
@@ -254,6 +253,7 @@ final class IdeStore: ObservableObject {
                 }
                 if next != facts { facts = next }
             }
+            if page == .accounts { applyAccounts(await api("GET", "/api/accounts")) }
         }
     }
 
@@ -392,11 +392,35 @@ final class IdeStore: ObservableObject {
     }
 
     func loginProvider(_ id: String) {
-        let cmd = id == "codex" ? "codex login" : id == "claude" ? "claude auth login" : "agy"
-        statusNote = ""
-        Task.detached {
-            _ = Self.runSync("/usr/bin/osascript", ["-e", "tell application \"Terminal\"\nactivate\ndo script \"\(cmd)\"\nend tell"], cwd: NSHomeDirectory(), pathEnv: "")
-            for _ in 0..<10 { try? await Task.sleep(nanoseconds: 3_000_000_000); await MainActor.run { [weak self] in self?.refreshProviders() } }
+        statusNote = "Starting server sign-in…"
+        Task {
+            let v = await api("POST", "/api/accounts/login", body: ["provider": id], timeout: 20)
+            statusNote = ""
+            applyAccounts(v)
+            if let u = providers.first(where: { $0.id == id })?.loginUrl, !u.isEmpty, let url = URL(string: u) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    func submitAccountCode(_ id: String) {
+        let code = (authCodes[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        authCodes[id] = ""
+        statusNote = "Completing sign-in…"
+        Task {
+            let v = await api("POST", "/api/accounts/code", body: ["provider": id, "code": code], timeout: 20)
+            statusNote = ""
+            applyAccounts(v)
+        }
+    }
+
+    func setDefaultProvider(_ id: String) {
+        Task {
+            if let v = await api("POST", "/api/accounts/default", body: ["provider": id]) {
+                applyAccounts(v)
+                provider = id
+            }
         }
     }
 
@@ -416,8 +440,8 @@ final class IdeStore: ObservableObject {
         let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider; statusNote = ""
         Task {
             let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                     else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 170) }
-            if ok == nil { flash("Can’t reach Hive") }
+                     else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 430) }
+            if ok == nil && statusNote.isEmpty { flash("Can’t reach Hive") }
             refreshState(); refreshChat()
         }
     }
@@ -942,7 +966,7 @@ struct Composer: View {
     private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Hive to work in \(s.title)…" : "Ask Hive…" }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var summary: String {
-        [s.inFolder ? s.providers.first(where: { $0.id == s.provider })?.label : nil, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
+        [s.providers.first(where: { $0.id == s.provider })?.label, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
     }
     private func send() { guard !blank else { return }; s.composer = draft; draft = ""; s.send() }
 
@@ -986,6 +1010,7 @@ struct Composer: View {
     private var options: some View {
         Menu {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
+            if s.providers.contains(where: { !$0.signedIn }) { Button("Sign in on server…") { s.show(.accounts) } }
             Toggle("Plan first", isOn: Binding(get: { s.mode == "plan" }, set: { s.mode = $0 ? "plan" : "build" }))
             Picker("Effort", selection: $s.effort) { Text("Fast").tag("fast"); Text("Default").tag("default"); Text("Deep").tag("deep") }.pickerStyle(.inline)
             if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { draft += (draft.isEmpty ? "" : " ") + "@\(f) " } }
@@ -1204,26 +1229,53 @@ struct DevicesPage: View {
     }
 }
 
-// The AI subscriptions this Mac can work with, and one switch to let them share Hive's rules and Knowledge Base.
+// The AI accounts signed in on your Hive Server (VM), plus local tool sharing.
 struct AccountsPage: View {
     @ObservedObject var s: IdeStore
     var body: some View {
         PageColumn {
+            SectionLabel(text: "On Hive Server").padding(.leading, -6)
             Card {
                 ForEach(Array(s.providers.enumerated()), id: \.element.id) { i, p in
                     if i > 0 { Hair() }
-                    HStack(spacing: 12) {
-                        Text(p.label).font(inter(14, .medium))
-                        Spacer()
-                        if p.signedIn { Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg) }
-                        else if p.detail == "Not installed" { Text(p.detail).font(inter(12.5)).foregroundStyle(Ink.faint) }
-                        else if p.detail != "Checking…" { Button("Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill(primary: true)) }
-                    }.padding(.horizontal, 14).frame(height: 52)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(p.label).font(inter(14, .medium))
+                                Text(p.detail).font(inter(12)).foregroundStyle(Ink.faint)
+                            }
+                            Spacer()
+                            if p.signedIn {
+                                if p.isDefault { Tag(text: "Default", color: Ink.honey, fill: Ink.honeyBg) }
+                                else { Button("Set default") { s.setDefaultProvider(p.id) }.buttonStyle(Pill()) }
+                                Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg)
+                            } else if p.installed && p.detail != "Checking…" {
+                                Button(p.pending ? "Retry" : "Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill(primary: true))
+                            }
+                        }
+                        if p.pending {
+                            HStack(spacing: 10) {
+                                if let u = URL(string: p.loginUrl), !p.loginUrl.isEmpty {
+                                    Button("Open sign-in page") { NSWorkspace.shared.open(u) }.buttonStyle(Pill())
+                                }
+                                if !p.loginCode.isEmpty {
+                                    Text("Code: \(p.loginCode)").font(mono(13)).foregroundStyle(Ink.honey).textSelection(.enabled)
+                                }
+                            }
+                            if p.needsCode {
+                                HStack(spacing: 8) {
+                                    Field(prompt: "Paste sign-in code or callback URL…", text: Binding(get: { s.authCodes[p.id] ?? "" }, set: { s.authCodes[p.id] = $0 })) { s.submitAccountCode(p.id) }
+                                    Button("Submit") { s.submitAccountCode(p.id) }.buttonStyle(Pill(primary: true))
+                                }
+                            }
+                        }
+                        if !p.loginError.isEmpty { Text(p.loginError).font(inter(12)).foregroundStyle(Ink.alert) }
+                    }.padding(.horizontal, 14).padding(.vertical, 12)
                 }
-            }.padding(.top, 10)
+            }
             Card {
                 HStack(spacing: 12) {
-                    Text("Share Hive’s rules and Knowledge Base with them").font(inter(14))
+                    Text("Share Hive’s rules and Knowledge Base with local CLIs").font(inter(14))
                     Spacer()
                     Button("Connect") { s.connectAllHarnesses() }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).frame(height: 52)

@@ -38,14 +38,15 @@ pub fn setup(state: &Path, _say: &dyn Fn(&str)) -> Result<PathBuf, String> {
 }
 
 pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()>, String> {
-    let engine = match std::fs::read_to_string(c.state.join("engine")).unwrap_or_default().trim() {
-        "claude" => {
-            let exe = setup::engine_bin(&c.state, "claude");
-            if !exe.exists() {
-                return Err(format!("Claude Code missing at {}; run hive-server to set up.", exe.display()));
-            }
-            hive::Engine::Claude { cmd: exe.to_string_lossy().into(), env: setup::engine_env(&c.state, "claude") }
-        }
+    let engine = match setup::engine(&c.state).as_str() {
+        "claude" => hive::Engine::Claude {
+            cmd: setup::engine_bin(&c.state, "claude").to_string_lossy().into(),
+            env: setup::engine_env(&c.state, "claude"),
+        },
+        "antigravity" => hive::Engine::Antigravity {
+            cmd: setup::engine_bin(&c.state, "antigravity").to_string_lossy().into(),
+            env: vec![],
+        },
         _ => hive::Engine::Codex {
             cmd: setup(&c.state, say)?.to_string_lossy().into(),
             env: setup::engine_env(&c.state, "codex"),

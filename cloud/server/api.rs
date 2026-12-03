@@ -239,6 +239,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
+        ("GET", ["api", "accounts"]) => Res::json(&crate::setup::accounts_status(&hive.state)),
+        ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
+        ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
+        ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
         ("POST", ["api", "files"]) => Res::json(&json!({"path": hive.save_file(if req.q("name").is_empty() { "upload" } else { req.q("name") }, &req.body, if req.q("node").is_empty() { "dashboard" } else { req.q("node") }).to_string_lossy()})),
         ("GET", ["api", "files", _]) => match hive.db.get("select * from files where id=?", args!(id(2))) {
@@ -502,18 +506,43 @@ pub mod tools {
         vec![
             tool(
                 "inspect",
-                "Read one project, task, request, worker, or scoped rules.",
+                "Inspect live project, task, request, rules, or workers (with elapsed/idle/last_event).",
                 json!({"kind":s("project|task|request|rules|worker"),"id":n("id"),"name":s("slug/scope")}),
                 &["kind", "id", "name"],
             ),
             history_tool(),
             memory_tool(),
+            tool(
+                "manage_worker",
+                "Supervise workers live: check_in, message, grant nodes, start queued, or drop.",
+                json!({"action":s("check_in|message|grant|start|drop"),"task":n("task id"),"text":s("message"),"nodes":{"type":"array","items":{"type":"string"}}}),
+                &["action", "task"],
+            ),
+            tool(
+                "rule",
+                "Add, update, replace, or delete scoped owner rules.",
+                json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id")}),
+                &["action"],
+            ),
+            tool(
+                "lock",
+                "Lock Hive repo files before direct self-editing until turn ends.",
+                json!({"files":{"type":"array","items":{"type":"string"}}}),
+                &["files"],
+            ),
+            tool("reinstall", "Test, build, and restart Hive server after direct self-edits.", json!({}), &[]),
         ]
     }
 
     pub fn worker(nodes: &[String]) -> Vec<Value> {
         let has = |k: &str| nodes.iter().any(|n| n == k);
         let mut t = vec![
+            tool(
+                "report_progress",
+                "Report milestone or blocker to owner & orchestrator.",
+                json!({"phase":s("plan|working|verifying|blocked"),"summary":s("progress & next step"),"blocker":s("optional blocker")}),
+                &["phase", "summary"],
+            ),
             tool(
                 "handoff",
                 "Handoff to another active task in same project/request (max 2 hops).",
@@ -560,6 +589,10 @@ pub mod tools {
     }
 
     pub fn for_mcp(t: &Value) -> Value {
-        json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]})
+        let mut out = json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]});
+        if matches!(t["name"].as_str(), Some("inspect" | "history" | "browser_devices")) {
+            out["annotations"] = json!({"readOnlyHint": true});
+        }
+        out
     }
 }
