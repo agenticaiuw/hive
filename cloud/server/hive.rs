@@ -1822,12 +1822,12 @@ pub mod planner {
         pub fn history(&self, query: &str, project: &str, before: i64, limit: i64) -> Vec<Value> {
             self.db.all(
                 "select r.id,r.at,r.node,r.text,(select json_group_array(json_object('id',t.id,'title',t.title,'project',t.project,'status',t.status,'outcome',t.outcome)) from tasks t where t.request_id=r.id) as tasks \
-                from requests r where r.id<? and (instr(lower(r.text),lower(?))>0 or exists (select 1 from log l where (l.request_id=r.id or l.task_id in (select id from tasks where request_id=r.id)) and l.who='owner' and instr(lower(l.text),lower(?))>0)) \
+                from requests r where r.id<? and (instr(lower(r.text),lower(?))>0 or exists (select 1 from log l where l.request_id=r.id and l.who='owner' and instr(lower(l.text),lower(?))>0) or exists (select 1 from tasks t join log l on l.task_id=t.id where t.request_id=r.id and l.who='owner' and instr(lower(l.text),lower(?))>0)) \
                 and (?='' or exists (select 1 from tasks t where t.request_id=r.id and t.project=?)) order by r.id desc limit ?",
-                args!(before, query, query, project, project, limit.clamp(1, 20)),
+                args!(before, query, query, query, project, project, limit.clamp(1, 20)),
             ).into_iter().map(|mut r| {
                 r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
-                r["followups"] = json!(self.db.all("select id,task_id,at,text from log where (request_id=? or task_id in (select id from tasks where request_id=?)) and who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
+                r["followups"] = json!(self.db.all("select id,task_id,at,text from log where request_id=? and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=? and l.who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
                 r
             }).collect()
         }
@@ -2071,6 +2071,32 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn history_matches_request_and_owner_followups_with_indexed_lookups() {
+        let hive = mk(None);
+        for (id, text, project) in [(1, "needle in request", "alpha"), (2, "direct followup", "alpha"), (3, "task followup", "alpha"), (4, "worker only", "alpha"), (5, "needle elsewhere", "beta")] {
+            hive.db.run("insert into requests(id,text) values(?,?)", args!(id, text));
+            hive.db.run("insert into tasks(id,request_id,project) values(?,?,?)", args!(id, id, project));
+        }
+        for (request, task, who) in [(2, 2, "owner"), (99, 3, "owner"), (4, 4, "worker")] {
+            hive.db.run("insert into log(request_id,task_id,who,text) values(?,?,?,'Needle followup')", args!(request, task, who));
+        }
+        let rows = hive.history("NEEDLE", "alpha", i64::MAX, 10);
+        assert_eq!(rows.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![3, 2, 1]);
+        assert_eq!(rows[0]["followups"][0]["task_id"], 3);
+        assert_eq!(rows[1]["followups"].as_array().unwrap().len(), 1);
+        assert_eq!(hive.history("needle", "alpha", 3, 1)[0]["id"], 2);
+        assert!(hive.history("absent", "", i64::MAX, 10).is_empty());
+        for sql in [
+            "explain query plan select 1 from log where request_id=2 and who='owner'",
+            "explain query plan select 1 from tasks t join log l on l.task_id=t.id where t.request_id=3 and l.who='owner'",
+            "explain query plan select id,task_id,at,text from log where request_id=3 and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=3 and l.who='owner' order by id desc limit 20",
+        ] {
+            let plan = hive.db.all(sql, &[]);
+            assert!(plan.iter().all(|r| !s(&r["detail"]).starts_with("SCAN")), "{plan:?}");
+        }
     }
 
     #[test]
