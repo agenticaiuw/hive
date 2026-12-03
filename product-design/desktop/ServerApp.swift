@@ -13,7 +13,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        NSApp.mainMenu = menu(); NSApp.activate(ignoringOtherApps: true)
+        NSApp.mainMenu = menu(); NSApp.appearance = NSAppearance(named: .darkAqua); NSApp.activate(ignoringOtherApps: true)
         if moveToApplications() { return }
         let p = Process(), out = Pipe()
         p.executableURL = Bundle.main.url(forAuxiliaryExecutable: "hive-server")
@@ -30,7 +30,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
 
     func show(_ url: URL) {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 680), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = "Hive"
+        // One dark sheet, as in the page it shows: the title bar takes the page's colour.
+        w.title = "Hive"; w.titleVisibility = .hidden; w.titlebarAppearsTransparent = true; w.backgroundColor = NSColor(srgbRed: 0x14 / 255, green: 0x11 / 255, blue: 0x0F / 255, alpha: 1)
         let web = WKWebView(frame: w.contentView!.bounds)
         web.autoresizingMask = [.width, .height]; web.uiDelegate = self; web.setValue(false, forKey: "drawsBackground")
         w.contentView = web; w.delegate = self; w.center(); w.makeKeyAndOrderFront(nil); web.load(URLRequest(url: url)); window = w
