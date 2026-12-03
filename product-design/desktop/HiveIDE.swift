@@ -279,7 +279,8 @@ final class IdeStore: ObservableObject {
     nonisolated static func entries(_ rows: [[String: Any]], inTask: Bool) -> [ChatEntry] {
         var out: [ChatEntry] = [], calls: [String: Int] = [:]
         for row in rows {
-            let who = row["who"] as? String ?? "", text = (row["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
+            let text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             if hidden.contains(who) || text.isEmpty { continue }
             guard ["tool-item", "tool", "gate", "image"].contains(who) else {
                 var e = ChatEntry(id: out.count, who: who, text: text)
@@ -746,7 +747,7 @@ struct Sidebar: View {
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(finding ? Ink.honey : Ink.line))
             .padding(.horizontal, 12).padding(.top, 42).padding(.bottom, 8)
             .background { Button("") { finding = true }.keyboardShortcut("k", modifiers: .command).opacity(0) }
-            ScrollView { LazyVStack(alignment: .leading, spacing: 1) { threads }.padding(.horizontal, 8).padding(.bottom, 12) }
+            ScrollView { LazyVStack(alignment: .leading, spacing: 1) { threads }.padding(.horizontal, 8).padding(.bottom, 12) }.scrollIndicators(.never)
             Hair()
             VStack(spacing: 1) {
                 SideRow(title: "Rules", icon: "checklist", on: s.page == .rules) { s.show(.rules) }
@@ -851,9 +852,9 @@ struct MessageView: View, Equatable {
         } else {
             VStack(alignment: .leading, spacing: 7) {
                 if e.task > 0 {
-                    Button { openTask(e.task) } label: { Tag(text: e.tag, color: e.who == "done" ? Ink.good : Ink.honey, fill: e.who == "done" ? Ink.goodBg : Ink.honeyBg) }.buttonStyle(.plain)
-                } else if e.who == "done" { Tag(text: "Done", color: Ink.good, fill: Ink.goodBg) }
-                else if e.who == "needs you" { Tag(text: "Needs you", color: Ink.alert, fill: Ink.alertBg) }
+                    Button { openTask(e.task) } label: { Text(e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(.plain)
+                } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
+                else if e.who == "needs you" { Text("Needs you").font(inter(13, .semibold)).foregroundStyle(Ink.alert) }
                 ForEach(Array(Prose.blocks(e.text).enumerated()), id: \.offset) { _, b in
                     if b.code {
                         ScrollView(.horizontal, showsIndicators: false) { Text(b.text).font(mono(12.5)).foregroundStyle(Ink.muted).textSelection(.enabled).padding(12) }
@@ -903,7 +904,8 @@ struct ChatView: View {
 
     var body: some View {
         let list = rows
-        ScrollView {
+        ScrollViewReader { proxy in
+          ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 ForEach(list) { row in
                     switch row {
@@ -913,9 +915,14 @@ struct ChatView: View {
                     }
                 }
                 if s.waiting { Spinner().padding(.vertical, 3) }
-            }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 22).frame(maxWidth: .infinity)
+                Color.clear.frame(height: 1).id("end")
+            }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
+          }
+          .defaultScrollAnchor(.bottom).scrollIndicators(.never)
+          // A new message (or another chat) brings the end into view; a poll that changes nothing leaves your place alone.
+          .onChange(of: s.log.last) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: s.selectedChat) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
         }
-        .defaultScrollAnchor(.bottom)
         .overlay { if list.isEmpty && !s.waiting { Logo(size: 56) } }
     }
 }

@@ -228,8 +228,9 @@ function message(r) {
       : `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${r.steps.length} steps</summary>${lines}</details>`;
   }
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<a class="shot" href="${u}" target="_blank"><img src="${u}" loading="lazy" alt=""></a>`; } catch { return ''; }
-  if (r.who.startsWith('owner')) return `<div class="msg me"><div>${esc(r.text.trim())}</div></div>`;
-  let text = r.text, tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Needs you</span>' : '';
+  let text = r.text.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (r.who.startsWith('owner')) return `<div class="msg me"><div>${esc(text)}</div></div>`;
+  let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Needs you</span>' : '';
   if (!chat && r.task_id) {
     const lead = `Task #${r.task_id} (${r.task_title}) `;
     if (text.startsWith(lead)) text = text.slice(lead.length);
