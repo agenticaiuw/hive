@@ -20,6 +20,8 @@ create virtual table if not exists memory_fts using fts5(tier, ref_id unindexed,
 create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
+create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
+create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
 create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
