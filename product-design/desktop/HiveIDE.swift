@@ -831,8 +831,7 @@ struct Workspace: View {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { files.append(url) } } }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) || provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
-                let type = provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) ? UTType.png : UTType.tiff
+            } else if let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: { $0.conforms(to: .image) }) {
                 provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
                     guard let data else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent("chat-\(UUID().uuidString).\(type.preferredFilenameExtension ?? "png")")
                     do { try data.write(to: url); DispatchQueue.main.async { files.append(url) } } catch { DispatchQueue.main.async { s.statusNote = "Couldn't read dropped picture" } }
@@ -846,7 +845,7 @@ struct Workspace: View {
             ChatView(s: s)
             Composer(s: s, files: $files)
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
-        }.onDrop(of: [UTType.fileURL, .png, .tiff], isTargeted: nil, perform: acceptDrop)
+        }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
     }
 }
 
