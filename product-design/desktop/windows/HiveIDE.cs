@@ -81,7 +81,8 @@ public sealed class MainWindow : Window
     private readonly ScrollViewer _chatScroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private readonly StackPanel _chatStack = new() { Margin = new Thickness(14) };
     private readonly TextBox _composer = MakeInput(multiline: true);
-    private readonly ComboBox _providerBox = new() { Width = 128 };
+    private readonly ComboBox _targetBox = new() { Width = 112 };
+    private readonly ComboBox _providerBox = new() { Width = 118 };
     private readonly TextBlock _statusLabel = new() { Foreground = MutedBrush, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
 
     private readonly Border _termPanel = new() { Background = BrushHex("#0B0B0E"), BorderBrush = BorderBrushCol, BorderThickness = new Thickness(0, 1, 0, 0), Visibility = Visibility.Collapsed };
@@ -116,7 +117,8 @@ public sealed class MainWindow : Window
 
     private string _selectedProject = "";
     private int? _selectedChat;
-    private string _provider = "hive";
+    private string _runTarget = "all";
+    private string _provider = "codex";
     private string _mode = "build";
     private string _effort = "default";
     private int _sidebarTab;
@@ -237,7 +239,7 @@ public sealed class MainWindow : Window
 
         var newThreadBtn = MakeBtn("+ Thread");
         newThreadBtn.Margin = new Thickness(6, 0, 0, 0);
-        newThreadBtn.Click += async (_, _) => { _selectedChat = null; _log = []; RenderChat(); await RefreshChatAsync(); };
+        newThreadBtn.Click += (_, _) => { _runTarget = "local"; _targetBox.SelectedIndex = 1; _selectedChat = null; _log = []; UpdateChatHeader(); RenderSidebar(); RenderChat(); };
         leftTop.Children.Add(newThreadBtn);
 
         var rightTop = new StackPanel { Orientation = Orientation.Horizontal };
@@ -359,18 +361,29 @@ public sealed class MainWindow : Window
         compStack.Children.Add(_composer);
 
         var compRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        StyleCombo(_targetBox);
+        _targetBox.Items.Add("All Devices");
+        _targetBox.Items.Add("This Folder");
+        _targetBox.SelectedIndex = 0;
+        _targetBox.SelectionChanged += async (_, _) =>
+        {
+            _runTarget = _targetBox.SelectedIndex == 1 ? "local" : "all";
+            if (_runTarget == "all") { if (_selectedChat is < 0) _selectedChat = null; _lastChatSig = ""; UpdateChatHeader(); RenderSidebar(); await RefreshChatAsync(); }
+            else { if (_selectedChat is null or >= 0) { _selectedChat = null; _log = []; RenderChat(); } UpdateChatHeader(); RenderSidebar(); }
+        };
         StyleCombo(_providerBox);
-        _providerBox.Items.Add("Hive");
+        _providerBox.Margin = new Thickness(6, 0, 0, 0);
         _providerBox.Items.Add("Codex");
         _providerBox.Items.Add("Claude Code");
         _providerBox.Items.Add("Antigravity");
         _providerBox.SelectedIndex = 0;
         _providerBox.SelectionChanged += (_, _) =>
         {
-            _provider = _providerBox.SelectedIndex switch { 1 => "codex", 2 => "claude", 3 => "antigravity", _ => "hive" };
+            _provider = _providerBox.SelectedIndex switch { 1 => "claude", 2 => "antigravity", _ => "codex" };
             UpdateChatHeader();
         };
         var leftComp = new StackPanel { Orientation = Orientation.Horizontal };
+        leftComp.Children.Add(_targetBox);
         leftComp.Children.Add(_providerBox);
 
         var atFileBtn = MakeBtn("@ File", small: true);
@@ -495,7 +508,7 @@ public sealed class MainWindow : Window
         KeyDown += async (_, e) =>
         {
             if ((Keyboard.Modifiers & ModifierKeys.Control) == 0) return;
-            if (e.Key == Key.N) { _selectedChat = null; _log = []; RenderChat(); await RefreshChatAsync(); }
+            if (e.Key == Key.N) { _runTarget = "local"; _targetBox.SelectedIndex = 1; _selectedChat = null; _log = []; UpdateChatHeader(); RenderSidebar(); RenderChat(); }
             else if (e.Key == Key.D) { _rightPane.Visibility = _rightPane.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible; }
             else if (e.Key == Key.J) { _termPanel.Visibility = _termPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible; _termHeader.Text = $"TERMINAL · {ActiveCwd}"; }
             else if (e.Key == Key.R) { await RefreshAllAsync(); }
@@ -723,7 +736,7 @@ public sealed class MainWindow : Window
             if (lt != null) { _log = [.. lt.Log]; RenderChat(); }
             return;
         }
-        if (_selectedChat == null && _provider != "hive") return;
+        if (_selectedChat == null && _runTarget != "all") return;
         if (_pollingChat) return;
         _pollingChat = true;
         var target = _selectedChat;
@@ -733,13 +746,14 @@ public sealed class MainWindow : Window
                 ? (await ApiAsync("GET", $"/api/tasks/{target}?session=1&after=0"))?["log"] as JsonArray
                 : await ApiAsync("GET", "/api/orchestrator?page=recent") as JsonArray;
 
-            if (_selectedChat == target && (target != null || _provider == "hive") && rows != null)
+            if (_selectedChat == target && (target != null || _runTarget == "all") && rows != null)
             {
                 var next = new List<ChatEntry>();
                 foreach (var r in rows)
                 {
                     var w = r?["who"]?.GetValue<string>() ?? "";
-                    if (w != "orchestrator input") next.Add(new ChatEntry(w, r?["text"]?.GetValue<string>() ?? ""));
+                    var txt = (r?["text"]?.GetValue<string>() ?? "").Trim();
+                    if (w != "orchestrator input" && !string.IsNullOrEmpty(txt)) next.Add(new ChatEntry(w, txt));
                 }
                 var sig = $"{target}|{next.Count}|{(next.Count > 0 ? next[^1].Text.Length : 0)}";
                 if (sig != _lastChatSig)
@@ -953,18 +967,18 @@ public sealed class MainWindow : Window
         var text = _composer.Text.Trim();
         if (string.IsNullOrEmpty(text)) return;
         _composer.Text = "";
-        if (_provider != "hive" || _selectedChat is < 0)
+        if (_runTarget == "local" || _selectedChat is < 0)
         {
             await SendLocalAsync(text);
             return;
         }
         var bodyText = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
         var tid = _selectedChat;
-        SetStatus("Sending to Hive…");
+        SetStatus("Sending to Orchestrator…");
         var ok = tid is > 0
             ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = bodyText }, 30)
-            : await ApiAsync("POST", "/api/requests?wait=1", new { text = bodyText, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort } }, 170);
-        SetStatus(ok != null ? "Sent" : "Server unreachable (use Codex/Claude/AGY locally)");
+            : await ApiAsync("POST", "/api/requests?wait=1", new { text = bodyText, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 170);
+        SetStatus(ok != null ? "Sent" : "Server unreachable (switch to This Folder to run locally)");
         await RefreshStateAsync();
         await RefreshChatAsync();
     }
@@ -1156,7 +1170,7 @@ public sealed class MainWindow : Window
         _sidebarList.Children.Clear();
         if (_sidebarTab == 0)
         {
-            AddSideRow("★ Orchestrator", _selectedChat == null && _provider == "hive", async () => { _provider = "hive"; _providerBox.SelectedIndex = 0; _selectedChat = null; _lastChatSig = ""; UpdateChatHeader(); RenderSidebar(); await RefreshChatAsync(); });
+            AddSideRow("★ Orchestrator", _selectedChat == null && _runTarget == "all", async () => { _runTarget = "all"; _targetBox.SelectedIndex = 0; _selectedChat = null; _lastChatSig = ""; UpdateChatHeader(); RenderSidebar(); await RefreshChatAsync(); });
             if (_localThreads.Count > 0)
             {
                 AddSideHeader("LOCAL THREADS");
@@ -1165,7 +1179,10 @@ public sealed class MainWindow : Window
                     var thread = lt;
                     AddSideRow($"{(thread.Running ? "🟡" : "🟢")} [{thread.Provider}] {thread.Title}", _selectedChat == thread.Id, () =>
                     {
+                        _runTarget = "local";
+                        _targetBox.SelectedIndex = 1;
                         _provider = thread.Provider;
+                        _providerBox.SelectedIndex = thread.Provider == "claude" ? 1 : thread.Provider == "antigravity" ? 2 : 0;
                         _selectedChat = thread.Id;
                         _log = [.. thread.Log];
                         UpdateChatHeader();
@@ -1183,8 +1200,8 @@ public sealed class MainWindow : Window
                 var prefix = string.IsNullOrEmpty(task.Project) ? "" : $"[{task.Project}] ";
                 AddSideRow($"{dot} {prefix}{task.Title}", _selectedChat == task.Id, async () =>
                 {
-                    _provider = "hive";
-                    _providerBox.SelectedIndex = 0;
+                    _runTarget = "all";
+                    _targetBox.SelectedIndex = 0;
                     _selectedChat = task.Id;
                     _lastChatSig = "";
                     UpdateChatHeader();
@@ -1195,17 +1212,21 @@ public sealed class MainWindow : Window
         }
         else if (_sidebarTab == 1)
         {
-            AddAccountCard("Hive Orchestrator", _onlineNodes.Count > 0, "Cloud / Local Server", _provider == "hive", async () =>
+            AddSideHeader("HIVE SERVER");
+            AddAccountCard("Hive Server", _onlineNodes.Count > 0, _onlineNodes.Count == 0 ? "Connecting…" : $"Connected · {_onlineNodes.Count} device(s) online", _runTarget == "all", "Open Orchestrator", async () =>
             {
-                _provider = "hive"; _providerBox.SelectedIndex = 0; _selectedChat = null; _sidebarTab = 0; UpdateSidebarChrome(); RenderSidebar(); await RefreshChatAsync();
+                _runTarget = "all"; _targetBox.SelectedIndex = 0; _selectedChat = null; _sidebarTab = 0; UpdateSidebarChrome(); RenderSidebar(); await RefreshChatAsync();
             }, null);
+            AddSideHeader("AI SUBSCRIPTIONS");
             foreach (var p in _providers)
             {
                 var prov = p;
-                AddAccountCard(prov.Label, prov.SignedIn, prov.Detail, _provider == prov.Id, () =>
+                AddAccountCard(prov.Label, prov.SignedIn, prov.Detail, _provider == prov.Id, "Use Locally", () =>
                 {
+                    _runTarget = "local";
+                    _targetBox.SelectedIndex = 1;
                     _provider = prov.Id;
-                    _providerBox.SelectedIndex = prov.Id == "codex" ? 1 : prov.Id == "claude" ? 2 : 3;
+                    _providerBox.SelectedIndex = prov.Id == "claude" ? 1 : prov.Id == "antigravity" ? 2 : 0;
                     _selectedChat = null; _log = []; _sidebarTab = 0; UpdateSidebarChrome(); RenderSidebar(); UpdateChatHeader(); RenderChat();
                     return Task.CompletedTask;
                 }, () => LoginProvider(prov.Id));
@@ -1255,7 +1276,7 @@ public sealed class MainWindow : Window
         _sidebarList.Children.Add(b);
     }
 
-    private void AddAccountCard(string name, bool signedIn, string detail, bool active, Func<Task> onUse, Action? onLogin)
+    private void AddAccountCard(string name, bool signedIn, string detail, bool active, string useLabel, Func<Task> onUse, Action? onLogin)
     {
         var card = new Border { Background = CardBrush, CornerRadius = new CornerRadius(6), Padding = new Thickness(10), Margin = new Thickness(4, 4, 4, 4) };
         var stack = new StackPanel();
@@ -1273,7 +1294,7 @@ public sealed class MainWindow : Window
         stack.Children.Add(top);
         stack.Children.Add(new TextBlock { Text = detail, Foreground = MutedBrush, FontSize = 11.5, Margin = new Thickness(0, 3, 0, 6) });
         var btns = new StackPanel { Orientation = Orientation.Horizontal };
-        var useBtn = MakeBtn("Use", small: true);
+        var useBtn = MakeBtn(useLabel, small: true);
         useBtn.Click += async (_, _) => await onUse();
         btns.Children.Add(useBtn);
         if (onLogin != null)
@@ -1303,7 +1324,7 @@ public sealed class MainWindow : Window
         }
         else
         {
-            _chatHeader.Text = _provider == "hive" ? "Orchestrator · pinned" : $"{_provider.ToUpperInvariant()} · New local thread";
+            _chatHeader.Text = _runTarget == "all" ? "Orchestrator · All Devices" : $"{_provider.ToUpperInvariant()} · This Folder";
         }
     }
 
@@ -1314,7 +1335,7 @@ public sealed class MainWindow : Window
         {
             _chatStack.Children.Add(new TextBlock
             {
-                Text = "Pick a project folder above, choose Hive / Codex / Claude Code / Antigravity below, and start building.",
+                Text = "Pick a project folder above, choose All Devices or This Folder with Codex / Claude Code / Antigravity below, and start building.",
                 Foreground = MutedBrush,
                 FontSize = 13,
                 Margin = new Thickness(0, 18, 0, 0),
@@ -1324,9 +1345,10 @@ public sealed class MainWindow : Window
         }
         foreach (var entry in _log)
         {
+            var isOwner = entry.Who.StartsWith("owner", StringComparison.OrdinalIgnoreCase);
             var card = new Border
             {
-                Background = entry.Who == "owner" ? OwnerCardBrush : CardBrush,
+                Background = isOwner ? OwnerCardBrush : CardBrush,
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(10),
                 Margin = new Thickness(0, 0, 0, 8)
@@ -1337,7 +1359,7 @@ public sealed class MainWindow : Window
                 Text = entry.Who.ToUpperInvariant(),
                 FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
-                Foreground = entry.Who == "owner" ? OrangeBrush : entry.Who == "needs you" ? RedBrush : entry.Who == "tool" ? MutedBrush : BlueBrush,
+                Foreground = isOwner ? OrangeBrush : entry.Who == "needs you" ? RedBrush : entry.Who == "tool" ? MutedBrush : BlueBrush,
                 Margin = new Thickness(0, 0, 0, 4)
             });
             stack.Children.Add(new TextBox

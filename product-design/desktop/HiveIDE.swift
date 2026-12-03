@@ -105,7 +105,8 @@ final class IdeStore: ObservableObject {
     @Published var localThreads: [LocalThread] = []
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
-    @Published var provider = "hive"
+    @Published var runTarget = "all"
+    @Published var provider = "codex"
     @Published var mode = "build"
     @Published var effort = "default"
     @Published var sidebarTab = 0
@@ -242,7 +243,7 @@ final class IdeStore: ObservableObject {
 
     func refreshChat() {
         if let tid = selectedChat, tid < 0 { if let lt = localThreads.first(where: { $0.id == tid }), lt.log != log { log = lt.log }; return }
-        if selectedChat == nil && provider != "hive" { return }
+        if selectedChat == nil && runTarget != "all" { return }
         guard !pollingChat else { return }
         pollingChat = true
         let target = selectedChat
@@ -251,10 +252,11 @@ final class IdeStore: ObservableObject {
             let rows: [[String: Any]] = if let tid = target {
                 (await api("GET", "/api/tasks/\(tid)?session=1&after=0") as? [String: Any])?["log"] as? [[String: Any]] ?? []
             } else { (await api("GET", "/api/orchestrator?page=recent") as? [[String: Any]]) ?? [] }
-            if selectedChat == target && (target != nil || provider == "hive") {
+            if selectedChat == target && (target != nil || runTarget == "all") {
                 let next = rows.enumerated().compactMap { i, row -> ChatEntry? in
                     let w = row["who"] as? String ?? ""
-                    return w == "orchestrator input" ? nil : ChatEntry(id: i, who: w, text: row["text"] as? String ?? "")
+                    let txt = (row["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (w == "orchestrator input" || txt.isEmpty) ? nil : ChatEntry(id: i, who: w, text: txt)
                 }
                 if next != log { log = next }
             }
@@ -342,13 +344,13 @@ final class IdeStore: ObservableObject {
 
     func send() {
         let text = composer.trimmingCharacters(in: .whitespacesAndNewlines); guard !text.isEmpty else { return }; composer = ""
-        if provider != "hive" || (selectedChat ?? 0) < 0 { sendLocal(text); return }
+        if runTarget == "local" || (selectedChat ?? 0) < 0 { sendLocal(text); return }
         let bodyText = mode == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort; statusNote = "Sending to Hive…"
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider; statusNote = "Sending to Orchestrator…"
         Task {
             let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                     else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff]], timeout: 170) }
-            statusNote = ok != nil ? "Sent" : "Server unreachable (use Codex/Claude/AGY locally)"
+                     else { await api("POST", "/api/requests?wait=1", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 170) }
+            statusNote = ok != nil ? "Sent" : "Server unreachable (switch to This Folder to run locally)"
             refreshState(); refreshChat()
         }
     }
@@ -518,7 +520,7 @@ struct ContentView: View {
             Button("⎇ \(st.gitBranch.isEmpty ? "—" : "\(st.gitBranch) (\(st.gitChanges.count))")") { st.branchInput = st.gitBranch; st.showBranchSheet = true }
             Picker("", selection: $st.mode) { Text("Build").tag("build"); Text("Plan").tag("plan") }.pickerStyle(.segmented).frame(width: 110)
             Picker("", selection: $st.effort) { Text("Default").tag("default"); Text("Fast").tag("fast"); Text("Deep").tag("deep") }.frame(width: 90)
-            Button("+ Thread") { st.selectedChat = nil; st.log = []; st.refreshChat() }.keyboardShortcut("n", modifiers: .command)
+            Button("+ Thread") { st.runTarget = "local"; st.selectedChat = nil; st.log = [] }.keyboardShortcut("n", modifiers: .command)
             Spacer()
             Text(st.onlineNodes.isEmpty ? "● Server" : "● " + st.onlineNodes.prefix(3).joined(separator: "  ● ")).font(.caption).foregroundColor(.secondary).lineLimit(1)
             Button("Changes") { st.showRight.toggle(); if st.showRight { st.refreshWorkspace() } }.keyboardShortcut("d", modifiers: .command)
@@ -537,18 +539,20 @@ struct ContentView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if st.sidebarTab == 0 {
-                        sideRow("★ Orchestrator", st.selectedChat == nil && st.provider == "hive") { st.provider = "hive"; st.selectedChat = nil; st.refreshChat() }
+                        sideRow("★ Orchestrator", st.selectedChat == nil && st.runTarget == "all") { st.runTarget = "all"; st.selectedChat = nil; st.refreshChat() }
                         if !st.localThreads.isEmpty {
                             Text("LOCAL THREADS").font(.caption2).foregroundColor(.secondary).padding(.top, 6).padding(.horizontal, 8)
-                            ForEach(st.localThreads) { lt in sideRow("\(lt.running ? "🟡" : "🟢") [\(lt.provider)] \(lt.title)", st.selectedChat == lt.id) { st.provider = lt.provider; st.selectedChat = lt.id; st.log = lt.log } }
+                            ForEach(st.localThreads) { lt in sideRow("\(lt.running ? "🟡" : "🟢") [\(lt.provider)] \(lt.title)", st.selectedChat == lt.id) { st.runTarget = "local"; st.provider = lt.provider; st.selectedChat = lt.id; st.log = lt.log } }
                         }
                         Text("HIVE TASKS").font(.caption2).foregroundColor(.secondary).padding(.top, 6).padding(.horizontal, 8)
                         ForEach(st.tasks.filter { st.selectedProject.isEmpty || $0.project == st.selectedProject }) { t in
-                            sideRow("\(t.status == "needs" ? "🔴" : (t.status == "working" || t.status == "open") ? "🟡" : "○") \(t.project.isEmpty ? "" : "[\(t.project)] ")\(t.title)", st.selectedChat == t.id) { st.provider = "hive"; st.selectedChat = t.id; st.refreshChat() }
+                            sideRow("\(t.status == "needs" ? "🔴" : (t.status == "working" || t.status == "open") ? "🟡" : "○") \(t.project.isEmpty ? "" : "[\(t.project)] ")\(t.title)", st.selectedChat == t.id) { st.runTarget = "all"; st.selectedChat = t.id; st.refreshChat() }
                         }
                     } else if st.sidebarTab == 1 {
-                        accountRow("Hive Orchestrator", !st.onlineNodes.isEmpty, "Oracle VM · Remote", st.provider == "hive", { st.provider = "hive"; st.selectedChat = nil; st.sidebarTab = 0; st.refreshChat() }, nil)
-                        ForEach(st.providers) { p in accountRow(p.label, p.signedIn, p.detail, st.provider == p.id, { st.provider = p.id; st.selectedChat = nil; st.log = []; st.sidebarTab = 0 }, { st.loginProvider(p.id) }) }
+                        Text("HIVE SERVER").font(.caption2).foregroundColor(.secondary).padding(.top, 4).padding(.horizontal, 8)
+                        accountRow("Hive Server", !st.onlineNodes.isEmpty, st.onlineNodes.isEmpty ? "Connecting…" : "Connected · \(st.onlineNodes.count) device(s) online", st.runTarget == "all", "Open Orchestrator", { st.runTarget = "all"; st.selectedChat = nil; st.sidebarTab = 0; st.refreshChat() }, nil)
+                        Text("AI SUBSCRIPTIONS").font(.caption2).foregroundColor(.secondary).padding(.top, 8).padding(.horizontal, 8)
+                        ForEach(st.providers) { p in accountRow(p.label, p.signedIn, p.detail, st.provider == p.id, "Use Locally", { st.runTarget = "local"; st.provider = p.id; st.selectedChat = nil; st.log = []; st.sidebarTab = 0 }, { st.loginProvider(p.id) }) }
                         Divider().padding(.vertical, 6)
                         Button("⚡ Wire MCP + Hooks (All)") { st.connectAllHarnesses() }.frame(maxWidth: .infinity).padding(.horizontal, 8)
                     } else if st.sidebarTab == 2 {
@@ -565,11 +569,11 @@ struct ContentView: View {
         Button(action: action) { Text(title).font(.system(size: 12.5)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 6).background(sel ? Color.orange.opacity(0.18) : .clear).cornerRadius(6) }.buttonStyle(.plain).padding(.horizontal, 6)
     }
 
-    func accountRow(_ name: String, _ signedIn: Bool, _ detail: String, _ active: Bool, _ onUse: @escaping () -> Void, _ onLogin: (() -> Void)?) -> some View {
+    func accountRow(_ name: String, _ signedIn: Bool, _ detail: String, _ active: Bool, _ useLabel: String, _ onUse: @escaping () -> Void, _ onLogin: (() -> Void)?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack { Circle().fill(signedIn ? Color.green : .red).frame(width: 8, height: 8); Text(name).font(.system(size: 13, weight: .semibold)); Spacer(); if active { Text("Active").font(.caption2).foregroundColor(.orange) } }
             Text(detail).font(.caption).foregroundColor(.secondary)
-            HStack { Button("Use", action: onUse).controlSize(.small); if let onLogin { Button(signedIn ? "Re-sign in" : "Sign in", action: onLogin).controlSize(.small) } }
+            HStack { Button(useLabel, action: onUse).controlSize(.small); if let onLogin { Button(signedIn ? "Re-sign in" : "Sign in", action: onLogin).controlSize(.small) } }
         }.padding(10).background(Color.white.opacity(0.04)).cornerRadius(8).padding(.horizontal, 8)
     }
 
@@ -579,22 +583,31 @@ struct ContentView: View {
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if st.log.isEmpty { Text("Pick a project folder above, choose Hive / Codex / Claude Code / Antigravity below, and start building.").foregroundColor(.secondary).padding(.top, 20) }
+                    VStack(alignment: .leading, spacing: 10) {
+                        if st.log.isEmpty { Text("Pick a project folder above, choose All Devices or This Folder with Codex / Claude Code / Antigravity below, and start building.").foregroundColor(.secondary).padding(.top, 20) }
                         ForEach(st.log) { r in
+                            let isOwner = r.who.hasPrefix("owner")
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(r.who.uppercased()).font(.caption2.bold()).foregroundColor(r.who == "owner" ? .orange : r.who == "needs you" ? .red : r.who == "tool" ? .secondary : .blue)
+                                Text(r.who.uppercased()).font(.caption2.bold()).foregroundColor(isOwner ? .orange : r.who == "needs you" ? .red : r.who == "tool" ? .secondary : .blue)
                                 Text(r.text).font(r.who == "tool" ? .system(size: 11.5, design: .monospaced) : .system(size: 13.5)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }.padding(10).background(Color.white.opacity(r.who == "owner" ? 0.06 : 0.025)).cornerRadius(8)
+                            }.padding(10).background(Color.white.opacity(isOwner ? 0.06 : 0.025)).cornerRadius(8)
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(14)
-                }.onChange(of: st.log.count) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+                .onAppear { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: st.log) { _, _ in DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
             VStack(spacing: 6) {
                 TextEditor(text: $st.composer).font(.system(size: 13.5)).frame(height: 64).scrollContentBackground(.hidden).padding(6).background(Color.white.opacity(0.05)).cornerRadius(8)
                 HStack(spacing: 8) {
-                    Picker("", selection: $st.provider) { Text("Hive").tag("hive"); Text("Codex").tag("codex"); Text("Claude Code").tag("claude"); Text("Antigravity").tag("antigravity") }.frame(width: 136)
+                    Picker("", selection: $st.runTarget) { Text("All Devices").tag("all"); Text("This Folder").tag("local") }
+                        .pickerStyle(.segmented).frame(width: 175)
+                        .onChange(of: st.runTarget) { _, next in
+                            if next == "all" { if (st.selectedChat ?? 0) < 0 { st.selectedChat = nil }; st.refreshChat() }
+                            else if (st.selectedChat ?? 0) >= 0 { st.selectedChat = nil; st.log = [] }
+                        }
+                    Picker("", selection: $st.provider) { Text("Codex").tag("codex"); Text("Claude Code").tag("claude"); Text("Antigravity").tag("antigravity") }.frame(width: 126)
                     Button("@ File") { if let f = st.selectedFile ?? st.selectedChange { st.composer += (st.composer.isEmpty ? "" : " ") + "@\(f) " } }.controlSize(.small)
                     Text(st.statusNote.isEmpty ? st.providers.map { "\($0.label) \($0.signedIn ? "✓" : "○")" }.joined(separator: " · ") : st.statusNote).font(.caption).foregroundColor(.secondary).lineLimit(1)
                     Spacer()
@@ -657,7 +670,7 @@ struct ContentView: View {
             if let t = st.tasks.first(where: { $0.id == tid }) { return "#\(tid) · \(t.title) [\(t.status)]" }
             return "Task #\(tid)"
         }
-        return st.provider == "hive" ? "Orchestrator · pinned" : "\(st.provider.uppercased()) · New local thread"
+        return st.runTarget == "all" ? "Orchestrator · All Devices" : "\(st.provider.uppercased()) · This Folder"
     }
 }
 
