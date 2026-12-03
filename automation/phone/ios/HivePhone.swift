@@ -94,6 +94,12 @@ final class HivePhone: XCTestCase {
         shot("Settings, swiped")
         let fields = call("POST", "/session/\(sid)/elements", ["using": "class name", "value": "XCUIElementTypeSearchField"])["value"] as? [[String: String]] ?? []
         if let f = fields.first?["ELEMENT"] {
+            let frame = XCUIApplication(bundleIdentifier: "com.apple.Preferences").searchFields.firstMatch.frame
+            let began = Date()
+            _ = call("POST", "/session/\(sid)/actions", ["actions": [["type": "pointer", "id": "finger", "parameters": ["pointerType": "touch"], "actions": [
+                ["type": "pointerMove", "duration": 0, "x": frame.midX, "y": frame.midY], ["type": "pointerDown", "button": 0], ["type": "pointerUp", "button": 0]]]]])
+            XCTAssertLessThan(Date().timeIntervalSince(began), 10, "tapping another app must return promptly")
+            XCTAssertFalse((call("GET", "/session/\(sid)/source")["value"] as? String ?? "").isEmpty)
             _ = call("POST", "/session/\(sid)/element/\(f)/value", ["value": ["Wi"]])
             _ = call("POST", "/session/\(sid)/wda/keys", ["value": ["-", "F", "i"]]); shot("Settings, typed")
         }
@@ -227,7 +233,7 @@ final class Runner {
     private static func text(_ b: [String: Any]) -> String { (b["value"] as? [Any])?.map { "\($0)" }.joined() ?? b["text"] as? String ?? "" }
     private func touch(_ b: [String: Any]) -> (Int, Any) {
         guard let steps = (b["actions"] as? [[String: Any]])?.first?["actions"] as? [[String: Any]] else { return Runner.fail(400, "invalid argument", "no pointer actions") }
-        let origin = XCUIApplication(bundleIdentifier: Runner.springboard).coordinate(withNormalizedOffset: .zero)
+        let origin = target().1.coordinate(withNormalizedOffset: .zero)
         let at = { (p: CGPoint) in origin.withOffset(CGVector(dx: p.x, dy: p.y)) }
         var start: CGPoint?, end: CGPoint?, down = false, hold = 0.0, glide = 0.0
         for a in steps {
