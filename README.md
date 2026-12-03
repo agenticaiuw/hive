@@ -52,7 +52,7 @@ It runs as its own `hive` user, never root. A Mac or PC that's only a server can
 
 ### Move your Hive Server to another device
 
-Start on your laptop, then move Hive to an old computer or cloud VM anytime without losing tasks, rules, memory, files or iPhone pairing:
+Start on your laptop, then move Hive to an old computer or cloud VM anytime without losing tasks, rules, your Knowledge Base, files or iPhone pairing:
 
 - **Direct move over Tailscale (no file copying):** Install Hive Server on the new computer and sign in to the same Tailscale account. Setup (and **Dashboard → Nodes → Hive Server**) spots your running Hive and offers a one-click **Move from … here** button, which copies everything over Tailscale, turns off the old server, and points your devices to the new one automatically.
 - **Backup file (works offline or across accounts):** In **Dashboard → Nodes → Hive Server**, click **Download backup** (`hive-backup.tar`) and **Turn off server here**, then click **Restore backup** on the new server's setup page or dashboard. On a headless server, `hive-server export backup.tar`, `hive-server import backup.tar`, and `hive-server retire` do the same thing.

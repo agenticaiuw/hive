@@ -1,18 +1,41 @@
 <!doctype html>
-<meta charset="utf-8"><title>Hive</title>
+<meta charset="utf-8"><meta name="color-scheme" content="dark"><title>Hive</title>
 <style>
-:root{color-scheme:light dark;--line:#8884;--muted:#888}
-body{width:340px;margin:0;padding:12px;font:13px/1.4 -apple-system,system-ui,sans-serif}
-input,textarea{box-sizing:border-box;width:100%;margin:0 0 6px;padding:6px;font:inherit;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}
-textarea{height:64px;resize:vertical}button{font:inherit;padding:5px 12px;border-radius:6px;border:1px solid var(--line);cursor:pointer}
-ul{margin:4px 0 0;padding-left:18px}#rules li{margin-bottom:6px}#rules button{margin-left:8px}.muted{color:var(--muted)}[hidden]{display:none}
-footer{border-top:1px solid var(--line);margin-top:12px;padding-top:8px}
+/* Hive's look, as in the dashboard: warm ink, cream text, honey for the one main action, Inter throughout. Dark only. */
+@font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
+:root{color-scheme:dark;--bg:#14110f;--surface:#1c1916;--surface-2:#25211d;--fg:#f6f1e6;--muted:#b5ada2;--faint:#8a8277;--honey:#f0b43a;--honey-hover:#f6c358;--ink:#1d1404;--link:#e8c58c;--alert:#f08a6c;--line:#2d2924;--line-strong:#48413a;--good:#8fc79a}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{width:360px;margin:0;padding:14px;background:var(--bg);color:var(--fg);font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+button,textarea{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{color:var(--link);text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent);text-underline-offset:3px}a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--honey);outline-offset:2px;border-radius:6px}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);font-size:13.5px;font-weight:550;text-decoration:none;color:var(--fg)}
+.btn:hover{background:var(--surface-2)}
+.btn.primary{min-height:38px;padding:0 18px;border-color:var(--honey);background:var(--honey);color:var(--ink);font-weight:650}.btn.primary:hover{background:var(--honey-hover)}
+#pair{display:grid;justify-items:start;gap:10px}#pair:not(:has(> :not([hidden]):not(:empty))){display:none}
+#pair img{width:48px;height:48px;border-radius:12px}#server{font-size:17px;font-weight:650;letter-spacing:-.015em}#server:empty,#pairNote:empty,#reply:empty,#rulesNote:empty,#dashboardNote:empty{display:none}
+#pairNote,#rulesNote,#dashboardNote{font-size:13px;color:var(--muted)}#serverChoices{display:flex;flex-wrap:wrap;gap:6px}#serverChoices:empty{display:none}
+#serverChoices button{min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);font-size:13.5px;font-weight:550}
+#main{display:grid;gap:12px}#pair:not([hidden])+#main:not([hidden]){margin-top:12px}
+.box{display:flex;align-items:flex-end;gap:8px;padding:8px 8px 8px 14px;border-radius:20px;background:var(--surface);border:1px solid var(--line-strong);transition:border-color .12s,box-shadow .12s}
+.box:focus-within{border-color:var(--honey);box-shadow:0 0 0 3px rgb(240 180 58 / .16)}
+.box textarea{flex:1;min-width:0;height:52px;padding:0;margin:4px 0;border:0;outline:0;resize:none;background:none;font-size:15px;line-height:22px}.box textarea::placeholder{color:var(--faint)}
+#send{flex:none;width:32px;height:32px;padding:0;border:0;border-radius:50%;background:var(--honey);color:var(--ink);display:grid;place-items:center}#send:hover{background:var(--honey-hover)}#send svg{width:15px;height:15px}
+#reply{white-space:pre-wrap;overflow-wrap:anywhere}
+.label{margin:2px 2px 6px;font-size:12.5px;font-weight:600;color:var(--faint)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.row{display:flex;align-items:baseline;gap:10px;padding:9px 12px;border-top:1px solid var(--line)}.row:first-child{border-top:0}
+.row span{flex:1;min-width:0;overflow-wrap:anywhere}.row small{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:12.5px;color:var(--muted)}
+.row button{flex:none;padding:0 7px;border:0;border-radius:999px;background:none;font-size:12px;line-height:22px;color:var(--faint)}.row button:hover{color:var(--alert);background:#2a1814}
+.spin{flex:none;align-self:center;width:12px;height:12px;border-radius:50%;border:1.5px solid var(--line-strong);border-top-color:var(--honey);animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px;font-size:12.5px;color:var(--faint)}
+#host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#dashboardNote{flex-basis:100%}
 </style>
-<div id="pair"><p id="server" class="muted"></p><button id="join" hidden>Sign in with Tailscale</button><p id="pairNote" role="status"></p><a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a><button id="discover" hidden>Find another Hive server</button><div id="serverChoices"></div></div>
+<div id="pair"><img id="logo" src="icon.png" alt="" hidden><p id="server"></p><button id="join" class="btn primary" hidden>Sign in with Tailscale</button><p id="pairNote" role="status"></p><a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a><button id="discover" class="btn" hidden>Find another Hive server</button><div id="serverChoices"></div></div>
 <div id="main" hidden>
-  <form id="ask"><textarea id="text" placeholder="Ask Hive about this page, or anything"></textarea><button>Send</button> <span id="reply" class="muted"></span></form>
-  <div id="workBox" hidden><ul id="work"></ul><p class="muted">Sending again about this goes to the same agent; anything else starts a new one.</p></div>
-  <div id="rulesBox" hidden><p><b>Rules on <span id="site"></span></b></p><ul id="rules"></ul><p id="rulesNote" role="status"></p></div>
+  <form id="ask" class="box"><textarea id="text" placeholder="Ask Hive about this page…" aria-label="Message" autofocus></textarea><button id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></form>
+  <p id="reply" role="status"></p>
+  <div id="workBox" hidden><div id="work" class="card"></div></div>
+  <div id="rulesBox" hidden><div class="label">Rules on <span id="site"></span></div><div id="rules" class="card"></div><p id="rulesNote" role="status"></p></div>
 </div>
-<footer id="footer" hidden><a id="dashboard" target="_blank" rel="noopener">Open dashboard</a><div id="dashboardNote" role="status" class="muted"></div></footer>
+<footer id="footer" hidden><span id="host"></span><a id="dashboard" class="btn" target="_blank" rel="noopener">Dashboard</a><div id="dashboardNote" role="status"></div></footer>
 <script type="module" src="popup.js"></script>

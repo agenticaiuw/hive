@@ -49,13 +49,13 @@ async function show() {
     } catch (err) { $('reply').textContent = err.message; }
   };
   work(c); setInterval(() => work(c), 3000);
-  $('text').onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('ask').requestSubmit(); };
+  $('text').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('ask').requestSubmit(); } };
   if (site) {
     const rules = (await api(c, `/api/rules?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
     $('site').textContent = site;
     $('rules').replaceChildren(...rules.map((r) => {
-      const item = document.createElement('li'), lbl = document.createElement('span'), btn = document.createElement('button');
-      lbl.textContent = r.text; btn.textContent = 'Delete'; btn.setAttribute('aria-label', `Delete rule: ${r.text}`);
+      const item = document.createElement('div'), lbl = document.createElement('span'), btn = document.createElement('button');
+      item.className = 'row'; lbl.textContent = r.text; btn.textContent = '✕'; btn.setAttribute('aria-label', `Delete rule: ${r.text}`);
       btn.onclick = async () => {
         btn.disabled = true; $('rulesNote').textContent = '';
         try { await api(c, `/api/rules/${r.id}`, undefined, 'DELETE'); item.remove(); $('rulesBox').hidden = !$('rules').children.length; }
@@ -72,9 +72,12 @@ async function work(c) {
   const { last = [] } = await chrome.storage.local.get('last');
   const tasks = (await Promise.all(last.map((id) => api(c, `/api/tasks/${id}`).catch(() => null)))).filter(Boolean);
   $('work').replaceChildren(...tasks.map(({ task, log }) => {
-    const said = log.filter((l) => l.who === 'agent' || l.who === 'needs you');
-    const lines = [...new Set([said[0]?.text, said.at(-1)?.text])].filter(Boolean).map((t) => t.slice(0, 240));
-    return Object.assign(document.createElement('li'), { textContent: `#${task.id} ${task.title} (${task.status})${lines.length ? `: ${lines.join(' … ')}` : ''}` });
+    const last = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text;
+    const row = document.createElement('div'), body = document.createElement('span');
+    row.className = 'row'; body.textContent = task.title;
+    if (last) body.append(Object.assign(document.createElement('small'), { textContent: last.slice(0, 240) }));
+    if (task.status === 'working') row.append(Object.assign(document.createElement('i'), { className: 'spin' }));
+    row.append(body); return row;
   }));
   $('workBox').hidden = !tasks.length;
 }
@@ -97,8 +100,10 @@ async function tailscale() {
   $('discover').hidden = !hive || session !== 'offline' || !pairNote;
   $('join').textContent = joining ? 'Retry connection' : t?.state === 'Running' && hive ? 'Reconnect to Hive' : 'Sign in with Tailscale';
   $('join').hidden = !!hive && (connected || session === 'checking');
-  $('server').textContent = !hive ? 'Connect this browser to your Hive Server.' : connected ? `Connected to ${hive.server}` : session === 'checking' ? `Checking connection to ${hive.server}…` : `Saved server: ${hive.server}`;
-  $('footer').hidden = !hive; if (hive) $('dashboard').href = new URL('/', hive.server).href;
+  const host = hive ? new URL(hive.server).hostname : '';
+  $('logo').hidden = !!hive; $('server').textContent = !hive ? 'Connect this browser to your Hive' : connected || session === 'checking' ? '' : `Can’t reach ${host}`;
+  $('footer').hidden = !hive; $('host').textContent = connected ? host : '';
+  if (hive) $('dashboard').href = new URL('/', hive.server).href;
   if (signIn && url) { signIn = false; chrome.tabs.create({ url }).catch(() => { $('pairNote').textContent = 'Continue sign-in using the link below.'; }); }
   $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting through Tailscale…' : '');
   $('serverChoices').replaceChildren(...(connected ? [] : serverChoices).map(srv => Object.assign(document.createElement('button'), { textContent: new URL(srv).hostname, onclick: () => join(srv) })));

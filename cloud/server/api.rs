@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 const DASHBOARD: &str = include_str!("../../product-design/web/index.html");
 const ICON: &[u8] = include_bytes!("../../product-design/icon.png");
-const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#161412","theme_color":"#161412","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
+const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#14110f","theme_color":"#14110f","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
 fn s(v: &Value) -> String {
     v.as_str().map(String::from).unwrap_or_default()
@@ -97,8 +97,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let m = req.method.as_str();
     match (m, parts.as_slice()) {
         ("GET", [""]) => return Res::new(200, "text/html; charset=utf-8", DASHBOARD),
-        ("GET", ["figtree.woff2"]) => {
-            return Res::new(200, "font/woff2", include_bytes!("../../product-design/figtree.woff2").as_slice())
+        ("GET", ["inter.woff2"]) => {
+            return Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
         }
         ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),

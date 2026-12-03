@@ -136,7 +136,7 @@ jobs:
       - run: |
           (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
           cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
-      - run: cp product-design/browser/* automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'SPECS.md'
+      - run: cp product-design/browser/* product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'SPECS.md'
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
