@@ -833,6 +833,9 @@ pub mod setup {
                     ("GET", "/icon.png") => {
                         Res::new(200, "image/png", include_bytes!("../../product-design/icon.png").as_slice())
                     }
+                    ("GET", "/inter.woff2") => {
+                        Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
+                    }
                     (_, _) if !ok => Res::err(403, "Forbidden"),
                     ("GET", "/step") => {
                         *ui.polled.lock().unwrap() = Instant::now();

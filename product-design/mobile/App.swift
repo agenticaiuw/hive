@@ -1,4 +1,5 @@
 // HiveApp framework: Dashboard UI, WebSocket Link, Tailnet Pairing, and embedded libtailscale node.
+import CoreText
 import Foundation
 import Network
 import Tailscale
@@ -25,7 +26,7 @@ import WebKit
         let s = scene
         let w = window ?? {
             let w = s.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-            w.rootViewController = Dashboard(); w.windowLevel = .normal + 1; return w
+            w.rootViewController = Dashboard(); w.windowLevel = .normal + 1; w.overrideUserInterfaceStyle = .dark; return w
         }()
         if let s, w.windowScene !== s { w.windowScene = s }
         w.isHidden = false; w.makeKeyAndVisible(); window = w
@@ -39,35 +40,64 @@ import WebKit
     static func preview() {
         guard let d = dashboard, Link.shared.pairing == nil else { return }
         d.page = "loading the probe's page"
-        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><style>:root{color-scheme:light dark;font-family:system-ui}</style><h1>Hive</h1><p>The probe's page, in Hive's web view.</p>", baseURL: nil)
+        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><style>:root{color-scheme:dark;font-family:system-ui;color:#f6f1e6}</style><h1>Hive</h1><p>The probe's page, in Hive's web view.</p>", baseURL: nil)
     }
 
-    private let status = UILabel(), control = UILabel()
+    private let status = UILabel(), control = UILabel(), card = UIView(), actions = UIStackView()
     private let signIn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system)
     private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
     private var shown: URL?, page = "nothing yet"
 
+    // Hive's look, as in the dashboard: warm ink, cream text, honey for the one main action, Inter throughout. Dark only.
+    private static func ink(_ hex: UInt32) -> UIColor { UIColor(red: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1) }
+    private static let bg = ink(0x14110F), surface = ink(0x1C1916), line = ink(0x2D2924), strong = ink(0x48413A), text = ink(0xF6F1E6), muted = ink(0xB5ADA2), faint = ink(0x8A8277)
+    private static let honey = ink(0xF0B43A), onHoney = ink(0x1D1404), alert = ink(0xF08A6C)
+    private static let inter: Bool = {
+        let files = FileManager.default.enumerator(at: Bundle.main.bundleURL, includingPropertiesForKeys: nil)
+        while let f = files?.nextObject() as? URL { if f.lastPathComponent == "inter.woff2" { CTFontManagerRegisterFontsForURL(f as CFURL, .process, nil); break } }
+        return !UIFont.fontNames(forFamilyName: "Inter").isEmpty
+    }()
+    private static func font(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> UIFont {
+        guard inter else { return .systemFont(ofSize: size, weight: weight) }
+        return UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: "Inter", .traits: [UIFontDescriptor.TraitKey.weight: weight]]), size: size)
+    }
+    private static func pill(_ b: UIButton, _ title: String, primary: Bool) {
+        var c = primary ? UIButton.Configuration.filled() : UIButton.Configuration.bordered()
+        c.title = title; c.cornerStyle = .capsule; c.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16)
+        c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { var a = $0; a.font = font(15, .semibold); return a }
+        c.baseBackgroundColor = primary ? honey : surface; c.baseForegroundColor = primary ? onHoney : text
+        if !primary { c.background.strokeColor = strong; c.background.strokeWidth = 1 }
+        b.configuration = c
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    // The dashboard fills the screen. Above it sits one quiet line: which Hive this is (or what is in the way) and Reload.
     public override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        status.numberOfLines = 0; status.font = .preferredFont(forTextStyle: .footnote); status.textColor = .secondaryLabel
-        signIn.setTitle("Sign in with Tailscale", for: .normal)
+        overrideUserInterfaceStyle = .dark; view.backgroundColor = Dashboard.bg
+        status.numberOfLines = 0; status.font = Dashboard.font(13)
+        Dashboard.pill(signIn, "Sign in with Tailscale", primary: true)
         signIn.addAction(UIAction { _ in if let u = Tailnet.shared.loginURL { UIApplication.shared.open(u) } }, for: .touchUpInside)
-        reload.setTitle("Reload", for: .normal)
+        var r = UIButton.Configuration.plain()
+        r.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        r.baseForegroundColor = Dashboard.muted; r.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 0)
+        reload.configuration = r; reload.accessibilityLabel = "Reload"
         reload.addAction(UIAction { [weak self] _ in Dashboard.taps += 1; guard let self else { return }; self.shown = nil; Link.shared.retryNow(); self.refresh() }, for: .touchUpInside)
-        install.setTitle("Update Hive", for: .normal)
+        Dashboard.pill(install, "Update Hive", primary: false)
         install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
         for b in [install, signIn, reload] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let buttons = UIStackView(arrangedSubviews: [install, signIn, reload, UIView()]); buttons.spacing = 20
-        control.numberOfLines = 0; control.font = .preferredFont(forTextStyle: .callout); control.translatesAutoresizingMaskIntoConstraints = false
-        let card = UIView(); card.backgroundColor = .secondarySystemBackground; card.layer.cornerRadius = 12; card.addSubview(control)
+        let top = UIStackView(arrangedSubviews: [status, reload]); top.alignment = .center; top.spacing = 8
+        for v in [signIn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
+        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; control.translatesAutoresizingMaskIntoConstraints = false
+        card.backgroundColor = Dashboard.surface; card.layer.cornerRadius = 16; card.layer.borderWidth = 1; card.layer.borderColor = Dashboard.line.cgColor; card.addSubview(control)
         NSLayoutConstraint.activate([control.topAnchor.constraint(equalTo: card.topAnchor, constant: 12), control.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
             control.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14), control.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14)])
-        let bar = UIStackView(arrangedSubviews: [status, buttons, card]); bar.axis = .vertical; bar.spacing = 4; bar.setCustomSpacing(8, after: buttons)
+        let bar = UIStackView(arrangedSubviews: [top, actions, card]); bar.axis = .vertical; bar.spacing = 8
         web.navigationDelegate = self; web.isOpaque = false; web.backgroundColor = .clear; web.scrollView.backgroundColor = .clear
         for v in [bar, web] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
         let g = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([bar.topAnchor.constraint(equalTo: g.topAnchor, constant: 4), bar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
+        NSLayoutConstraint.activate([bar.topAnchor.constraint(equalTo: g.topAnchor), bar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
             bar.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16), web.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4),
             web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor), web.bottomAnchor.constraint(equalTo: g.bottomAnchor)])
         NotificationCenter.default.addObserver(forName: Tailnet.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
@@ -76,11 +106,11 @@ import WebKit
 
     private func updateHive() {
         guard let url = Link.shared.update else { showNotice("Hive is up to date", "No newer published build is available."); return }
-        install.isEnabled = false; install.setTitle("Opening installer…", for: .normal)
+        install.isEnabled = false; install.configuration?.showsActivityIndicator = true
         UIApplication.shared.open(url, options: [:]) { [weak self] ok in
             guard let self else { return }
-            self.install.isEnabled = true; self.install.setTitle("Update Hive", for: .normal)
-            self.showNotice(ok ? "Hive update" : "Couldn't open the installer", ok ? "Confirm Install in the iOS prompt. Hive updates on your Home Screen; reopen it when the download finishes." : "iOS couldn't open the Hive install link. Try Update Hive again.")
+            self.install.isEnabled = true; self.install.configuration?.showsActivityIndicator = false
+            self.showNotice(ok ? "Hive update" : "Couldn't open the installer", ok ? "Confirm Install in the iOS prompt, then reopen Hive when the download finishes." : "iOS couldn't open the Hive install link.")
         }
     }
 
@@ -91,18 +121,18 @@ import WebKit
     }
 
     private func refresh() {
-        status.text = Link.shared.summary
+        let link = Link.shared
+        status.text = link.connected ? link.pairing?.host : link.summary; status.textColor = link.connected ? Dashboard.faint : Dashboard.muted
         signIn.isHidden = Tailnet.shared.loginURL == nil || Tailnet.shared.running
-        install.isHidden = Link.shared.update == nil
-        control.text = Link.shared.control
-        control.superview?.isHidden = Link.shared.calls != nil || Link.shared.control.isEmpty
+        install.isHidden = link.update == nil; actions.isHidden = signIn.isHidden && install.isHidden
+        control.text = link.control; card.isHidden = link.calls != nil || link.control.isEmpty
         guard let p = Link.shared.pairing, Tailnet.shared.running, shown != p.dashboard else { return }
         web.configuration.websiteDataStore.proxyConfigurations = Tailnet.shared.proxy.map { [$0] } ?? []
-        shown = p.dashboard; page = "loading \(p.host)"; reload.setTitle("Loading…", for: .normal)
+        shown = p.dashboard; page = "loading \(p.host)"; reload.configuration?.showsActivityIndicator = true
         web.load(URLRequest(url: p.dashboard, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
     }
 
-    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { reload.setTitle("Reload", for: .normal); page = "loaded \(webView.url?.host ?? "the probe's page")" }
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { reload.configuration?.showsActivityIndicator = false; page = "loaded \(webView.url?.host ?? "the probe's page")" }
     public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url, url.scheme == "itms-services" else { decisionHandler(.allow); return }
         decisionHandler(.cancel)
@@ -112,7 +142,8 @@ import WebKit
     public func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { failed(e) }
     private func failed(_ e: Error) {
         if (e as NSError).code == NSURLErrorCancelled { return }
-        shown = nil; page = "failed: \(e.localizedDescription)"; reload.setTitle("Reload", for: .normal); status.text = "Couldn't load the dashboard: \(e.localizedDescription)"
+        shown = nil; page = "failed: \(e.localizedDescription)"; reload.configuration?.showsActivityIndicator = false
+        status.text = "Couldn’t load Hive: \(e.localizedDescription)"; status.textColor = Dashboard.alert
     }
 }
 
@@ -196,9 +227,9 @@ import WebKit
 
     var summary: String {
         let t = Tailnet.shared
-        guard let p = pairing else { return !t.running ? "Sign in with Tailscale (the same account as your Hive Server)." : (auto.note.isEmpty ? "Signed in to Tailscale. Looking for your Hive Server there (on the same Tailscale account)…" : auto.note) }
-        if !t.running { return t.loginURL != nil ? "Your Hive Server is on your tailnet: sign Hive in with Tailscale to reach it." : t.state.hasPrefix("Tailscale didn't") ? t.state : "Starting Tailscale…" }
-        if refused { return "\(p.host) turned this pairing down: Hive asks it again through Tailscale." }
+        guard let p = pairing else { return !t.running ? "Use the same Tailscale account as your Hive Server." : (auto.note.isEmpty ? "Looking for your Hive Server…" : auto.note) }
+        if !t.running { return t.loginURL != nil ? "Sign in with Tailscale to reach your Hive Server." : t.state.hasPrefix("Tailscale didn't") ? t.state : "Starting Tailscale…" }
+        if refused { return "\(p.host) turned this phone down. Hive is asking again." }
         return connected ? "Connected to \(p.host)." : "Connecting to \(p.host)…"
     }
 
@@ -287,8 +318,8 @@ final class TailnetPairing {
         guard !busy, Tailnet.shared.running, let proxy = Tailnet.shared.proxy, force || last.timeIntervalSinceNow < -10 else { return }
         let st = Tailnet.shared.status, targets = Tailnet.hiveTargets(in: st, savedHost: savedHost)
         guard !targets.isEmpty else {
-            if let first = Tailnet.offlineHives(in: st).first { setNote("Signed in to Tailscale. Your Hive Server (\(first)) is offline — start Hive Server and tap Reload.") }
-            else if st["Peer"] != nil { setNote("Signed in to Tailscale, but no Hive Server is on this Tailscale account yet. Start Hive Server on your computer or cloud server using the same Tailscale account, then tap Reload.") }
+            if let first = Tailnet.offlineHives(in: st).first { setNote("Your Hive Server (\(first)) is offline. Start it, then reload.") }
+            else if st["Peer"] != nil { setNote("No Hive Server is on this Tailscale account yet. Start one with the same account, then reload.") }
             return
         }
         busy = true; last = Date()
@@ -327,7 +358,7 @@ final class TailnetPairing {
             await MainActor.run {
                 self.busy = false
                 if let res { self.setNote(""); found(res) }
-                else if let det { self.setNote("Signed in to Tailscale, but couldn't connect to Hive Server (\(det)). Tap Reload to try again.") }
+                else if let det { self.setNote("Couldn’t connect to your Hive Server (\(det)). Reload to try again.") }
             }
         }
     }

@@ -37,7 +37,7 @@ build_safari() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.hive.xctrunner.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive for Safari</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>18.0</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html product-design/browser/* "$dest/"
+  cp automation/browser/*.js automation/browser/*.html product-design/browser/* product-design/inter.woff2 "$dest/"
   [ -f automation/browser/tailnet.wasm ] && cp automation/browser/tailnet.wasm "$dest/"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
