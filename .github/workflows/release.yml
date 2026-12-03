@@ -89,6 +89,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '8.0.x' }
       - run: cargo build --release -p hive -p hive-server
       - shell: bash
         run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out

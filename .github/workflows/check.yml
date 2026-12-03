@@ -17,5 +17,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '8.0.x' }
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol
+      - run: dotnet build product-design/desktop/windows/HiveIDE.csproj -c Release

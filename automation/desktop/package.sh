@@ -3,7 +3,19 @@
 set -e
 cd "$(dirname "$0")/../.."
 if [ "$1" = "windows" ]; then
-  mkdir -p "${2:-out}" && cp target/release/hive.exe "${2:-out}/hive-windows.exe"
+  out="${2:-out}"
+  mkdir -p "$out"
+  cp target/release/hive.exe "$out/hive-windows.exe"
+  if command -v dotnet >/dev/null 2>&1; then
+    stage=$(mktemp -d)
+    dotnet publish product-design/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage"
+    cp target/release/hive.exe "$stage/hive.exe"
+    [ -f target/release/hive-server.exe ] && cp target/release/hive-server.exe "$stage/hive-server.exe"
+    cp "$stage/HiveIDE.exe" "$out/HiveIDE-Windows.exe"
+    (cd "$stage" && powershell.exe -NoProfile -Command "Compress-Archive -Path HiveIDE.exe,hive.exe,hive-server.exe -DestinationPath Hive-Windows.zip -Force" 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe hive-server.exe 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe)
+    [ -f "$stage/Hive-Windows.zip" ] && cp "$stage/Hive-Windows.zip" "$out/Hive-Windows.zip"
+    rm -rf "$stage"
+  fi
   exit 0
 fi
 [ "$1" = "mac" ] && shift
