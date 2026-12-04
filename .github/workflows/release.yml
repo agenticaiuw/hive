@@ -63,7 +63,7 @@ jobs:
           xcrun stapler staple "out/Hive Server.app"
           ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
           # What people download: a disk image with Hive Server alone, to double-click: it installs itself into Applications,
-          # puts the disk image away and opens (product-design/desktop/ServerApp.swift). The app never lands in Downloads, as a zip's would.
+          # puts the disk image away and opens (product-design/desktop/mac/ServerApp.swift). The app never lands in Downloads, as a zip's would.
           mkdir sdmg && mv "out/Hive Server.app" sdmg/
           hdiutil create -volname "Install Hive Server" -srcfolder sdmg -format UDZO out/Hive-Server.dmg
           codesign -s "$id" --timestamp out/Hive-Server.dmg && notarize out/Hive-Server.dmg && xcrun stapler staple out/Hive-Server.dmg

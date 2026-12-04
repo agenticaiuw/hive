@@ -36,10 +36,10 @@ EOF
 }
 cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-server"
 if [ -n "$CI" ]; then
-  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 product-design/desktop/HiveIDE.swift -o "$tmp/ide-$a"; done
+  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 product-design/desktop/mac/HiveIDE.swift -o "$tmp/ide-$a"; done
   lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" product-design/desktop/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" product-design/desktop/mac/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
 plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
 icon=product-design/icon.png

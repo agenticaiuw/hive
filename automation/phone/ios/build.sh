@@ -104,7 +104,7 @@ fi
 [ -f $ts/include/tailscale.h ] || { mkdir -p $ts/include && cp $lib/ios-arm64/Headers/tailscale.h $ts/include/; }
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/mobile product-design/browser cloud/tailnet 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/mobile/iphone product-design/browser cloud/tailnet 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {

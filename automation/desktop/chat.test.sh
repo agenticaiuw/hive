@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 testdir=$(mktemp -d)
 trap 'rm -rf "$testdir"' EXIT
-sed '/^@main$/d' product-design/desktop/HiveIDE.swift > "$testdir/ChatTests.swift"
+sed '/^@main$/d' product-design/desktop/mac/HiveIDE.swift > "$testdir/ChatTests.swift"
 cat >> "$testdir/ChatTests.swift" <<'SWIFT'
 @main
 struct ChatTests {
