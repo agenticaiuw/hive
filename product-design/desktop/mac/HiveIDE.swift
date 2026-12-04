@@ -1452,8 +1452,6 @@ struct Composer: View {
     private var modelMenu: some View {
         Menu {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
-            if s.providers.contains(where: { !$0.signedIn }) { Button("Sign in on server…") { s.show(.accounts) } }
-            Toggle("Plan first", isOn: Binding(get: { s.mode == "plan" }, set: { s.mode = $0 ? "plan" : "build" }))
             Picker("Model", selection: Binding(get: { s.activeModel }, set: { s.model = ($0 == s.defaultModel ? "" : $0) })) {
                 if s.defaultModel.isEmpty { Text("Default model").tag("") }
                 ForEach(s.modelChoices, id: \.self) { m in
