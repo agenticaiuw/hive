@@ -2194,12 +2194,136 @@ final class MacControlIndicator {
     }
 }
 
+@_silgen_name("proc_pidpath")
+private func hiveProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ bufferSize: UInt32) -> Int32
+
+enum HiveInstance {
+    enum Action: Equatable { case launch, focusExisting, replaceExisting }
+
+    static let installedApp = "/Applications/Hive.app"
+
+    static func shouldSelfInstall(bundlePath: String, home: String = NSHomeDirectory()) -> Bool {
+        let p = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+        guard p.hasSuffix(".app"), p != installedApp else { return false }
+        let prefixes = ["/Volumes/", home + "/Downloads/", home + "/Desktop/"]
+        return p.contains("/AppTranslocation/") || prefixes.contains(where: { p.hasPrefix($0) })
+    }
+
+    static func resolveDuplicate(
+        replace: Bool,
+        myBundlePath: String,
+        myExecutablePath: String,
+        otherExecutablePaths: [String]
+    ) -> Action {
+        guard !otherExecutablePaths.isEmpty else { return .launch }
+        if replace { return .replaceExisting }
+        let myBundle = URL(fileURLWithPath: myBundlePath).standardizedFileURL.path
+        let myExe = URL(fileURLWithPath: myExecutablePath).standardizedFileURL.path
+        let others = otherExecutablePaths.map { $0.isEmpty ? "" : URL(fileURLWithPath: $0).standardizedFileURL.path }
+        if others.allSatisfy({ $0 == myExe }) { return .focusExisting }
+        if myBundle != installedApp && others.contains(where: { $0.hasPrefix(installedApp + "/") }) {
+            return .focusExisting
+        }
+        return .replaceExisting
+    }
+
+    private static func executablePath(for app: NSRunningApplication) -> String {
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(app.processIdentifier, $0.baseAddress!, UInt32(buf.count - 1)) }
+        if len > 0 { return String(cString: buf) }
+        return app.executableURL?.standardizedFileURL.path ?? app.bundleURL?.standardizedFileURL.path ?? ""
+    }
+
+    @discardableResult
+    static func installToApplicationsIfNeeded() -> Bool {
+        let here = Bundle.main.bundleURL.standardizedFileURL
+        guard shouldSelfInstall(bundlePath: here.path) else { return false }
+        let dest = URL(fileURLWithPath: installedApp)
+        let staged = URL(fileURLWithPath: installedApp + ".new")
+        let old = URL(fileURLWithPath: "/Applications/Hive.old")
+        let fm = FileManager.default
+        try? fm.removeItem(at: staged)
+        let copy = Process()
+        copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        copy.arguments = ["--noqtn", here.path, staged.path]
+        guard (try? copy.run()) != nil else { return false }
+        copy.waitUntilExit()
+        guard copy.terminationStatus == 0 else { try? fm.removeItem(at: staged); return false }
+        try? fm.removeItem(at: old)
+        var movedOld = false
+        if fm.fileExists(atPath: dest.path) {
+            do { try fm.moveItem(at: dest, to: old); movedOld = true }
+            catch { try? fm.removeItem(at: staged); return false }
+        }
+        do {
+            try fm.moveItem(at: staged, to: dest)
+        } catch {
+            if movedOld { try? fm.moveItem(at: old, to: dest) }
+            try? fm.removeItem(at: staged)
+            return false
+        }
+        if movedOld { try? fm.removeItem(at: old) }
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-n", dest.path, "--args", "--replace"]
+        guard (try? open.run()) != nil else { return false }
+        open.waitUntilExit()
+        guard open.terminationStatus == 0 else { return false }
+        if here.path.hasPrefix("/Volumes/") {
+            let vol = here.deletingLastPathComponent().path
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/bin/sh")
+            detach.arguments = ["-c", "sleep 3; /usr/bin/hdiutil detach \"$0\" -quiet", vol]
+            try? detach.run()
+        }
+        return true
+    }
+
+    static func enforceSingleInstance() {
+        guard let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            .filter { $0.processIdentifier != me && !$0.isTerminated }
+        guard !others.isEmpty else { return }
+        let action = resolveDuplicate(
+            replace: CommandLine.arguments.contains("--replace"),
+            myBundlePath: Bundle.main.bundleURL.path,
+            myExecutablePath: Bundle.main.executablePath ?? "",
+            otherExecutablePaths: others.map { executablePath(for: $0) }
+        )
+        switch action {
+        case .launch:
+            return
+        case .focusExisting:
+            let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others[0]
+            preferred.activate(options: .activateIgnoringOtherApps)
+            exit(0)
+        case .replaceExisting:
+            for app in others { _ = app.terminate() }
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            for app in others where !app.isTerminated { _ = app.forceTerminate() }
+            let killDeadline = Date().addingTimeInterval(1.0)
+            while Date() < killDeadline && others.contains(where: { !$0.isTerminated }) {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Process?
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bin = ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "") + "/hive"
         if FileManager.default.isExecutableFile(atPath: bin) {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = ["daemon"]; try? p.run(); daemon = p
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = ["daemon"]
+            p.environment = ProcessInfo.processInfo.environment.merging(["HIVE_APP_PID": "\(ProcessInfo.processInfo.processIdentifier)"]) { _, new in new }
+            try? p.run()
+            daemon = p
         }
         Task { @MainActor in MacControlIndicator.shared.start(); QuickBar.shared.start() }
     }
@@ -2211,6 +2335,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum HiveEntry {
     static func main() {
         if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "apple" { runAppleEventKit(CommandLine.arguments[2]); exit(0) }
+        if HiveInstance.installToApplicationsIfNeeded() { exit(0) }
+        HiveInstance.enforceSingleInstance()
         if let font = Bundle.main.url(forResource: "inter", withExtension: "woff2") { CTFontManagerRegisterFontsForURL(font as CFURL, .process, nil) }
         HiveIDEApp.main()
     }

@@ -155,6 +155,13 @@ fn main() {
         None | Some("daemon") => {
             #[cfg(target_os = "macos")]
             os::install();
+            #[cfg(unix)]
+            let _daemon_lock = match daemon_guard::acquire(&hive_protocol::conf_path("daemon").with_extension("lock")) {
+                Some(lock) => lock,
+                None => return,
+            };
+            #[cfg(unix)]
+            daemon_guard::watch_parent();
             loop {
                 let paired = hive_protocol::load("node").map(|c| {
                     if local::is(&c.server) {
@@ -905,5 +912,159 @@ mod phone_setup {
             docs.rename(&tmp, &format!("{DOCS}/{name}")).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn should_self_install(app: &std::path::Path, home: &str) -> bool {
+    if !app.extension().is_some_and(|e| e == "app") || app == std::path::Path::new("/Applications/Hive.app") {
+        return false;
+    }
+    let s = app.to_string_lossy();
+    let downloads = format!("{home}/Downloads/");
+    let desktop = format!("{home}/Desktop/");
+    s.starts_with("/Volumes/")
+        || s.contains("/AppTranslocation/")
+        || (!home.is_empty() && (s.starts_with(&downloads) || s.starts_with(&desktop)))
+}
+
+#[cfg(unix)]
+mod daemon_guard {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn getppid() -> i32;
+    }
+
+    pub struct Lock(#[allow(dead_code)] File);
+
+    fn try_lock(file: &File) -> bool {
+        unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    }
+
+    fn read_pid(file: &mut File) -> Option<i32> {
+        let mut s = String::new();
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_to_string(&mut s).ok()?;
+        s.trim().parse::<i32>().ok().filter(|&p| p > 1)
+    }
+
+    fn write_pid(file: &mut File) {
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+    }
+
+    fn wait_for_lock(file: &File, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        while Instant::now() < end {
+            if try_lock(file) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        try_lock(file)
+    }
+
+    /// Acquires an exclusive lock on the daemon lockfile, replacing any stale holder so only one daemon runs.
+    pub fn acquire(path: &Path) -> Option<Lock> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).ok();
+        }
+        let mut file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+        if !try_lock(&file) && !wait_for_lock(&file, Duration::from_millis(400)) {
+            let me = std::process::id() as i32;
+            let old = read_pid(&mut file).filter(|&p| p != me)?;
+            unsafe { kill(old, SIGTERM) };
+            if !wait_for_lock(&file, Duration::from_secs(2)) {
+                unsafe { kill(old, SIGKILL) };
+                if !wait_for_lock(&file, Duration::from_secs(1)) {
+                    return None;
+                }
+            }
+        }
+        write_pid(&mut file);
+        Some(Lock(file))
+    }
+
+    /// Exits if launched by HiveIDE (`HIVE_APP_PID`) and the parent app exits or is killed.
+    pub fn watch_parent() {
+        let Some(want) = std::env::var("HIVE_APP_PID").ok().and_then(|s| s.parse::<i32>().ok()).filter(|&p| p > 1)
+        else {
+            return;
+        };
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let ppid = unsafe { getppid() };
+            if ppid != want || unsafe { kill(want, 0) } != 0 {
+                std::process::exit(0);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use std::path::Path;
+
+    #[test]
+    fn self_install_only_runs_for_download_and_dmg_sources() {
+        let home = "/Users/you";
+        assert!(super::should_self_install(Path::new("/Volumes/Install Hive/Hive.app"), home));
+        assert!(super::should_self_install(
+            Path::new("/private/var/folders/xx/AppTranslocation/ABC/d/Hive.app"),
+            home
+        ));
+        assert!(super::should_self_install(Path::new("/Users/you/Downloads/Hive.app"), home));
+        assert!(super::should_self_install(Path::new("/Users/you/Desktop/Hive.app"), home));
+        assert!(!super::should_self_install(Path::new("/Applications/Hive.app"), home));
+        assert!(!super::should_self_install(Path::new("/Users/you/Applications/Hive.app"), home));
+        assert!(!super::should_self_install(Path::new("/tmp/Hive-backup.app"), home));
+        assert!(!super::should_self_install(Path::new("/Users/you/hive/target/Hive.app"), home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_guard_replaces_stale_holder() {
+        let path = std::env::temp_dir().join(format!("hive-daemon-lock-test-{}.lock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, os, sys, time\n\
+                 f = open(sys.argv[1], 'w+')\n\
+                 fcntl.flock(f, fcntl.LOCK_EX)\n\
+                 f.write(f'{os.getpid()}\\n')\n\
+                 f.flush()\n\
+                 time.sleep(30)\n",
+                &path.to_string_lossy(),
+            ])
+            .spawn()
+            .expect("spawn holder");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            if std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()) == Some(child.id()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let lock = super::daemon_guard::acquire(&path).expect("acquire lock by terminating stale holder");
+        let status = child.wait().expect("wait stale holder");
+        assert!(!status.success(), "stale holder must be terminated");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
+        drop(lock);
+        let _ = std::fs::remove_file(&path);
     }
 }

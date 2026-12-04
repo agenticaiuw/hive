@@ -588,9 +588,17 @@ pub fn screenshot(app: &str) -> Result<Value, String> {
 }
 pub fn install() {
     let dest = std::path::Path::new("/Applications/Hive.app");
+    let home = std::env::var("HOME").unwrap_or_default();
     let app = std::env::current_exe().ok().and_then(|e| e.ancestors().nth(3).map(|a| a.to_path_buf()));
-    if let Some(app) = app.filter(|a| a.extension().is_some_and(|e| e == "app") && a.as_path() != dest) {
-        if copy_app(&app, dest) && Command::new("open").arg(dest).status().is_ok_and(|s| s.success()) {
+    if let Some(app) = app.filter(|a| crate::should_self_install(a, &home)) {
+        if copy_app(&app, dest)
+            && Command::new("open")
+                .args(["-n"])
+                .arg(dest)
+                .args(["--args", "--replace"])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
             if let Some(img) = app.parent().filter(|v| v.starts_with("/Volumes")) {
                 Command::new("/bin/sh")
                     .args(["-c", "sleep 3; /usr/bin/hdiutil detach \"$0\" -quiet"])
@@ -604,14 +612,30 @@ pub fn install() {
 }
 fn copy_app(app: &std::path::Path, dest: &std::path::Path) -> bool {
     let new = dest.with_extension("app.new");
+    let old = dest.with_extension("old");
     std::fs::remove_dir_all(&new).ok();
-    let ok = Command::new("ditto").arg("--noqtn").arg(app).arg(&new).status().is_ok_and(|s| s.success())
-        && (!dest.exists() || std::fs::remove_dir_all(dest).is_ok())
-        && std::fs::rename(&new, dest).is_ok();
-    if !ok {
+    if !Command::new("ditto").arg("--noqtn").arg(app).arg(&new).status().is_ok_and(|s| s.success()) {
         std::fs::remove_dir_all(&new).ok();
+        return false;
     }
-    ok
+    std::fs::remove_dir_all(&old).ok();
+    let moved_old = dest.exists() && std::fs::rename(dest, &old).is_ok();
+    if dest.exists() && !moved_old {
+        std::fs::remove_dir_all(&new).ok();
+        return false;
+    }
+    if std::fs::rename(&new, dest).is_ok() {
+        if moved_old {
+            std::fs::remove_dir_all(&old).ok();
+        }
+        true
+    } else {
+        if moved_old {
+            std::fs::rename(&old, dest).ok();
+        }
+        std::fs::remove_dir_all(&new).ok();
+        false
+    }
 }
 
 #[cfg(test)]

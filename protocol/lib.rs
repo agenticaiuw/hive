@@ -128,12 +128,7 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                     last_hello = Instant::now();
                     let want = v["version"].as_str().unwrap_or("").to_string();
                     let again = tried.0 != want || tried.1.elapsed() > Duration::from_secs(600);
-                    if !want.is_empty()
-                        && !want.starts_with(DEVICES)
-                        && !DEVICES.starts_with(want.as_str())
-                        && again
-                        && !UPDATING.swap(true, SeqCst)
-                    {
+                    if should_update(DEVICES, &want) && again && !UPDATING.swap(true, SeqCst) {
                         tried = (want.clone(), Instant::now());
                         let pkg = node.package;
                         std::thread::spawn(move || {
@@ -211,11 +206,20 @@ fn check_moved_conf(c: &Conf) {
     }
 }
 
+fn should_update(have: &str, want: &str) -> bool {
+    !want.is_empty()
+        && have != "dev"
+        && want != "dev"
+        && !want.starts_with(have)
+        && !have.starts_with(want)
+}
+
+fn is_installed_app_path(app: &Path) -> bool {
+    app.file_name().is_some_and(|n| n == "Hive.app")
+        && app.parent().is_some_and(|p| p == Path::new("/Applications") || p.ends_with("Applications"))
+}
+
 fn restart_self() {
-    if let Some(a) = app() {
-        std::process::Command::new("open").args(["-n", "-g", "-j"]).arg(a).status().ok();
-        std::process::exit(0);
-    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = restart(exe);
     }
@@ -229,8 +233,13 @@ fn app() -> Option<PathBuf> {
 }
 
 pub fn download(package: &str, want: &str) -> Result<(), String> {
-    if let Some(a) = app() {
-        return download_app(&a, package, want);
+    if package == "hive" {
+        if let Some(a) = app() {
+            if !is_installed_app_path(&a) || !a.exists() {
+                return Err(format!("skipping app update outside Applications: {}", a.display()));
+            }
+            return download_app(&a, package, want);
+        }
     }
     let name = match std::env::consts::OS {
         "macos" => format!("{package}-macos"),
@@ -315,8 +324,38 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     std::fs::rename(app, &old).and_then(|_| std::fs::rename(&new, app)).map_err(|e| e.to_string())?;
     std::fs::remove_dir_all(&old).ok();
     std::fs::remove_dir_all(&dir).ok();
-    std::process::Command::new("open").args(["-n", "-g", "-j"]).arg(app).status().map_err(|e| e.to_string())?;
+    std::process::Command::new("open")
+        .args(["-n", "-g", "-j"])
+        .arg(app)
+        .args(["--args", "--replace"])
+        .status()
+        .map_err(|e| e.to_string())?;
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn skips_dev_and_matching_versions() {
+        assert!(!should_update("dev", "980e1d512846"));
+        assert!(!should_update("980e1d512846", "dev"));
+        assert!(!should_update("980e1d512846", ""));
+        assert!(!should_update("980e1d512846", "980e1d5"));
+        assert!(!should_update("980e1d5", "980e1d512846"));
+        assert!(should_update("111111111111", "980e1d512846"));
+    }
+
+    #[test]
+    fn only_updates_installed_applications_bundle() {
+        assert!(is_installed_app_path(Path::new("/Applications/Hive.app")));
+        assert!(is_installed_app_path(Path::new("/Users/you/Applications/Hive.app")));
+        assert!(!is_installed_app_path(Path::new("/Applications/Hive.old")));
+        assert!(!is_installed_app_path(Path::new("/tmp/Hive-backup.app")));
+        assert!(!is_installed_app_path(Path::new("/Volumes/Install Hive/Hive.app")));
+        assert!(!is_installed_app_path(Path::new("/Users/you/hive/target/Hive.app")));
+    }
 }
 
 fn restart(exe: PathBuf) -> Result<(), String> {
