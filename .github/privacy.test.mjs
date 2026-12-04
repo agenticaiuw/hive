@@ -109,13 +109,13 @@ function commits(format, range = 'HEAD') {
   return log.split('\x01').filter(c => c.includes('\0')).map(c => c.trim().split('\0')).map(([h, m]) => [`commit ${h}`, m])
 }
 
-// Merges made on github.com up to 1724c57d (PRs #15, #16, #17 and #20) put a personal address in a commit's
+// Merges made on github.com up to 43430d1d (PRs #15, #16, #17, #19 and #20) put a personal address in a commit's
 // author or committer field on public main; keep scanning all commits *after* it so new commits never leak
 // personal emails without failing CI forever.
 function authorEmailRange() {
   try {
-    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '1724c57d', 'HEAD'], { stdio: 'ignore' })
-    return '1724c57d..HEAD'
+    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '43430d1d', 'HEAD'], { stdio: 'ignore' })
+    return '43430d1d..HEAD'
   } catch {
     return 'HEAD'
   }
