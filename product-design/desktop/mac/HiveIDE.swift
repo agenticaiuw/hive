@@ -1219,6 +1219,24 @@ struct ChatView: View {
           .coordinateSpace(name: "chatScroll")
           .scrollPosition(id: $visibleRow, anchor: .top)
           .defaultScrollAnchor(.bottom).scrollIndicators(.never)
+          .overlay(alignment: .bottomTrailing) {
+              if !following && !list.isEmpty {
+                  Button {
+                      following = true
+                      withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                  } label: {
+                      Image(systemName: "arrow.down")
+                          .font(.system(size: 13, weight: .semibold))
+                          .foregroundStyle(Ink.muted)
+                          .padding(10)
+                          .background(Ink.card, in: Circle())
+                  }
+                  .buttonStyle(.plain)
+                  .help("Scroll to latest message")
+                  .accessibilityLabel("Scroll to latest message")
+                  .padding(16)
+              }
+          }
           .onPreferenceChange(ChatHistoryTop.self) { frame in
               guard !frame.isNull else { return }
               following = frame.maxY <= viewport.size.height + 80
