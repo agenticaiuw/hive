@@ -239,7 +239,7 @@ impl Hive {
     pub fn is_planning(&self) -> bool {
         self.db
             .get(
-                "select 1 from requests where status in ('new','planning') and node not like 'monitor:#%' limit 1",
+                "select 1 from requests where status in ('new','planning') and coalesce(agent,'')='' and node not like 'monitor:#%' limit 1",
                 &[],
             )
             .is_some()
@@ -414,6 +414,10 @@ impl Hive {
             "update requests set status='dropped', reply='Skipped stale check-in from before restart.' where status in ('new','planning') and node like 'monitor:#%'",
             &[],
         );
+        self.db.run(
+            "update requests set status='external', reply='Handled in source session.' where status in ('new','planning') and coalesce(agent,'')!=''",
+            &[],
+        );
         self.db.run("update requests set status='new' where status='planning'", &[]);
         self.reconcile_statuses();
         {
@@ -449,7 +453,7 @@ impl Hive {
     pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
         self.db
             .get(
-                "select id from requests where status='new' order by case when node like 'monitor:#%' then 2 when node like 'worker:#%' then 1 else 0 end, id limit 1",
+                "select id from requests where status='new' and coalesce(agent,'')='' order by case when node like 'monitor:#%' then 2 when node like 'worker:#%' then 1 else 0 end, id limit 1",
                 &[],
             )
             .and_then(|r| r["id"].as_i64())
@@ -584,6 +588,10 @@ impl Hive {
         if let Some(req) = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()) {
             let aid = self.agent_for_session(&req, tid);
             self.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
+            let quote = s(&t["quote"]);
+            if !quote.trim().is_empty() {
+                self.log(aid, tid, request, "owner", &quote);
+            }
         }
         self.log(0, tid, request, "hive", &format!("New task #{tid}: {}", s(&t["title"])));
         tid
@@ -2482,7 +2490,7 @@ pub mod planner {
                 );
             }
             let recent = self.db.all(
-                "select id,node,text,reply from requests where id<? and node not like 'monitor:#%' order by id desc limit 6",
+                "select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6",
                 args!(req["id"].as_i64().unwrap_or(i64::MAX)),
             );
             if !recent.is_empty() {
@@ -2992,6 +3000,14 @@ mod tests {
         let m =
             hive.db.run("insert into requests(at,node,text,status) values(?,'monitor:#1','check','new')", args!(now()));
         assert!(!hive.is_planning());
+        let ext = hive.db.run(
+            "insert into requests(at,node,agent,text,status) values(?,'mac','claude:sess-1','bare prompt','new')",
+            args!(now()),
+        );
+        assert!(!hive.is_planning());
+        assert_eq!(hive.next_request_to_plan(), Some(m));
+        let p_in = hive.planner_input(&json!({"id": ext + 1, "node": "mac", "text": "real", "context": "{}"}));
+        assert!(!p_in.contains("bare prompt"));
         let w =
             hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
         let o = hive.db.run("insert into requests(at,node,text,status) values(?,'mac','fix hive','new')", args!(now()));

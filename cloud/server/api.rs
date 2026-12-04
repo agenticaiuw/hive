@@ -181,14 +181,20 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "server", "restore"]) => ok_or(crate::migrate::restore(&hive.state, &req.body).map(|()| json!({"ok":true})), 400),
         ("POST", ["api", "requests"]) => {
             let text = s(&b["text"]); if text.trim().is_empty() { return Res::err(400, "Say what you want."); }
-            let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,?,?,?)", args!(now(), s(&b["node"]), s(&b["agent"]), text, b["context"].clone()));
-            hive.log(0, 0, rid, &format!("owner via {}", s(&b["node"])), &text); hive.bump();
+            let (node, agent, c) = (s(&b["node"]), s(&b["agent"]), &b["context"]);
+            if !agent.trim().is_empty() {
+                let reply = "Staying in source session; use hand_off with relevant context only if you need Hive's orchestrator or another device.";
+                let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external',?)", args!(now(), node.clone(), agent, text, c.clone(), reply));
+                let rules = ops::rules_for(hive, &[node], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
+                return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":rules}));
+            }
+            let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node.clone(), text, c.clone()));
+            hive.log(0, 0, rid, &format!("owner via {node}"), &text); hive.bump();
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
             hive.wait_until(430_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
             let r = hive.db.get("select * from requests where id=?", args!(rid)).unwrap_or(json!({}));
             let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(rid));
-            let c = &b["context"];
-            let rules = ops::rules_for(hive, &[s(&b["node"])], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
+            let rules = ops::rules_for(hive, &[node], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
             Res::json(&json!({"id":rid,"status":r["status"],"reply":r["reply"],"tasks":tasks,"rules":rules}))
         }
         ("GET", ["api", "requests", _]) => match hive.db.get("select id,status,reply from requests where id=?", args!(id(2))) {
@@ -205,10 +211,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!(catalog))
         }
         ("GET", ["api", "orchestrator"]) if req.q("page") == "recent" => {
-            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX), req.q("folder")));
+            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX), req.q("folder")));
             rows.reverse(); Res::json(&json!(rows))
         }
-        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
+        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
         ("GET", ["api", "state"]) => Res::json(&json!({
             "version": hive.version, "planning": hive.is_planning(), "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
             "tasks": hive.db.all("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
@@ -670,6 +676,66 @@ mod tests {
         let st2 = get("/api/state", &[]);
         assert_eq!(st2["planning"], false);
         assert_eq!(st2["tasks"][0]["status"], "working");
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn external_session_requests_stay_out_of_orchestrator_chat_and_queue() {
+        let (hive, state) = test_hive("external-session", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        ops::add_rule(&hive, "Keep vm under cloud/", "move vm", "folder:/repo/hive").unwrap();
+        let body = json!({
+            "text": "why did vm go back to root?",
+            "node": "mac",
+            "agent": "claude:sess-1",
+            "context": {"folder": "/repo/hive", "session": "sess-1", "harness": "claude"}
+        })
+        .to_string()
+        .into_bytes();
+        let res = handle(
+            &hive,
+            req("POST", "/api/requests", &[("wait", "1")], &[("authorization", &auth)], &body, "127.0.0.1"),
+        );
+        assert_eq!(res.status, 200);
+        let got: Value = serde_json::from_slice(&res.body).unwrap();
+        let rid = got["id"].as_i64().unwrap();
+        assert_eq!(got["status"], "external");
+        assert!(got["rules"].as_array().unwrap().iter().any(|r| r["text"] == "Keep vm under cloud/"));
+        assert!(!hive.is_planning());
+        assert_eq!(hive.next_request_to_plan(), None);
+
+        // Even legacy external logs already in the DB stay hidden from the orchestrator chat feed.
+        hive.log(0, 0, rid, "owner via mac", "legacy leaked prompt");
+        hive.log(0, 0, rid, "hive", "legacy leaked reply");
+        for q in [&[("page", "recent"), ("folder", "/repo/hive")][..], &[("folder", "/repo/hive")][..]] {
+            let r = handle(&hive, req("GET", "/api/orchestrator", q, &[("authorization", &auth)], &[], "127.0.0.1"));
+            assert_eq!(r.status, 200);
+            let rows: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
+            assert!(rows.is_empty(), "expected no external session rows in orchestrator chat: {rows:?}");
+        }
+
+        // External add_task still attaches to the external session and records the prompt in its own task chat.
+        let tid = hive.add_task(rid, &json!({"title":"Move vm folder","quote":"why did vm go back to root?","nodes":["mac"]}));
+        let tchat: Value = serde_json::from_slice(
+            &handle(&hive, req("GET", &format!("/api/tasks/{tid}"), &[], &[("authorization", &auth)], &[], "127.0.0.1"))
+                .body,
+        )
+        .unwrap();
+        assert!(tchat["log"].as_array().unwrap().iter().any(|l| l["who"] == "owner" && l["text"] == "why did vm go back to root?"));
+
+        // Explicit hand_off has empty agent and still queues normally for the orchestrator.
+        let handoff = json!({
+            "text": "External agent claude sends on the owner's behalf: check Safari\n\nContext: verified PR #25",
+            "node": "mac",
+            "context": {"folder": "/repo/hive", "external_agent": "claude:sess-1"}
+        })
+        .to_string()
+        .into_bytes();
+        let hres = handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &handoff, "127.0.0.1"));
+        assert_eq!(hres.status, 200);
+        let hrid = serde_json::from_slice::<Value>(&hres.body).unwrap()["id"].as_i64().unwrap();
+        assert!(hive.is_planning());
+        assert_eq!(hive.next_request_to_plan(), Some(hrid));
         std::fs::remove_dir_all(state).ok();
     }
 }

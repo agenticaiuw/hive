@@ -231,7 +231,7 @@ pub mod hook {
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).ok();
         let e: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p.ends_with("wait=1") { 180 } else { 15 });
+        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, 15);
         if let Some(reply) = handle_with_seen(&e, &hive, Some(&hive_protocol::conf_path("hook-seen"))) {
             println!("{reply}");
         }
@@ -246,17 +246,6 @@ pub mod hook {
             .iter()
             .find_map(|k| e[*k].as_str())
             .unwrap_or("")
-    }
-
-    fn harness(e: &Value) -> &'static str {
-        let ev = e["hook_event_name"].as_str().or(e["event"].as_str()).unwrap_or("");
-        if ev == "PreInvocation" || e["conversation_id"].is_string() || e["conversationId"].is_string() {
-            "antigravity"
-        } else if e["codex_session_id"].is_string() {
-            "codex"
-        } else {
-            "claude"
-        }
     }
 
     fn already_seen(path: &Path, key: &str) -> bool {
@@ -323,18 +312,14 @@ pub mod hook {
                 && from_owner
                 && !seen_file.is_some_and(|p| already_seen(p, &format!("{session}:{:016x}", fnv1a(prompt))))
             {
-                let kind = harness(e);
-                let body = json!({"text": e["prompt"], "node": crate::os::KIND, "agent": format!("{kind}:{session}"), "context": {"folder": folder, "session": session, "harness": kind}});
-                if let Ok(r) = hive("POST", "/api/requests?wait=1", Some(&body)) {
-                    out += &format!(
-                        "Hive saved request #{}. Reply: {}\nUse `add_task`, `add_rule`, `memory`.\n",
-                        r["id"],
-                        r["reply"].as_str().unwrap_or("")
-                    );
-                    let rs = rules(&r["rules"]);
+                if let Ok(r) =
+                    hive("GET", &format!("/api/rules?folder={}&node={}", urlencode(folder), crate::os::KIND), None)
+                {
+                    let rs = rules(&r);
                     if !rs.is_empty() {
                         out += &format!("The owner's rules here:\n{rs}\n");
                     }
+                    out += "Stay in this session. Use `add_task`, `add_rule`, `memory`, or `hand_off` (with relevant context) only when you need Hive's orchestrator or another device.\n";
                 }
             }
             if !session.is_empty() {
@@ -375,21 +360,26 @@ pub mod hook {
         fn deduplicates_hook_turns_and_sends_structured_context_only() {
             let seen = std::env::temp_dir().join(format!("hive-hook-dedup-{}.json", std::process::id()));
             std::fs::remove_file(&seen).ok();
-            let posts = AtomicUsize::new(0);
-            let hive = |method: &str, path: &str, body: Option<&Value>| -> Result<Value, String> {
+            let (posts, rule_gets) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let hive = |method: &str, path: &str, _body: Option<&Value>| -> Result<Value, String> {
                 if method == "POST" && path.starts_with("/api/requests") {
                     posts.fetch_add(1, Ordering::SeqCst);
-                    let b = body.unwrap();
-                    assert!(b["context"]["conversation"].is_null() && b["context"]["harness"] == "antigravity");
                     return Ok(json!({"id": 77, "reply": "Got it", "rules": []}));
+                }
+                if method == "GET" && path.starts_with("/api/rules?") {
+                    rule_gets.fetch_add(1, Ordering::SeqCst);
+                    return Ok(json!([{"id": 1, "text": "Stay concise", "scope": "", "code": null}]));
                 }
                 Ok(json!({"messages": [], "tasks": []}))
             };
             let ev =
                 json!({"hook_event_name":"PreInvocation","conversation_id":"c-1","cwd":"/repo","prompt":"yes fix it"});
-            assert!(handle_with_seen(&ev, &hive, Some(&seen)).is_some());
+            let first = handle_with_seen(&ev, &hive, Some(&seen)).unwrap();
+            let ctx = first["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert!(ctx.contains("R1 Stay concise") && ctx.contains("hand_off"));
             assert!(handle_with_seen(&ev, &hive, Some(&seen)).is_none());
-            assert_eq!(posts.load(Ordering::SeqCst), 1);
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
+            assert_eq!(rule_gets.load(Ordering::SeqCst), 1);
             std::fs::remove_file(&seen).ok();
         }
     }
@@ -445,8 +435,8 @@ pub mod mcp {
             ),
             tool(
                 "hand_off",
-                "Hand work to Hive's orchestrator/agents (other devices or task follow-up).",
-                json!({"request":s("What to do"),"task":n("Existing task id"),"context":s("Context")}),
+                "Hand work to Hive's orchestrator/agents (other devices or task follow-up). Always include relevant session context.",
+                json!({"request":s("What to do"),"task":n("Existing task id"),"context":s("Relevant background, paths, IDs, and decisions (never raw transcripts)")}),
                 &["request"],
             ),
             tool(
