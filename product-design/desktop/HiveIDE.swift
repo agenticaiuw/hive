@@ -1414,7 +1414,7 @@ final class QuickBar: ObservableObject {
         p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isFloatingPanel = true; p.hidesOnDeactivate = false; p.isOpaque = false
         p.backgroundColor = .clear; p.hasShadow = true; p.isMovableByWindowBackground = true
-        let hv = NSHostingView(rootView: QuickBarView(b: self, s: IdeStore.shared))
+        let hv = NSHostingView(rootView: QuickBarView(b: self))
         p.contentView = hv
         panel = p; host = hv
         return p
@@ -1478,8 +1478,6 @@ final class QuickBar: ObservableObject {
 
 struct QuickBarView: View {
     @ObservedObject var b: QuickBar
-    @ObservedObject var s: IdeStore
-    private var aiLabel: String { s.providers.first(where: { $0.id == s.provider })?.label ?? "Hive" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1487,8 +1485,6 @@ struct QuickBarView: View {
                 Logo(size: 24)
                 QuickTextField(text: $b.text, placeholder: "Ask Hive…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
-                if !b.frontApp.isEmpty { Tag(text: b.frontApp) }
-                Tag(text: aiLabel, color: Ink.honey, fill: Ink.honeyBg)
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
