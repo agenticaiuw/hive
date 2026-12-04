@@ -76,6 +76,14 @@ struct ChatTests {
         let entries = IdeStore.entries(rows, inTask: true)
         precondition(entries.count == 4, "Worker inputs must remain visible")
         precondition(entries[1].who == "orchestrator", "Orchestrator must retain attribution")
+        let brief = String(repeating: "long worker instructions ", count: 100)
+        let workerRows: [[String: Any]] = [
+            ["who": "needs you", "text": "Approval needed. Needs: Please approve."],
+            ["who": "worker", "text": "Task #530 (\(brief)) needs owner: Please approve."],
+            ["who": "worker", "text": "A separate worker update"],
+        ]
+        let concise = IdeStore.entries(workerRows, inTask: true)
+        precondition(concise.count == 2 && concise[0].who == "needs you" && concise[1].text == "A separate worker update", "Task chat must keep the meaningful need and separate updates without repeating the task brief")
         let newWorker = IdeStore.entries([["who": "hive", "text": "New task #42: Inspect", "task_id": 42, "task_title": "Inspect"]], inTask: false)
         precondition(newWorker[0].task == 42, "New worker must retain its chat link")
         for sid: String? in [nil, "existing-session"] {

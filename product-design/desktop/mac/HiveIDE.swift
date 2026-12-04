@@ -480,6 +480,9 @@ final class IdeStore: ObservableObject {
             let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
             let text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             if hidden.contains(who) || text.isEmpty { continue }
+            // These worker summaries repeat the detailed done/needs message in the task chat.
+            // Older summaries may also contain the entire task brief as their title.
+            if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }
             let rowId = (row["id"] as? Int) ?? (out.count + 1)
             guard ["tool-item", "tool", "gate", "image", "command"].contains(who) else {
                 var e = ChatEntry(id: rowId, who: who, text: text)

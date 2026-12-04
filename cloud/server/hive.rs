@@ -1206,7 +1206,7 @@ impl Hive {
             self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
-            self.log(0, task, 0, "worker", &format!("Task #{task} ({title}) done: {}", short(&out, 240)));
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
             if !self.local.is_empty() && req_id > 0 {
                 let total = self
                     .db
@@ -1227,9 +1227,9 @@ impl Hive {
             );
             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
-            self.log(0, task, 0, "worker", &format!("Task #{task} ({title}) needs owner: {}", short(&need, 200)));
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
             if !self.local.is_empty() {
-                self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({title}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear)."));
+                self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
             }
         } else {
             return false;
@@ -2902,6 +2902,20 @@ mod tests {
             gate_completion(&done, &TurnEvidence { last_failed: None, edited: true, done_checks: 0 }).unwrap().0,
             "done:true unverified edit"
         );
+    }
+
+    #[test]
+    fn worker_status_does_not_repeat_a_long_task_brief() {
+        let hive = mk(None);
+        let title = "A detailed worker instruction ".repeat(100);
+        let task = hive.add_task(0, &json!({"title": title, "nodes": ["vm"]}));
+        assert!(hive.finish(1, task, &json!({"done": false, "why": "Waiting", "need": "Approval"})));
+        let summary = hive.db.get("select text from log where task_id=? and who='worker' order by id desc limit 1", args!(task)).unwrap();
+        let text = s(&summary["text"]);
+        assert!(text.contains("needs owner: Approval"));
+        assert!(text.len() < 250, "worker summary must not include the full task brief");
+        let need = hive.db.get("select text from log where task_id=? and who='needs you' order by id desc limit 1", args!(task)).unwrap();
+        assert!(s(&need["text"]).contains("Waiting Needs: Approval"));
     }
 
     #[test]
