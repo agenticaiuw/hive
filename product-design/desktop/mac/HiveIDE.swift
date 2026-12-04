@@ -1946,6 +1946,59 @@ struct QuickBarView: View {
     }
 }
 
+// This nonactivating panel never takes the owner's keyboard focus or pointer.
+@MainActor
+final class MacControlIndicator {
+    static let shared = MacControlIndicator()
+    private var observer: NSObjectProtocol?
+    private var panel: NSPanel?
+    private var expiry: Timer?
+    private var dismissal: Timer?
+
+    func start() {
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("app.hive.mac.control"), object: nil, queue: .main
+        ) { notification in
+            let deadline = (notification.object as? String).flatMap(TimeInterval.init)
+            Task { @MainActor in self.update(deadline) }
+        }
+    }
+
+    private func update(_ deadline: TimeInterval?) {
+        expiry?.invalidate(); dismissal?.invalidate()
+        let active = deadline.map { $0 > Date().timeIntervalSince1970 } ?? false
+        let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 54),
+                                      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = window
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.isOpaque = false; window.backgroundColor = .clear
+        window.hasShadow = true; window.ignoresMouseEvents = true
+        window.contentView = NSHostingView(rootView:
+            HStack(spacing: 10) {
+                Image(systemName: active ? "cursorarrow" : "checkmark.circle.fill")
+                Text(active ? "Hive is using mouse & keyboard" : "You can use your Mac again")
+                    .font(.system(size: 14, weight: .semibold))
+            }.foregroundStyle(active ? Color.white : Color.green)
+                .frame(width: 360, height: 54).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+        )
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: frame.midX - 180, y: frame.maxY - 70))
+        }
+        window.orderFrontRegardless()
+        if let deadline, active {
+            expiry = Timer.scheduledTimer(withTimeInterval: max(0.1, deadline - Date().timeIntervalSince1970), repeats: false) { _ in
+                Task { @MainActor in self.update(nil) }
+            }
+        } else {
+            dismissal = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { _ in
+                Task { @MainActor in self.panel?.orderOut(nil) }
+            }
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Process?
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1953,7 +2006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if FileManager.default.isExecutableFile(atPath: bin) {
             let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = ["daemon"]; try? p.run(); daemon = p
         }
-        Task { @MainActor in QuickBar.shared.start() }
+        Task { @MainActor in MacControlIndicator.shared.start(); QuickBar.shared.start() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) { daemon?.terminate() }

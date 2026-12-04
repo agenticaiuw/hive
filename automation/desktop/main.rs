@@ -221,8 +221,8 @@ mod common {
         if cfg!(target_os = "macos") {
             let mut t = tool(
                 "mac_take_over",
-                "Ask owner for Mac pointer/keyboard for minutes.",
-                json!({"why":s("Reason"),"minutes":n("Minutes")}),
+                "Last resort: ask for native mouse/keyboard only when necessary. Finish shell preparation first; after approval use native input immediately, then hand_back before any commands.",
+                json!({"why":s("One short plain-language reason, max 160 characters"),"minutes":n("Minutes")}),
                 &["why", "minutes"],
             );
             t["lock"] = json!("input");
@@ -311,7 +311,15 @@ mod common {
                 os::authenticate()?;
                 done("Typed saved Mac password.")
             }
-            "shell" => shell(os::shell(st("command")), a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800)),
+            "shell" => {
+                #[cfg(target_os = "macos")]
+                if os::handed() {
+                    return Err(
+                        "Hand back Mac control before running shell commands: mac_input(action=\"hand_back\").".into(),
+                    );
+                }
+                shell(os::shell(st("command")), a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800))
+            }
             "get_file" => {
                 let p = st("path");
                 let data = std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?;

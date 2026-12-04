@@ -77,6 +77,8 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: Ref);
+    fn CFNotificationCenterGetDistributedCenter() -> Ref;
+    fn CFNotificationCenterPostNotification(center: Ref, name: Ref, object: Ref, info: Ref, immediately: bool);
 }
 
 #[derive(Clone, Copy)]
@@ -103,8 +105,32 @@ pub fn press_ui(index: usize) -> Result<String, String> {
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     ax::set_value_ui(index, text)
 }
+fn control_indicator(until: Option<std::time::Duration>) {
+    let name = NSString::from_str("app.hive.mac.control");
+    let deadline = until
+        .map(|d| {
+            (std::time::SystemTime::now() + d)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let object = NSString::from_str(&deadline);
+    unsafe {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDistributedCenter(),
+            &*name as *const NSString as Ref,
+            &*object as *const NSString as Ref,
+            std::ptr::null(),
+            true,
+        );
+    }
+}
 pub fn give_back() {
-    *HANDED.lock().unwrap() = None;
+    if HANDED.lock().unwrap().take().is_some() {
+        control_indicator(None);
+    }
 }
 pub fn handed() -> bool {
     HANDED.lock().unwrap().is_some_and(|end| Instant::now() <= end)
@@ -156,37 +182,54 @@ fn target() -> Result<Target, String> {
     Ok(t)
 }
 pub fn take_over(a: &Value) -> Result<Value, String> {
-    let (minutes, task, title) = (
-        a["minutes"].as_u64().unwrap_or(10).clamp(1, 120),
-        a["task"]["id"].as_i64().unwrap_or(0),
-        a["task"]["title"].as_str().unwrap_or("A task").to_string(),
-    );
+    let minutes = a["minutes"].as_u64().unwrap_or(10).clamp(1, 120);
     if away() {
         return Err("The owner isn't at the Mac (screen asleep or locked).".into());
     }
-    let prompt = format!(
-        "#{task} {title} is asking to use your Mac's mouse & keyboard for ~{minutes}m.\n\n{}",
-        a["why"].as_str().unwrap_or("")
-    );
+    if handed() {
+        return Err("Mac control is already granted. Use native input now or hand it back.".into());
+    }
+    let reason = a["why"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() || reason.chars().count() > 160 {
+        return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
+    }
+    let prompt = format!("{reason}\n\nAbout {minutes} min. You’ll see when your Mac is free again.");
     let ok = Command::new("/usr/bin/osascript")
         .args([
             "-e",
             "on run a",
             "-e",
-            "display alert \"Hive is asking for your Mac\" message (item 1 of a) buttons {\"Not now\", \"Hand over\"} default button \"Hand over\"",
+            "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\"",
             "-e",
             "end run",
             &prompt,
         ])
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Hand over"));
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Approve"));
     if !ok {
         return Err("The owner didn't hand the Mac over.".into());
     }
-    *HANDED.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(minutes * 60));
-    let mut shot = screenshot("")?;
+    let duration = std::time::Duration::from_secs(minutes * 60);
+    let end = Instant::now() + duration;
+    *HANDED.lock().unwrap() = Some(end);
+    control_indicator(Some(duration));
+    std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        let mut held = HANDED.lock().unwrap();
+        if *held == Some(end) {
+            *held = None;
+            control_indicator(None);
+        }
+    });
+    let mut shot = match screenshot("") {
+        Ok(shot) => shot,
+        Err(e) => {
+            give_back();
+            return Err(e);
+        }
+    };
     shot["text"] = json!(format!(
-        "Handed over for {minutes}m. Use Mac input now and call mac_input(action=\"hand_back\") when done. {}",
+        "Approved for {minutes}m. Immediately use native mouse/keyboard; no shell commands. Call mac_input(action=\"hand_back\") when done. {}",
         shot["text"].as_str().unwrap_or("")
     ));
     Ok(shot)
@@ -1049,5 +1092,18 @@ pub mod apple {
             assert!(validate(&json!({"action":"complete_reminder","external_id":"abc"})).is_ok());
             assert!(validate(&json!({"action":"create_event","title":"Sync","start":"2026-11-27T10:00:00Z","end":"2026-11-27T11:00:00Z"})).is_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn shell_is_rejected_until_native_control_is_released() {
+        *HANDED.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let result = crate::common::run("mac_shell", &json!({"command":"exit 99", "timeout":1}));
+        *HANDED.lock().unwrap() = None;
+        assert!(result.unwrap_err().contains("Hand back Mac control before running shell commands"));
     }
 }
