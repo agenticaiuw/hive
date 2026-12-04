@@ -215,7 +215,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "tasks", _]) => {
             let task = hive.db.get("select * from tasks where id=?", args!(id(2)));
             let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
-            Res::json(&json!({"task":task,"usage":usage,"log":hive.db.all("select * from log where id>?2 and task_id=?1 and agent_id>0 order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
+            Res::json(&json!({"task":task,"usage":usage,"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result') and (?3 or who not in ('session input','model input')) order by id limit 2000", args!(id(2), id_q(&req, "after"), req.q("session") == "1"))}))
         }
         ("POST", ["api", "tasks"]) => Res::json(&json!({"id": hive.add_task(b["request"].as_i64().unwrap_or(0), &b)})),
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
@@ -368,6 +368,30 @@ mod tests {
             body: body.to_vec(),
             peer: peer.into(),
         }
+    }
+
+    #[test]
+    fn requested_worker_inputs_remain_available_alongside_task_context() {
+        let (hive, state) = test_hive("requested-worker-inputs", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        hive.db.run("insert into requests(id,text) values(1,'Inspect attachment')", &[]);
+        hive.db.run("insert into tasks(id,request_id,title,status) values(1,1,'Inspect','open')", &[]);
+        hive.log(0, 0, 1, "owner via mac", "Inspect attachment");
+        hive.log(0, 1, 1, "orchestrator", "Inspect the supplied file");
+        hive.log(1, 1, 1, "session input", "Original full instructions");
+        hive.log(1, 1, 1, "model input", "Original turn input");
+        hive.log(1, 1, 1, "tool result", "Internal result");
+        hive.log(2, 2, 2, "session input", "Other task instructions");
+        let r = handle(&hive, req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        let rows = body["log"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["text"], "Inspect attachment");
+        assert_eq!(rows[1]["who"], "orchestrator");
+        assert_eq!(rows[2]["text"], "Original full instructions");
+        assert_eq!(rows[3]["text"], "Original turn input");
+        std::fs::remove_dir_all(state).ok();
     }
 
     #[test]
