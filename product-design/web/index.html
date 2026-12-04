@@ -299,7 +299,7 @@ async function loadChat(stick) {
   if (busy) return; busy = true;
   const g = gen, after = rows.at(-1)?.id || 0;
   try {
-    const got = chat ? (await api(`/api/tasks/${chat}?after=${after}`)).log : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
+    const got = chat ? (await api(`/api/tasks/${chat}?session=1&after=${after}`)).log : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
     if (g !== gen) return;
     if (!chat && !after) older = got.length >= 25;
     if (got.length) {

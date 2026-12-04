@@ -373,6 +373,31 @@ mod tests {
     }
 
     #[test]
+    fn requested_worker_inputs_remain_available_alongside_task_context() {
+        let (hive, state) = test_hive("requested-worker-inputs", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        hive.db.run("insert into requests(id,text) values(1,'Inspect attachment')", &[]);
+        hive.db.run("insert into tasks(id,request_id,title,status) values(1,1,'Inspect','open')", &[]);
+        hive.log(0, 0, 1, "owner via mac", "Inspect attachment");
+        hive.log(0, 1, 1, "orchestrator", "Inspect the supplied file");
+        hive.log(1, 1, 1, "session input", "Original full instructions");
+        hive.log(1, 1, 1, "model input", "Original turn input");
+        hive.log(1, 1, 1, "tool result", "Internal result");
+        hive.log(2, 2, 2, "session input", "Other task instructions");
+        let r =
+            handle(&hive, req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        let rows = body["log"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["text"], "Inspect attachment");
+        assert_eq!(rows[1]["who"], "orchestrator");
+        assert_eq!(rows[2]["text"], "Original full instructions");
+        assert_eq!(rows[3]["text"], "Original turn input");
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
     fn attachments_roundtrip_binary_and_json_with_safe_names() {
         let (hive, state) = test_hive("attachments", true);
         let key = new_token(&hive, "test");
