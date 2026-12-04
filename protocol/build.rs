@@ -24,6 +24,8 @@ fn main() {
             "--",
             ":/automation/desktop",
             ":/automation/browser",
+            ":/product-design/desktop",
+            ":/product-design/browser",
             ":/protocol",
             ":/Cargo.lock"
         ])

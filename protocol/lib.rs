@@ -257,14 +257,33 @@ pub fn download(package: &str, want: &str) -> Result<(), String> {
         std::fs::remove_file(&new).ok();
         return Err(format!("build is {got:?}, not {want} yet"));
     }
+    // The Windows window is its own file beside this one and never updates itself. It goes first, so a failed
+    // download leaves this program on the old version to try again; the window shows the new build when next opened.
     #[cfg(windows)]
-    {
-        let old = exe.with_extension("old.exe");
-        std::fs::remove_file(&old).ok();
-        std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
+    for name in ["HiveIDE.exe", "HiveIDE-Windows.exe"] {
+        let window = exe.with_file_name(name);
+        if window.exists() {
+            let fresh = window.with_extension("new.exe");
+            let mut to = std::fs::File::create(&fresh).map_err(|e| e.to_string())?;
+            std::io::copy(&mut release("HiveIDE-Windows.exe")?.into_reader(), &mut to).map_err(|e| e.to_string())?;
+            drop(to);
+            replace(&fresh, &window)?;
+        }
     }
-    std::fs::rename(&new, &exe).map_err(|e| e.to_string())?;
+    replace(&new, &exe)?;
     restart(exe)
+}
+
+fn replace(new: &Path, exe: &Path) -> Result<(), String> {
+    match std::fs::rename(new, exe) {
+        // Windows can't overwrite a program that is running, but it can move it aside.
+        Err(_) if cfg!(windows) => {
+            let old = exe.with_extension("old.exe");
+            std::fs::remove_file(&old).ok();
+            std::fs::rename(exe, &old).and_then(|_| std::fs::rename(new, exe)).map_err(|e| e.to_string())
+        }
+        r => r.map_err(|e| e.to_string()),
+    }
 }
 
 fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
