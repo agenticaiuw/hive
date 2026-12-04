@@ -50,6 +50,7 @@ pub struct Hive {
     changed: (Mutex<u64>, Condvar),
     pub(crate) mcp: Mutex<HashMap<String, i64>>,
     pub moved_to: Mutex<Option<String>>,
+    model_cache: Mutex<HashMap<String, (Instant, Vec<String>)>>,
 }
 
 pub const LEVELS: [(&str, &str, &str); 4] = [
@@ -66,21 +67,94 @@ pub fn strip_effort_suffix(model: &str) -> &str {
         .unwrap_or(model)
 }
 
-pub fn provider_models(provider: &str) -> Vec<String> {
-    let (levels, strip) = match provider {
-        "codex" => (&LEVELS, false),
-        "claude" => (&CLAUDE_LEVELS, false),
-        "antigravity" => (&AGY_LEVELS, true),
-        _ => return vec![],
-    };
-    let mut models = Vec::new();
-    for (_, model, _) in levels {
-        let name = if strip { strip_effort_suffix(model) } else { *model };
-        if !models.iter().any(|m| m == name) {
-            models.push(name.to_string());
+const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1"];
+const AGY_EXTRA_MODELS: &[&str] = &[
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-neon-low",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+];
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
+    let s = item.into();
+    if !s.is_empty() && !out.iter().any(|x| x == &s) {
+        out.push(s);
+    }
+}
+
+pub fn parse_agy_models(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let id = line.split_whitespace().next().unwrap_or("");
+        if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            push_unique(&mut out, id);
         }
     }
+    out
+}
+
+pub fn parse_codex_models(json_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(json_text) else { return out };
+    let Some(models) = v["models"].as_array() else { return out };
+    for m in models {
+        if m["visibility"].as_str() == Some("hide") {
+            continue;
+        }
+        if let Some(slug) = m["slug"].as_str().or_else(|| m["id"].as_str()) {
+            push_unique(&mut out, slug);
+        }
+    }
+    out
+}
+
+fn static_raw_models(provider: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match provider {
+        "codex" => {
+            for (_, m, _) in LEVELS {
+                push_unique(&mut out, m);
+            }
+        }
+        "claude" => {
+            for (_, m, _) in CLAUDE_LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in CLAUDE_EXTRA_MODELS {
+                push_unique(&mut out, m);
+            }
+        }
+        "antigravity" => {
+            for (_, m, _) in AGY_LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in AGY_EXTRA_MODELS {
+                push_unique(&mut out, m);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn display_models(provider: &str, raw: &[String]) -> Vec<String> {
+    let strip = provider == "antigravity";
+    let mut models = Vec::new();
+    for m in raw {
+        push_unique(&mut models, if strip { strip_effort_suffix(m) } else { m.as_str() });
+    }
     models
+}
+
+#[cfg(test)]
+pub fn provider_models(provider: &str) -> Vec<String> {
+    display_models(provider, &static_raw_models(provider))
 }
 
 pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> {
@@ -92,11 +166,35 @@ pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
-    let (levels, default) = match eng {
-        Engine::Codex { .. } => (&LEVELS, PLANNER_MODEL),
-        Engine::Claude { .. } => (&CLAUDE_LEVELS, CLAUDE_PLANNER),
-        Engine::Antigravity { .. } => (&AGY_LEVELS, AGY_PLANNER),
+fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
+    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) {
+        return None;
+    }
+    let exact = format!("{base}-{effort}");
+    if raw_models.iter().any(|m| m == &exact) {
+        return Some(exact);
+    }
+    if effort == "xhigh" {
+        let high = format!("{base}-high");
+        if raw_models.iter().any(|m| m == &high) {
+            return Some(high);
+        }
+    }
+    if raw_models.iter().any(|m| m == base) {
+        return Some(base.to_string());
+    }
+    let med = format!("{base}-medium");
+    if raw_models.iter().any(|m| m == &med) {
+        return Some(med);
+    }
+    raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
+}
+
+pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
+    let default = match eng {
+        Engine::Codex { .. } => PLANNER_MODEL,
+        Engine::Claude { .. } => CLAUDE_PLANNER,
+        Engine::Antigravity { .. } => AGY_PLANNER,
     };
     let effort = match context["effort"].as_str().unwrap_or("default") {
         "default" | "" => default.1,
@@ -108,17 +206,20 @@ pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String),
     if matches!(eng, Engine::Antigravity { .. }) {
         let raw = context["model"].as_str().filter(|s| !s.is_empty());
         let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
-        if !AGY_LEVELS.iter().any(|l| strip_effort_suffix(l.1) == base) {
-            return Err(format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)));
-        }
-        let agy_effort = if base == "gemini-4-carbon" && effort == "xhigh" { "high" } else { effort };
-        return Ok((format!("{base}-{agy_effort}"), effort.into()));
+        let resolved = resolve_agy_model(raw_models, base, effort)
+            .ok_or_else(|| format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)))?;
+        return Ok((resolved, effort.into()));
     }
     let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
-    if model != default.0 && !levels.iter().any(|l| l.1 == model) {
+    if model != default.0 && !raw_models.iter().any(|m| m == model) {
         return Err(format!("Model '{model}' is not available for this provider."));
     }
     Ok((model.into(), effort.into()))
+}
+
+#[cfg(test)]
+pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
+    chat_selection_with_models(eng, context, &static_raw_models(Hive::engine_id(eng)))
 }
 
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
@@ -233,7 +334,66 @@ impl Hive {
             changed: (Mutex::new(0), Condvar::new()),
             mcp: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
+            model_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn is_stub(&self) -> bool {
+        matches!(&self.engine, Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } if cmd.is_empty())
+            && self.local.is_empty()
+    }
+
+    pub fn raw_provider_models(&self, provider: &str) -> Vec<String> {
+        if let Some((at, list)) = self.model_cache.lock().unwrap().get(provider) {
+            if at.elapsed() < MODEL_CACHE_TTL {
+                return list.clone();
+            }
+        }
+        let mut out = Vec::new();
+        match provider {
+            "antigravity" if !self.is_stub() => {
+                if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("models").envs(crate::setup::engine_env(&self.state, "antigravity"));
+                    if let Ok(res) = cmd.output() {
+                        if res.status.success() {
+                            out = parse_agy_models(&String::from_utf8_lossy(&res.stdout));
+                        }
+                    }
+                }
+            }
+            "codex" => {
+                let mut paths = vec![self.state.join("codex/models_cache.json")];
+                for (k, v) in crate::setup::engine_env(&self.state, "codex") {
+                    if k == "CODEX_HOME" && !v.is_empty() {
+                        paths.insert(0, PathBuf::from(v).join("models_cache.json"));
+                    }
+                }
+                if !self.is_stub() {
+                    if let Ok(home) = std::env::var("HOME") {
+                        paths.push(PathBuf::from(home).join(".codex/models_cache.json"));
+                    }
+                }
+                for path in paths {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        out = parse_codex_models(&text);
+                        if !out.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for m in static_raw_models(provider) {
+            push_unique(&mut out, m);
+        }
+        self.model_cache.lock().unwrap().insert(provider.to_string(), (Instant::now(), out.clone()));
+        out
+    }
+
+    pub fn provider_models(&self, provider: &str) -> Vec<String> {
+        display_models(provider, &self.raw_provider_models(provider))
     }
 
     pub fn planning_folders(&self) -> Vec<String> {
@@ -2597,7 +2757,7 @@ pub mod planner {
             let id = req["id"].as_i64().unwrap_or(0);
             let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
             let eng = self.resolve_engine(&s(&ctx["provider"]))?;
-            let selection = chat_selection(&eng, &ctx)?;
+            let selection = chat_selection_with_models(&eng, &ctx, &self.raw_provider_models(Self::engine_id(&eng)))?;
             let (cwd, tok) = (self.repo.as_deref().unwrap_or(&self.state), crate::api::random(24));
             let mcp_url = (!self.local.is_empty()).then(|| {
                 self.mcp.lock().unwrap().insert(tok.clone(), 0);
@@ -2739,7 +2899,8 @@ mod tests {
         assert!(chat_selection(&eng, &json!({"model":"claude-sonnet-5-5"})).is_err());
         assert!(chat_selection(&eng, &json!({"effort":"high\"bad"})).is_err());
 
-        assert_eq!(provider_models("antigravity"), vec!["gemini-4-carbon", "gemini-4-neon"]);
+        assert_eq!(provider_models("antigravity"), vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
+        assert!(provider_models("claude").iter().any(|m| m == "claude-fable-5-1"));
         assert_eq!(provider_default("codex"), Some(("gpt-6.1-sol", "medium")));
         assert_eq!(provider_default("claude"), Some(("claude-sonnet-5-5", "medium")));
         assert_eq!(provider_default("antigravity"), Some(("gemini-4-neon", "medium")));
@@ -2759,6 +2920,10 @@ mod tests {
             ("gemini-4-neon-xhigh".into(), "xhigh".into())
         );
         assert_eq!(
+            chat_selection(&agy, &json!({"model":"gemini-4-hydrogen","effort":"xhigh"})).unwrap(),
+            ("gemini-4-hydrogen-xhigh".into(), "xhigh".into())
+        );
+        assert_eq!(
             chat_selection(&agy, &json!({"model":"gemini-4-carbon","effort":"xhigh"})).unwrap(),
             ("gemini-4-carbon-high".into(), "xhigh".into())
         );
@@ -2767,6 +2932,34 @@ mod tests {
             ("gemini-4-neon-high".into(), "high".into())
         );
         assert!(chat_selection(&agy, &json!({"model":"gpt-6-astra"})).is_err());
+
+        let parsed_agy = parse_agy_models(
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+        );
+        assert_eq!(
+            display_models("antigravity", &parsed_agy),
+            vec!["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator-neon", "claude-opus-5-5"]
+        );
+        assert_eq!(
+            chat_selection_with_models(&agy, &json!({"model":"gemini-pro-orchestrator-neon","effort":"high"}), &parsed_agy).unwrap(),
+            ("gemini-pro-orchestrator-neon".into(), "high".into())
+        );
+        assert_eq!(
+            chat_selection_with_models(&agy, &json!({"model":"claude-opus-5-5","effort":"xhigh"}), &parsed_agy).unwrap(),
+            ("claude-opus-5-5-high".into(), "xhigh".into())
+        );
+
+        let hive = mk(None);
+        std::fs::create_dir_all(hive.state.join("codex")).unwrap();
+        std::fs::write(
+            hive.state.join("codex/models_cache.json"),
+            r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"}]}"#,
+        )
+        .unwrap();
+        let codex_models = hive.provider_models("codex");
+        assert_eq!(codex_models[0], "gpt-6.2-sol");
+        assert!(!codex_models.iter().any(|m| m == "gpt-reserve"));
+        assert!(codex_models.iter().any(|m| m == "gpt-6.1-sol"));
     }
 
     #[test]

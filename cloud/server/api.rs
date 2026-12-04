@@ -206,7 +206,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "models"]) => {
             let catalog: serde_json::Map<String, Value> = ["codex", "claude", "antigravity"]
                 .into_iter()
-                .map(|p| (p.into(), json!(crate::hive::provider_models(p))))
+                .map(|p| (p.into(), json!(hive.provider_models(p))))
                 .collect();
             Res::json(&json!(catalog))
         }
