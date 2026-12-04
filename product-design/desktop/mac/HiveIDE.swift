@@ -598,26 +598,37 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    private var sendQueue: Task<Void, Never>?
+
     func send(_ draft: String, files: [URL]) async -> Bool {
         let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider, mod = model
-        var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
-        for url in files {
-            let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
-                  let data = try? Data(contentsOf: url),
-                  let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-                  let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": data.base64EncodedString()], timeout: 120) as? [String: Any],
-                  let path = result["path"] as? String else { flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false }
-            parts.append("Attachment: \(path)")
+        let previous = sendQueue
+        let task = Task<Bool, Never> {
+            await previous?.value
+            var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
+            for url in files {
+                guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
+                    let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
+                          let data = try? Data(contentsOf: url) else { return nil }
+                    return data.base64EncodedString()
+                }).value,
+                      let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 120) as? [String: Any],
+                      let path = result["path"] as? String else { flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false }
+                parts.append("Attachment: \(path)")
+            }
+            let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            guard !text.isEmpty else { return false }
+            let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
+            statusNote = ""
+            let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
+                     else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
+            if ok == nil { flash("Can’t reach Hive; your draft is saved") }
+            refreshState(); refreshChat(); return ok != nil
         }
-        let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
-        guard !text.isEmpty else { return false }
-        let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
-        statusNote = ""
-        let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                 else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
-        if ok == nil { flash("Can’t reach Hive; your draft is saved") }
-        refreshState(); refreshChat(); return ok != nil
+        sendQueue = Task { _ = await task.value }
+        return await task.value
     }
 
     nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?, model: String = "") -> [String] {
@@ -1251,7 +1262,14 @@ final class ChatTextView: NSTextView {
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 && !hasMarkedText() {
-            if event.modifierFlags.contains(.shift) { insertNewline(nil) } else { submit() }
+            if event.modifierFlags.contains(.shift) { insertNewline(nil) } else {
+                submit()
+                if !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    inputContext?.discardMarkedText()
+                    string = ""
+                    setSelectedRange(NSRange(location: 0, length: 0))
+                }
+            }
             return
         }
         super.keyDown(with: event)
@@ -1296,7 +1314,6 @@ struct Composer: View {
     @ObservedObject var s: IdeStore
     @State private var draft = ""
     @Binding var files: [URL]
-    @State private var sending = false
     @FocusState private var focus: Bool
 
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" }
@@ -1320,17 +1337,15 @@ struct Composer: View {
         return current.isEmpty ? failed : "\(failed)\n\(current)"
     }
     private func send() {
-        guard !blank && !sending else { return }
+        guard !blank else { return }
         let text = draft, batch = files
         draft = ""
         files.removeAll { batch.contains($0) }
-        sending = true
         Task {
             if !(await s.send(text, files: batch)) {
                 draft = Self.mergeRestoredDraft(text, current: draft)
                 files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
             }
-            sending = false
         }
     }
     private func chooseFiles() {
@@ -1371,7 +1386,7 @@ struct Composer: View {
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(.plain).disabled(blank || sending).help("Send")
+                    }.buttonStyle(.plain).disabled(blank).help("Send")
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)

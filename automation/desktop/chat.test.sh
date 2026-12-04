@@ -42,6 +42,7 @@ struct ChatTests {
         precondition(sent == 0, "Shift+Enter must not send")
         editor.keyDown(with: enter([]))
         precondition(sent == 1, "Enter must send once")
+        precondition(editor.string.isEmpty, "Enter must clear the native editor immediately")
         let rows: [[String: Any]] = [
             ["who": "owner", "text": "Owner reply"],
             ["who": "orchestrator", "text": "Orchestrator instruction"],

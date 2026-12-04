@@ -39,5 +39,6 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
       return paths.join('\n');
     },
     clear(batch) { for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview); items = items.filter(x => !batch.includes(x)); render(); },
+    restore(batch) { add(batch.map(x => x.file)); },
   };
 }

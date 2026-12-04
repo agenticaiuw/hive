@@ -395,23 +395,28 @@ async function delRule(btn, id) {
 }
 
 const note = t => { $('#note').textContent = t; };
-const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = sending || (!b.value.trim() && !files.count); };
-let sending = false;
+const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim() && !files.count; };
+let sendQueue = Promise.resolve();
 const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
 $('#attach').onclick = () => $('#files').click();
 $('#prompt').oninput = grow;
 $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
-$('#ask').onsubmit = async e => {
+$('#ask').onsubmit = e => {
   e.preventDefault();
   const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat;
-  if (sending || (!draft.trim() && !batch.length)) return;
-  sending = true; grow(); note(batch.length ? 'Uploading attachments…' : '');
-  try {
-    const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
-    await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' }));
-    if (box.value === draft) box.value = ''; files.clear(batch); note(''); await loadChat(true);
-  } catch (err) { note(err.message); }
-  finally { sending = false; grow(); }
+  if (!draft.trim() && !batch.length) return;
+  box.value = ''; files.clear(batch); grow(); note(batch.length ? 'Uploading attachments…' : '');
+  sendQueue = sendQueue.then(async () => {
+    try {
+      const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
+      await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' }));
+      note(''); await loadChat(true);
+    } catch (err) {
+      box.value = box.value ? `${draft}\n${box.value}` : draft;
+      if (batch.length) files.restore(batch);
+      grow(); note(err.message);
+    }
+  });
 };
 Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, reinstallServer });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
