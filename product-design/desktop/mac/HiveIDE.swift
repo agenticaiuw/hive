@@ -1585,7 +1585,7 @@ struct ChatView: View {
           .scrollPosition(id: $visibleRow, anchor: .top)
           .modifier(ChatScrollTracking(following: $following, loadOlder: { s.loadOlder() }))
           .scrollIndicators(.never)
-          .overlay(alignment: .bottomTrailing) {
+          .overlay(alignment: .bottom) {
               if !following && !list.isEmpty {
                   Button {
                       following = true
@@ -1600,7 +1600,7 @@ struct ChatView: View {
                   .buttonStyle(.plain)
                   .help("Scroll to latest message")
                   .accessibilityLabel("Scroll to latest message")
-                  .padding(16)
+                  .padding(.bottom, 8)
               }
           }
           .onPreferenceChange(ChatHistoryTop.self) { frame in
