@@ -92,7 +92,6 @@ struct ProviderInfo: Identifiable {
     var needsCode = false, pending = false
 }
 struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
-struct LocalThread: Identifiable { let id: Int; let provider, cwd: String; var title: String; var sessionId: String?; var running: Bool; var log: [ChatEntry] }
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
 struct TaskItem: Identifiable, Equatable { let id: Int; let title, status, project, need: String; let updated: Int64 }
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
@@ -120,7 +119,6 @@ final class IdeStore: ObservableObject {
         .init(id: "antigravity", label: "Antigravity", detail: "Checking…"),
     ]
     @Published var authCodes: [String: String] = [:]
-    @Published var localThreads: [LocalThread] = []
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
     @Published var runTarget = "all"
@@ -153,7 +151,6 @@ final class IdeStore: ObservableObject {
     @Published var showBranchSheet = false
     @Published var branchInput = ""
 
-    private var nextLocalId = -1
     private var timer: Timer?
     private var loginPath: String
     private var pollingState = false
@@ -284,10 +281,14 @@ final class IdeStore: ObservableObject {
         rawRows = []; rawActive = false; rawTarget = nil; hasOlder = false; loadingOlder = false; latestRowId = 0; log = []
     }
 
+    var chatFolder: String { runTarget == "local" ? activeCwd : "" }
+    var chatFolderQuery: String {
+        let encoded = chatFolder.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        return encoded.isEmpty ? "" : "&folder=\(encoded)"
+    }
+
     func refreshChat() {
-        if let tid = selectedChat, tid < 0 { if let lt = localThreads.first(where: { $0.id == tid }), lt.log != log { log = lt.log; latestRowId = lt.log.count }; return }
-        if selectedChat == nil && runTarget != "all" { return }
-        let target = selectedChat
+        let target = selectedChat, folder = chatFolder, folderQuery = chatFolderQuery
         if let busy = pollingChat, busy == target { return }
         pollingChat = .some(target)
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
@@ -296,11 +297,11 @@ final class IdeStore: ObservableObject {
             let got: [[String: Any]]? = if let tid = target {
                 (await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)") as? [String: Any])?["log"] as? [[String: Any]]
             } else if after > 0 {
-                await api("GET", "/api/orchestrator?after=\(after)") as? [[String: Any]]
+                await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
             } else {
-                await api("GET", "/api/orchestrator?page=recent") as? [[String: Any]]
+                await api("GET", "/api/orchestrator?page=recent\(folderQuery)") as? [[String: Any]]
             }
-            if let rows = got, selectedChat == target && (target != nil || runTarget == "all") {
+            if let rows = got, selectedChat == target && chatFolder == folder {
                 if !rawActive || rawTarget != target || after == 0 {
                     rawRows = rows; rawTarget = target; rawActive = true
                     hasOlder = target == nil && rows.count >= 25
@@ -317,13 +318,14 @@ final class IdeStore: ObservableObject {
     }
 
     func loadOlder() {
-        guard selectedChat == nil && runTarget == "all" && hasOlder && !loadingOlder,
+        guard selectedChat == nil && hasOlder && !loadingOlder,
               let oldest = rawRows.first?["id"] as? Int, oldest > 0 else { return }
+        let folder = chatFolder, folderQuery = chatFolderQuery
         loadingOlder = true
         Task {
             defer { loadingOlder = false }
-            if let rows = await api("GET", "/api/orchestrator?page=recent&before=\(oldest)") as? [[String: Any]],
-               selectedChat == nil && runTarget == "all" {
+            if let rows = await api("GET", "/api/orchestrator?page=recent&before=\(oldest)\(folderQuery)") as? [[String: Any]],
+               selectedChat == nil && chatFolder == folder {
                 hasOlder = rows.count >= 25
                 if !rows.isEmpty {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
@@ -404,16 +406,11 @@ final class IdeStore: ObservableObject {
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
     func open(task id: Int) { page = .chat; runTarget = "all"; selectedChat = id; resetRemoteChat(); refreshChat() }
-    func open(local lt: LocalThread) {
-        page = .chat; runTarget = "local"; provider = lt.provider; selectedChat = lt.id; rawActive = false; rawRows = []; hasOlder = false; log = lt.log; latestRowId = lt.log.count
-        if let p = projects.first(where: { $0.path == lt.cwd }) { selectedProject = p.slug }
-        refreshWorkspace()
-    }
-    func newChat() { if inFolder { page = .chat; runTarget = "local"; selectedChat = nil; resetRemoteChat() } else { openHive() } }
+    func newChat() { if inFolder { run(in: selectedProject) } else { openHive() } }
     func toggleChanges() { showRight.toggle(); if showRight { refreshWorkspace() } }
     func run(in slug: String?) {
         page = .chat; selectedChat = nil; resetRemoteChat(); selectedProject = slug ?? ""; runTarget = slug == nil ? "all" : "local"
-        refreshWorkspace(); if slug == nil { refreshChat() }
+        refreshWorkspace(); refreshChat()
     }
     func show(_ p: Page) { page = p; refreshState() }
     static func ago(_ now: Int64, _ at: Int64) -> String {
@@ -526,7 +523,6 @@ final class IdeStore: ObservableObject {
     }
 
     func send(_ draft: String, files: [URL]) async -> Bool {
-        let local = runTarget == "local" || (selectedChat ?? 0) < 0
         let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider, mod = model
         var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
         for url in files {
@@ -536,11 +532,10 @@ final class IdeStore: ObservableObject {
                   let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
                   let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": data.base64EncodedString()], timeout: 120) as? [String: Any],
                   let path = result["path"] as? String else { flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false }
-            parts.append("Attachment: \(local ? url.path : path)")
+            parts.append("Attachment: \(path)")
         }
         let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
         guard !text.isEmpty else { return false }
-        if local { sendLocal(text); return true }
         let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
         statusNote = ""
         let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
@@ -573,101 +568,6 @@ final class IdeStore: ObservableObject {
             if let s = sid { a += ["--conversation", s] }
             return a + ["--print", text]
         }
-    }
-
-    private func handleLocalEvent(_ tid: Int, _ prov: String, _ v: [String: Any], _ saw: inout Bool) {
-        if prov == "codex" {
-            if v["type"] as? String == "thread.started", let s = v["thread_id"] as? String { setSession(tid, s) }
-            if v["type"] as? String == "item.completed", let it = v["item"] as? [String: Any] {
-                let k = it["type"] as? String ?? ""
-                if k == "agent_message", let t = it["text"] as? String, !t.isEmpty { saw = true; appendLocal(tid, "agent", t) }
-                else if k == "command_execution" || k == "file_change" { appendLocal(tid, "tool", it["command"] as? String ?? "edit") }
-            }
-        } else if prov == "claude" {
-            if v["type"] as? String == "system", let s = v["session_id"] as? String { setSession(tid, s) }
-            if v["type"] as? String == "assistant", let bs = (v["message"] as? [String: Any])?["content"] as? [[String: Any]] {
-                for b in bs {
-                    if b["type"] as? String == "text", let t = b["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saw = true; appendLocal(tid, "agent", t) }
-                    else if b["type"] as? String == "tool_use", let n = b["name"] as? String { appendLocal(tid, "tool", n) }
-                }
-            }
-        } else {
-            if let c = (v["conversation_id"] as? String) ?? ((v["result"] as? [String: Any])?["conversation_id"] as? String) { setSession(tid, c) }
-            if v["event"] as? String == "step_update", let d = (v["step_update"] as? [String: Any])?["text_delta"] as? String, !d.isEmpty { saw = true; appendDelta(tid, d) }
-            else if v["event"] as? String == "result", !saw, let r = (v["result"] as? [String: Any])?["response"] as? String, !r.isEmpty { saw = true; appendLocal(tid, "agent", r) }
-        }
-    }
-
-    private func sendLocal(_ text: String) {
-        let tid: Int, prov: String, cwd: String, sid: String?
-        if let cur = selectedChat, cur < 0, let i = localThreads.firstIndex(where: { $0.id == cur }) {
-            localThreads[i].running = true; localThreads[i].log.append(.init(id: localThreads[i].log.count, who: "owner", text: text)); log = localThreads[i].log
-            tid = cur; prov = localThreads[i].provider; cwd = localThreads[i].cwd; sid = localThreads[i].sessionId
-        } else {
-            let id = nextLocalId; nextLocalId -= 1
-            let lt = LocalThread(id: id, provider: provider, cwd: activeCwd, title: String(text.prefix(36)), sessionId: nil, running: true, log: [.init(id: 0, who: "owner", text: text)])
-            localThreads.insert(lt, at: 0); selectedChat = id; log = lt.log; tid = id; prov = provider; cwd = activeCwd; sid = nil
-        }
-        let m = mode, eff = effort, mod = model, pe = loginPath, me = self; statusNote = ""
-        Task.detached {
-            let binName = prov == "antigravity" ? "agy" : prov
-            guard let bin = Self.findCli(binName, pathEnv: pe) else {
-                await MainActor.run { me.appendLocal(tid, "needs you", "\(binName) not found.", true) }
-                return
-            }
-            let p = Process(), outP = Pipe(), errP = Pipe()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = Self.localCliArgs(prov: prov, text: text, cwd: cwd, mode: m, effort: eff, sid: sid, model: mod)
-            p.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            var env = ProcessInfo.processInfo.environment; env["PATH"] = pe; p.environment = env
-            p.standardInput = FileHandle.nullDevice; p.standardOutput = outP; p.standardError = errP
-            do { try p.run() } catch {
-                await MainActor.run { me.appendLocal(tid, "needs you", error.localizedDescription, true) }
-                return
-            }
-            var saw = false
-            do {
-                for try await line in outP.fileHandleForReading.bytes.lines {
-                    guard let data = line.data(using: .utf8) else { continue }
-                    let alreadySaw = saw
-                    let had = await MainActor.run { () -> Bool in
-                        guard let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-                        var localSaw = alreadySaw
-                        me.handleLocalEvent(tid, prov, v, &localSaw)
-                        return localSaw
-                    }
-                    saw = saw || had
-                }
-            } catch {}
-            p.waitUntilExit()
-            let errText = String(decoding: errP.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let hadText = saw
-            await MainActor.run {
-                if p.terminationStatus != 0 && !hadText { me.appendLocal(tid, "needs you", errText.isEmpty ? "\(prov) failed. Check Accounts." : errText, true) }
-                else { me.finishLocal(tid, prov) }
-            }
-        }
-    }
-
-    private func setSession(_ tid: Int, _ sid: String) { if let i = localThreads.firstIndex(where: { $0.id == tid }) { localThreads[i].sessionId = sid } }
-    private func appendLocal(_ tid: Int, _ who: String, _ text: String, _ done: Bool = false) {
-        if let i = localThreads.firstIndex(where: { $0.id == tid }) {
-            localThreads[i].log.append(.init(id: localThreads[i].log.count, who: who, text: text))
-            if done { localThreads[i].running = false }
-            if selectedChat == tid { log = localThreads[i].log }
-        }
-        if done { refreshWorkspace() }
-    }
-    private func appendDelta(_ tid: Int, _ d: String) {
-        if let i = localThreads.firstIndex(where: { $0.id == tid }) {
-            if localThreads[i].log.last?.who == "agent" { localThreads[i].log[localThreads[i].log.count - 1].text += d }
-            else { localThreads[i].log.append(.init(id: localThreads[i].log.count, who: "agent", text: d)) }
-            if selectedChat == tid { log = localThreads[i].log }
-        }
-    }
-    private func finishLocal(_ tid: Int, _ prov: String) {
-        if let i = localThreads.firstIndex(where: { $0.id == tid }) { localThreads[i].running = false }
-        refreshWorkspace()
     }
 
     func addRule() {
@@ -794,7 +694,7 @@ struct Field: View {
 
 extension IdeStore {
     var task: TaskItem? { selectedChat.flatMap { id in id > 0 ? tasks.first(where: { $0.id == id }) : nil } }
-    var inFolder: Bool { page == .chat && (runTarget == "local" || (selectedChat ?? 0) < 0) }
+    var inFolder: Bool { page == .chat && runTarget == "local" }
     var folders: [ProjectItem] { projects.filter { !$0.path.isEmpty && FileManager.default.fileExists(atPath: $0.path) } }
     var title: String {
         switch page {
@@ -803,13 +703,13 @@ extension IdeStore {
         case .devices: return "Devices"
         case .accounts: return "Accounts"
         case .chat:
-            if let id = selectedChat { return id < 0 ? localThreads.first(where: { $0.id == id })?.title ?? "" : task?.title ?? "Task #\(id)" }
+            if let id = selectedChat { return task?.title ?? "Task #\(id)" }
             return runTarget == "local" ? projects.first(where: { $0.slug == selectedProject })?.title ?? "This Mac" : "Orchestrator"
         }
     }
     var waiting: Bool {
-        if let id = selectedChat { return id < 0 ? localThreads.first(where: { $0.id == id })?.running ?? false : task?.status == "working" }
-        return runTarget == "all" && planning
+        if selectedChat != nil { return task?.status == "working" }
+        return planning
     }
     static func scopeName(_ scope: String) -> String {
         let p = scope.split(separator: ":", maxSplits: 1).map(String.init)
@@ -926,9 +826,7 @@ struct Sidebar: View {
             SectionLabel(text: "On this Mac")
             ForEach(s.folders) { p in
                 SideRow(title: p.title, icon: "folder", on: s.page == .chat && s.runTarget == "local" && s.selectedChat == nil && s.selectedProject == p.slug) { s.run(in: p.slug) }
-                ForEach(s.localThreads.filter { $0.cwd == p.path }) { lt in
-                    SideRow(title: lt.title, busy: lt.running, inset: true, on: s.page == .chat && s.selectedChat == lt.id) { s.open(local: lt) }
-                }
+
             }
             SideRow(title: "Open a folder…", icon: "plus", on: false) { s.addProjectFolder() }
             if !rest.isEmpty { SectionLabel(text: "Recent"); ForEach(Array(rest.prefix(shown))) { row($0) } }
@@ -1187,7 +1085,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                if s.selectedChat == nil && s.runTarget == "all" && s.hasOlder {
+                if s.selectedChat == nil && s.hasOlder {
                     if s.loadingOlder { Spinner().accessibilityLabel("Loading earlier messages") }
                 }
                 ForEach(list) { row in

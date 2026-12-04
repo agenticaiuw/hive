@@ -208,10 +208,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!(catalog))
         }
         ("GET", ["api", "orchestrator"]) if req.q("page") == "recent" => {
-            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<? and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX)));
+            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX), req.q("folder")));
             rows.reverse(); Res::json(&json!(rows))
         }
-        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>? and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id limit 2000", args!(id_q(&req, "after"))))),
+        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
         ("GET", ["api", "state"]) => Res::json(&json!({
             "version": hive.version, "planning": hive.is_planning(), "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
             "tasks": hive.db.all("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
@@ -406,6 +406,46 @@ mod tests {
         assert_eq!(rows[1]["who"], "orchestrator");
         assert_eq!(rows[2]["text"], "Original full instructions");
         assert_eq!(rows[3]["text"], "Original turn input");
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn folder_chat_survives_restart_with_pagination_and_incremental_updates() {
+        let (hive, state) = test_hive("folder-chat", false);
+        let folder = "/tmp/example project";
+        for i in 1..=30 {
+            let rid = hive.db.run("insert into requests(text,context) values(?,?)",
+                args!(format!("Request {i}"), json!({"folder":folder})));
+            hive.log(0, 0, rid, "owner via mac", &format!("Request {i}"));
+            hive.log(0, 0, rid, "hive", &format!("Reply {i}"));
+        }
+        let other = hive.db.run("insert into requests(text,context) values(?,?)",
+            args!("Other folder", json!({"folder":"/tmp/other"})));
+        hive.log(0, 0, other, "owner via mac", "Other folder");
+        drop(hive);
+        let (hive, _) = test_hive("folder-chat", false);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let fetch = |query: &[(&str, &str)]| -> Vec<Value> {
+            let r = handle(&hive, req("GET", "/api/orchestrator", query,
+                &[("authorization", &auth)], &[], "127.0.0.1"));
+            assert_eq!(r.status, 200);
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        let recent = fetch(&[("page", "recent"), ("folder", folder)]);
+        assert_eq!(recent.len(), 25);
+        assert_eq!(recent.last().unwrap()["text"], "Reply 30");
+        let oldest = recent[0]["id"].to_string();
+        let older = fetch(&[("page", "recent"), ("folder", folder), ("before", &oldest)]);
+        assert_eq!(older.len(), 25);
+        assert!(older.last().unwrap()["id"].as_i64() < recent[0]["id"].as_i64());
+        let after = recent[recent.len() - 2]["id"].to_string();
+        let incremental = fetch(&[("folder", folder), ("after", &after)]);
+        assert_eq!(incremental.len(), 1);
+        assert_eq!(incremental[0]["text"], "Reply 30");
+        let all = fetch(&[]);
+        assert_eq!(all.len(), 61);
+        assert_eq!(all.last().unwrap()["text"], "Other folder");
+        drop(hive);
         std::fs::remove_dir_all(state).ok();
     }
 
