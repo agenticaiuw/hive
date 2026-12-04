@@ -26,6 +26,9 @@ struct ChatTests {
         reopened.model = ""
         let defaultModel = IdeStore(defaults: defaults, startPolling: false)
         precondition(defaultModel.provider == "claude" && defaultModel.model.isEmpty, "Explicit default model must also persist")
+        defaults.set(["provider": "antigravity", "models": ["antigravity": "gemini-4-neon-high"], "updated": 1.0], forKey: "chat.selection")
+        let normalizedAgy = IdeStore(defaults: defaults, startPolling: false)
+        precondition(normalizedAgy.provider == "antigravity" && normalizedAgy.model == "gemini-4-neon", "Legacy Antigravity effort suffix must normalize to base model")
         let editor = ChatTextView()
         var sent = 0
         editor.submit = { sent += 1 }

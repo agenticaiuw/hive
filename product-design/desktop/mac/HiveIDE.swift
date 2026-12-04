@@ -180,10 +180,18 @@ final class IdeStore: ObservableObject {
 
     private var selection: [String: Any] { ["provider": provider, "models": savedModels, "updated": selectionUpdated] }
 
+    private static func normalizeModel(_ provider: String, _ model: String) -> String {
+        guard provider == "antigravity" else { return model }
+        for suffix in ["-xhigh", "-high", "-medium", "-low"] where model.hasSuffix(suffix) {
+            return String(model.dropLast(suffix.count))
+        }
+        return model
+    }
+
     private func restoreSelection(_ value: [String: Any]) {
         restoringSelection = true
         selectionUpdated = value["updated"] as? TimeInterval ?? 0
-        savedModels = value["models"] as? [String: String] ?? [:]
+        savedModels = (value["models"] as? [String: String] ?? [:]).reduce(into: [:]) { $0[$1.key] = Self.normalizeModel($1.key, $1.value) }
         provider = value["provider"] as? String ?? ""
         model = savedModels[provider] ?? ""
         restoringSelection = false
@@ -1291,8 +1299,17 @@ struct Composer: View {
     private var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
     private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Orchestrator to work in \(s.title)…" : "Ask Orchestrator…" }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
-    private var summary: String {
-        [s.providers.first(where: { $0.id == s.provider })?.label, s.model.isEmpty ? nil : s.model, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
+    private var modelSummary: String {
+        [s.providers.first(where: { $0.id == s.provider })?.label, s.model.isEmpty ? nil : s.model, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+    private var effortSummary: String {
+        switch s.effort {
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "Extra high"
+        default: return "Effort"
+        }
     }
     private func send() {
         guard !blank && !sending else { return }
@@ -1329,9 +1346,10 @@ struct Composer: View {
                     } } }
                 }
                 ChatEditor(text: $draft, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
-                HStack(spacing: 6) {
+                HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
-                    options
+                    modelMenu
+                    effortMenu
                     Spacer()
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
@@ -1346,8 +1364,7 @@ struct Composer: View {
         .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true }
     }
 
-    // One quiet menu for the choices that rarely change: which AI, plan first, how hard to think.
-    private var options: some View {
+    private var modelMenu: some View {
         Menu {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
             if s.providers.contains(where: { !$0.signedIn }) { Button("Sign in on server…") { s.show(.accounts) } }
@@ -1356,16 +1373,26 @@ struct Composer: View {
                 Text("Default model").tag("")
                 ForEach(s.models[s.provider] ?? [], id: \.self) { Text($0).tag($0) }
             }.pickerStyle(.inline)
-            Picker("Effort", selection: $s.effort) {
-                Text("Default").tag("default"); Text("Low").tag("low"); Text("Medium").tag("medium"); Text("High").tag("high"); Text("Extra high").tag("xhigh")
-            }.pickerStyle(.inline)
             if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { draft += (draft.isEmpty ? "" : " ") + "@\(f) " } }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
-                if !summary.isEmpty { Text(summary).font(inter(12.5)) }
+                if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)) }
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Model and effort")
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("AI and model")
+    }
+
+    private var effortMenu: some View {
+        Menu {
+            Picker("Effort", selection: $s.effort) {
+                Text("Default").tag("default"); Text("Low").tag("low"); Text("Medium").tag("medium"); Text("High").tag("high"); Text("Extra high").tag("xhigh")
+            }.pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "gauge.medium").font(.system(size: 12, weight: .medium))
+                Text(effortSummary).font(inter(12.5))
+            }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Reasoning effort")
     }
 }
 

@@ -59,16 +59,36 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
     ("hardest", "gpt-6-astra", "high"),
 ];
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
+pub fn strip_effort_suffix(model: &str) -> &str {
+    ["-xhigh", "-high", "-medium", "-low"]
+        .into_iter()
+        .find_map(|s| model.strip_suffix(s))
+        .unwrap_or(model)
+}
+
+pub fn provider_models(provider: &str) -> Vec<String> {
+    let (levels, strip) = match provider {
+        "codex" => (&LEVELS, false),
+        "claude" => (&CLAUDE_LEVELS, false),
+        "antigravity" => (&AGY_LEVELS, true),
+        _ => return vec![],
+    };
+    let mut models = Vec::new();
+    for (_, model, _) in levels {
+        let name = if strip { strip_effort_suffix(model) } else { *model };
+        if !models.iter().any(|m| m == name) {
+            models.push(name.to_string());
+        }
+    }
+    models
+}
+
 pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
     let (levels, default) = match eng {
         Engine::Codex { .. } => (&LEVELS, PLANNER_MODEL),
         Engine::Claude { .. } => (&CLAUDE_LEVELS, CLAUDE_PLANNER),
         Engine::Antigravity { .. } => (&AGY_LEVELS, AGY_PLANNER),
     };
-    let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
-    if model != default.0 && !levels.iter().any(|l| l.1 == model) {
-        return Err(format!("Model '{model}' is not available for this provider."));
-    }
     let effort = match context["effort"].as_str().unwrap_or("default") {
         "default" | "" => default.1,
         "fast" => "low",
@@ -76,6 +96,19 @@ pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String),
         e @ ("low" | "medium" | "high" | "xhigh") => e,
         _ => return Err("Unknown reasoning effort.".into()),
     };
+    if matches!(eng, Engine::Antigravity { .. }) {
+        let raw = context["model"].as_str().filter(|s| !s.is_empty());
+        let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
+        if !AGY_LEVELS.iter().any(|l| strip_effort_suffix(l.1) == base) {
+            return Err(format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)));
+        }
+        let agy_effort = if base == "gemini-4-carbon" && effort == "xhigh" { "high" } else { effort };
+        return Ok((format!("{base}-{agy_effort}"), effort.into()));
+    }
+    let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
+    if model != default.0 && !levels.iter().any(|l| l.1 == model) {
+        return Err(format!("Model '{model}' is not available for this provider."));
+    }
     Ok((model.into(), effort.into()))
 }
 
@@ -2633,6 +2666,27 @@ mod tests {
         );
         assert!(chat_selection(&eng, &json!({"model":"claude-sonnet-5-5"})).is_err());
         assert!(chat_selection(&eng, &json!({"effort":"high\"bad"})).is_err());
+
+        assert_eq!(provider_models("antigravity"), vec!["gemini-4-carbon", "gemini-4-neon"]);
+        let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+        assert_eq!(chat_selection(&agy, &json!({})).unwrap(), ("gemini-4-neon-medium".into(), "medium".into()));
+        assert_eq!(
+            chat_selection(&agy, &json!({"effort":"high"})).unwrap(),
+            ("gemini-4-neon-high".into(), "high".into())
+        );
+        assert_eq!(
+            chat_selection(&agy, &json!({"model":"gemini-4-neon","effort":"xhigh"})).unwrap(),
+            ("gemini-4-neon-xhigh".into(), "xhigh".into())
+        );
+        assert_eq!(
+            chat_selection(&agy, &json!({"model":"gemini-4-carbon","effort":"xhigh"})).unwrap(),
+            ("gemini-4-carbon-high".into(), "xhigh".into())
+        );
+        assert_eq!(
+            chat_selection(&agy, &json!({"model":"gemini-4-neon-low","effort":"high"})).unwrap(),
+            ("gemini-4-neon-high".into(), "high".into())
+        );
+        assert!(chat_selection(&agy, &json!({"model":"gpt-6-astra"})).is_err());
     }
 
     #[test]

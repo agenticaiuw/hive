@@ -198,13 +198,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "instructions", name]) => match hive.prompt(name) { Some(t) => Res::json(&json!({"text":t})), None => Res::err(404, "No such instructions.") },
         ("PUT", ["api", "instructions", name]) => ok_or(hive.set_prompt(name, &s(&b["text"])).map(|()| json!({"ok":true})), 400),
         ("GET", ["api", "models"]) => {
-            let catalog: serde_json::Map<String, Value> = [
-                ("codex", &crate::hive::LEVELS), ("claude", &crate::hive::CLAUDE_LEVELS), ("antigravity", &crate::hive::AGY_LEVELS),
-            ].into_iter().map(|(provider, levels)| {
-                let mut models = Vec::new();
-                for (_, model, _) in levels { if !models.contains(model) { models.push(*model); } }
-                (provider.into(), json!(models))
-            }).collect();
+            let catalog: serde_json::Map<String, Value> = ["codex", "claude", "antigravity"]
+                .into_iter()
+                .map(|p| (p.into(), json!(crate::hive::provider_models(p))))
+                .collect();
             Res::json(&json!(catalog))
         }
         ("GET", ["api", "orchestrator"]) if req.q("page") == "recent" => {
