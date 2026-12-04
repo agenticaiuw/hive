@@ -34,6 +34,16 @@ struct ChatTests {
         precondition(entries[1].who == "orchestrator", "Orchestrator must retain attribution")
         let newWorker = IdeStore.entries([["who": "hive", "text": "New task #42: Inspect", "task_id": 42, "task_title": "Inspect"]], inTask: false)
         precondition(newWorker[0].task == 42, "New worker must retain its chat link")
+        for sid: String? in [nil, "existing-session"] {
+            let args = IdeStore.localCliArgs(prov: "codex", text: "hello", cwd: "/tmp", mode: "build", effort: "xhigh", sid: sid, model: "gpt-6-astra")
+            precondition(args.contains("gpt-6-astra"), "Model selection must reach new and resumed Codex turns")
+            precondition(args.contains("model_reasoning_effort=\"xhigh\""), "Effort must reach new and resumed Codex turns")
+        }
+        for provider in ["claude", "antigravity"] {
+            let args = IdeStore.localCliArgs(prov: provider, text: "hello", cwd: "/tmp", mode: "build", effort: "high", sid: "existing-session", model: "chosen-model")
+            precondition(args.filter { $0 == "--model" }.count == 1, "Pass model exactly once")
+            precondition(args.contains("chosen-model") && args.contains("high"), "Provider must receive model and effort")
+        }
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link")
     }
 }

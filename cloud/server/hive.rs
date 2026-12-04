@@ -59,6 +59,26 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
     ("hardest", "gpt-6-astra", "high"),
 ];
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
+pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
+    let (levels, default) = match eng {
+        Engine::Codex { .. } => (&LEVELS, PLANNER_MODEL),
+        Engine::Claude { .. } => (&CLAUDE_LEVELS, CLAUDE_PLANNER),
+        Engine::Antigravity { .. } => (&AGY_LEVELS, AGY_PLANNER),
+    };
+    let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
+    if model != default.0 && !levels.iter().any(|l| l.1 == model) {
+        return Err(format!("Model '{model}' is not available for this provider."));
+    }
+    let effort = match context["effort"].as_str().unwrap_or("default") {
+        "default" | "" => default.1,
+        "fast" => "low",
+        "deep" => "high",
+        e @ ("low" | "medium" | "high" | "xhigh") => e,
+        _ => return Err("Unknown reasoning effort.".into()),
+    };
+    Ok((model.into(), effort.into()))
+}
+
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
     ("easy", "claude-haiku-5-5", "low"),
     ("normal", "claude-sonnet-5-5", "medium"),
@@ -2060,6 +2080,7 @@ pub mod runner {
         schema: &Value,
         input: &str,
         mcp_url: Option<&str>,
+        selection: (&str, &str),
     ) -> Result<(Value, Option<Value>), String> {
         let sf = state.join(format!("plan-schema-{}.json", now()));
         match eng {
@@ -2072,9 +2093,9 @@ pub mod runner {
                     "--json-schema",
                     &schema.to_string(),
                     "--model",
-                    CLAUDE_PLANNER.0,
+                    selection.0,
                     "--effort",
-                    CLAUDE_PLANNER.1,
+                    selection.1,
                     "--append-system-prompt",
                     prompt,
                     "--strict-mcp-config",
@@ -2104,9 +2125,9 @@ pub mod runner {
                     "-C",
                     &cwd.to_string_lossy(),
                     "-m",
-                    PLANNER_MODEL.0,
+                    selection.0,
                     "-c",
-                    &format!("model_reasoning_effort=\"{}\"", PLANNER_MODEL.1),
+                    &format!("model_reasoning_effort=\"{}\"", selection.1),
                     "--output-schema",
                     &sf.to_string_lossy(),
                 ]);
@@ -2148,9 +2169,9 @@ pub mod runner {
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
                     "--model",
-                    AGY_PLANNER.0,
+                    selection.0,
                     "--effort",
-                    AGY_PLANNER.1,
+                    selection.1,
                     "--print",
                     &short(&format!("{prompt}\n\n{input}"), 110_000),
                 ]);
@@ -2471,6 +2492,7 @@ pub mod planner {
             let id = req["id"].as_i64().unwrap_or(0);
             let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
             let eng = self.resolve_engine(&s(&ctx["provider"]))?;
+            let selection = chat_selection(&eng, &ctx)?;
             let (cwd, tok) = (self.repo.as_deref().unwrap_or(&self.state), crate::api::random(24));
             let mcp_url = (!self.local.is_empty()).then(|| {
                 self.mcp.lock().unwrap().insert(tok.clone(), 0);
@@ -2478,7 +2500,16 @@ pub mod planner {
             });
             let (prompt, schema, input) =
                 (self.prompt("orchestrator").unwrap_or_default(), plan_schema(&self.kinds()), self.planner_input(req));
-            let res = runner::plan(&eng, cwd, &self.state, &prompt, &schema, &input, mcp_url.as_deref());
+            let res = runner::plan(
+                &eng,
+                cwd,
+                &self.state,
+                &prompt,
+                &schema,
+                &input,
+                mcp_url.as_deref(),
+                (&selection.0, &selection.1),
+            );
             self.mcp.lock().unwrap().remove(&tok);
             self.release_all(0);
             let (plan, usage) = res?;
@@ -2590,6 +2621,18 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn chat_model_and_effort_selection_validates_provider_and_defaults() {
+        let eng = Engine::Codex { cmd: String::new(), env: vec![] };
+        assert_eq!(chat_selection(&eng, &json!({})).unwrap(), (PLANNER_MODEL.0.into(), PLANNER_MODEL.1.into()));
+        assert_eq!(
+            chat_selection(&eng, &json!({"model":"gpt-6-astra","effort":"xhigh"})).unwrap(),
+            ("gpt-6-astra".into(), "xhigh".into())
+        );
+        assert!(chat_selection(&eng, &json!({"model":"claude-sonnet-5-5"})).is_err());
+        assert!(chat_selection(&eng, &json!({"effort":"high\"bad"})).is_err());
     }
 
     #[test]

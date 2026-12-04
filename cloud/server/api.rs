@@ -197,6 +197,16 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         },
         ("GET", ["api", "instructions", name]) => match hive.prompt(name) { Some(t) => Res::json(&json!({"text":t})), None => Res::err(404, "No such instructions.") },
         ("PUT", ["api", "instructions", name]) => ok_or(hive.set_prompt(name, &s(&b["text"])).map(|()| json!({"ok":true})), 400),
+        ("GET", ["api", "models"]) => {
+            let catalog: serde_json::Map<String, Value> = [
+                ("codex", &crate::hive::LEVELS), ("claude", &crate::hive::CLAUDE_LEVELS), ("antigravity", &crate::hive::AGY_LEVELS),
+            ].into_iter().map(|(provider, levels)| {
+                let mut models = Vec::new();
+                for (_, model, _) in levels { if !models.contains(model) { models.push(*model); } }
+                (provider.into(), json!(models))
+            }).collect();
+            Res::json(&json!(catalog))
+        }
         ("GET", ["api", "orchestrator"]) if req.q("page") == "recent" => {
             let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<? and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX)));
             rows.reverse(); Res::json(&json!(rows))
@@ -384,8 +394,10 @@ mod tests {
         hive.log(1, 1, 1, "model input", "Original turn input");
         hive.log(1, 1, 1, "tool result", "Internal result");
         hive.log(2, 2, 2, "session input", "Other task instructions");
-        let r =
-            handle(&hive, req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"));
+        let r = handle(
+            &hive,
+            req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"),
+        );
         assert_eq!(r.status, 200);
         let body: Value = serde_json::from_slice(&r.body).unwrap();
         let rows = body["log"].as_array().unwrap();

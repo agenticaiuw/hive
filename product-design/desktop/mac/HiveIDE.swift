@@ -127,6 +127,8 @@ final class IdeStore: ObservableObject {
     @Published var provider = "codex"
     @Published var mode = "build"
     @Published var effort = "default"
+    @Published var model = ""
+    @Published var models: [String: [String]] = [:]
     @Published var rightTab = 0
     @Published var showRight = false
     @Published var showTerm = false
@@ -231,7 +233,10 @@ final class IdeStore: ObservableObject {
            let pick = list.first(where: { $0.isDefault && $0.signedIn }) ?? list.first(where: \.signedIn) { provider = pick.id }
     }
 
-    func refreshProviders() { Task { applyAccounts(await api("GET", "/api/accounts")) } }
+    func refreshProviders() { Task {
+        applyAccounts(await api("GET", "/api/accounts"))
+        if let catalog = await api("GET", "/api/models") as? [String: [String]] { models = catalog }
+    } }
 
     func refreshState() {
         guard !pollingState else { return }
@@ -522,7 +527,7 @@ final class IdeStore: ObservableObject {
 
     func send(_ draft: String, files: [URL]) async -> Bool {
         let local = runTarget == "local" || (selectedChat ?? 0) < 0
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider, mod = model
         var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
         for url in files {
             let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -539,27 +544,32 @@ final class IdeStore: ObservableObject {
         let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
         statusNote = ""
         let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                 else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov]], timeout: 30) }
+                 else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
         if ok == nil { flash("Can’t reach Hive; your draft is saved") }
         refreshState(); refreshChat(); return ok != nil
     }
 
-    nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?) -> [String] {
+    nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?, model: String = "") -> [String] {
         switch prov {
         case "codex":
-            if let s = sid { return ["exec", "resume", s, "--json", text] }
-            var a = ["exec", "--json", "--skip-git-repo-check", "--cd", cwd]
+            var config: [String] = model.isEmpty ? [] : ["--model", model]
+            if effort != "default" { config += ["-c", "model_reasoning_effort=\"\(effort)\""] }
+            if let s = sid { return ["exec", "resume", s, "--json"] + config + [text] }
+            var a = ["exec", "--json", "--skip-git-repo-check", "--cd", cwd] + config
             a += mode == "plan" ? ["-s", "read-only", text] : ["--dangerously-bypass-approvals-and-sandbox", text]
             return a
         case "claude":
             var a = ["-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions"]
             if mode != "plan" { a.append("--dangerously-skip-permissions") }
+            if !model.isEmpty { a += ["--model", model] }
+            if effort != "default" { a += ["--effort", effort] }
             if let s = sid { a += ["--resume", s] }
             return a
         default:
             var a = ["--output-format", "stream-json", "--mode", mode == "plan" ? "plan" : "auto"]
             if mode != "plan" { a.append("--dangerously-skip-permissions") }
-            if effort == "fast" { a += ["--effort", "low"] } else if effort == "deep" { a += ["--effort", "high"] }
+            if !model.isEmpty { a += ["--model", model] }
+            if effort != "default" { a += ["--effort", effort] }
             if let s = sid { a += ["--conversation", s] }
             return a + ["--print", text]
         }
@@ -598,7 +608,7 @@ final class IdeStore: ObservableObject {
             let lt = LocalThread(id: id, provider: provider, cwd: activeCwd, title: String(text.prefix(36)), sessionId: nil, running: true, log: [.init(id: 0, who: "owner", text: text)])
             localThreads.insert(lt, at: 0); selectedChat = id; log = lt.log; tid = id; prov = provider; cwd = activeCwd; sid = nil
         }
-        let m = mode, eff = effort, pe = loginPath, me = self; statusNote = ""
+        let m = mode, eff = effort, mod = model, pe = loginPath, me = self; statusNote = ""
         Task.detached {
             let binName = prov == "antigravity" ? "agy" : prov
             guard let bin = Self.findCli(binName, pathEnv: pe) else {
@@ -607,7 +617,7 @@ final class IdeStore: ObservableObject {
             }
             let p = Process(), outP = Pipe(), errP = Pipe()
             p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = Self.localCliArgs(prov: prov, text: text, cwd: cwd, mode: m, effort: eff, sid: sid)
+            p.arguments = Self.localCliArgs(prov: prov, text: text, cwd: cwd, mode: m, effort: eff, sid: sid, model: mod)
             p.currentDirectoryURL = URL(fileURLWithPath: cwd)
             var env = ProcessInfo.processInfo.environment; env["PATH"] = pe; p.environment = env
             p.standardInput = FileHandle.nullDevice; p.standardOutput = outP; p.standardError = errP
@@ -1141,14 +1151,15 @@ struct StepsView: View {
 }
 
 private struct ChatHistoryTop: PreferenceKey {
-    static var defaultValue: CGFloat = -.infinity
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+    static var defaultValue: CGRect = .null
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
 struct ChatView: View {
     @ObservedObject var s: IdeStore
     @State private var opened: Set<Int> = []
     @State private var visibleRow: Int?
+    @State private var following = true
 
     private enum Row: Identifiable {
         case message(ChatEntry), steps(Int, [ChatEntry])
@@ -1166,39 +1177,44 @@ struct ChatView: View {
 
     var body: some View {
         let list = rows
+        GeometryReader { viewport in
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 if s.selectedChat == nil && s.runTarget == "all" && s.hasOlder {
-                    Color.clear.frame(height: 1)
-                        .overlay {
-                            GeometryReader { geometry in
-                                Color.clear.preference(key: ChatHistoryTop.self,
-                                    value: geometry.frame(in: .named("chatScroll")).minY)
-                            }
-                        }
                     if s.loadingOlder { Spinner().accessibilityLabel("Loading earlier messages") }
                 }
                 ForEach(list) { row in
-                    switch row {
+                    Group { switch row {
                     case .message(let e): MessageView(e: e) { s.open(task: $0) }.equatable()
                     case .steps(let id, let steps):
                         StepsView(steps: steps, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
-                    }
+                    } }.id(row.id)
                 }
                 if s.waiting { Spinner().padding(.vertical, 3) }
                 Color.clear.frame(height: 1).id("end")
-            }.scrollTargetLayout().frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
+            }.scrollTargetLayout()
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: ChatHistoryTop.self, value: geometry.frame(in: .named("chatScroll")))
+            }).frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
           }
           .coordinateSpace(name: "chatScroll")
           .scrollPosition(id: $visibleRow, anchor: .top)
           .defaultScrollAnchor(.bottom).scrollIndicators(.never)
-          .onPreferenceChange(ChatHistoryTop.self) { top in
-              if top >= -160 { s.loadOlder() }
+          .onPreferenceChange(ChatHistoryTop.self) { frame in
+              guard !frame.isNull else { return }
+              following = frame.maxY <= viewport.size.height + 80
+              if frame.minY >= -160 { s.loadOlder() }
           }
-          // Only jump to the bottom when a new latest row arrives or chat changes — never when loading older history.
-          .onChange(of: s.latestRowId) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-          .onChange(of: s.selectedChat) { _, _ in opened = []; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: visibleRow) { _, id in
+              guard let id, let index = list.firstIndex(where: { $0.id == id }) else { return }
+              if index < 5 { s.loadOlder() }
+          }
+          .onChange(of: s.latestRowId) { _, _ in
+              if following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          }
+          .onChange(of: s.selectedChat) { _, _ in opened = []; following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+        }
         }
         .overlay {
             if list.isEmpty && !s.waiting {
@@ -1304,7 +1320,7 @@ struct Composer: View {
     private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Orchestrator to work in \(s.title)…" : "Ask Orchestrator…" }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var summary: String {
-        [s.providers.first(where: { $0.id == s.provider })?.label, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
+        [s.providers.first(where: { $0.id == s.provider })?.label, s.model.isEmpty ? nil : s.model, s.mode == "plan" ? "Plan" : nil, s.effort == "default" ? nil : s.effort.capitalized].compactMap { $0 }.joined(separator: " · ")
     }
     private func send() {
         guard !blank && !sending else { return }
@@ -1364,14 +1380,20 @@ struct Composer: View {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
             if s.providers.contains(where: { !$0.signedIn }) { Button("Sign in on server…") { s.show(.accounts) } }
             Toggle("Plan first", isOn: Binding(get: { s.mode == "plan" }, set: { s.mode = $0 ? "plan" : "build" }))
-            Picker("Effort", selection: $s.effort) { Text("Fast").tag("fast"); Text("Default").tag("default"); Text("Deep").tag("deep") }.pickerStyle(.inline)
+            Picker("Model", selection: $s.model) {
+                Text("Default model").tag("")
+                ForEach(s.models[s.provider] ?? [], id: \.self) { Text($0).tag($0) }
+            }.pickerStyle(.inline)
+            Picker("Effort", selection: $s.effort) {
+                Text("Default").tag("default"); Text("Low").tag("low"); Text("Medium").tag("medium"); Text("High").tag("high"); Text("Extra high").tag("xhigh")
+            }.pickerStyle(.inline)
             if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { draft += (draft.isEmpty ? "" : " ") + "@\(f) " } }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
                 if !summary.isEmpty { Text(summary).font(inter(12.5)) }
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Options")
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Model and effort").onChange(of: s.provider) { _, _ in s.model = ""; s.effort = "default" }
     }
 }
 
@@ -1851,7 +1873,7 @@ final class QuickBar: ObservableObject {
         guard !q.isEmpty, !sending else { return }
         text = ""; prompt = q; reply = ""; tasks = []; sending = true; resize()
         let app = frontApp, store = IdeStore.shared
-        let body: [String: Any] = ["text": q, "node": "mac", "context": ["app": app, "provider": store.provider, "effort": store.effort, "mode": store.mode]]
+        let body: [String: Any] = ["text": q, "node": "mac", "context": ["app": app, "provider": store.provider, "effort": store.effort, "model": store.model, "mode": store.mode]]
         Task {
             let res = await store.api("POST", "/api/requests?wait=1", body: body, timeout: 430) as? [String: Any]
             sending = false
