@@ -111,6 +111,7 @@ final class IdeStore: ObservableObject {
     @Published var nodes: [NodeItem] = []
     @Published var now: Int64 = 0
     @Published var planning = false
+    @Published var planningFolders: Set<String> = []
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
     @Published var page = Page.chat
@@ -351,6 +352,8 @@ final class IdeStore: ObservableObject {
                 }
                 let nextPlanning = (v["planning"] as? Bool) ?? false
                 if nextPlanning != planning { planning = nextPlanning }
+                let nextPlanningFolders = Set((v["planning_folders"] as? [String]) ?? [])
+                if nextPlanningFolders != planningFolders { planningFolders = nextPlanningFolders }
                 now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
             }
             if page == .rules, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
@@ -817,7 +820,8 @@ extension IdeStore {
     }
     var waiting: Bool {
         if selectedChat != nil { return task?.status == "working" }
-        return planning
+        if chatFolder.isEmpty { return planning }
+        return planningFolders.contains(chatFolder)
     }
     static func scopeName(_ scope: String) -> String {
         let p = scope.split(separator: ":", maxSplits: 1).map(String.init)

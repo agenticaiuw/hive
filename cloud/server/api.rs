@@ -215,13 +215,16 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             rows.reverse(); Res::json(&json!(rows))
         }
         ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
-        ("GET", ["api", "state"]) => Res::json(&json!({
-            "version": hive.version, "planning": hive.is_planning(), "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
-            "tasks": hive.db.all("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
-            "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
-            "nodes": hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]),
-            "requests": if req.q("view") == "dashboard" { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
-        })),
+        ("GET", ["api", "state"]) => {
+            let planning_folders = hive.planning_folders();
+            Res::json(&json!({
+                "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
+                "tasks": hive.db.all("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
+                "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
+                "nodes": hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]),
+                "requests": if req.q("view") == "dashboard" { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
+            }))
+        }
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), b["path"].as_str(), b["node"].as_str()), 400),
         ("DELETE", ["api", "projects", slug]) => { hive.db.run("delete from projects where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
@@ -670,11 +673,14 @@ mod tests {
         assert_eq!(log[3]["who"], "orchestrator");
         let st = get("/api/state", &[]);
         assert_eq!(st["planning"], true);
+        assert_eq!(st["planning_folders"], json!([""]));
         assert_eq!(st["tasks"][0]["status"], "idle");
         hive.db.run("update requests set status='planned' where id=1", &[]);
+        hive.db.run("insert into requests(id,node,text,status) values(2,'worker:#1','Worker escalation','new')", &[]);
         hive.db.run("update agents set status='working' where id=1", &[]);
         let st2 = get("/api/state", &[]);
         assert_eq!(st2["planning"], false);
+        assert_eq!(st2["planning_folders"], json!([]));
         assert_eq!(st2["tasks"][0]["status"], "working");
         std::fs::remove_dir_all(state).ok();
     }

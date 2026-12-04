@@ -236,13 +236,19 @@ impl Hive {
         })
     }
 
-    pub fn is_planning(&self) -> bool {
+    pub fn planning_folders(&self) -> Vec<String> {
         self.db
-            .get(
-                "select 1 from requests where status in ('new','planning') and coalesce(agent,'')='' and node not like 'monitor:#%' limit 1",
+            .all(
+                "select distinct coalesce(json_extract(context,'$.folder'),'') as folder from requests where status in ('new','planning') and coalesce(agent,'')='' and node not like 'monitor:#%' and node not like 'worker:#%'",
                 &[],
             )
-            .is_some()
+            .into_iter()
+            .map(|r| s(&r["folder"]))
+            .collect()
+    }
+
+    pub fn is_planning(&self) -> bool {
+        !self.planning_folders().is_empty()
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -3101,10 +3107,17 @@ mod tests {
         assert!(!p_in.contains("bare prompt"));
         let w =
             hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
-        let o = hive.db.run("insert into requests(at,node,text,status) values(?,'mac','fix hive','new')", args!(now()));
+        assert!(!hive.is_planning());
+        assert!(hive.planning_folders().is_empty());
+        let o = hive.db.run(
+            "insert into requests(at,node,text,context,status) values(?,'mac','fix hive',?,'new')",
+            args!(now(), r#"{"folder":"/repo/hive"}"#),
+        );
         assert!(hive.is_planning());
+        assert_eq!(hive.planning_folders(), vec!["/repo/hive".to_string()]);
         assert_eq!(hive.next_request_to_plan(), Some(o));
         hive.db.run("update requests set status='planned' where id=?", args!(o));
+        assert!(!hive.is_planning());
         assert_eq!(hive.next_request_to_plan(), Some(w));
         hive.db.run("update requests set status='planned' where id=?", args!(w));
         assert!(!hive.is_planning());

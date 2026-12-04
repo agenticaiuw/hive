@@ -39,6 +39,20 @@ struct ChatTests {
         precondition(Composer.modelOptionLabel("gemini-4-carbon", defaultModel: "gemini-4-neon") == "gemini-4-carbon", "Non-default model option must stay plain")
         precondition(Composer.effortOptionLabel("medium", defaultEffort: "medium") == "Medium (default)", "Default effort option must show (default)")
         precondition(Composer.effortOptionLabel("xhigh", defaultEffort: "medium") == "Extra high", "Non-default effort option must stay plain")
+        normalizedAgy.projects = [
+            ProjectItem(slug: "a", title: "A", path: "/tmp/a"),
+            ProjectItem(slug: "b", title: "B", path: "/tmp/b"),
+        ]
+        normalizedAgy.planning = true
+        normalizedAgy.planningFolders = ["/tmp/a"]
+        normalizedAgy.selectedChat = nil
+        normalizedAgy.runTarget = "local"
+        normalizedAgy.selectedProject = "b"
+        precondition(!normalizedAgy.waiting, "Idle folder chat must not show loading spinner for another folder's pending request")
+        normalizedAgy.selectedProject = "a"
+        precondition(normalizedAgy.waiting, "Folder chat must show loading spinner when its own folder has a pending request")
+        normalizedAgy.runTarget = "all"
+        precondition(normalizedAgy.waiting, "Global Orchestrator chat must show loading spinner when any owner request is pending")
         let editor = ChatTextView()
         var sent = 0
         editor.submit = { sent += 1 }
