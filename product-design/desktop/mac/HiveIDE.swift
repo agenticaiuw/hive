@@ -158,6 +158,7 @@ final class IdeStore: ObservableObject {
     @Published var hasOlder = false
     @Published var loadingOlder = false
     @Published var latestRowId = 0
+    @Published var ownerSendRevision = 0
     @Published var reinstalling = false
     @Published var composer = ""
     @Published var statusNote = ""
@@ -646,7 +647,10 @@ final class IdeStore: ObservableObject {
         guard !previewText.isEmpty else { return false }
         let pid = nextPendingId; nextPendingId -= 1
         pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
-        if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+        if selectedChat == tid && chatFolder == folder {
+            ownerSendRevision &+= 1
+            applyLog(target: tid, folder: folder)
+        }
         let previous = sendQueue
         let task = Task<Bool, Never> {
             await previous?.value
@@ -1505,6 +1509,33 @@ private struct ChatHistoryTop: PreferenceKey {
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
+struct ChatScrollPosition: Equatable {
+    let nearTop: Bool
+    let nearBottom: Bool
+    init(offset: CGFloat, content: CGFloat, viewport: CGFloat) {
+        nearTop = offset <= 160
+        nearBottom = offset + viewport >= content - 80
+    }
+}
+
+private struct ChatScrollTracking: ViewModifier {
+    @Binding var following: Bool
+    let loadOlder: () -> Void
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.defaultScrollAnchor(.bottom, for: .initialOffset)
+                .onScrollGeometryChange(for: ChatScrollPosition.self) { geometry in
+                    ChatScrollPosition(offset: geometry.contentOffset.y, content: geometry.contentSize.height, viewport: geometry.containerSize.height)
+                } action: { _, position in
+                    following = position.nearBottom
+                    if position.nearTop { loadOlder() }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 struct ChatView: View {
     @ObservedObject var s: IdeStore
     let onQuote: (String) -> Void
@@ -1528,7 +1559,6 @@ struct ChatView: View {
 
     var body: some View {
         let list = rows
-        GeometryReader { viewport in
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -1544,6 +1574,8 @@ struct ChatView: View {
                 }
                 if s.waiting { Spinner().padding(.vertical, 3) }
                 Color.clear.frame(height: 1).id("end")
+                    .onAppear { if #unavailable(macOS 15.0) { following = true } }
+                    .onDisappear { if #unavailable(macOS 15.0) { following = false } }
             }.scrollTargetLayout()
             .background(GeometryReader { geometry in
                 Color.clear.preference(key: ChatHistoryTop.self, value: geometry.frame(in: .named("chatScroll")))
@@ -1551,7 +1583,8 @@ struct ChatView: View {
           }
           .coordinateSpace(name: "chatScroll")
           .scrollPosition(id: $visibleRow, anchor: .top)
-          .defaultScrollAnchor(.bottom).scrollIndicators(.never)
+          .modifier(ChatScrollTracking(following: $following, loadOlder: { s.loadOlder() }))
+          .scrollIndicators(.never)
           .overlay(alignment: .bottomTrailing) {
               if !following && !list.isEmpty {
                   Button {
@@ -1572,8 +1605,7 @@ struct ChatView: View {
           }
           .onPreferenceChange(ChatHistoryTop.self) { frame in
               guard !frame.isNull else { return }
-              following = frame.maxY <= viewport.size.height + 80
-              if frame.minY >= -160 { s.loadOlder() }
+              if #unavailable(macOS 15.0), frame.minY >= -160 { s.loadOlder() }
           }
           .onChange(of: visibleRow) { _, id in
               guard let id, let index = list.firstIndex(where: { $0.id == id }) else { return }
@@ -1582,8 +1614,12 @@ struct ChatView: View {
           .onChange(of: s.latestRowId) { _, _ in
               if following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           }
+          .onChange(of: s.ownerSendRevision) { _, _ in
+              following = true
+              DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+          }
           .onChange(of: s.selectedChat) { _, _ in opened = []; following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-        }
+          .onAppear { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
         }
         .overlay {
             if list.isEmpty && !s.waiting {

@@ -54,6 +54,12 @@ struct ChatTests {
         normalizedAgy.runTarget = "all"
         precondition(normalizedAgy.waiting, "Global Orchestrator chat must show loading spinner when any owner request is pending")
         let editor = ChatTextView()
+        let reading = ChatScrollPosition(offset: 240, content: 2000, viewport: 600)
+        precondition(!reading.nearBottom && !reading.nearTop, "Reading older messages must not follow new content")
+        let bottom = ChatScrollPosition(offset: 1350, content: 2000, viewport: 600)
+        precondition(bottom.nearBottom && !bottom.nearTop, "The latest messages should continue following")
+        let top = ChatScrollPosition(offset: 100, content: 2000, viewport: 600)
+        precondition(top.nearTop && !top.nearBottom, "Scrolling near the top should request older messages")
         var sent = 0
         editor.submit = { sent += 1 }
         editor.string = "first line"
