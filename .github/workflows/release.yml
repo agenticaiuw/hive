@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   mac:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     # Signed with the repo's Developer ID and notarized with its App Store Connect key, here and only here: every Mac downloads
     # this build (Safari runs Hive for Safari only from a notarized app). People download Hive-Mac.dmg (Hive.app alone, to
     # double-click: it installs itself into Applications and opens, and sets the Mac up as their Hive Server, which it carries,
@@ -86,69 +86,3 @@ jobs:
           rm -rf "$v" check.log
       - uses: actions/upload-artifact@v4
         with: { name: mac, path: out }
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 } # the devices' version is the last commit to their code
-      - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: '8.0.x' }
-      - run: cargo build --release -p hive -p hive-server
-      - shell: bash
-        run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out
-      - uses: actions/upload-artifact@v4
-        with: { name: windows, path: out }
-  linux:
-    strategy:
-      matrix: { os: [ubuntu-22.04, ubuntu-22.04-arm] }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 } # the devices' version is the last commit to their code
-      - run: cargo build --release -p hive-server && mkdir out && cp target/release/hive-server out/hive-server-linux-$(uname -m)
-      - uses: actions/upload-artifact@v4
-        with: { name: "linux-${{ matrix.os }}", path: out }
-  # Tailscale built into Hive (tailnet/): one Go build per computer, cross-compiled here. Hive fetches it with a program, not a
-  # browser, so the Mac's copy needs no notarization (Go signs it ad hoc, which Apple silicon requires).
-  tailnet:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - working-directory: cloud/tailnet
-        env: { CGO_ENABLED: "0" }
-        run: |
-          mkdir -p ../../out
-          for t in darwin/arm64:macos-arm64 darwin/amd64:macos-x86_64 linux/amd64:linux-x86_64 linux/arm64:linux-aarch64 windows/amd64:windows.exe; do
-            GOOS=${t%%/*} GOARCH=$(echo ${t%%:*} | cut -d/ -f2) go build -trimpath -ldflags=-s -o ../../out/hive-tailnet-${t#*:} .
-          done
-      - uses: actions/upload-artifact@v4
-        with: { name: tailnet, path: out }
-  publish:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [mac, windows, linux, tailnet]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { path: out, merge-multiple: true }
-      # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed: it's large.
-      - uses: actions/setup-go@v5
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: |
-          (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
-          cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
-      - run: cp product-design/browser/* product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'SPECS.md'
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Only the release's source archives follow the tag. GitHub refuses this token a tag move across changed workflow
-          # files, and that mustn't stop the downloads.
-          git tag -f latest && git push -f origin latest || echo "::warning::the latest tag stays where it was"
-          gh release view latest > /dev/null 2>&1 || gh release create latest --title "Hive" --notes "Built from main on every push."
-          gh release upload latest out/* --clobber
-          echo "${GITHUB_SHA::12}" > version && gh release upload latest version --clobber
-          # One release, `latest`, whose files every push replaces: GitHub shows when it was first made, so its title says
-          # when these files were built.
-          gh release edit latest --title "Hive, built $(date -u '+%b %-d %H:%M UTC') from ${GITHUB_SHA::7}" --notes "Built from main at ${GITHUB_SHA::12}."
