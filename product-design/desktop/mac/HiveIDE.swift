@@ -1276,7 +1276,11 @@ struct ChatEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let view = scroll.documentView as? ChatTextView else { return }
-        if view.string != text { view.string = text }
+        if view.string != text {
+            view.inputContext?.discardMarkedText()
+            view.string = text
+            view.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+        }
         view.submit = submit
         view.attach = attach
         view.attachmentError = attachmentError
@@ -1311,10 +1315,23 @@ struct Composer: View {
         default: return "Effort"
         }
     }
+    static func mergeRestoredDraft(_ failed: String, current: String) -> String {
+        guard !failed.isEmpty else { return current }
+        return current.isEmpty ? failed : "\(failed)\n\(current)"
+    }
     private func send() {
         guard !blank && !sending else { return }
-        let text = draft, batch = files; sending = true
-        Task { if await s.send(text, files: batch) { if draft == text { draft = "" }; files.removeAll { batch.contains($0) } }; sending = false }
+        let text = draft, batch = files
+        draft = ""
+        files.removeAll { batch.contains($0) }
+        sending = true
+        Task {
+            if !(await s.send(text, files: batch)) {
+                draft = Self.mergeRestoredDraft(text, current: draft)
+                files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
+            }
+            sending = false
+        }
     }
     private func chooseFiles() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true

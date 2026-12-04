@@ -63,6 +63,9 @@ struct ChatTests {
             precondition(args.filter { $0 == "--model" }.count == 1, "Pass model exactly once")
             precondition(args.contains("chosen-model") && args.contains("high"), "Provider must receive model and effort")
         }
+        precondition(Composer.mergeRestoredDraft("unsent", current: "") == "unsent", "Failed send must restore draft when composer is empty")
+        precondition(Composer.mergeRestoredDraft("unsent", current: "next") == "unsent\nnext", "Failed send must preserve newly typed text")
+        precondition(Composer.mergeRestoredDraft("", current: "next") == "next", "Empty failed draft must leave new text untouched")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link")
     }
 }
