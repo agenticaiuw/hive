@@ -1106,6 +1106,7 @@ struct MessageView: View, Equatable {
 struct StepsView: View {
     let steps: [ChatEntry]
     @Binding var open: Bool
+    @State private var openSteps: Set<Int> = []
     var body: some View {
         let single = steps.count == 1
         let canOpen = !single || !steps[0].detail.isEmpty
@@ -1123,12 +1124,24 @@ struct StepsView: View {
             }
             if open {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
                         VStack(alignment: .leading, spacing: 4) {
                             if !single {
-                                Text(step.text).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                                if step.detail.isEmpty {
+                                    Text(step.text).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                                } else {
+                                    Button {
+                                        if openSteps.contains(index) { openSteps.remove(index) } else { openSteps.insert(index) }
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 5) {
+                                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                                                .rotationEffect(.degrees(openSteps.contains(index) ? 90 : 0))
+                                            Text(step.text).font(mono(12)).multilineTextAlignment(.leading)
+                                        }.foregroundStyle(Ink.muted).contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                }
                             }
-                            if !step.detail.isEmpty {
+                            if !step.detail.isEmpty && (single || openSteps.contains(index)) {
                                 Text(step.detail).font(mono(11.5)).foregroundStyle(Ink.faint).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                                     .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
