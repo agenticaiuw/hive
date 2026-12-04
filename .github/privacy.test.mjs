@@ -109,12 +109,13 @@ function commits(format, range = 'HEAD') {
   return log.split('\x01').filter(c => c.includes('\0')).map(c => c.trim().split('\0')).map(([h, m]) => [`commit ${h}`, m])
 }
 
-// Legacy commit 79c32df7 (PR #15) was merged onto public main with a personal author email;
-// keep scanning all commits *after* it so new commits never leak personal emails without failing CI forever.
+// Merges made on github.com up to 1724c57d (PRs #15, #16, #17 and #20) put a personal address in a commit's
+// author or committer field on public main; keep scanning all commits *after* it so new commits never leak
+// personal emails without failing CI forever.
 function authorEmailRange() {
   try {
-    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '79c32df7', 'HEAD'], { stdio: 'ignore' })
-    return '79c32df7..HEAD'
+    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '1724c57d', 'HEAD'], { stdio: 'ignore' })
+    return '1724c57d..HEAD'
   } catch {
     return 'HEAD'
   }
