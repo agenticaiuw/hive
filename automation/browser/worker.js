@@ -189,7 +189,7 @@ async function pageCode(url) {
   if (!c || !/^https?:$/.test(u.protocol) || u.origin === new URL(c.server).origin) return [];
   const key = `${c.server}/${u.hostname}`, hit = cache.get(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.code;
-  const rules = await api(c, `/api/rules?site=${encodeURIComponent(u.hostname)}&node=browser`).catch(() => []);
+  const rules = await api(c, `/api/site-customizations?site=${encodeURIComponent(u.hostname)}`).catch(() => []);
   const code = rules.filter((r) => r.code).map((r) => { try { return JSON.parse(r.code); } catch { return {}; } });
   cache.set(key, { at: Date.now(), code }); return code;
 }

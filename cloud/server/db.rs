@@ -9,6 +9,7 @@ create table if not exists requests(id integer primary key, at integer, node tex
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
+create table if not exists site_customizations(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
 create table if not exists log(id integer primary key, at integer, agent_id integer, task_id integer, request_id integer, who text, text text);
@@ -73,6 +74,8 @@ impl Db {
         ] {
             c.execute_batch(sql).ok();
         }
+        // Move executable page customizations out of the agent instruction store atomically.
+        c.execute_batch("begin immediate; insert into site_customizations(id,text,quote,scope,code,at,active) select id,text,quote,scope,code,at,active from rules where coalesce(code,'')<>''; update rules set text='',quote='',scope='',code=null,active=0 where coalesce(code,'')<>''; commit;").expect("migrate site customizations");
         // Only planner-dispatched worker messages carried a request ID. Direct owner
         // replies use request_id=0. Repair their historical attribution as well.
         c.execute_batch("update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0").expect("repair message authors");
@@ -998,11 +1001,24 @@ pub mod ops {
         Ok(())
     }
 
+    pub fn site_customizations(hive: &Hive, site: &str) -> Vec<Value> {
+        hive.db.all("select * from site_customizations where active=1 order by id", &[])
+            .into_iter().filter(|r| site.is_empty() || scope_applies(&s(&r["scope"]), &[], site, "", "", "")).collect()
+    }
+
     pub fn set_page_code(hive: &Hive, rule: i64, css: &str, js: &str) -> Result<String, String> {
-        hive.db
-            .get("select id from rules where id=? and active=1 and scope like 'site:%'", args!(rule))
-            .ok_or("give the id of an active site rule (R12 is 12)")?;
-        hive.db.run("update rules set code=? where id=?", args!(json!({"css":css,"js":js}).to_string(), rule));
+        {
+            let mut c = hive.db.0.lock().unwrap();
+            let tx = c.transaction().map_err(|e| e.to_string())?;
+            let moved = tx.execute("insert into site_customizations(id,text,quote,scope,code,at,active) select id,text,quote,scope,?,?,active from rules where id=? and active=1 and scope like 'site:%'", rusqlite::params![json!({"css":css,"js":js}).to_string(), now(), rule]).map_err(|e| e.to_string())?;
+            if moved == 0 {
+                let updated = tx.execute("update site_customizations set code=?,at=? where id=? and active=1", rusqlite::params![json!({"css":css,"js":js}).to_string(), now(), rule]).map_err(|e| e.to_string())?;
+                if updated == 0 { return Err("give the id of an active site rule or customization (R12 is 12)".into()); }
+            } else {
+                tx.execute("update rules set text='',quote='',scope='',code=null,active=0 where id=?", rusqlite::params![rule]).map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         hive.bump();
         Ok("Saved: browsers apply it on that site's next page load.".into())
     }
@@ -1267,6 +1283,27 @@ pub mod ops {
     mod tests {
         use super::*;
         use crate::{db::Db, hive::Engine};
+        #[test]
+        fn migrates_customizations_without_changing_instructions() {
+            let path = std::env::temp_dir().join(format!("hive-customizations-{}-{}.db", std::process::id(), now()));
+            let path = path.to_str().unwrap();
+            {
+                let db = Db::open(path);
+                db.run("insert into rules(id,text,quote,scope,code,at,active) values(10,'Hide','hide','site:example.com',?,42,1)", args!(r#"{"css":"x"}"#));
+                db.run("insert into rules(id,text,quote,scope,code,at,active) values(11,'Old','old','site:example.com',?,43,0)", args!(r#"{"js":"y"}"#));
+                db.run("insert into rules(id,text,quote,scope,at,active) values(12,'Project','project','project:hive',44,1)", &[]);
+            }
+            {
+                let db = Db::open(path);
+                assert_eq!(db.all("select id,text,scope,code,at,active from site_customizations order by id", &[]).len(), 2);
+                assert_eq!(db.get("select active from site_customizations where id=11", &[]).unwrap()["active"], 0);
+                assert_eq!(db.all("select id from rules where active=1", &[])[0]["id"], 12);
+            }
+            let db = Db::open(path);
+            assert_eq!(db.all("select id from site_customizations", &[]).len(), 2);
+            drop(db);
+            std::fs::remove_file(path).unwrap();
+        }
         #[test]
         fn dedups_replaces_rescopes_and_organizes_rules() {
             let hive = Hive::new(

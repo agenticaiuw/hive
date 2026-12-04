@@ -58,14 +58,14 @@ async function show() {
   work(c); setInterval(() => work(c), 3000);
   $('text').onkeydown = (e) => { if (sendsOnEnter(e)) { e.preventDefault(); $('ask').requestSubmit(); } };
   if (site) {
-    const rules = (await api(c, `/api/rules?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
+    const rules = (await api(c, `/api/site-customizations?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
     $('site').textContent = site;
     $('rules').replaceChildren(...rules.map((r) => {
       const item = document.createElement('div'), lbl = document.createElement('span'), btn = document.createElement('button');
       item.className = 'row'; lbl.textContent = r.text; btn.textContent = '✕'; btn.setAttribute('aria-label', `Delete rule: ${r.text}`);
       btn.onclick = async () => {
         btn.disabled = true; $('rulesNote').textContent = '';
-        try { await api(c, `/api/rules/${r.id}`, undefined, 'DELETE'); item.remove(); $('rulesBox').hidden = !$('rules').children.length; }
+        try { await api(c, `/api/site-customizations/${r.id}`, undefined, 'DELETE'); item.remove(); $('rulesBox').hidden = !$('rules').children.length; }
         catch (err) { $('rulesNote').textContent = err.message; btn.disabled = false; }
       };
       item.append(lbl, btn); return item;

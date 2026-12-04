@@ -293,10 +293,11 @@ function renderDevices() {
 function renderExtra() {
   let html = '';
   if (view === 'rules') {
-    const groups = {}; for (const r of extra) (groups[r.scope || ''] ||= []).push(r);
+    const groups = {}; for (const r of extra.rules) (groups[r.scope || ''] ||= []).push(r);
     const scopes = Object.keys(groups).sort();
     html = `<div class="add"><input id="rule" placeholder="Something Hive should always do" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>`
-      + scopes.map(s => `<div class="label">${esc(scopeName(s))}</div><div class="card">` + groups[s].map(r => `<div class="row"><span>${esc(r.text)}</span><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div>`).join('') + '</div>').join('');
+      + scopes.map(s => `<div class="label">${esc(scopeName(s))}</div><div class="card">` + groups[s].map(r => `<div class="row"><span>${esc(r.text)}</span><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div>`).join('') + '</div>').join('')
+      + (extra.customizations.length ? '<div class="label">Website customizations</div><div class="card">' + extra.customizations.map(r => `<div class="row"><span>${esc(r.text)}</span><small>${esc(scopeName(r.scope))}</small><button class="x" onclick="delCustomization(${r.id})" aria-label="Delete customization">✕</button></div>`).join('') + '</div>' : '');
   } else {
     const section = (name, list, cells) => list?.length ? `<div class="label">${name}</div><div class="card">` + list.map(m => { const [k, v] = cells(m); return `<div class="row"><b>${esc(k)}</b><span>${esc(v)}</span></div>`; }).join('') + '</div>' : '';
     html = section('About you', extra.profile, m => [m.key.replace(/_/g, ' '), m.value])
@@ -312,10 +313,11 @@ async function refresh(stick) {
   if (view === 'chat') return loadChat(stick);
   if (view === 'devices') return renderDevices();
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
-  try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
+  try { const got = view === 'rules' ? { rules: await api('/api/rules'), customizations: await api('/api/site-customizations') } : await api('/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
+async function delCustomization(id) { await api(`/api/site-customizations/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh(); }
 async function addRule() {
   const text = $('#rule').value.trim(); if (!text) return $('#rule').focus();
   try { await api('/api/rules', { text, quote: text, scope: '' }); $('#rule').value = ''; viewSig = null; await refresh(); $('#rule')?.focus(); }

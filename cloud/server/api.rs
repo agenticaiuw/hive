@@ -224,10 +224,21 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
         ("GET", ["api", "log"]) => Res::json(&json!(hive.db.all("select * from log where id > ? and (?=0 or request_id=?) order by id desc limit ?", args!(id_q(&req, "after"), id_q(&req, "request"), id_q(&req, "request"), req.q("limit").parse::<i64>().unwrap_or(300))))),
-        ("GET", ["api", "rules"]) => Res::json(&json!(if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { hive.db.all("select * from rules where active=1 order by id", &[]) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) })),
+        ("GET", ["api", "site-customizations"]) => Res::json(&json!(ops::site_customizations(hive, req.q("site")))),
+        ("DELETE", ["api", "site-customizations", _]) => { hive.db.run("update site_customizations set active=0 where id=?", args!(id(2))); hive.bump(); Res::json(&json!({"ok":true})) },
+        ("GET", ["api", "rules"]) => {
+            let mut rows = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { hive.db.all("select * from rules where active=1 order by id", &[]) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) };
+            // Compatibility for installed extensions querying site rules.
+            if !req.q("site").is_empty() { rows.extend(ops::site_customizations(hive, req.q("site"))); }
+            Res::json(&json!(rows))
+        },
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| json!({"id":rid})), 400),
         ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)), 400),
-        ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
+        ("DELETE", ["api", "rules", _]) => {
+            if hive.db.get("select id from site_customizations where id=? and active=1", args!(id(2))).is_some() {
+                hive.db.run("update site_customizations set active=0 where id=?", args!(id(2))); hive.bump(); Res::json(&json!({"ok":true}))
+            } else { ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403) }
+        },
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),
@@ -368,6 +379,29 @@ mod tests {
             body: body.to_vec(),
             peer: peer.into(),
         }
+    }
+
+    #[test]
+    fn legacy_extension_site_rules_and_delete_remain_compatible() {
+        let (hive, state) = test_hive("legacy-site-customizations", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let call = |method: &str, path: &str, query: &[(&str, &str)]| {
+            let response = handle(&hive, req(method, path, query, &[("authorization", &auth)], &[], "127.0.0.1"));
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        let id = ops::add_rule(&hive, "Hide element", "Hide element", "site:example.com").unwrap();
+        ops::set_page_code(&hive, id, "body{color:red}", "").unwrap();
+        ops::set_page_code(&hive, id, "body{color:blue}", "").unwrap();
+        let legacy = call("GET", "/api/rules", &[("site", "example.com"), ("node", "browser")]);
+        assert_eq!(legacy[0]["id"], id);
+        assert!(legacy[0]["code"].as_str().unwrap().contains("color:blue"));
+        assert_eq!(call("GET", "/api/rules", &[]).as_array().unwrap().len(), 0);
+        assert_eq!(call("GET", "/api/rules", &[("site", "other.com")]).as_array().unwrap().len(), 0);
+        assert_eq!(call("GET", "/api/site-customizations", &[("site", "example.com")])[0]["id"], id);
+        call("DELETE", &format!("/api/rules/{id}"), &[]);
+        assert!(call("GET", "/api/site-customizations", &[]).as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(state).ok();
     }
 
     #[test]
