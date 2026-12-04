@@ -31,4 +31,4 @@ node --test automation/browser/browser.test.cjs
 
 ## Club Collaboration & Governance
 - Keep owner-specific edits local (SQLite rules/memory, `<state>/*.md`, or a local branch + `reinstall`).
-- For generalizable club fixes, push a feature branch (`hive/<slug>`) and open a **draft PR** (`gh pr create --draft`). Never push automated edits directly to club `main`.
+- For generalizable club fixes, push directly to `main` when your GitHub account has direct push access; otherwise push a feature branch (`hive/<slug>`) and open a draft PR (`gh pr create --draft`).
