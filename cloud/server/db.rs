@@ -1269,8 +1269,11 @@ pub mod ops {
             hive.pending_restart.store(true, std::sync::atomic::Ordering::SeqCst);
             res.message =
                 res.message.replace("Restarting Hive server.", "Server will restart right after your reply is saved.");
-        } else {
-            crate::vm::restart_server();
+        } else if hive.restart_after_turn() {
+            res.message = res.message.replace(
+                "Restarting Hive server.",
+                "Server will restart right after the orchestrator's current reply is saved.",
+            );
         }
         Ok(res)
     }

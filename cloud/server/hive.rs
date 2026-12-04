@@ -459,6 +459,45 @@ impl Hive {
             .and_then(|r| r["id"].as_i64())
     }
 
+    /// Starts the next planning turn and returns the request it answers. Messages the owner sent to the same chat while
+    /// the planner was busy ride along with the newest of them, so a burst costs one turn instead of one each.
+    pub(crate) fn start_turn(&self) -> Option<i64> {
+        const BURST: &str = "status='new' and coalesce(agent,'')='' and id>=?1 and node not like 'monitor:#%' and node not like 'worker:#%' and node=(select node from requests where id=?1) and coalesce(context,'')=(select coalesce(context,'') from requests where id=?1)";
+        let first = self.next_request_to_plan()?;
+        let id = self
+            .db
+            .get(&format!("select max(id) id from requests where {BURST}"), args!(first))
+            .and_then(|r| r["id"].as_i64())
+            .unwrap_or(first);
+        self.db.run(&format!("update requests set status='planning' where id=?1 or ({BURST})"), args!(first));
+        Some(id)
+    }
+
+    /// Closes the messages that rode along with request `id`: answered by its reply, or back in line if it failed.
+    pub(crate) fn settle_burst(&self, id: i64, answered: bool) {
+        if answered {
+            self.db.run(
+                "update requests set status='planned', reply=? where status='planning' and id<>?",
+                args!(format!("Answered together with request #{id}."), id),
+            );
+        } else {
+            self.db.run("update requests set status='new' where status='planning' and id<>?", args!(id));
+        }
+    }
+
+    /// Restarts the server now, or right after the planning turn in flight has saved its reply: a restart that kills
+    /// a turn makes it run again from the start. True when the restart is waiting for a turn.
+    pub(crate) fn restart_after_turn(&self) -> bool {
+        self.pending_restart.store(true, Ordering::SeqCst);
+        if self.planning.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.pending_restart.swap(false, Ordering::SeqCst) {
+            crate::vm::restart_server();
+        }
+        false
+    }
+
     fn tick(self: &Arc<Self>) {
         self.reconcile_statuses();
         self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 120_000));
@@ -472,8 +511,7 @@ impl Hive {
         );
 
         if self.planning.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            if let Some(id) = self.next_request_to_plan() {
-                self.db.run("update requests set status='planning' where id=?", args!(id));
+            if let Some(id) = self.start_turn() {
                 self.bump();
                 let me = self.clone();
                 std::thread::spawn(move || me.plan(id));
@@ -2328,6 +2366,9 @@ pub mod planner {
                 fn drop(&mut self) {
                     self.0.planning.store(false, Ordering::SeqCst);
                     self.0.bump();
+                    if self.0.pending_restart.swap(false, Ordering::SeqCst) {
+                        crate::vm::restart_server();
+                    }
                 }
             }
             let _guard = Guard(self);
@@ -2339,6 +2380,7 @@ pub mod planner {
             match self.plan_inner(&req) {
                 Ok(reply) => {
                     self.db.run("update requests set status='planned', reply=? where id=?", args!(reply, id));
+                    self.settle_burst(id, true);
                     if !reply.trim().is_empty() {
                         self.log(0, 0, id, "hive", &reply);
                     }
@@ -2348,6 +2390,7 @@ pub mod planner {
                         "update requests set status='failed', reply=? where id=?",
                         args!(format!("Hive couldn't plan this: {e}"), id),
                     );
+                    self.settle_burst(id, false);
                     self.log(
                         0,
                         0,
@@ -2356,10 +2399,6 @@ pub mod planner {
                         &format!("Couldn't plan this request: {e}"),
                     );
                 }
-            }
-            self.bump();
-            if self.pending_restart.swap(false, Ordering::SeqCst) {
-                crate::vm::restart_server();
             }
         }
 
@@ -2507,6 +2546,16 @@ pub mod planner {
             let raw = s(&req["context"]);
             if !raw.is_empty() && raw != "null" && raw != "{}" {
                 t += &format!("Context: {raw}\n");
+            }
+            let also = self.db.all(
+                "select id,text from requests where status='planning' and id<>? and coalesce(agent,'')='' order by id",
+                args!(req["id"].as_i64().unwrap_or(0)),
+            );
+            if !also.is_empty() {
+                t += "\nThe owner also sent these to the same chat while you were busy. None is answered yet: answer every one in this same reply, and check the recent replies first so you don't redo work already started.\n";
+                for r in &also {
+                    t += &format!("- #{}: {}\n", r["id"], short(&s(&r["text"]), 1200));
+                }
             }
             t
         }
@@ -2991,6 +3040,48 @@ mod tests {
         assert_eq!(hive.last.lock().unwrap().get(&1), Some(&completion));
         hive.after_turn(1, 1, "completed");
         assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "done");
+    }
+
+    #[test]
+    fn a_burst_to_one_chat_takes_one_turn_and_nothing_is_dropped() {
+        let hive = mk(None);
+        let add = |text: &str, ctx: &str| {
+            hive.db.run(
+                "insert into requests(at,node,text,context,status) values(?,'mac',?,?,'new')",
+                args!(now(), text, ctx),
+            )
+        };
+        let status = |id: i64| s(&hive.db.get("select status from requests where id=?", args!(id)).unwrap()["status"]);
+        let (one, other, two) =
+            (add("first ask", "{}"), add("folder ask", r#"{"folder":"/x"}"#), add("second ask", "{}"));
+        let help =
+            hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
+        assert_eq!(hive.start_turn(), Some(two));
+        assert_eq!(
+            (status(one), status(two), status(other), status(help)),
+            ("planning".into(), "planning".into(), "new".into(), "new".into())
+        );
+        let input = hive.planner_input(&hive.db.get("select * from requests where id=?", args!(two)).unwrap());
+        assert!(input.contains(&format!("- #{one}: first ask")) && !input.contains(&format!("- #{other}:")));
+        // A failed turn puts the message that rode along back in line; an answered one closes it with a pointer.
+        hive.settle_burst(two, false);
+        assert_eq!(status(one), "new");
+        hive.db.run("update requests set status='failed' where id=?", args!(two));
+        assert_eq!(hive.start_turn(), Some(one));
+        hive.db.run("update requests set status='planned' where id=?", args!(one));
+        assert_eq!(hive.start_turn(), Some(other));
+        hive.db.run("update requests set status='planned' where id=?", args!(other));
+        // Worker and monitor requests are never bundled.
+        assert_eq!(hive.start_turn(), Some(help));
+        let (three, four) = (add("third ask", "{}"), add("fourth ask", "{}"));
+        hive.db.run("update requests set status='planned' where id=?", args!(help));
+        assert_eq!(hive.start_turn(), Some(four));
+        hive.settle_burst(four, true);
+        let closed = hive.db.get("select status,reply from requests where id=?", args!(three)).unwrap();
+        assert_eq!(
+            (s(&closed["status"]), s(&closed["reply"])),
+            ("planned".into(), format!("Answered together with request #{four}."))
+        );
     }
 
     #[test]
