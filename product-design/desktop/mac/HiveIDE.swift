@@ -657,9 +657,9 @@ final class IdeStore: ObservableObject {
         }
     }
 
-    func addRule() {
+    func addRule(scope: String = "") {
         let t = ruleInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; ruleInput = ""
-        Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": ""]); refreshState() }
+        Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope]); refreshState() }
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
     func dropSelectedTask() { guard let tid = selectedChat, tid > 0 else { return }; Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() } }
@@ -1549,10 +1549,11 @@ struct BranchSheet: View {
 // MARK: - Pages
 
 struct PageColumn<Content: View>: View {
+    var maxWidth: CGFloat = 720
     @ViewBuilder let content: Content
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: 720, alignment: .leading).padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 30).frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: maxWidth, alignment: .leading).padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 30).frame(maxWidth: .infinity)
         }
     }
 }
@@ -1561,14 +1562,67 @@ struct RulesPage: View {
     @ObservedObject var s: IdeStore
     @State private var confirm: Int? = nil
     @State private var tab = 0
+    @State private var selectedScope: String? = nil
+    @State private var query = ""
+
     private var agentRules: [RuleItem] { s.rules.filter { !$0.isExtension } }
     private var siteTweaks: [RuleItem] { s.rules.filter { $0.isExtension } }
-    private var groups: [(scope: String, rules: [RuleItem])] {
-        Dictionary(grouping: tab == 0 ? agentRules : siteTweaks, by: \.scope).sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+    private var activeRules: [RuleItem] { tab == 0 ? agentRules : siteTweaks }
+    private var scopeSummary: [(scope: String, count: Int)] { Self.scopeSummary(activeRules) }
+    private var effectiveScope: String? {
+        guard let sc = selectedScope, scopeSummary.contains(where: { $0.scope == sc }) else { return nil }
+        return sc
+    }
+    private var groups: [(scope: String, rules: [RuleItem])] { Self.organize(activeRules, scope: effectiveScope, query: query) }
+    private var addPrompt: String {
+        guard let sc = effectiveScope, !sc.isEmpty else { return "Something Hive should always do" }
+        return "Add a rule \(IdeStore.scopeName(sc).lowercased())"
+    }
+
+    static func scopeSummary(_ rules: [RuleItem]) -> [(scope: String, count: Int)] {
+        Dictionary(grouping: rules, by: \.scope).map { ($0.key, $0.value.count) }.sorted { a, b in
+            if a.0.isEmpty != b.0.isEmpty { return a.0.isEmpty }
+            if a.1 != b.1 { return a.1 > b.1 }
+            return IdeStore.scopeName(a.0).localizedCaseInsensitiveCompare(IdeStore.scopeName(b.0)) == .orderedAscending
+        }
+    }
+
+    static func organize(_ rules: [RuleItem], scope: String?, query: String) -> [(scope: String, rules: [RuleItem])] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = rules.filter { r in
+            if let sc = scope, r.scope != sc { return false }
+            if q.isEmpty { return true }
+            return r.text.lowercased().contains(q)
+                || IdeStore.scopeName(r.scope).lowercased().contains(q)
+                || r.scope.lowercased().contains(q)
+                || "r\(r.id)".contains(q)
+        }
+        return Dictionary(grouping: filtered, by: \.scope).map { ($0.key, $0.value) }.sorted { a, b in
+            if a.0.isEmpty != b.0.isEmpty { return a.0.isEmpty }
+            if a.1.count != b.1.count { return a.1.count > b.1.count }
+            return IdeStore.scopeName(a.0).localizedCaseInsensitiveCompare(IdeStore.scopeName(b.0)) == .orderedAscending
+        }
+    }
+
+    private func filterPill(_ title: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title).font(inter(12.5, active ? .semibold : .medium)).lineLimit(1)
+                if count > 0 {
+                    Text("\(count)").font(inter(11)).foregroundStyle(active ? Ink.onHoney : Ink.faint)
+                        .padding(.horizontal, 6).padding(.vertical, 1).background(active ? Ink.honey : Ink.hover, in: Capsule())
+                }
+            }
+            .foregroundStyle(active ? Ink.text : Ink.muted)
+            .padding(.horizontal, 11).frame(height: 28)
+            .background(active ? Ink.on : Ink.card, in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? Ink.strong : Ink.line))
+            .contentShape(Capsule())
+        }.buttonStyle(.plain)
     }
 
     private func tabBtn(_ title: String, _ count: Int, _ idx: Int) -> some View {
-        Button { tab = idx; confirm = nil } label: {
+        Button { tab = idx; selectedScope = nil; confirm = nil } label: {
             HStack(spacing: 6) {
                 Text(title).font(inter(13, tab == idx ? .semibold : .medium))
                 if count > 0 { Text("\(count)").font(inter(11.5)).foregroundStyle(tab == idx ? Ink.onHoney : Ink.faint).padding(.horizontal, 6).padding(.vertical, 1).background(tab == idx ? Ink.honey : Ink.hover, in: Capsule()) }
@@ -1579,38 +1633,70 @@ struct RulesPage: View {
         }.buttonStyle(.plain)
     }
 
-    var body: some View {
-        PageColumn {
+    private func ruleCard(_ r: RuleItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                Text("R\(r.id)").font(mono(11)).foregroundStyle(Ink.faint)
+                Spacer(minLength: 4)
+                Button { if confirm == r.id { s.deleteRule(r.id); confirm = nil } else { confirm = r.id } } label: {
+                    Text(confirm == r.id ? "Delete" : "✕").font(inter(11.5, confirm == r.id ? .semibold : .regular)).foregroundStyle(confirm == r.id ? Ink.alert : Ink.faint)
+                        .padding(.horizontal, 7).padding(.vertical, 2).background(confirm == r.id ? Ink.alertBg : Color.clear, in: Capsule()).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            Text(r.text).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Ink.card, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
+    }
+
+    private let gridColumns = [GridItem(.adaptive(minimum: 290, maximum: .infinity), spacing: 12, alignment: .top)]
+
+    var body: some View {
+        PageColumn(maxWidth: 1120) {
+            HStack(spacing: 8) {
                 tabBtn("Agent rules", agentRules.count, 0)
                 tabBtn("Site tweaks", siteTweaks.count, 1)
-                Spacer()
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
+                    TextField("Filter rules…", text: $query).textFieldStyle(.plain).font(inter(13))
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 11).frame(width: 220, height: 30)
+                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
             }.padding(.bottom, 12)
             if tab == 0 {
                 HStack(spacing: 8) {
-                    Field(prompt: "Something Hive should always do", text: $s.ruleInput) { s.addRule() }
-                    Button("Add") { s.addRule() }.buttonStyle(Pill(primary: true))
-                }
+                    Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? "") }
+                    Button("Add") { s.addRule(scope: effectiveScope ?? "") }.buttonStyle(Pill(primary: true))
+                }.padding(.bottom, 10)
+            }
+            if scopeSummary.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        filterPill("All", count: activeRules.count, active: effectiveScope == nil) { selectedScope = nil; confirm = nil }
+                        ForEach(scopeSummary, id: \.scope) { item in
+                            filterPill(IdeStore.scopeName(item.scope), count: item.count, active: effectiveScope == item.scope) {
+                                selectedScope = effectiveScope == item.scope ? nil : item.scope; confirm = nil
+                            }
+                        }
+                    }.padding(.vertical, 2)
+                }.padding(.bottom, 6)
             }
             if groups.isEmpty {
-                Text(tab == 0 ? "No agent rules yet." : "No browser extension site tweaks yet.")
+                Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser extension site tweaks yet."))
                     .font(inter(13.5)).foregroundStyle(Ink.faint).padding(.top, 18)
             }
             ForEach(groups, id: \.scope) { group in
-                SectionLabel(text: IdeStore.scopeName(group.scope)).padding(.leading, -6)
-                Card {
-                    ForEach(Array(group.rules.enumerated()), id: \.element.id) { i, r in
-                        if i > 0 { Hair() }
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(r.text).font(inter(14)).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            Text("R\(r.id)").font(inter(11.5)).foregroundStyle(Ink.faint)
-                            Button { if confirm == r.id { s.deleteRule(r.id); confirm = nil } else { confirm = r.id } } label: {
-                                Text(confirm == r.id ? "Delete" : "✕").font(inter(12, confirm == r.id ? .semibold : .regular)).foregroundStyle(confirm == r.id ? Ink.alert : Ink.faint)
-                                    .padding(.horizontal, 7).padding(.vertical, 2).background(confirm == r.id ? Ink.alertBg : Color.clear, in: Capsule()).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }.padding(.horizontal, 14).padding(.vertical, 11)
-                    }
-                }
+                SectionLabel(text: IdeStore.scopeName(group.scope), count: group.rules.count).padding(.leading, -6)
+                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 12) {
+                    ForEach(group.rules) { r in ruleCard(r) }
+                }.padding(.bottom, 6)
             }
         }
     }

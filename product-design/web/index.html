@@ -100,12 +100,29 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .add { display:flex; gap:8px; margin:4px 0 8px; }
 .add input { min-width:0; height:40px; padding:0 14px; border-radius:10px; border:1px solid var(--line-strong); background:var(--bg); transition:border-color .12s, box-shadow .12s; }
 .add input:focus { border-color:var(--honey); box-shadow:var(--ring); } .add input { flex:1; }
-.col > .label { padding:22px 4px 8px; font-size:14px; color:var(--muted); }
+.col > .label, #rules-list > .label { padding:22px 4px 8px; font-size:14px; color:var(--muted); }
 .card { background:var(--surface); border:1px solid var(--line); border-radius:16px; box-shadow:0 1px 0 rgb(255 255 255 / .03) inset, 0 1px 2px rgb(0 0 0 / .4); overflow:hidden; }
 .row { display:flex; align-items:baseline; gap:14px; padding:11px 16px; border-top:1px solid var(--line); } .row:first-child { border-top:0; }
 .row b { flex:none; width:170px; font-weight:550; overflow-wrap:anywhere; } .row small { flex:none; font-size:12.5px; color:var(--faint); font-variant-numeric:tabular-nums; } .row svg { flex:none; align-self:center; width:18px; height:18px; color:var(--muted); }
 .row span { flex:1; min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
 .x { flex:none; padding:0 8px; border-radius:999px; font-size:13px; line-height:24px; color:var(--faint); opacity:0; } .row:hover .x, .x.sure, .x:focus-visible { opacity:1; } .x:hover, .x.sure { color:var(--alert); background:var(--alert-surface); }
+.rules-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:2px 0 12px; }
+.rules-bar .tabs { margin:0; }
+.rules-find { display:flex; align-items:center; gap:6px; height:32px; width:min(240px,100%); padding:0 12px; border-radius:999px; background:var(--surface); border:1px solid var(--line); }
+.rules-find:focus-within { border-color:var(--honey); }
+.rules-find input { flex:1; min-width:0; border:0; background:none; font-size:13px; color:var(--fg); }
+.rules-pills { display:flex; flex-wrap:wrap; gap:6px; margin:2px 0 6px; }
+.rules-pill { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 11px; border-radius:999px; font-size:12.5px; font-weight:500; color:var(--muted); background:var(--surface); border:1px solid var(--line); }
+.rules-pill:hover { color:var(--fg); background:var(--surface-2); }
+.rules-pill.on { color:var(--fg); background:var(--surface-3); border-color:var(--line-strong); font-weight:600; }
+.rules-pill b { font-size:11px; padding:0 6px; border-radius:999px; background:var(--surface-2); color:var(--faint); }
+.rules-pill.on b { background:var(--honey); color:var(--ink); }
+.rules-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:12px; margin-bottom:6px; }
+.rule-card { display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:14px; background:var(--surface); border:1px solid var(--line); }
+.rule-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
+.rule-card p { margin:0; font-size:13.5px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; white-space:pre-wrap; }
+.rule-card:hover .x { opacity:1; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide { max-width:1180px; }
 
@@ -166,7 +183,7 @@ async function api(path, body, method) {
 }
 
 // view: chat (chat 0 is Hive itself, otherwise a task id), rules, knowledge, devices or screen.
-let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', reinstalling = false, reinstallNote = '';
+let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', reinstalling = false, reinstallNote = '';
 const opened = new Set();
 const task = () => state.tasks.find(t => t.id === chat);
 
@@ -206,7 +223,7 @@ function renderTop() {
   $('#inbox').innerHTML = waiting.slice(0, 2).map(x => `<button type="button" class="ask" onclick="go('chat',${x.id})"><b>${esc(x.title)}</b><span>${esc(x.need || 'Needs you')}</span></button>`).join('')
     + (waiting.length > 2 ? `<button type="button" class="btn" onclick="document.body.classList.add('menu')">${waiting.length - 2} more need you</button>` : '');
   $('#ask').hidden = view !== 'chat'; $('#prompt').placeholder = chat ? 'Reply…' : 'Ask Orchestrator…';
-  $('#view').classList.toggle('wide', view === 'screen');
+  $('#view').classList.toggle('wide', view === 'screen' || view === 'rules');
 }
 
 const md = t => esc(t.trim())
@@ -351,29 +368,64 @@ async function reinstallServer() {
   } catch (e) { reinstallNote = e.message; }
   finally { reinstalling = false; viewSig = null; renderDevices(); }
 }
+function ruleListHtml(list, scope, query) {
+  const q = query.trim().toLowerCase();
+  const filtered = list.filter(r => {
+    const sc = r.scope || '';
+    if (scope !== null && sc !== scope) return false;
+    if (!q) return true;
+    return String(r.text || '').toLowerCase().includes(q)
+      || scopeName(sc).toLowerCase().includes(q)
+      || sc.toLowerCase().includes(q)
+      || `r${r.id}`.includes(q);
+  });
+  const groups = {}; for (const r of filtered) (groups[r.scope || ''] ||= []).push(r);
+  const scopes = Object.keys(groups).sort((a, b) => {
+    if (Boolean(a) !== Boolean(b)) return a ? 1 : -1;
+    if (groups[a].length !== groups[b].length) return groups[b].length - groups[a].length;
+    return scopeName(a).localeCompare(scopeName(b));
+  });
+  if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser extension site tweaks yet.')}</div>`;
+  return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
+    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
+    + '</div>').join('');
+}
 function renderExtra() {
   let html = '';
   if (view === 'rules') {
     const agent = extra.filter(r => !String(r.code || '').trim());
     const tweaks = extra.filter(r => String(r.code || '').trim());
     const list = rulesTab === 'agent' ? agent : tweaks;
-    const groups = {}; for (const r of list) (groups[r.scope || ''] ||= []).push(r);
-    const scopes = Object.keys(groups).sort();
-    const tabs = `<div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Site tweaks${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div>`;
-    const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="Something Hive should always do" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
-    const empty = !scopes.length ? `<div class="empty">${rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser extension site tweaks yet.'}</div>` : '';
-    html = tabs + addBox + empty
-      + scopes.map(s => `<div class="label">${esc(scopeName(s))}</div><div class="card">` + groups[s].map(r => `<div class="row"><span>${esc(r.text)}</span><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div>`).join('') + '</div>').join('');
+    const counts = {}; for (const r of list) counts[r.scope || ''] = (counts[r.scope || ''] || 0) + 1;
+    const summary = Object.keys(counts).sort((a, b) => {
+      if (Boolean(a) !== Boolean(b)) return a ? 1 : -1;
+      if (counts[a] !== counts[b]) return counts[b] - counts[a];
+      return scopeName(a).localeCompare(scopeName(b));
+    });
+    if (rulesScope !== null && !(rulesScope in counts)) rulesScope = null;
+    const addPrompt = rulesScope ? `Add a rule ${scopeName(rulesScope).toLowerCase()}` : 'Something Hive should always do';
+    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Site tweaks${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div>`;
+    const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
+    const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${counts[s]}</b></button>`).join('')}</div>` : '';
+    html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml(list, rulesScope, rulesQuery)}</div>`;
   } else {
     const section = (name, list, cells) => list?.length ? `<div class="label">${name}</div><div class="card">` + list.map(m => { const [k, v] = cells(m); return `<div class="row"><b>${esc(k)}</b><span>${esc(v)}</span></div>`; }).join('') + '</div>' : '';
     html = section('About you', extra.profile, m => [m.key.replace(/_/g, ' '), m.value])
       + section('People', extra.contacts, m => [m.name, [m.relation, m.email, m.phone, m.org, m.notes].filter(Boolean).join(' · ')])
       + section('How-tos', extra.playbooks, m => [m.title || m.host, m.steps]) || '<div class="empty"><img src="icon.png" alt=""></div>';
   }
-  const typing = $('#view').contains(document.activeElement) && document.activeElement.value;
+  const typing = $('#view').contains(document.activeElement) && (document.activeElement.id === 'rule-find' || document.activeElement.value);
   if (html !== viewSig && !typing) $('#view').innerHTML = viewSig = html;
 }
-function setRulesTab(tab) { rulesTab = tab; viewSig = null; if (extra) renderExtra(); }
+function setRulesTab(tab) { rulesTab = tab; rulesScope = null; viewSig = null; if (extra) renderExtra(); }
+function setRulesScope(scope) { rulesScope = rulesScope === scope ? null : scope; viewSig = null; if (extra) renderExtra(); }
+function setRulesQuery(q) {
+  rulesQuery = q;
+  if (view !== 'rules' || !extra) return;
+  const list = rulesTab === 'agent' ? extra.filter(r => !String(r.code || '').trim()) : extra.filter(r => String(r.code || '').trim());
+  const el = $('#rules-list');
+  if (el) el.innerHTML = ruleListHtml(list, rulesScope, rulesQuery);
+}
 
 async function refresh(stick) {
   const g = gen;
@@ -386,7 +438,7 @@ async function refresh(stick) {
 
 async function addRule() {
   const text = $('#rule').value.trim(); if (!text) return $('#rule').focus();
-  try { await api('/api/rules', { text, quote: text, scope: '' }); $('#rule').value = ''; viewSig = null; await refresh(); $('#rule')?.focus(); }
+  try { await api('/api/rules', { text, quote: text, scope: rulesScope || '' }); $('#rule').value = ''; viewSig = null; await refresh(); $('#rule')?.focus(); }
   catch (e) { alert(e.message); }
 }
 async function delRule(btn, id) {
@@ -418,7 +470,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, reinstallServer });
+Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, setRulesScope, setRulesQuery, reinstallServer });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
 $('#menu').onclick = () => document.body.classList.add('menu');

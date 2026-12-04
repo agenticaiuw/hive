@@ -67,7 +67,19 @@ struct ChatTests {
         precondition(Composer.mergeRestoredDraft("unsent", current: "") == "unsent", "Failed send must restore draft when composer is empty")
         precondition(Composer.mergeRestoredDraft("unsent", current: "next") == "unsent\nnext", "Failed send must preserve newly typed text")
         precondition(Composer.mergeRestoredDraft("", current: "next") == "next", "Empty failed draft must leave new text untouched")
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link")
+        let sampleRules = [
+            RuleItem(id: 1, text: "Always test", scope: "", code: ""),
+            RuleItem(id: 2, text: "Use Safari", scope: "app:Safari", code: ""),
+            RuleItem(id: 3, text: "Push main", scope: "folder:/tmp/hive", code: ""),
+            RuleItem(id: 4, text: "Keep lean", scope: "folder:/tmp/hive", code: ""),
+        ]
+        let summary = RulesPage.scopeSummary(sampleRules)
+        precondition(summary.map(\.scope) == ["", "folder:/tmp/hive", "app:Safari"], "Global rules first, then scopes by count descending")
+        let scoped = RulesPage.organize(sampleRules, scope: "folder:/tmp/hive", query: "")
+        precondition(scoped.count == 1 && scoped[0].rules.count == 2, "Scope filter must isolate selected scope")
+        let searched = RulesPage.organize(sampleRules, scope: nil, query: "r2")
+        precondition(searched.count == 1 && searched[0].rules.map(\.id) == [2], "Rule search must match by rule ID")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout")
     }
 }
 SWIFT
