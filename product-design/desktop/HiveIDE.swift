@@ -1140,9 +1140,15 @@ struct StepsView: View {
     }
 }
 
+private struct ChatHistoryTop: PreferenceKey {
+    static var defaultValue: CGFloat = -.infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ChatView: View {
     @ObservedObject var s: IdeStore
     @State private var opened: Set<Int> = []
+    @State private var visibleRow: Int?
 
     private enum Row: Identifiable {
         case message(ChatEntry), steps(Int, [ChatEntry])
@@ -1164,16 +1170,14 @@ struct ChatView: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 if s.selectedChat == nil && s.runTarget == "all" && s.hasOlder {
-                    HStack {
-                        Spacer()
-                        Button { s.loadOlder() } label: {
-                            HStack(spacing: 6) {
-                                if s.loadingOlder { Spinner() }
-                                Text(s.loadingOlder ? "Loading earlier…" : "Load earlier messages")
+                    Color.clear.frame(height: 1)
+                        .overlay {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: ChatHistoryTop.self,
+                                    value: geometry.frame(in: .named("chatScroll")).minY)
                             }
-                        }.buttonStyle(Pill()).disabled(s.loadingOlder)
-                        Spacer()
-                    }.padding(.bottom, 4)
+                        }
+                    if s.loadingOlder { Spinner().accessibilityLabel("Loading earlier messages") }
                 }
                 ForEach(list) { row in
                     switch row {
@@ -1184,9 +1188,14 @@ struct ChatView: View {
                 }
                 if s.waiting { Spinner().padding(.vertical, 3) }
                 Color.clear.frame(height: 1).id("end")
-            }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
+            }.scrollTargetLayout().frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
           }
+          .coordinateSpace(name: "chatScroll")
+          .scrollPosition(id: $visibleRow, anchor: .top)
           .defaultScrollAnchor(.bottom).scrollIndicators(.never)
+          .onPreferenceChange(ChatHistoryTop.self) { top in
+              if top >= -160 { s.loadOlder() }
+          }
           // Only jump to the bottom when a new latest row arrives or chat changes — never when loading older history.
           .onChange(of: s.latestRowId) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           .onChange(of: s.selectedChat) { _, _ in opened = []; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }

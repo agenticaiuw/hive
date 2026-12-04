@@ -282,8 +282,7 @@ function message(r) {
 
 function renderChat(stick) {
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  const topBtn = !chat && older ? `<button class="btn load-more" onclick="loadOlder(true)">Load earlier messages</button>` : '';
-  let html = topBtn + list.map(message).join('');
+  let html = list.map(message).join('');
   const waiting = chat ? task()?.status === 'working' : !!state.planning;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting) {
@@ -309,27 +308,28 @@ async function loadChat(stick) {
     renderChat(stick);
   } catch (e) { if (g === gen && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
   finally { busy = false; }
-  if (g === gen) loadOlder(false);
+  if (g === gen) loadOlder();
 }
 
-// Hive's own chat pages backwards: earlier messages load on scroll to top or button tap.
-async function loadOlder(force = false) {
+// Fetch previous pages near the top and keep the same content in view.
+async function loadOlder() {
   const el = $('#scroll');
-  if (view !== 'chat' || chat || !older || busy || !rows.length || (!force && el.scrollTop > 80)) return;
-  busy = true; const g = gen, height = el.scrollHeight;
+  if (view !== 'chat' || chat || !older || busy || !rows.length || el.scrollTop > 160) return;
+  busy = true; const g = gen;
   try {
     const got = await api(`/api/orchestrator?page=recent&before=${rows[0].id}`);
     if (g === gen) {
+      const height = el.scrollHeight, offset = el.scrollTop;
       older = got.length >= 25;
       const seen = new Set(rows.map(r => r.id));
       rows.unshift(...got.filter(r => !seen.has(r.id)));
       renderChat(false);
-      el.scrollTop += el.scrollHeight - height;
+      el.scrollTop = offset + el.scrollHeight - height;
     }
   } catch { older = false; } finally { busy = false; }
-  if (g === gen && !force && el.scrollHeight <= el.clientHeight) loadOlder(false);
+  if (g === gen && el.scrollHeight <= el.clientHeight) loadOlder();
 }
-$('#scroll').onscroll = () => loadOlder(false);
+$('#scroll').onscroll = () => loadOlder();
 
 const WHERE = { site: v => `On ${v}`, app: v => `In ${v}`, node: v => `On ${v}`, project: v => `In the ${v} project`, folder: v => `In the ${v.split('/').filter(Boolean).pop() || v} folder` };
 const scopeName = s => { const [, k, v] = s.match(/^(\w+):(.*)$/) || []; return !s ? 'Everywhere' : WHERE[k]?.(v) || s; };

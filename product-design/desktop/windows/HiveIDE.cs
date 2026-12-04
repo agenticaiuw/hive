@@ -193,6 +193,10 @@ public sealed class MainWindow : Window {
         _ruleAdd = ruleRow; AddDock(_pageHost, Dock.Top, ruleRow);
         _pageScroll.Content = _pageStack; _pageHost.Children.Add(_pageScroll);
 
+        _chatScroll.ScrollChanged += async (_, e) => {
+            if (_page == "chat" && e.VerticalChange < 0 && _chatScroll.VerticalOffset <= 160)
+                await LoadOlderAsync();
+        };
         var body = new Grid(); _chatScroll.Content = _chatStack; body.Children.Add(_chatScroll); body.Children.Add(_pageHost);
         center.Children.Add(body); root.Children.Add(center);
         Content = root; UpdateSend(); Render();
@@ -493,7 +497,7 @@ public sealed class MainWindow : Window {
     private async Task LoadOlderAsync() {
         if (_selectedChat != null || _runTarget != "all" || !_hasOlder || _loadingOlder || _rawRows.Count == 0) return;
         var oldest = Num(_rawRows[0], "id"); if (oldest <= 0) return;
-        _loadingOlder = true; RenderChat(false);
+        _loadingOlder = true;
         try {
             if (await ApiAsync("GET", $"/api/orchestrator?page=recent&before={oldest}") is JsonArray rows && _selectedChat == null && _runTarget == "all") {
                 _hasOlder = rows.Count >= 25;
@@ -506,7 +510,14 @@ public sealed class MainWindow : Window {
                     _lastChatSig = $"|{_hasOlder}|False|{_log.Count}|{lastId}|{(_log.Count > 0 ? _log[^1].Text.Length : 0)}";
                 }
             }
-        } finally { _loadingOlder = false; RenderChat(false); }
+        } finally {
+            var height = _chatScroll.ExtentHeight;
+            var offset = _chatScroll.VerticalOffset;
+            RenderChat(false);
+            _chatScroll.UpdateLayout();
+            _chatScroll.ScrollToVerticalOffset(offset + _chatScroll.ExtentHeight - height);
+            _loadingOlder = false;
+        }
     }
 
     private async Task ReinstallServerAsync() {
@@ -812,11 +823,6 @@ public sealed class MainWindow : Window {
 
     private void RenderChat(bool toEnd = true) {
         _chatStack.Children.Clear();
-        if (_selectedChat == null && _runTarget == "all" && _hasOlder) {
-            var more = Pill(_loadingOlder ? "Loading earlier…" : "Load earlier messages", LoadOlderAsync);
-            more.IsEnabled = !_loadingOlder; more.HorizontalAlignment = HorizontalAlignment.Center; more.Margin = new(0, 0, 0, 14);
-            _chatStack.Children.Add(more);
-        }
         for (int i = 0; i < _log.Count; i++) {
             if (_log[i].Who != "tool") { _chatStack.Children.Add(Message(_log[i])); continue; }
             int start = i; while (i + 1 < _log.Count && _log[i + 1].Who == "tool") i++;
