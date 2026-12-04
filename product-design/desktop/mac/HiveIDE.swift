@@ -721,11 +721,17 @@ struct Logo: View {
 struct Hair: View { var body: some View { Rectangle().fill(Ink.line).frame(height: 1) } }
 
 struct Spinner: View {
-    @State private var turn = false
-    var body: some View {
-        Circle().trim(from: 0, to: 0.72).stroke(Ink.honey, style: StrokeStyle(lineWidth: 1.6, lineCap: .round)).frame(width: 11, height: 11)
-            .rotationEffect(.degrees(turn ? 360 : 0)).animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: turn).onAppear { turn = true }
+    var body: some View { NativeSpinner().frame(width: 11, height: 11) }
+}
+
+private struct NativeSpinner: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSProgressIndicator {
+        let view = NSProgressIndicator()
+        view.style = .spinning; view.controlSize = .small; view.isIndeterminate = true
+        view.startAnimation(nil)
+        return view
     }
+    func updateNSView(_ view: NSProgressIndicator, context: Context) {}
 }
 
 struct Tag: View {
