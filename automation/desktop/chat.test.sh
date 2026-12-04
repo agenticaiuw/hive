@@ -29,6 +29,16 @@ struct ChatTests {
         defaults.set(["provider": "antigravity", "models": ["antigravity": "gemini-4-neon-high"], "updated": 1.0], forKey: "chat.selection")
         let normalizedAgy = IdeStore(defaults: defaults, startPolling: false)
         precondition(normalizedAgy.provider == "antigravity" && normalizedAgy.model == "gemini-4-neon", "Legacy Antigravity effort suffix must normalize to base model")
+        normalizedAgy.providers = [ProviderInfo(id: "antigravity", label: "Antigravity", signedIn: true, defaultModel: "gemini-4-neon", defaultEffort: "medium")]
+        normalizedAgy.models = ["antigravity": ["gemini-4-carbon", "gemini-4-neon"]]
+        normalizedAgy.model = ""
+        normalizedAgy.effort = "default"
+        precondition(normalizedAgy.activeModel == "gemini-4-neon" && normalizedAgy.activeEffort == "medium", "Default model and effort must resolve to concrete server defaults")
+        precondition(normalizedAgy.modelChoices == ["gemini-4-carbon", "gemini-4-neon"], "Model list must not duplicate the default model")
+        precondition(Composer.modelOptionLabel("gemini-4-neon", defaultModel: "gemini-4-neon") == "gemini-4-neon (default)", "Default model option must show (default)")
+        precondition(Composer.modelOptionLabel("gemini-4-carbon", defaultModel: "gemini-4-neon") == "gemini-4-carbon", "Non-default model option must stay plain")
+        precondition(Composer.effortOptionLabel("medium", defaultEffort: "medium") == "Medium (default)", "Default effort option must show (default)")
+        precondition(Composer.effortOptionLabel("xhigh", defaultEffort: "medium") == "Extra high", "Non-default effort option must stay plain")
         let editor = ChatTextView()
         var sent = 0
         editor.submit = { sent += 1 }

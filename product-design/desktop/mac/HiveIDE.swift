@@ -88,6 +88,7 @@ func runAppleEventKit(_ raw: String) {
 struct ProviderInfo: Identifiable {
     let id, label: String
     var installed = true, signedIn = false, isDefault = false
+    var defaultModel = "", defaultEffort = ""
     var detail = "", loginUrl = "", loginCode = "", loginError = ""
     var needsCode = false, pending = false
 }
@@ -135,9 +136,20 @@ final class IdeStore: ObservableObject {
     @Published var mode = "build"
     @Published var effort = "default"
     @Published var model = "" {
-        didSet { if !restoringSelection { saveSelection() } }
+        didSet { if !restoringSelection, model != oldValue { saveSelection() } }
     }
     @Published var models: [String: [String]] = [:]
+    var currentProvider: ProviderInfo? { providers.first(where: { $0.id == provider }) }
+    var defaultModel: String { currentProvider?.defaultModel ?? "" }
+    var defaultEffort: String { currentProvider?.defaultEffort ?? "" }
+    var activeModel: String { model.isEmpty ? defaultModel : model }
+    var activeEffort: String { effort == "default" ? defaultEffort : effort }
+    var modelChoices: [String] {
+        var list = models[provider] ?? []
+        if !defaultModel.isEmpty && !list.contains(defaultModel) { list.insert(defaultModel, at: 0) }
+        if !model.isEmpty && !list.contains(model) { list.append(model) }
+        return list
+    }
     @Published var rightTab = 0
     @Published var showRight = false
     @Published var showTerm = false
@@ -291,7 +303,9 @@ final class IdeStore: ObservableObject {
             return ProviderInfo(
                 id: a["id"] as? String ?? "", label: a["label"] as? String ?? "",
                 installed: a["installed"] as? Bool ?? false, signedIn: a["signed_in"] as? Bool ?? false,
-                isDefault: a["default"] as? Bool ?? false, detail: a["detail"] as? String ?? "",
+                isDefault: a["default"] as? Bool ?? false,
+                defaultModel: a["default_model"] as? String ?? "", defaultEffort: a["default_effort"] as? String ?? "",
+                detail: a["detail"] as? String ?? "",
                 loginUrl: l["url"] as? String ?? "", loginCode: l["code"] as? String ?? "",
                 loginError: l["error"] as? String ?? "", needsCode: l["needs_code"] as? Bool ?? false,
                 pending: (l["state"] as? String) == "pending"
@@ -1334,10 +1348,10 @@ struct Composer: View {
     private var prompt: String { s.selectedChat != nil ? "Reply…" : s.inFolder ? "Ask Orchestrator to work in \(s.title)…" : "Ask Orchestrator…" }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var modelSummary: String {
-        [s.providers.first(where: { $0.id == s.provider })?.label, s.model.isEmpty ? nil : s.model, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
+        [s.currentProvider?.label, s.activeModel.isEmpty ? nil : s.activeModel, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
     }
-    private var effortSummary: String {
-        switch s.effort {
+    static func effortLabel(_ id: String) -> String {
+        switch id {
         case "low": return "Low"
         case "medium": return "Medium"
         case "high": return "High"
@@ -1345,6 +1359,14 @@ struct Composer: View {
         default: return "Effort"
         }
     }
+    static func modelOptionLabel(_ model: String, defaultModel: String) -> String {
+        model == defaultModel && !defaultModel.isEmpty ? "\(model) (default)" : model
+    }
+    static func effortOptionLabel(_ id: String, defaultEffort: String) -> String {
+        let label = effortLabel(id)
+        return id == defaultEffort && !defaultEffort.isEmpty ? "\(label) (default)" : label
+    }
+    private var effortSummary: String { Self.effortLabel(s.activeEffort) }
     static func mergeRestoredDraft(_ failed: String, current: String) -> String {
         guard !failed.isEmpty else { return current }
         return current.isEmpty ? failed : "\(failed)\n\(current)"
@@ -1414,9 +1436,11 @@ struct Composer: View {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
             if s.providers.contains(where: { !$0.signedIn }) { Button("Sign in on server…") { s.show(.accounts) } }
             Toggle("Plan first", isOn: Binding(get: { s.mode == "plan" }, set: { s.mode = $0 ? "plan" : "build" }))
-            Picker("Model", selection: $s.model) {
-                Text("Default model").tag("")
-                ForEach(s.models[s.provider] ?? [], id: \.self) { Text($0).tag($0) }
+            Picker("Model", selection: Binding(get: { s.activeModel }, set: { s.model = ($0 == s.defaultModel ? "" : $0) })) {
+                if s.defaultModel.isEmpty { Text("Default model").tag("") }
+                ForEach(s.modelChoices, id: \.self) { m in
+                    Text(Self.modelOptionLabel(m, defaultModel: s.defaultModel)).tag(m)
+                }
             }.pickerStyle(.inline)
             if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { draft += (draft.isEmpty ? "" : " ") + "@\(f) " } }
         } label: {
@@ -1429,8 +1453,11 @@ struct Composer: View {
 
     private var effortMenu: some View {
         Menu {
-            Picker("Effort", selection: $s.effort) {
-                Text("Default").tag("default"); Text("Low").tag("low"); Text("Medium").tag("medium"); Text("High").tag("high"); Text("Extra high").tag("xhigh")
+            Picker("Effort", selection: Binding(get: { s.activeEffort.isEmpty ? "default" : s.activeEffort }, set: { s.effort = ($0 == s.defaultEffort ? "default" : $0) })) {
+                if s.defaultEffort.isEmpty { Text("Default").tag("default") }
+                ForEach(["low", "medium", "high", "xhigh"], id: \.self) { id in
+                    Text(Self.effortOptionLabel(id, defaultEffort: s.defaultEffort)).tag(id)
+                }
             }.pickerStyle(.inline)
         } label: {
             HStack(spacing: 4) {

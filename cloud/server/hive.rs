@@ -83,6 +83,15 @@ pub fn provider_models(provider: &str) -> Vec<String> {
     models
 }
 
+pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "codex" => Some(PLANNER_MODEL),
+        "claude" => Some(CLAUDE_PLANNER),
+        "antigravity" => Some((strip_effort_suffix(AGY_PLANNER.0), AGY_PLANNER.1)),
+        _ => None,
+    }
+}
+
 pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
     let (levels, default) = match eng {
         Engine::Codex { .. } => (&LEVELS, PLANNER_MODEL),
@@ -2668,6 +2677,14 @@ mod tests {
         assert!(chat_selection(&eng, &json!({"effort":"high\"bad"})).is_err());
 
         assert_eq!(provider_models("antigravity"), vec!["gemini-4-carbon", "gemini-4-neon"]);
+        assert_eq!(provider_default("codex"), Some(("gpt-6.1-sol", "medium")));
+        assert_eq!(provider_default("claude"), Some(("claude-sonnet-5-5", "medium")));
+        assert_eq!(provider_default("antigravity"), Some(("gemini-4-neon", "medium")));
+        assert_eq!(provider_default("unknown"), None);
+        for p in ["codex", "claude", "antigravity"] {
+            let (def_model, _) = provider_default(p).unwrap();
+            assert!(provider_models(p).iter().any(|m| m == def_model));
+        }
         let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
         assert_eq!(chat_selection(&agy, &json!({})).unwrap(), ("gemini-4-neon-medium".into(), "medium".into()));
         assert_eq!(

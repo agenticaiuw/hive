@@ -598,6 +598,15 @@ mod tests {
             call("GET", "/api/instructions/worker", &[], Value::Null).1["text"],
             call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]
         );
+        let models = call("GET", "/api/models", &[], Value::Null).1;
+        let accounts = call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap().clone();
+        for a in &accounts {
+            let id = a["id"].as_str().unwrap();
+            let dm = a["default_model"].as_str().unwrap();
+            let de = a["default_effort"].as_str().unwrap();
+            assert!(!dm.is_empty() && !de.is_empty());
+            assert!(models[id].as_array().unwrap().iter().any(|m| m.as_str() == Some(dm)));
+        }
         std::fs::remove_dir_all(state).ok();
     }
 

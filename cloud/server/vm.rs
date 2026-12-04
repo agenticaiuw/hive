@@ -1094,9 +1094,14 @@ pub mod setup {
         let def = engine(state);
         let accounts: Vec<Value> = ["codex", "claude", "antigravity"].iter().map(|id| {
             let (installed, signed_in, detail) = probe_account(state, id);
+            let (default_model, default_effort) = crate::hive::provider_default(id).unwrap_or(("", ""));
             let login = logins().lock().unwrap().get(*id).map(|s| s.info.lock().unwrap().clone())
                 .filter(|l| !(signed_in && l["state"] == "pending"));
-            json!({"id":id,"label":label(id),"installed":installed,"signed_in":signed_in,"default":def==*id,"detail":detail,"login":login})
+            json!({
+                "id": id, "label": label(id), "installed": installed, "signed_in": signed_in,
+                "default": def == *id, "default_model": default_model, "default_effort": default_effort,
+                "detail": detail, "login": login,
+            })
         }).collect();
         json!({"default": def, "accounts": accounts})
     }
