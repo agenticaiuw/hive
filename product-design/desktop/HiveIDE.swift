@@ -190,7 +190,7 @@ final class IdeStore: ObservableObject {
         return dirs.map { ($0 as NSString).appendingPathComponent(name) }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    func api(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Any? {
+    func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Data? {
         guard let d = try? Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/node.json")),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let srv = j["server"] as? String, let tok = j["token"] as? String,
@@ -201,9 +201,14 @@ final class IdeStore: ObservableObject {
         guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return nil }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = try? JSONSerialization.jsonObject(with: data)
-        if code == 200 { return obj }
+        if code == 200 { return data }
         if let err = (obj as? [String: Any])?["error"] as? String, !err.isEmpty { flash(err) }
         return nil
+    }
+
+    func api(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Any? {
+        guard let data = await apiData(method, path, body: body, timeout: timeout) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
     }
 
     func refreshAll() { refreshProviders(); refreshState(); refreshChat(); refreshWorkspace() }
@@ -944,17 +949,83 @@ struct TopBar: View {
 
 // MARK: - Chat
 
+enum ChatAttachments {
+    static func directory() throws -> URL {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Hive/Attachments", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func copy(_ source: URL) throws -> URL {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let folder = try directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: target)
+        return target
+    }
+
+    static func save(_ data: Data, extension ext: String) throws -> URL {
+        let url = try directory().appendingPathComponent("Screenshot-\(UUID().uuidString).\(ext)")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+}
+
+struct AttachmentPreview: View {
+    let path: String
+    var compact = false
+    @State private var picture: NSImage?
+
+    var body: some View {
+        Group {
+            if let picture {
+                Image(nsImage: picture).resizable().scaledToFit()
+                    .frame(maxWidth: compact ? 140 : 480, maxHeight: compact ? 96 : 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityLabel("Screenshot: \((path as NSString).lastPathComponent)")
+            } else {
+                Label((path as NSString).lastPathComponent, systemImage: "paperclip").font(inter(12)).lineLimit(1)
+            }
+        }
+        .task(id: path) {
+            picture = nil
+            let url = URL(fileURLWithPath: path)
+            let type = UTType(filenameExtension: url.pathExtension)
+            guard type?.conforms(to: .image) == true else { return }
+            if let image = NSImage(contentsOf: url) { picture = image; return }
+            // Uploaded paths carry the file ID; fetch through the authenticated node bridge.
+            let id = url.lastPathComponent.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }
+            if url.deletingLastPathComponent().lastPathComponent == "files", let id,
+               let data = await IdeStore.shared.apiData("GET", "/api/files/\(id)"), !Task.isCancelled {
+                picture = NSImage(data: data)
+            }
+        }
+    }
+}
+
 struct Workspace: View {
     @ObservedObject var s: IdeStore
     @State private var files: [URL] = []
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { files.append(url) } } }
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    do {
+                        guard let url else { throw CocoaError(.fileReadUnknown) }
+                        let saved = try ChatAttachments.copy(url)
+                        DispatchQueue.main.async { files.append(saved) }
+                    } catch { DispatchQueue.main.async { s.statusNote = "Couldn't read dropped file" } }
+                }
             } else if let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: { $0.conforms(to: .image) }) {
                 provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-                    guard let data else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent("chat-\(UUID().uuidString).\(type.preferredFilenameExtension ?? "png")")
-                    do { try data.write(to: url); DispatchQueue.main.async { files.append(url) } } catch { DispatchQueue.main.async { s.statusNote = "Couldn't read dropped picture" } }
+                    do {
+                        guard let data else { throw CocoaError(.fileReadUnknown) }
+                        let url = try ChatAttachments.save(data, extension: type.preferredFilenameExtension ?? "png")
+                        DispatchQueue.main.async { files.append(url) }
+                    } catch { DispatchQueue.main.async { s.statusNote = "Couldn't read dropped picture" } }
                 }
             }
         }; return true
@@ -1002,7 +1073,15 @@ struct MessageView: View, Equatable {
                 Text(e.text).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(inter(13)).foregroundStyle(Ink.muted)
         } else if e.who.hasPrefix("owner") {
-            Text(e.text).font(inter(14.5)).lineSpacing(3).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 9)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(e.text.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, part in
+                    if part.hasPrefix("Attachment: ") {
+                        AttachmentPreview(path: String(part.dropFirst("Attachment: ".count)))
+                    } else {
+                        Text(part).font(inter(14.5)).lineSpacing(3).textSelection(.enabled)
+                    }
+                }
+            }.padding(.horizontal, 14).padding(.vertical, 9)
                 .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 560, alignment: .trailing).frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 7) {
@@ -1125,6 +1204,46 @@ struct ChatView: View {
 
 final class ChatTextView: NSTextView {
     var submit: () -> Void = {}
+    var attach: (URL) -> Void = { _ in }
+    var attachmentError: () -> Void = {}
+
+    private func accepts(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSURL.self, NSImage.self], options: nil)
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender)
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let board = sender.draggingPasteboard
+        do {
+            if let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !promises.isEmpty {
+                let folder = try ChatAttachments.directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for promise in promises {
+                    promise.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: .main) { [weak self] url, error in
+                        if error == nil { self?.attach(url) } else { self?.attachmentError() }
+                    }
+                }
+                return true
+            }
+            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+                for url in urls { attach(try ChatAttachments.copy(url)) }
+                return true
+            }
+            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
+               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                attach(try ChatAttachments.save(png, extension: "png"))
+                return true
+            }
+        } catch { attachmentError(); return false }
+        return super.performDragOperation(sender)
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 && !hasMarkedText() {
             if event.modifierFlags.contains(.shift) { insertNewline(nil) } else { submit() }
@@ -1136,11 +1255,13 @@ final class ChatTextView: NSTextView {
 struct ChatEditor: NSViewRepresentable {
     @Binding var text: String
     let submit: () -> Void
+    let attach: (URL) -> Void
+    let attachmentError: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); let view = ChatTextView()
-        view.unregisterDraggedTypes()
         view.isRichText = false; view.drawsBackground = false; view.font = .systemFont(ofSize: 15); view.textColor = .labelColor
+        view.registerForDraggedTypes([.fileURL, .png, .tiff] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         view.setAccessibilityLabel("Message"); view.delegate = context.coordinator
@@ -1152,6 +1273,8 @@ struct ChatEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? ChatTextView else { return }
         if view.string != text { view.string = text }
         view.submit = submit
+        view.attach = attach
+        view.attachmentError = attachmentError
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ChatEditor
@@ -1205,10 +1328,10 @@ struct Composer: View {
             VStack(spacing: 4) {
                 if !files.isEmpty {
                     ScrollView(.horizontal) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in
-                        HStack { Text(url.lastPathComponent).font(inter(12)); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
+                        HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $draft, submit: send).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $draft, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 6) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
                     options
