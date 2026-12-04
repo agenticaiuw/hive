@@ -183,6 +183,9 @@ final class IdeStore: ObservableObject {
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
     private var rawActive = false
+    private struct PendingMessage { let id: Int; let target: Int?; let folder: String; let text: String; var sent = false }
+    private var pendingMessages: [PendingMessage] = []
+    private var nextPendingId = -1
 
     private let defaults: UserDefaults
     private var savedModels: [String: String] = [:]
@@ -377,8 +380,18 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    private func applyLog(target: Int?, folder: String) {
+        var next = Self.entries(rawRows, inTask: target != nil)
+        let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
+        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text)) }
+        if next != log { log = next }
+        let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
+        if newest != latestRowId { latestRowId = newest }
+    }
+
     private func resetRemoteChat() {
-        rawRows = []; rawActive = false; rawTarget = nil; hasOlder = false; loadingOlder = false; latestRowId = 0; log = []
+        rawRows = []; rawActive = false; rawTarget = nil; hasOlder = false; loadingOlder = false; latestRowId = 0
+        applyLog(target: selectedChat, folder: chatFolder)
     }
 
     var chatFolder: String { runTarget == "local" ? activeCwd : "" }
@@ -409,10 +422,8 @@ final class IdeStore: ObservableObject {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
                 }
-                let next = Self.entries(rawRows, inTask: target != nil)
-                if next != log { log = next }
-                let newest = rawRows.last?["id"] as? Int ?? next.count
-                if newest != latestRowId { latestRowId = newest }
+                pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
+                applyLog(target: target, folder: folder)
             }
         }
     }
@@ -431,8 +442,7 @@ final class IdeStore: ObservableObject {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     let fresh = rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }
                     rawRows.insert(contentsOf: fresh, at: 0)
-                    let next = Self.entries(rawRows, inTask: false)
-                    if next != log { log = next }
+                    applyLog(target: nil, folder: folder)
                 }
             }
         }
@@ -625,11 +635,19 @@ final class IdeStore: ObservableObject {
     private var sendQueue: Task<Void, Never>?
 
     func send(_ draft: String, files: [URL]) async -> Bool {
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, m = mode, eff = effort, prov = provider, mod = model
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var previewParts = trimmed.isEmpty ? [] : [trimmed]
+        for url in files { previewParts.append("Attachment: \(url.path)") }
+        let previewText = previewParts.joined(separator: "\n\n")
+        guard !previewText.isEmpty else { return false }
+        let pid = nextPendingId; nextPendingId -= 1
+        pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
+        if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
         let previous = sendQueue
         let task = Task<Bool, Never> {
             await previous?.value
-            var parts = [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
+            var parts = [trimmed]
             for url in files {
                 guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
                     let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -639,16 +657,30 @@ final class IdeStore: ObservableObject {
                 }).value,
                       let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
                       let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 120) as? [String: Any],
-                      let path = result["path"] as? String else { flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false }
+                      let path = result["path"] as? String else {
+                    pendingMessages.removeAll { $0.id == pid }
+                    if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                    flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false
+                }
                 parts.append("Attachment: \(path)")
             }
             let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            guard !text.isEmpty else { return false }
+            guard !text.isEmpty else {
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                return false
+            }
             let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
             statusNote = ""
             let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
                      else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
-            if ok == nil { flash("Can’t reach Hive; your draft is saved") }
+            if ok == nil {
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                flash("Can’t reach Hive; your draft is saved")
+            } else if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
+                pendingMessages[idx].sent = true
+            }
             refreshState(); refreshChat(); return ok != nil
         }
         sendQueue = Task { _ = await task.value }
@@ -2486,6 +2518,104 @@ final class MacControlIndicator {
     }
 }
 
+// Built-in floating prompt when a newer Hive.app is installed on disk, matching the Mac control overlay.
+@MainActor
+final class AppUpdateIndicator {
+    static let shared = AppUpdateIndicator()
+    private var panel: NSPanel?
+    private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var dismissedVersion = ""
+    private var shownVersion = ""
+
+    nonisolated static func pendingVersion(running: String, disk: String, dismissed: String) -> String? {
+        let r = running.trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = disk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !r.isEmpty, !d.isEmpty, d != r, d != dismissed else { return nil }
+        return d
+    }
+
+    nonisolated static func readBundleVersion(at appPath: String) -> String {
+        let plist = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: plist) else { return "" }
+        return (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) ?? ""
+    }
+
+    func start() {
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        guard bundlePath == HiveInstance.installedApp else { return }
+        let running = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        let check: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
+            if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
+                self.show(version: version)
+            } else if disk == running {
+                self.hide()
+            }
+        }
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("app.hive.mac.update"), object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            Task { @MainActor in check() }
+        }
+        check()
+    }
+
+    private func show(version: String) {
+        guard shownVersion != version || panel?.isVisible != true else { return }
+        shownVersion = version
+        let window = panel ?? NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 56),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        panel = window
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.isOpaque = false; window.backgroundColor = .clear
+        window.hasShadow = true; window.ignoresMouseEvents = false
+        window.contentView = NSHostingView(rootView:
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Ink.honey)
+                Text("Hive \(version) is ready").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                Spacer(minLength: 4)
+                Button("Later") { [weak self] in
+                    self?.dismissedVersion = version
+                    self?.hide()
+                }.buttonStyle(.plain).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
+                Button("Update & Relaunch") { [weak self] in
+                    self?.relaunch()
+                }.buttonStyle(.plain).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
+                    .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())
+            }.padding(.horizontal, 14)
+                .frame(width: 420, height: 56).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+        )
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: frame.midX - 210, y: frame.maxY - 72))
+        }
+        window.orderFrontRegardless()
+    }
+
+    private func hide() {
+        shownVersion = ""
+        panel?.orderOut(nil)
+    }
+
+    private func relaunch() {
+        hide()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-n", HiveInstance.installedApp, "--args", "--replace"]
+        try? p.run()
+    }
+}
+
 @_silgen_name("proc_pidpath")
 private func hiveProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ bufferSize: UInt32) -> Int32
 
@@ -2618,7 +2748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? p.run()
             daemon = p
         }
-        Task { @MainActor in MacControlIndicator.shared.start(); QuickBar.shared.start() }
+        Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) { daemon?.terminate() }
