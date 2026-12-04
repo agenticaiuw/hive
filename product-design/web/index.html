@@ -74,6 +74,16 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .steps summary { cursor:pointer; width:fit-content; list-style:none; border-radius:6px; } .steps summary::-webkit-details-marker { display:none; } .steps summary:hover { color:var(--muted); }
 .steps summary::after { content:"›"; display:inline-block; margin-left:6px; transition:transform .15s; } .steps[open] summary::after { transform:rotate(90deg); }
 .steps div, .step { font:12.5px/1.75 var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.step-row { margin-top:6px; padding-left:8px; }
+.step-head { font:12px/1.5 var(--mono); color:var(--muted); white-space:pre-wrap; overflow-wrap:anywhere; }
+.step-detail { margin:4px 0 6px; padding:8px 10px; border-radius:8px; background:var(--surface); border:1px solid var(--line); font:11.5px/1.5 var(--mono); color:var(--faint); white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow-y:auto; }
+.tabs { display:flex; gap:6px; margin:2px 0 12px; }
+.tab { display:inline-flex; align-items:center; gap:6px; height:30px; padding:0 12px; border-radius:999px; font-size:13px; font-weight:500; color:var(--muted); }
+.tab:hover { color:var(--fg); background:var(--surface-2); }
+.tab.on { color:var(--fg); background:var(--surface-3); font-weight:600; }
+.tab b { font-size:11.5px; padding:0 6px; border-radius:999px; background:var(--surface-2); color:var(--faint); }
+.tab.on b { background:var(--honey); color:var(--ink); }
+.load-more { display:block; margin:0 auto 14px; border:1px solid var(--line-strong); background:var(--surface); }
 .shot { display:block; width:fit-content; margin:0 0 22px; } .shot img { display:block; max-width:min(100%,440px); max-height:300px; border-radius:16px; border:1px solid var(--line); }
 .typing { display:flex; gap:5px; padding:4px 0 22px; } .typing i { width:7px; height:7px; border-radius:50%; background:var(--faint); animation:pulse 1.2s ease-in-out infinite; }
 .typing i:nth-child(2) { animation-delay:.2s; } .typing i:nth-child(3) { animation-delay:.4s; }
@@ -108,11 +118,12 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
   #menu { display:block; } .top { padding-left:18px; padding-right:14px; min-height:54px; } .col { padding-left:18px; padding-right:18px; } #ask { padding-left:12px; padding-right:12px; }
   .row b { width:112px; }
 }
+.attachment{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;margin:4px;border:1px solid var(--line-strong);border-radius:12px;font-size:13px;overflow-wrap:anywhere}.attachment img{width:44px;height:44px;object-fit:cover;border-radius:6px}.attachment button{padding:4px}.worker-link{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;border:1px solid var(--line-strong);border-radius:12px;color:var(--link)}.input-record{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:16px}.input-record summary{cursor:pointer;color:var(--muted)}
 </style>
 </head>
 <body>
 <aside>
-  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Hive</span></button>
+  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Orchestrator</span></button>
   <label class="find"><input id="find" type="search" placeholder="Search" aria-label="Search tasks" autocomplete="off"><kbd>⌘K</kbd></label>
   <nav id="threads"></nav>
   <div class="foot">
@@ -126,23 +137,25 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 <main>
   <header class="top">
     <button id="menu" aria-label="Menu"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6.5h14M3 13.5h14"/></svg></button>
-    <h1 id="title">Hive</h1><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
+    <h1 id="title">Orchestrator</h1><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
   </header>
   <div id="scroll"><div class="col" id="view"></div></div>
   <form id="ask">
     <div id="inbox"></div>
     <div id="need" hidden></div>
-    <div class="box"><textarea id="prompt" rows="1" placeholder="Ask Hive…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
+    <div id="attachments"></div><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask Orchestrator…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
     <div id="note" role="status"></div>
   </form>
 </main>
-<script>
+<script type="module">
+import { attachments, sendsOnEnter } from './chat.js';
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const HIDDEN = new Set(['orchestrator input', 'model input', 'session input', 'session configuration', 'tool result']);
-const STEPS = new Set(['tool-item', 'tool', 'gate']);
+const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor']);
+const STEPS = new Set(['tool-item', 'tool', 'gate', 'command']);
+const PENDING = ['open', 'queued', 'idle'];
 const ACTIVE = ['working', 'open', 'queued', 'idle'];
-const STATUS = { needs: 'Needs you', working: 'Working', queued: 'Queued', done: 'Done', dropped: 'Dropped' };
+const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
 const TITLES = { rules: 'Rules', knowledge: 'Knowledge Base', devices: 'Devices', screen: 'Screen' };
 
 async function api(path, body, method) {
@@ -153,7 +166,7 @@ async function api(path, body, method) {
 }
 
 // view: chat (chat 0 is Hive itself, otherwise a task id), rules, knowledge, devices or screen.
-let state = { tasks: [], nodes: [] }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null;
+let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', reinstalling = false, reinstallNote = '';
 const opened = new Set();
 const task = () => state.tasks.find(t => t.id === chat);
 
@@ -171,11 +184,11 @@ function renderSide() {
   const live = t => `<button class="item live${on(t)}" onclick="go('chat',${t.id})">${t.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(t.title)}${t.status === 'needs' && t.need ? `<small>${esc(t.need)}</small>` : ''}</span></button>`;
   const past = t => `<button class="item${on(t)}" onclick="go('chat',${t.id})"><span>${esc(t.title)}</span><time>${ago(now, t.updated || t.at || now)}</time></button>`;
   const group = (label, list, row, count) => list.length ? `<div class="label">${label}${count ? `<span class="count">${list.length}</span>` : ''}</div>${list.map(row).join('')}` : '';
-  const needs = state.tasks.filter(t => t.status === 'needs'), active = state.tasks.filter(t => ACTIVE.includes(t.status)), rest = state.tasks.filter(t => t.status !== 'needs' && !ACTIVE.includes(t.status));
+  const needs = state.tasks.filter(t => t.status === 'needs'), working = state.tasks.filter(t => t.status === 'working'), pending = state.tasks.filter(t => PENDING.includes(t.status)), rest = state.tasks.filter(t => t.status !== 'needs' && !ACTIVE.includes(t.status));
   let html;
   if (q) html = state.tasks.filter(t => t.title.toLowerCase().includes(q)).slice(0, 60).map(t => t.status === 'needs' || ACTIVE.includes(t.status) ? live(t) : past(t)).join('');
-  else html = group('Needs you', needs, live, true) + group('Working', active, live) + group('Recent', rest.slice(0, shown), past)
-    + (rest.length > shown ? `<button class="item" onclick="shown+=80;renderSide()"><span>Show more</span></button>` : '');
+  else html = group('Needs you', needs, live, true) + group('Working', working, live) + group('Pending', pending, live) + group('Recent', rest.slice(0, shown), past)
+    + (rest.length > shown ? `<button class="item" onclick="showMore()"><span>Show more</span></button>` : '');
   $('#home').classList.toggle('on', view === 'chat' && !chat); $('#menu').classList.toggle('alert', needs.length > 0);
   document.querySelectorAll('.foot .item').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   if (html === sideSig) return;
@@ -184,7 +197,7 @@ function renderSide() {
 
 function renderTop() {
   const t = view === 'chat' && chat ? task() : null;
-  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Task #${chat}` : 'Hive') : TITLES[view];
+  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Task #${chat}` : 'Orchestrator') : TITLES[view];
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !(t.status === 'needs' || ACTIVE.includes(t.status));
   $('#need').hidden = !t?.need || t.status !== 'needs'; $('#need').textContent = t?.need || '';
@@ -192,7 +205,7 @@ function renderTop() {
   const waiting = view === 'chat' && !chat ? state.tasks.filter(x => x.status === 'needs') : [];
   $('#inbox').innerHTML = waiting.slice(0, 2).map(x => `<button type="button" class="ask" onclick="go('chat',${x.id})"><b>${esc(x.title)}</b><span>${esc(x.need || 'Needs you')}</span></button>`).join('')
     + (waiting.length > 2 ? `<button type="button" class="btn" onclick="document.body.classList.add('menu')">${waiting.length - 2} more need you</button>` : '');
-  $('#ask').hidden = view !== 'chat'; $('#prompt').placeholder = chat ? 'Reply…' : 'Ask Hive…';
+  $('#ask').hidden = view !== 'chat'; $('#prompt').placeholder = chat ? 'Reply…' : 'Ask Orchestrator…';
   $('#view').classList.toggle('wide', view === 'screen');
 }
 
@@ -203,17 +216,39 @@ const md = t => esc(t.trim())
   .replace(/\[([^\]\n]+)\]\((https?:[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
   .replace(/(^|[\s(])(https?:\/\/[^\s<)]*[^\s<).,;:!?])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
 
-// Messages as they read: internals dropped, and each run of tool calls folded into one line.
+// Messages as they read: internals dropped, and each run of tool calls folded into an expandable block with args & output.
+function stepInfo(r) {
+  if (r.who === 'command') {
+    const [first = '', ...rest] = String(r.text || '').split('\n');
+    return { key: null, label: first.trim().slice(0, 130), detail: rest.join('\n').trim().slice(0, 800) };
+  }
+  if (r.who === 'tool-item') try {
+    const v = JSON.parse(r.text), parts = [];
+    let argSum = '';
+    if (v.arguments && typeof v.arguments === 'object') {
+      const ks = Object.keys(v.arguments).sort();
+      const pairs = ks.map(k => { const val = String(v.arguments[k] ?? '').replace(/\s+/g, ' ').trim(); return val ? `${k}=${val.slice(0, 40)}` : ''; }).filter(Boolean);
+      if (pairs.length) argSum = `(${pairs.slice(0, 3).join(', ')})`;
+      const j = JSON.stringify(v.arguments);
+      if (j && j !== '{}') parts.push(`Args: ${j.slice(0, 400)}`);
+    }
+    const out = String(v.output || '').trim();
+    if (out) parts.push(`Output:\n${out.slice(0, 800)}`);
+    const suffix = v.status === 'failed' ? ' · failed' : v.status === 'inProgress' ? ' · running' : '';
+    const label = `${v.tool || v.command || v.type || 'step'}${argSum}`.split('\n')[0].slice(0, 130) + suffix;
+    return { key: v.id, label, detail: parts.join('\n') };
+  } catch {}
+  return { key: null, label: String(r.text || '').trim().split('\n')[0].slice(0, 140), detail: '' };
+}
+
 function blocks() {
   const out = [], calls = new Map();
   for (const r of rows) {
     if (HIDDEN.has(r.who) || !String(r.text || '').trim()) continue;
     if (!STEPS.has(r.who)) { out.push(r); continue; }
-    let label = r.text, key;
-    if (r.who === 'tool-item') try { const v = JSON.parse(r.text); key = v.id; label = (v.tool || v.command || v.type || 'step') + (v.status === 'failed' ? ' · failed' : ''); } catch {}
-    label = label.trim().split('\n')[0].slice(0, 140);
-    if (key && calls.has(key)) { calls.get(key).label = label; continue; }
-    const step = { label }; if (key) calls.set(key, step);
+    const { key, label, detail } = stepInfo(r);
+    if (key && calls.has(key)) { const s = calls.get(key); s.label = label; s.detail = detail; continue; }
+    const step = { label, detail }; if (key) calls.set(key, step);
     if (!out.at(-1)?.steps) out.push({ id: r.id, steps: [] });
     out.at(-1).steps.push(step);
   }
@@ -222,11 +257,16 @@ function blocks() {
 
 function message(r) {
   if (r.steps) {
-    const lines = r.steps.map(s => `<div>${esc(s.label)}</div>`).join('');
-    return r.steps.length === 1 ? `<div class="step">${esc(r.steps[0].label)}</div>`
-      : `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${r.steps.length} steps</summary>${lines}</details>`;
+    const single = r.steps.length === 1;
+    if (single && !r.steps[0].detail) return `<div class="step">${esc(r.steps[0].label)}</div>`;
+    const body = r.steps.map(s => `<div class="step-row">${single ? '' : `<div class="step-head">${esc(s.label)}</div>`}${s.detail ? `<pre class="step-detail">${esc(s.detail)}</pre>` : ''}</div>`).join('');
+    const title = single ? esc(r.steps[0].label) : `${r.steps.length} steps`;
+    return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
+  if (['session input', 'model input'].includes(r.who)) return `<details class="input-record"><summary>${r.who === 'session input' ? 'Worker instructions · Orchestrator' : 'Worker turn input'}</summary><pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`;
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<a class="shot" href="${u}" target="_blank"><img src="${u}" loading="lazy" alt=""></a>`; } catch { return ''; }
+  const worker = !chat && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
+  if (worker) return `<button class="worker-link" onclick="go('chat',${r.task_id})">Open worker #${r.task_id} · ${esc(r.task_title || r.text)}</button>`;
   let text = r.text.replace(/<!--[\s\S]*?-->/g, '').trim();
   if (r.who.startsWith('owner')) return `<div class="msg me"><div>${esc(text)}</div></div>`;
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Needs you</span>' : '';
@@ -236,14 +276,20 @@ function message(r) {
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
     tag = `<button class="tag${done ? ' ok' : ''}" onclick="go('chat',${r.task_id})">${esc(r.task_title || `Task #${r.task_id}`)}</button>`;
   }
-  return `<div class="msg">${tag}${md(text)}</div>`;
+  const author = ['hive', 'orchestrator'].includes(r.who) ? 'Orchestrator' : r.who === 'handoff' ? 'Worker handoff' : 'Worker';
+  return `<div class="msg"><div class="label">${author}</div>${tag}${md(text)}</div>`;
 }
 
 function renderChat(stick) {
-  const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks(), last = list.at(-1);
-  let html = list.map(message).join('');
-  if (chat ? task()?.status === 'working' : last?.who?.startsWith('owner')) html += '<div class="typing"><i></i><i></i><i></i></div>';
-  if (!list.length) html = '<div class="empty"><img src="icon.png" alt=""></div>';
+  const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
+  const topBtn = !chat && older ? `<button class="btn load-more" onclick="loadOlder(true)">Load earlier messages</button>` : '';
+  let html = topBtn + list.map(message).join('');
+  const waiting = chat ? task()?.status === 'working' : !!state.planning;
+  if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
+  if (!list.length && !waiting) {
+    const st = chat ? STATUS[task()?.status] : '';
+    html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:13.5px">${esc(st)}</div>` : ''}</div></div>`;
+  }
   if (html === viewSig) return;
   $('#view').innerHTML = viewSig = html;
   if (atEnd) el.scrollTop = el.scrollHeight;
@@ -256,24 +302,34 @@ async function loadChat(stick) {
     const got = chat ? (await api(`/api/tasks/${chat}?after=${after}`)).log : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
     if (g !== gen) return;
     if (!chat && !after) older = got.length >= 25;
-    rows.push(...got); renderChat(stick);
+    if (got.length) {
+      const seen = new Set(rows.map(r => r.id));
+      rows.push(...got.filter(r => !seen.has(r.id)));
+    }
+    renderChat(stick);
   } catch (e) { if (g === gen && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
   finally { busy = false; }
-  if (g === gen) loadOlder();
+  if (g === gen) loadOlder(false);
 }
 
-// Hive's own chat pages backwards: earlier messages load when the top comes into view.
-async function loadOlder() {
+// Hive's own chat pages backwards: earlier messages load on scroll to top or button tap.
+async function loadOlder(force = false) {
   const el = $('#scroll');
-  if (view !== 'chat' || chat || !older || busy || !rows.length || el.scrollTop > 80) return;
+  if (view !== 'chat' || chat || !older || busy || !rows.length || (!force && el.scrollTop > 80)) return;
   busy = true; const g = gen, height = el.scrollHeight;
   try {
     const got = await api(`/api/orchestrator?page=recent&before=${rows[0].id}`);
-    if (g === gen) { older = got.length >= 25; rows.unshift(...got); renderChat(); el.scrollTop += el.scrollHeight - height; }
+    if (g === gen) {
+      older = got.length >= 25;
+      const seen = new Set(rows.map(r => r.id));
+      rows.unshift(...got.filter(r => !seen.has(r.id)));
+      renderChat(false);
+      el.scrollTop += el.scrollHeight - height;
+    }
   } catch { older = false; } finally { busy = false; }
-  if (g === gen && el.scrollHeight <= el.clientHeight) loadOlder();
+  if (g === gen && !force && el.scrollHeight <= el.clientHeight) loadOlder(false);
 }
-$('#scroll').onscroll = loadOlder;
+$('#scroll').onscroll = () => loadOlder(false);
 
 const WHERE = { site: v => `On ${v}`, app: v => `In ${v}`, node: v => `On ${v}`, project: v => `In the ${v} project`, folder: v => `In the ${v.split('/').filter(Boolean).pop() || v} folder` };
 const scopeName = s => { const [, k, v] = s.match(/^(\w+):(.*)$/) || []; return !s ? 'Everywhere' : WHERE[k]?.(v) || s; };
@@ -281,15 +337,32 @@ const KIND = { phone: '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><pa
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
 function renderDevices() {
   const now = state.now || Date.now();
-  const html = state.nodes.length ? '<div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '<div class="empty"><img src="icon.png" alt=""></div>';
+  const srv = `<div class="label">Hive Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Rebuild &amp; restart server<br><small>Pull latest main (when clean), run workspace tests, rebuild, and restart.${reinstallNote ? ` ${esc(reinstallNote)}` : ''}</small></span><button class="btn" ${reinstalling ? 'disabled' : ''} onclick="reinstallServer()">${reinstalling ? 'Reinstalling…' : 'Reinstall'}</button></div></div>`;
+  const devs = state.nodes.length ? '<div class="label">Connected devices</div><div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '';
+  const html = srv + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
+}
+async function reinstallServer() {
+  if (reinstalling) return;
+  reinstalling = true; reinstallNote = 'Testing & rebuilding…'; viewSig = null; renderDevices();
+  try {
+    const r = await api('/api/reinstall', { pull: true });
+    reinstallNote = r.message || r.text || 'Reinstalled. Restarting…';
+  } catch (e) { reinstallNote = e.message; }
+  finally { reinstalling = false; viewSig = null; renderDevices(); }
 }
 function renderExtra() {
   let html = '';
   if (view === 'rules') {
-    const groups = {}; for (const r of extra) (groups[r.scope || ''] ||= []).push(r);
+    const agent = extra.filter(r => !String(r.code || '').trim());
+    const tweaks = extra.filter(r => String(r.code || '').trim());
+    const list = rulesTab === 'agent' ? agent : tweaks;
+    const groups = {}; for (const r of list) (groups[r.scope || ''] ||= []).push(r);
     const scopes = Object.keys(groups).sort();
-    html = `<div class="add"><input id="rule" placeholder="Something Hive should always do" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>`
+    const tabs = `<div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Site tweaks${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div>`;
+    const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="Something Hive should always do" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
+    const empty = !scopes.length ? `<div class="empty">${rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser extension site tweaks yet.'}</div>` : '';
+    html = tabs + addBox + empty
       + scopes.map(s => `<div class="label">${esc(scopeName(s))}</div><div class="card">` + groups[s].map(r => `<div class="row"><span>${esc(r.text)}</span><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div>`).join('') + '</div>').join('');
   } else {
     const section = (name, list, cells) => list?.length ? `<div class="label">${name}</div><div class="card">` + list.map(m => { const [k, v] = cells(m); return `<div class="row"><b>${esc(k)}</b><span>${esc(v)}</span></div>`; }).join('') + '</div>' : '';
@@ -300,6 +373,7 @@ function renderExtra() {
   const typing = $('#view').contains(document.activeElement) && document.activeElement.value;
   if (html !== viewSig && !typing) $('#view').innerHTML = viewSig = html;
 }
+function setRulesTab(tab) { rulesTab = tab; viewSig = null; if (extra) renderExtra(); }
 
 async function refresh(stick) {
   const g = gen;
@@ -321,16 +395,25 @@ async function delRule(btn, id) {
 }
 
 const note = t => { $('#note').textContent = t; };
-const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim(); };
+const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = sending || (!b.value.trim() && !files.count); };
+let sending = false;
+const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
+$('#attach').onclick = () => $('#files').click();
 $('#prompt').oninput = grow;
-$('#prompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
+$('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = async e => {
   e.preventDefault();
-  const box = $('#prompt'), text = box.value.trim(); if (!text) return;
-  box.value = ''; grow(); note('');
-  try { await (chat ? api(`/api/tasks/${chat}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' })); await loadChat(true); }
-  catch (err) { box.value = text; grow(); note(err.message); }
+  const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat;
+  if (sending || (!draft.trim() && !batch.length)) return;
+  sending = true; grow(); note(batch.length ? 'Uploading attachments…' : '');
+  try {
+    const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
+    await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' }));
+    if (box.value === draft) box.value = ''; files.clear(batch); note(''); await loadChat(true);
+  } catch (err) { note(err.message); }
+  finally { sending = false; grow(); }
 };
+Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, reinstallServer });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
 $('#menu').onclick = () => document.body.classList.add('menu');
@@ -353,10 +436,12 @@ async function tick() {
 async function start() {
   try { await api('/api/me'); }
   catch { try { await api('/api/login', {}); } catch (e) { $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return setTimeout(start, 5000); } }
+  const linkedTask = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (linkedTask) chat = linkedTask;
   renderTop(); await tick(); setInterval(tick, 4000);
   if (!matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
   fetch('/api/vm/screen').then(r => { $('.foot [data-view=screen]').hidden = !r.ok; }).catch(() => {});
 }
+addEventListener('hashchange', () => { const id = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (id) go('chat', id); });
 start();
 </script>
 </body>

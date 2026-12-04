@@ -1,0 +1,42 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const moduleSource = fs.readFileSync(path.join(__dirname, '../../product-design/browser/chat.js'), 'utf8');
+const load = () => import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
+
+test('Enter submits, Shift+Enter and IME Enter preserve multiline composition', async () => {
+  const { sendsOnEnter } = await load();
+  assert.equal(sendsOnEnter({ key: 'Enter' }), true);
+  assert.equal(sendsOnEnter({ key: 'Enter', shiftKey: true }), false);
+  assert.equal(sendsOnEnter({ key: 'Enter', isComposing: true }), false);
+  assert.equal(sendsOnEnter({ key: 'a' }), false);
+});
+
+test('file selection, drop, paste and removal share an upload queue that survives failures', async () => {
+  const { attachments, MAX_ATTACHMENT } = await load();
+  const element = () => ({ children: [], append(...children) { this.children.push(...children); }, replaceChildren(...children) { this.children = children; } });
+  const priorDocument = global.document, priorReader = global.FileReader;
+  global.document = { createElement: element, createTextNode: text => ({ text }) };
+  global.FileReader = class { async readAsDataURL(file) { this.result = 'data:;base64,' + Buffer.from(await file.arrayBuffer()).toString('base64'); this.onload(); } };
+  try {
+    const events = {}, list = element(), picker = {}, errors = [], uploaded = [];
+    let fail = true;
+    const queue = attachments({ root: { addEventListener: (name, cb) => events[name] = cb }, picker, list, error: e => errors.push(e), upload: async (name, data) => { if (fail) throw Error('Offline'); uploaded.push([name, Buffer.from(data, 'base64').toString()]); return { path: `/files/${name}` }; } });
+    picker.files = [new File(['text'], 'note.txt')]; picker.onchange();
+    events.drop({ dataTransfer: { files: [new File(['image'], 'photo.png', { type: 'image/png' })] }, preventDefault() {} });
+    events.paste({ clipboardData: { files: [new File(['paste'], 'pasted.png')] }, preventDefault() {} });
+    assert.equal(queue.count, 3);
+    picker.files = [{ size: MAX_ATTACHMENT + 1, name: 'huge.bin' }]; picker.onchange();
+    assert.equal(errors.length, 1); assert.equal(queue.count, 3);
+    const batch = queue.snapshot();
+    await assert.rejects(queue.text(batch), /Offline/); assert.equal(queue.count, 3);
+    fail = false;
+    assert.equal(await queue.text(batch), 'Attachment: /files/note.txt\nAttachment: /files/photo.png\nAttachment: /files/pasted.png');
+    assert.deepEqual(uploaded, [['note.txt', 'text'], ['photo.png', 'image'], ['pasted.png', 'paste']]);
+    await queue.text(batch); assert.equal(uploaded.length, 3, 'successful uploads are reused on retry');
+    picker.files = [new File(['new'], 'new.txt')]; picker.onchange();
+    queue.clear(batch); assert.equal(queue.count, 1, 'new attachments survive an in-flight send');
+    list.children[0].children.at(-1).onclick(); assert.equal(queue.count, 0);
+  } finally { global.document = priorDocument; global.FileReader = priorReader; }
+});

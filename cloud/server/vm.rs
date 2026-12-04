@@ -66,25 +66,115 @@ pub struct Reinstall {
     pub message: String,
 }
 
-pub fn reinstall(repo: &Path) -> Result<Reinstall, String> {
-    let _ = run_cmd("bash", &["-c", "git pull -q --rebase --autostash origin main || git rebase --abort"], repo, &[]);
-    let (commit, env) = (head_sha(repo), [("CARGO_TARGET_DIR", "target")]);
-    let (ok, test_out) = run_cmd("cargo", &["test", "-p", "hive-server", "-p", "hive-protocol"], repo, &env);
+fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
+    let mut c = if Command::new("cargo")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        Command::new("cargo")
+    } else {
+        let found = [
+            ("/root/.cargo/bin/cargo", "/root/.cargo", "/usr/local/rustup"),
+            ("/usr/local/cargo/bin/cargo", "/usr/local/cargo", "/usr/local/rustup"),
+            ("/home/ubuntu/.cargo/bin/cargo", "/home/ubuntu/.cargo", "/home/ubuntu/.rustup"),
+        ]
+        .into_iter()
+        .find(|(bin, _, _)| Path::new(bin).is_file());
+        if let Some((bin, ch, rh)) = found {
+            let mut cmd = Command::new(bin);
+            if Path::new(ch).exists() {
+                cmd.env("CARGO_HOME", ch);
+            }
+            if Path::new(rh).exists() {
+                cmd.env("RUSTUP_HOME", rh);
+            }
+            let dir = Path::new(bin).parent().unwrap_or(Path::new("/usr/local/bin"));
+            let path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{}:{path}", dir.display()));
+            cmd
+        } else {
+            Command::new("cargo")
+        }
+    };
+    match c.args(args).env("CARGO_TARGET_DIR", "target").current_dir(repo).output() {
+        Ok(o) => (
+            o.status.success(),
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        ),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
+    let mut note = String::new();
+    if pull {
+        let (ok_b, b_out) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
+        let branch = if ok_b { b_out.trim().to_string() } else { String::new() };
+        let (_, dirty) = run_cmd("git", &["status", "--porcelain"], repo, &[]);
+        if branch == "main" && dirty.trim().is_empty() {
+            let (ok, out) = run_cmd("git", &["pull", "--ff-only", "origin", "main"], repo, &[]);
+            if !ok {
+                return Err(format!("git pull failed:\n{}", tail(&out, 2000)));
+            }
+        } else {
+            let why = if dirty.trim().is_empty() { "" } else { " with uncommitted edits" };
+            note = format!(" (kept local branch '{branch}'{why} without pulling)");
+        }
+    }
+    let commit = head_sha(repo);
+    let (ok, test_out) = run_cargo(&["test", "--workspace"], repo);
     if !ok {
         return Err(format!("Tests failed:\n{}", tail(&test_out, 4000)));
     }
-    let (ok, build_out) = run_cmd("cargo", &["build", "--release", "-p", "hive-server"], repo, &env);
+    let (ok, build_out) = run_cargo(&["build", "--release", "-p", "hive-server"], repo);
     if !ok {
         return Err(format!("Build failed:\n{}", tail(&build_out, 4000)));
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(2));
-        Command::new("systemctl").args(["--no-block", "restart", "hive-server"]).status().ok();
-    });
     Ok(Reinstall {
         commit: commit.clone(),
-        message: format!("Verified tests and built at {commit}. Restarting Hive server."),
+        message: format!("Verified workspace tests and built at {commit}{note}. Restarting Hive server."),
     })
+}
+
+pub fn restart_server() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        #[cfg(target_os = "macos")]
+        {
+            let uid = Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !uid.is_empty() {
+                Command::new("launchctl")
+                    .args(["kickstart", "-k", &format!("gui/{uid}/app.hive.server")])
+                    .status()
+                    .ok();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !Command::new("systemctl")
+                .args(["--no-block", "restart", "hive-server"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                Command::new("sudo").args(["-n", "systemctl", "--no-block", "restart", "hive-server"]).status().ok();
+            }
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub fn reinstall(repo: &Path) -> Result<Reinstall, String> {
+    let res = reinstall_build(repo, false)?;
+    restart_server();
+    Ok(res)
 }
 
 pub mod cred {

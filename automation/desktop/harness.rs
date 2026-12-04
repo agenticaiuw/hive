@@ -400,7 +400,7 @@ pub mod mcp {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};
 
-    const INSTRUCTIONS: &str = "Use Hive MCP tools: add_task before new work, end_task when done, add_rule for standing instructions, get_rules on start, memory for profile/contacts/playbooks (never secrets), hand_off for Hive agents on other devices, task_status(request|task) for replies.";
+    const INSTRUCTIONS: &str = "Use Hive MCP tools: add_task before new work, end_task when done, add_rule for standing instructions, get_rules on start, memory for profile/contacts/playbooks (never secrets), hand_off for Hive agents on other devices, task_status(request|task) for replies, reinstall to test/build/restart Hive Server from any node.";
 
     pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -473,6 +473,12 @@ pub mod mcp {
                 "Read/write shared 3-tier memory (profile/contacts/playbooks, never secrets).",
                 json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}),
                 &["action"],
+            ),
+            tool(
+                "reinstall",
+                "Test, build, and restart Hive Server from any node (pulls origin/main when clean on main if pull=true).",
+                json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}),
+                &[],
             ),
         ]
     }
@@ -624,6 +630,11 @@ pub mod mcp {
                 })
             }
             "memory" => Ok(serde_json::to_string(&hive("POST", "/api/memory", Some(a))?).unwrap_or_default()),
+            "reinstall" => {
+                let pull = a["pull"].as_bool().unwrap_or(true);
+                let r = hive("POST", "/api/reinstall", Some(&json!({"pull": pull})))?;
+                Ok(r["text"].as_str().or_else(|| r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
+            }
             _ => Err(format!("Hive has no tool {name}")),
         }
     }
@@ -647,7 +658,16 @@ pub mod mcp {
 
     pub fn serve() {
         let folder = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p.ends_with("wait=1") { 180 } else { 30 });
+        let hive = |m: &str, p: &str, b: Option<&Value>| {
+            let secs = if p == "/api/reinstall" {
+                600
+            } else if p.ends_with("wait=1") {
+                430
+            } else {
+                30
+            };
+            call(m, p, b, secs)
+        };
         let (mut me, mut out) = (None, std::io::stdout().lock());
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if line.trim().is_empty() {
@@ -693,13 +713,14 @@ pub mod mcp {
                     }
                     "/api/tasks/12/end" => json!({"ok":true}),
                     "/api/memory" => json!({"results":[{"tier":"profile","key":"school","value":"UW Madison"}]}),
+                    "/api/reinstall" => json!({"ok":true,"text":"Verified workspace tests and built at abc123."}),
                     _ => return Err("Hive refused".into()),
                 })
             };
             let mut me = None;
             let mut send = |m: Value| handle(&m, &mut me, "/work/my app", &hive).unwrap();
             assert!(send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}})).to_string().contains("add_task"));
-            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 7);
+            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 8);
             let mut tool = |n: &str, a: Value| {
                 let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}}));
                 (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
@@ -713,6 +734,7 @@ pub mod mcp {
             assert!(tool("task_status", json!({"request":8})).1.contains("Booked"));
             assert!(tool("add_rule", json!({"scope":"","rule":"r","quote":"q"})).0);
             assert!(tool("memory", json!({"action":"search","query":"Madison"})).1.contains("UW Madison"));
+            assert!(tool("reinstall", json!({})).1.contains("abc123"));
             let calls = calls.into_inner();
             assert!(calls[0].1["agent"].as_str().unwrap().starts_with("codex-mcp:"));
             assert_eq!(calls[4].0, format!("GET /api/rules?folder=/work/my%20app&node={}", crate::os::KIND));

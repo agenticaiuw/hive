@@ -73,6 +73,12 @@ impl Db {
         ] {
             c.execute_batch(sql).ok();
         }
+        // Only planner-dispatched worker messages carried a request ID. Direct owner
+        // replies use request_id=0. Repair their historical attribution as well.
+        c.execute_batch(
+            "update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0",
+        )
+        .expect("repair message authors");
         let db = Db(Mutex::new(c));
         crate::memory::sync_fts(&db);
         db
@@ -1252,12 +1258,21 @@ pub mod ops {
         Ok(format!("Escalated to orchestrator (request #{rid})."))
     }
 
-    pub fn reinstall(hive: &Hive, actor: Actor) -> Result<crate::vm::Reinstall, String> {
-        let repo = hive.repo.as_ref().ok_or("Hive isn't on a VM here")?;
+    pub fn reinstall(hive: &Hive, actor: Actor, pull: bool) -> Result<crate::vm::Reinstall, String> {
+        let repo = hive.repo.as_ref().ok_or("Hive isn't running from a source repo here (set HIVE_REPO).")?;
         if actor.role == Role::Worker && actor.agent_id > 0 {
             hive.take_lock("repo:hive", actor.agent_id)?;
         }
-        crate::vm::reinstall(repo)
+        let _guard = hive.reinstall_lock.try_lock().map_err(|_| "A reinstall is already in progress.".to_string())?;
+        let mut res = crate::vm::reinstall_build(repo, pull)?;
+        if actor.role == Role::Orchestrator {
+            hive.pending_restart.store(true, std::sync::atomic::Ordering::SeqCst);
+            res.message =
+                res.message.replace("Restarting Hive server.", "Server will restart right after your reply is saved.");
+        } else {
+            crate::vm::restart_server();
+        }
+        Ok(res)
     }
 
     #[cfg(test)]

@@ -30,10 +30,12 @@ public static class Program {
 
 sealed record ProviderInfo(string Id, string Label, bool Installed, bool SignedIn, bool IsDefault, string Detail,
     string LoginUrl = "", string LoginCode = "", string LoginError = "", bool NeedsCode = false, bool Pending = false);
-sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "");
+sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", string Detail = "");
 sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated);
-sealed record RuleItem(int Id, string Text, string Scope);
+sealed record RuleItem(int Id, string Text, string Scope, string Code) {
+    public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
+}
 sealed record NodeItem(string Name, string Kind, long Seen);
 sealed record Fact(string Section, string Key, string Value);
 sealed class LocalThread {
@@ -55,9 +57,10 @@ public sealed class MainWindow : Window {
         Honey = Hex("#F0B43A"), HoneyHi = Hex("#F6C358"), HoneyInk = Hex("#1D1404"), HoneyBg = Hex("#2B2212"), Link = Hex("#E8C58C"),
         Alert = Hex("#F08A6C"), AlertBg = Hex("#2A1814"), AlertLine = Hex("#553026"), Good = Hex("#8FC79A"), GoodBg = Hex("#17251B");
     private static readonly FontFamily Sans = LoadSans(), Mono = new("Cascadia Code, Consolas, Courier New");
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(440) };
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(660) };
+    private static readonly HashSet<string> Pending = ["open", "queued", "idle"];
     private static readonly HashSet<string> Active = ["working", "open", "queued", "idle"];
-    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "model input", "session input", "session configuration", "tool result"];
+    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "tool result", "monitor"];
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
 
@@ -73,7 +76,7 @@ public sealed class MainWindow : Window {
         IcoPane = "M2.8,3 H13.2 A1.2,1.2 0 0 1 14.4,4.2 V11.8 A1.2,1.2 0 0 1 13.2,13 H2.8 A1.2,1.2 0 0 1 1.6,11.8 V4.2 A1.2,1.2 0 0 1 2.8,3 Z M10,3 V13",
         IcoTerminal = "M2.5,4 L6.5,8 L2.5,12 M8,12.5 H13.5", IcoRight = "M6,3.5 L10.5,8 L6,12.5", IcoDown = "M3.5,6 L8,10.5 L12.5,6", IcoCheck = "M3,8.5 L6.5,12 L13,4.5";
 
-    private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask Hive…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0)),
+    private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask Orchestrator…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0)),
         _tabChanges = Lbl("Changes", Fg, 13, true), _tabFiles = Lbl("Files", Muted, 13, true);
     private readonly StackPanel _sideList = new() { Margin = new(8, 0, 8, 12) }, _sideNav = new() { Margin = new(8) }, _chatStack = new() { MaxWidth = 760, Margin = new(28, 18, 28, 12) },
         _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0), _changesStack = new(), _filesStack = new(),
@@ -104,11 +107,12 @@ public sealed class MainWindow : Window {
     private List<(string Code, string Path)> _gitChanges = [];
 
     private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _gitBranch = "", _statusNote = "", _query = "", _sideSig = "", _pageSig = "", _lastChatSig = "";
-    private int? _selectedChat;
-    private int _nextLocalId = -1, _recentShown = 30, _confirmRule;
+    private int? _selectedChat, _rawTarget;
+    private int _nextLocalId = -1, _recentShown = 30, _confirmRule, _rulesTab;
     private long _now;
     private string? _selectedChange, _selectedFile;
-    private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting;
+    private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _reinstalling;
+    private readonly List<JsonNode> _rawRows = [];
     private Process? _daemon;
     private System.Windows.Forms.NotifyIcon? _tray;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) }, _noteTimer = new() { Interval = TimeSpan.FromSeconds(6) };
@@ -130,16 +134,18 @@ public sealed class MainWindow : Window {
     private bool InFolder => _page == "chat" && (_runTarget == "local" || _selectedChat is < 0);
     private bool Waiting => _selectedChat is { } id
         ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Running ?? false : _tasks.FirstOrDefault(x => x.Id == id)?.Status == "working")
-        : _runTarget == "all" && _log.Count > 0 && _log[^1].Who.StartsWith("owner", StringComparison.OrdinalIgnoreCase);
+        : _runTarget == "all" && _planning;
     private string HeaderTitle() => _page switch {
         "rules" => "Rules", "knowledge" => "Knowledge Base", "devices" => "Devices", "accounts" => "Accounts",
         _ => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.Title ?? $"Task #{id}")
-            : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : "Hive"
+            : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : "Orchestrator"
     };
 
     // One window: what needs you and what is running on the left, the conversation in the middle, folder tools only when asked for.
     private void BuildUi() {
-        var root = new DockPanel();
+        var root = new DockPanel { AllowDrop = true };
+        root.PreviewDragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
+        root.PreviewDrop += (_, e) => { if (e.Data.GetData(DataFormats.FileDrop) is string[] paths) AttachFiles(paths); e.Handled = true; };
 
         var side = new DockPanel();
         _search.TextChanged += (_, _) => { _query = _search.Text; RenderSidebar(); };
@@ -170,8 +176,12 @@ public sealed class MainWindow : Window {
         _send.Click += async (_, _) => await SendAsync(); AutomationProperties.SetName(_send, "Send");
         var optBody = Row(0, 0, 0, 0); AddChildren(optBody, Glyph(IcoOptions, Muted, 15), _optSummary);
         _optionsBtn = Plain(optBody, OpenMenu, pad: new(6, 5, 8, 5)); _optionsBtn.HorizontalAlignment = HorizontalAlignment.Left; _optionsBtn.ToolTip = "Options"; AutomationProperties.SetName(_optionsBtn, "Options");
-        var bar = new DockPanel { Margin = new(-6, 8, 0, 0) }; AddDock(bar, Dock.Right, _send); bar.Children.Add(_optionsBtn);
-        var inner = new StackPanel(); AddChildren(inner, Hinted(_composer, _hint, false), bar, _menu); AutomationProperties.SetName(_composer, "Message");
+        var bar = new DockPanel { Margin = new(-6, 8, 0, 0) }; AddDock(bar, Dock.Right, _send); AddDock(bar, Dock.Left, Pill("Attach", () => {
+            var picker = new OpenFileDialog { Multiselect = true, Title = "Attach pictures or files" };
+            if (picker.ShowDialog() == true) AttachFiles(picker.FileNames);
+            return Task.CompletedTask;
+        })); bar.Children.Add(_optionsBtn);
+        var inner = new StackPanel(); AddChildren(inner, _attachmentList, Hinted(_composer, _hint, false), bar, _menu); AutomationProperties.SetName(_composer, "Message");
         var box = new Border { Background = Card, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(22), Padding = new(16, 13, 9, 9), Child = inner, Cursor = Cursors.IBeam };
         box.MouseLeftButtonDown += (_, _) => _composer.Focus();
         AddChildren(_composerHost, _needsStack, box);
@@ -226,12 +236,13 @@ public sealed class MainWindow : Window {
     private async Task CommitAsync() { var m = _commitIn.Text.Trim(); _commitIn.Text = ""; await RunGitAsync("commit", m); }
 
     // Where you are.
-    private async Task OpenHiveAsync() { _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _lastChatSig = ""; _log = []; _openSteps.Clear(); Render(); await RefreshChatAsync(); }
-    private async Task OpenTaskAsync(int id) { _page = "chat"; _runTarget = "all"; _selectedChat = id; _lastChatSig = ""; _log = []; _openSteps.Clear(); Render(); await RefreshChatAsync(); }
-    private async Task OpenFolderAsync(string slug) { _page = "chat"; _runTarget = "local"; _selectedProject = slug; _selectedChat = null; _lastChatSig = ""; _log = []; _openSteps.Clear(); Render(); await RefreshWorkspaceAsync(); }
+    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); }
+    private async Task OpenHiveAsync() { _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; ResetRemoteChat(); Render(); await RefreshChatAsync(); }
+    private async Task OpenTaskAsync(int id) { _page = "chat"; _runTarget = "all"; _selectedChat = id; ResetRemoteChat(); Render(); await RefreshChatAsync(); }
+    private async Task OpenFolderAsync(string slug) { _page = "chat"; _runTarget = "local"; _selectedProject = slug; _selectedChat = null; ResetRemoteChat(); Render(); await RefreshWorkspaceAsync(); }
     private Task OpenLocal(LocalThread lt) {
         _page = "chat"; _runTarget = "local"; _provider = lt.Provider; _selectedProject = _projects.FirstOrDefault(x => x.Path == lt.Cwd)?.Slug ?? _selectedProject;
-        _selectedChat = lt.Id; _lastChatSig = ""; _log = [.. lt.Log]; _openSteps.Clear(); Render(); return Task.CompletedTask;
+        _selectedChat = lt.Id; ResetRemoteChat(); _log = [.. lt.Log]; Render(); return Task.CompletedTask;
     }
     private async Task ShowPageAsync(string page) { _page = page; _confirmRule = 0; _pageSig = ""; Render(); await RefreshStateAsync(); }
     private async Task NewChatAsync() { if (_runTarget == "local") await OpenFolderAsync(_selectedProject); else await OpenHiveAsync(); _composer.Focus(); }
@@ -350,13 +361,14 @@ public sealed class MainWindow : Window {
                 if (obj["tasks"] is JsonArray ts) foreach (var n in ts.Take(200)) { var at = Num(n, "updated"); _tasks.Add(new((int)Num(n, "id"), Str(n, "title"), Str(n, "status"), Str(n, "project"), Str(n, "need"), at > 0 ? at : Num(n, "at"))); }
                 _nodes.Clear();
                 if (obj["nodes"] is JsonArray ns) foreach (var n in ns) _nodes.Add(new(Str(n, "name"), Str(n, "kind"), Num(n, "seen")));
+                _planning = Flag(obj, "planning");
                 _now = Num(obj, "now");
             }
             if (_now <= 0) _now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (_page == "accounts") await RefreshProvidersAsync();
             if (_page == "rules" && await ApiAsync("GET", "/api/rules") is JsonArray rs) {
                 _rules.Clear();
-                foreach (var n in rs) if (n is JsonObject o && (o["active"] == null || Num(n, "active") != 0)) _rules.Add(new((int)Num(n, "id"), Str(n, "text"), Str(n, "scope")));
+                foreach (var n in rs) if (n is JsonObject o && (o["active"] == null || Num(n, "active") != 0)) _rules.Add(new((int)Num(n, "id"), Str(n, "text"), Str(n, "scope"), Str(n, "code")));
             }
             if (_page == "knowledge" && await ApiAsync("GET", "/api/memory") is JsonObject mem) {
                 _facts.Clear();
@@ -368,26 +380,54 @@ public sealed class MainWindow : Window {
                         _facts.Add(new(name, key, value));
                     }
             }
-            var sideSig = string.Join("|", _tasks.Select(x => $"{x.Id}{x.Status}{x.Title}{x.Need.Length}")) + "#" + string.Join("|", _projects.Select(x => x.Slug + x.Path)) + "#" + _now / 60_000;
+            var sideSig = $"{_planning}#" + string.Join("|", _tasks.Select(x => $"{x.Id}{x.Status}{x.Title}{x.Need.Length}")) + "#" + string.Join("|", _projects.Select(x => x.Slug + x.Path)) + "#" + _now / 60_000;
             if (sideSig != _sideSig) {
                 _sideSig = sideSig; RenderSidebar(); RenderHeader(); RenderNeeds();
                 if (_page == "chat" && Waiting != _wasWaiting) RenderChat(false);
             }
-            var pageSig = _page + string.Join("|", _page switch {
-                "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}"), "knowledge" => _facts.Select(x => x.Key + x.Value),
+            var pageSig = $"{_page}|{_rulesTab}|{_reinstalling}|" + string.Join("|", _page switch {
+                "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}"), "knowledge" => _facts.Select(x => x.Key + x.Value),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"), _ => Enumerable.Empty<string>()
             });
             if (pageSig != _pageSig) { _pageSig = pageSig; if (_page is "rules" or "knowledge" or "devices") RenderPage(); }
         } finally { _pollingState = false; }
     }
 
-    // The log as people read it: hidden plumbing dropped, each tool call one short line, a task's lines tagged with its title.
-    private static List<ChatEntry> Entries(JsonArray rows, bool inTask) {
+    private static (string Label, string Detail) StepDetail(JsonNode? v, string fallback) {
+        if (v is not JsonObject o) {
+            var line = fallback.Split('\n')[0];
+            return (line.Length > 120 ? line[..120] : line, "");
+        }
+        var name = new[] { Str(o, "tool"), Str(o, "command"), Str(o, "type"), fallback }.First(x => x.Length > 0);
+        var argSummary = "";
+        var parts = new List<string>();
+        if (o["arguments"] is JsonObject args && args.Count > 0) {
+            var pairs = new List<string>();
+            foreach (var kv in args.OrderBy(x => x.Key, StringComparer.Ordinal)) {
+                var val = (kv.Value?.ToString() ?? "").Replace('\n', ' ').Trim();
+                if (val.Length > 40) val = val[..40];
+                if (val.Length > 0) pairs.Add($"{kv.Key}={val}");
+            }
+            if (pairs.Count > 0) argSummary = $"({string.Join(", ", pairs.Take(3))})";
+            var json = args.ToJsonString();
+            if (json != "{}") parts.Add("Args: " + (json.Length > 400 ? json[..400] : json));
+        }
+        var output = Str(o, "output").Trim();
+        if (output.Length > 0) parts.Add("Output:\n" + (output.Length > 800 ? output[..800] : output));
+        var st = Str(o, "status");
+        var suffix = st == "failed" ? " · failed" : st == "inProgress" ? " · running" : "";
+        var label = $"{name}{argSummary}".Split('\n')[0];
+        if (label.Length > 130) label = label[..130];
+        return (label + suffix, string.Join("\n", parts));
+    }
+
+    // The log as people read it: hidden plumbing dropped, each tool call one short line with expandable details, a task's lines tagged with its title.
+    private static List<ChatEntry> Entries(IEnumerable<JsonNode?> rows, bool inTask) {
         var list = new List<ChatEntry>(); var calls = new Dictionary<string, int>();
         foreach (var r in rows) {
             var who = Str(r, "who"); var text = Regex.Replace(Str(r, "text"), "<!--[\\s\\S]*?-->", "").Trim();
             if (HiddenWho.Contains(who) || text.Length == 0) continue;
-            if (who is not ("tool-item" or "tool" or "gate" or "image")) {
+            if (who is not ("tool-item" or "tool" or "gate" or "image" or "command")) {
                 int tid = inTask ? 0 : (int)Num(r, "task_id"); var tag = "";
                 if (tid > 0) {
                     var title = Str(r, "task_title"); var lead = $"Task #{tid} ({title}) ";
@@ -397,16 +437,22 @@ public sealed class MainWindow : Window {
                 }
                 list.Add(new(who, text, tid, tag)); continue;
             }
+            if (who == "command") {
+                var nl = text.IndexOf('\n');
+                var first = nl >= 0 ? text[..nl] : text;
+                if (first.Length > 120) first = first[..120];
+                var rest = nl >= 0 ? text[(nl + 1)..].Trim() : "";
+                if (rest.Length > 800) rest = rest[..800];
+                list.Add(new("tool", first, 0, "", rest)); continue;
+            }
             JsonNode? v = null; try { v = JsonNode.Parse(text); } catch { }
-            var name = new[] { Str(v, "tool"), Str(v, "command"), Str(v, "type"), text }.First(x => x.Length > 0);
-            var label = name.Split('\n')[0]; if (label.Length > 120) label = label[..120];
-            if (Str(v, "status") == "failed") label += " · failed";
+            var (label, detail) = StepDetail(v, text);
             if (who == "tool-item" && v is JsonObject o && o["id"] is { } callId) {
                 var key = callId.ToJsonString();
-                if (calls.TryGetValue(key, out var at)) { list[at] = list[at] with { Text = label }; continue; }
+                if (calls.TryGetValue(key, out var at)) { list[at] = list[at] with { Text = label, Detail = detail }; continue; }
                 calls[key] = list.Count;
             }
-            list.Add(new("tool", label));
+            list.Add(new("tool", label, 0, "", detail));
         }
         return list;
     }
@@ -422,14 +468,57 @@ public sealed class MainWindow : Window {
         }
         if ((_selectedChat == null && _runTarget != "all") || _pollingChat) return;
         _pollingChat = true; var target = _selectedChat;
+        var after = (_rawActive && _rawTarget == target && _rawRows.Count > 0) ? Num(_rawRows[^1], "id") : 0;
         try {
-            var rows = target is > 0 ? (await ApiAsync("GET", $"/api/tasks/{target}?session=1&after=0"))?["log"] as JsonArray : await ApiAsync("GET", "/api/orchestrator?page=recent") as JsonArray;
+            var rows = target is > 0 ? (await ApiAsync("GET", $"/api/tasks/{target}?session=1&after={after}"))?["log"] as JsonArray
+                : await ApiAsync("GET", after > 0 ? $"/api/orchestrator?after={after}" : "/api/orchestrator?page=recent") as JsonArray;
             if (_page == "chat" && _selectedChat == target && (target != null || _runTarget == "all") && rows != null) {
-                var next = Entries(rows, target != null);
-                var sig = $"{target}|{next.Count}|{(next.Count > 0 ? next[^1].Text.Length : 0)}";
+                if (!_rawActive || _rawTarget != target || after == 0) {
+                    _rawRows.Clear();
+                    foreach (var row in rows) if (row != null) _rawRows.Add(row);
+                    _rawTarget = target; _rawActive = true;
+                    _hasOlder = target == null && rows.Count >= 25;
+                } else if (rows.Count > 0) {
+                    var seen = _rawRows.Select(x => Num(x, "id")).Where(x => x > 0).ToHashSet();
+                    foreach (var row in rows) if (row != null && !seen.Contains(Num(row, "id"))) _rawRows.Add(row);
+                }
+                var next = Entries(_rawRows, target != null);
+                var lastId = _rawRows.Count > 0 ? Num(_rawRows[^1], "id") : 0;
+                var sig = $"{target}|{_hasOlder}|{_loadingOlder}|{next.Count}|{lastId}|{(next.Count > 0 ? next[^1].Text.Length : 0)}";
                 if (sig != _lastChatSig) { _lastChatSig = sig; _log = next; RenderChat(); }
             }
         } finally { _pollingChat = false; }
+    }
+
+    private async Task LoadOlderAsync() {
+        if (_selectedChat != null || _runTarget != "all" || !_hasOlder || _loadingOlder || _rawRows.Count == 0) return;
+        var oldest = Num(_rawRows[0], "id"); if (oldest <= 0) return;
+        _loadingOlder = true; RenderChat(false);
+        try {
+            if (await ApiAsync("GET", $"/api/orchestrator?page=recent&before={oldest}") is JsonArray rows && _selectedChat == null && _runTarget == "all") {
+                _hasOlder = rows.Count >= 25;
+                if (rows.Count > 0) {
+                    var seen = _rawRows.Select(x => Num(x, "id")).Where(x => x > 0).ToHashSet();
+                    var fresh = rows.Where(r => r != null && !seen.Contains(Num(r, "id"))).Cast<JsonNode>().ToList();
+                    _rawRows.InsertRange(0, fresh);
+                    _log = Entries(_rawRows, false);
+                    var lastId = _rawRows.Count > 0 ? Num(_rawRows[^1], "id") : 0;
+                    _lastChatSig = $"|{_hasOlder}|False|{_log.Count}|{lastId}|{(_log.Count > 0 ? _log[^1].Text.Length : 0)}";
+                }
+            }
+        } finally { _loadingOlder = false; RenderChat(false); }
+    }
+
+    private async Task ReinstallServerAsync() {
+        if (_reinstalling) return;
+        _reinstalling = true; SetStatus("Testing & rebuilding Hive Server…"); RenderPage();
+        try {
+            var res = await ApiAsync("POST", "/api/reinstall", new { pull = true }, 600);
+            if (res != null) {
+                var msg = Str(res, "message"); if (msg.Length == 0) msg = Str(res, "text");
+                SetStatus(msg.Length > 0 ? msg : "Reinstalled Hive Server. Restarting…");
+            } else if (_statusNote == "Testing & rebuilding Hive Server…") SetStatus("Reinstall failed or server unreachable.");
+        } finally { _reinstalling = false; RenderPage(); }
     }
 
     private async Task RefreshWorkspaceAsync() {
@@ -520,15 +609,53 @@ public sealed class MainWindow : Window {
         var b = outp.Replace("\r", "").Replace("\n", " · ").Trim(); SetStatus(b.Length > 110 ? b[..110] : b);
     }
 
+    private readonly List<string> _attachments = [];
+    private readonly WrapPanel _attachmentList = new();
+    private bool _sending;
+    private void AttachFiles(IEnumerable<string> paths) {
+        foreach (var path in paths) {
+            if (!File.Exists(path)) continue;
+            if (new FileInfo(path).Length > 25 * 1024 * 1024) { SetStatus("Attachments must be 25 MB or smaller"); continue; }
+            _attachments.Add(path);
+        }
+        RenderAttachments();
+    }
+    private void RenderAttachments() {
+        _attachmentList.Children.Clear();
+        foreach (var path in _attachments.ToArray()) {
+            var button = Pill(Path.GetFileName(path) + " ×", () => { _attachments.Remove(path); RenderAttachments(); return Task.CompletedTask; });
+            button.ToolTip = "Remove attachment"; _attachmentList.Children.Add(button);
+        }
+        UpdateSend();
+    }
     private async Task SendAsync() {
-        var text = _composer.Text.Trim(); if (string.IsNullOrEmpty(text)) return; _composer.Text = "";
-        if (_runTarget == "local" || _selectedChat is < 0) { await SendLocalAsync(text); return; }
-        var body = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
-        SetStatus("Sending…");
-        var ok = _selectedChat is > 0 ? await ApiAsync("POST", $"/api/tasks/{_selectedChat}/message", new { text = body }, 30)
-            : await ApiAsync("POST", "/api/requests?wait=1", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 430);
-        if (ok != null) SetStatus(""); else if (_statusNote == "Sending…") SetStatus("Can't reach Hive Server.");
-        await RefreshStateAsync(); await RefreshChatAsync();
+        var draft = _composer.Text; var batch = _attachments.ToArray(); var tid = _selectedChat;
+        var local = _runTarget == "local" || tid is < 0;
+        if (_sending || (string.IsNullOrWhiteSpace(draft) && batch.Length == 0)) return;
+        _sending = true; UpdateSend();
+        try {
+            var parts = new List<string> { draft.Trim() };
+            foreach (var path in batch) {
+                if (new FileInfo(path).Length > 25 * 1024 * 1024) throw new IOException("Attachments must be 25 MB or smaller");
+                var data = Convert.ToBase64String(await File.ReadAllBytesAsync(path));
+                var result = await ApiAsync("POST", $"/api/files?node=windows&name={Uri.EscapeDataString(Path.GetFileName(path))}", new { data }, 120);
+                var uploaded = result?["path"]?.GetValue<string>();
+                if (uploaded == null) throw new IOException($"Couldn't attach {Path.GetFileName(path)}");
+                parts.Add($"Attachment: {(local ? path : uploaded)}");
+            }
+            var text = string.Join("\n\n", parts.Where(x => x.Length > 0));
+            if (local) await SendLocalAsync(text);
+            else {
+                var body = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
+                var ok = tid is > 0 ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = body }, 30)
+                    : await ApiAsync("POST", "/api/requests", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 30);
+                if (ok == null) throw new IOException("Can't reach Hive Server; your draft is saved.");
+            }
+            if (_composer.Text == draft) _composer.Text = "";
+            foreach (var path in batch) _attachments.Remove(path);
+            RenderAttachments(); SetStatus(""); await RefreshStateAsync(); await RefreshChatAsync();
+        } catch (Exception e) { SetStatus(e.Message); }
+        finally { _sending = false; UpdateSend(); }
     }
 
     private async Task SendLocalAsync(string text) {
@@ -611,10 +738,10 @@ public sealed class MainWindow : Window {
         var chat = _page == "chat";
         _chatScroll.Visibility = _composerHost.Visibility = chat ? Visibility.Visible : Visibility.Collapsed;
         _pageHost.Visibility = chat ? Visibility.Collapsed : Visibility.Visible;
-        _ruleAdd.Visibility = _page == "rules" ? Visibility.Visible : Visibility.Collapsed;
+        _ruleAdd.Visibility = _page == "rules" && _rulesTab == 0 ? Visibility.Visible : Visibility.Collapsed;
         _rightPane.Visibility = InFolder && _showRight ? Visibility.Visible : Visibility.Collapsed;
         _termPanel.Visibility = InFolder && _showTerm ? Visibility.Visible : Visibility.Collapsed;
-        _hint.Text = _selectedChat != null ? "Reply…" : InFolder ? $"Ask Hive to work in {HeaderTitle()}…" : "Ask Hive…";
+        _hint.Text = _selectedChat != null ? "Reply…" : InFolder ? $"Ask Orchestrator to work in {HeaderTitle()}…" : "Ask Orchestrator…";
         RenderNeeds(); UpdateOptions();
         if (chat) RenderChat(toEnd); else RenderPage();
     }
@@ -630,11 +757,13 @@ public sealed class MainWindow : Window {
         if (q.Length > 0) {
             foreach (var hit in _tasks.Where(x => x.Title.Contains(q, StringComparison.OrdinalIgnoreCase)).Take(60)) _sideList.Children.Add(taskRow(hit));
         } else {
-            _sideList.Children.Add(SideRow("Hive", chat && _selectedChat == null && _runTarget == "all", OpenHiveAsync, logo: true));
+            _sideList.Children.Add(SideRow("Orchestrator", chat && _selectedChat == null && _runTarget == "all", OpenHiveAsync, logo: true));
             var needs = _tasks.Where(x => x.Status == "needs").ToList();
             if (needs.Count > 0) { _sideList.Children.Add(Section("Needs you", needs.Count)); foreach (var nt in needs) _sideList.Children.Add(taskRow(nt)); }
-            var working = _tasks.Where(x => Active.Contains(x.Status)).ToList();
+            var working = _tasks.Where(x => x.Status == "working").ToList();
             if (working.Count > 0) { _sideList.Children.Add(Section("Working")); foreach (var wt in working) _sideList.Children.Add(taskRow(wt)); }
+            var pending = _tasks.Where(x => Pending.Contains(x.Status)).ToList();
+            if (pending.Count > 0) { _sideList.Children.Add(Section("Pending")); foreach (var pt in pending) _sideList.Children.Add(taskRow(pt)); }
             _sideList.Children.Add(Section("On this PC"));
             foreach (var p in _projects.Where(x => x.Path.Length > 0 && Directory.Exists(x.Path))) {
                 _sideList.Children.Add(SideRow(p.Title, chat && _runTarget == "local" && _selectedChat == null && _selectedProject == p.Slug, () => OpenFolderAsync(p.Slug), IcoFolder));
@@ -656,6 +785,7 @@ public sealed class MainWindow : Window {
         AddDock(_headLeft, Dock.Left, Lbl(HeaderTitle(), Fg, 15, true));
         var chip = task?.Status switch {
             "needs" => Chip("Needs you", Alert, AlertBg), "working" => Chip("Working", Honey, HoneyBg), "done" => Chip("Done", Good, GoodBg),
+            "open" => Chip("Pending", Muted, HoverBg), "idle" => Chip("Idle", Muted, HoverBg),
             "queued" => Chip("Queued", Muted, HoverBg), "dropped" => Chip("Dropped", Muted, HoverBg), _ => null
         };
         if (chip != null) { chip.Margin = new(10, 0, 0, 0); AddDock(_headLeft, Dock.Left, chip); }
@@ -682,6 +812,11 @@ public sealed class MainWindow : Window {
 
     private void RenderChat(bool toEnd = true) {
         _chatStack.Children.Clear();
+        if (_selectedChat == null && _runTarget == "all" && _hasOlder) {
+            var more = Pill(_loadingOlder ? "Loading earlier…" : "Load earlier messages", LoadOlderAsync);
+            more.IsEnabled = !_loadingOlder; more.HorizontalAlignment = HorizontalAlignment.Center; more.Margin = new(0, 0, 0, 14);
+            _chatStack.Children.Add(more);
+        }
         for (int i = 0; i < _log.Count; i++) {
             if (_log[i].Who != "tool") { _chatStack.Children.Add(Message(_log[i])); continue; }
             int start = i; while (i + 1 < _log.Count && _log[i + 1].Who == "tool") i++;
@@ -689,13 +824,25 @@ public sealed class MainWindow : Window {
         }
         _wasWaiting = Waiting;
         if (_wasWaiting) { var sp = Spinner(); sp.HorizontalAlignment = HorizontalAlignment.Left; sp.Margin = new(0, 2, 0, 16); _chatStack.Children.Add(sp); }
+        else if (_log.Count == 0 && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur) {
+            var st = Lbl(cur.Status == "open" ? "Waiting to start…" : char.ToUpperInvariant(cur.Status[0]) + cur.Status[1..], Faint, 13);
+            st.HorizontalAlignment = HorizontalAlignment.Center; st.Margin = new(0, 48, 0, 0);
+            _chatStack.Children.Add(st);
+        }
         if (toEnd) _chatScroll.ScrollToEnd();
     }
 
     private FrameworkElement Message(ChatEntry e) {
+        if (e.Who is "session input" or "model input") {
+            var input = ReadBox(Muted, double.NaN); input.Text = e.Text;
+            return new Expander { Header = e.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = input, Margin = new(0, 0, 0, 16) };
+        }
+        if (_selectedChat == null && e.Task > 0 && e.Text.StartsWith("New task #"))
+            return Pill($"Open worker #{e.Task} · {e.Tag}", () => OpenTaskAsync(e.Task));
         if (e.Who.StartsWith("owner", StringComparison.OrdinalIgnoreCase))
             return new Border { Background = HoverBg, CornerRadius = new(18), Padding = new(14, 9, 14, 9), Margin = new(0, 0, 0, 18), MaxWidth = 560, HorizontalAlignment = HorizontalAlignment.Right, Child = Prose(e.Text, 0) };
         var s = new StackPanel { Margin = new(0, 0, 0, 12) };
+        s.Children.Add(Lbl(e.Who is "hive" or "orchestrator" ? "Orchestrator" : "Worker", Muted, 12));
         if (e.Task > 0) { var open = Plain(Lbl(e.Tag, e.Who == "done" ? Good : Muted, 13, true), () => OpenTaskAsync(e.Task), pad: new(0, 0, 0, 5)); open.HorizontalAlignment = HorizontalAlignment.Left; open.Background = Brushes.Transparent; s.Children.Add(open); }
         else if (e.Who == "done") s.Children.Add(Lbl("Done", Good, 13, true, new(0, 0, 0, 5)));
         else if (e.Who == "needs you") s.Children.Add(Lbl("Needs you", Alert, 13, true, new(0, 0, 0, 5)));
@@ -708,14 +855,29 @@ public sealed class MainWindow : Window {
         return s;
     }
 
-    // Tool calls fold away: the answer is what people came for.
+    // Tool calls fold away, and expand to show arguments and output.
     private FrameworkElement Steps(int key, List<ChatEntry> items) {
-        var open = _openSteps.Contains(key);
-        var head = Row(0, 0, 0, 0); var arrow = Glyph(open ? IcoDown : IcoRight, Faint, 11); arrow.Margin = new(5, 1, 0, 0);
-        AddChildren(head, Lbl(items.Count == 1 ? "1 step" : $"{items.Count} steps", Faint, 12.5), arrow);
-        var toggle = Plain(head, () => { if (!_openSteps.Add(key)) _openSteps.Remove(key); RenderChat(false); return Task.CompletedTask; }, pad: new(0, 2, 6, 2)); toggle.HorizontalAlignment = HorizontalAlignment.Left;
-        var s = new StackPanel { Margin = new(0, 0, 0, 12) }; s.Children.Add(toggle);
-        if (open) foreach (var it in items) s.Children.Add(new TextBlock { Text = it.Text, FontFamily = Mono, FontSize = 12, Foreground = Faint, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 3, 0, 0) });
+        var single = items.Count == 1;
+        var canOpen = !single || items[0].Detail.Length > 0;
+        var open = canOpen && _openSteps.Contains(key);
+        var s = new StackPanel { Margin = new(0, 0, 0, 12) };
+        if (canOpen) {
+            var head = Row(0, 0, 0, 0); var arrow = Glyph(open ? IcoDown : IcoRight, Faint, 11); arrow.Margin = new(5, 1, 0, 0);
+            var title = Lbl(single ? items[0].Text : $"{items.Count} steps", Faint, single ? 12 : 12.5);
+            if (single) title.FontFamily = Mono;
+            AddChildren(head, title, arrow);
+            var toggle = Plain(head, () => { if (!_openSteps.Add(key)) _openSteps.Remove(key); RenderChat(false); return Task.CompletedTask; }, pad: new(0, 2, 6, 2));
+            toggle.HorizontalAlignment = HorizontalAlignment.Left; s.Children.Add(toggle);
+        } else {
+            s.Children.Add(new TextBlock { Text = items[0].Text, FontFamily = Mono, FontSize = 12, Foreground = Faint, TextTrimming = TextTrimming.CharacterEllipsis });
+        }
+        if (open) foreach (var it in items) {
+            if (!single) s.Children.Add(new TextBlock { Text = it.Text, FontFamily = Mono, FontSize = 12, Foreground = Muted, TextWrapping = TextWrapping.Wrap, Margin = new(8, 5, 0, 2) });
+            if (it.Detail.Length > 0) {
+                var box = ReadBox(Faint, double.NaN); box.Text = it.Detail; box.FontSize = 11.5;
+                s.Children.Add(new Border { Background = Card, CornerRadius = new(8), Padding = new(8), Margin = new(8, 2, 0, 6), Child = box });
+            }
+        }
         return s;
     }
 
@@ -752,7 +914,20 @@ public sealed class MainWindow : Window {
     private void RenderPage() {
         _pageStack.Children.Clear();
         if (_page == "rules") {
-            foreach (var g in _rules.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {
+            var agentRules = _rules.Where(x => !x.IsExtension).ToList();
+            var siteTweaks = _rules.Where(x => x.IsExtension).ToList();
+            _ruleAdd.Visibility = _rulesTab == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var tabs = Row(0, 10, 0, 4);
+            Button tabBtn(string title, int count, int idx) {
+                var active = _rulesTab == idx;
+                var b = Plain(Lbl(count > 0 ? $"{title} ({count})" : title, active ? Fg : Muted, 13, active), () => { _rulesTab = idx; _confirmRule = 0; RenderPage(); return Task.CompletedTask; }, () => active, new(12, 6, 12, 6), 14);
+                b.Margin = new(0, 0, 6, 0); return b;
+            }
+            AddChildren(tabs, tabBtn("Agent rules", agentRules.Count, 0), tabBtn("Site tweaks", siteTweaks.Count, 1));
+            _pageStack.Children.Add(tabs);
+            var activeList = _rulesTab == 0 ? agentRules : siteTweaks;
+            if (activeList.Count == 0) _pageStack.Children.Add(Lbl(_rulesTab == 0 ? "No agent rules yet." : "No browser extension site tweaks yet.", Faint, 13.5, m: new(2, 16, 0, 0)));
+            foreach (var g in activeList.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {
                 _pageStack.Children.Add(Section(ScopeName(g.Key)));
                 var rows = new StackPanel();
                 foreach (var r in g) {
@@ -781,13 +956,22 @@ public sealed class MainWindow : Window {
                 _pageStack.Children.Add(CardBox(rows));
             }
         } else if (_page == "devices") {
-            var rows = new StackPanel();
-            foreach (var n in _nodes) {
-                if (rows.Children.Count > 0) rows.Children.Add(Hair());
-                FrameworkElement state = _now - n.Seen < 90_000 ? (FrameworkElement)Chip("Connected", Good, GoodBg) : Lbl(Ago(_now, n.Seen), Faint, 12.5);
-                rows.Children.Add(new DockPanel { Height = 48, Margin = new(14, 0, 14, 0), Children = { Docked(state, Dock.Right), Lbl(n.Name.Length == 0 ? n.Kind : n.Name, Fg, 14) } });
+            _pageStack.Children.Add(Section("Hive Server"));
+            var reinstallBtn = Pill(_reinstalling ? "Reinstalling…" : "Reinstall", ReinstallServerAsync);
+            reinstallBtn.IsEnabled = !_reinstalling;
+            var srvText = new StackPanel { Margin = new(0, 10, 12, 10) };
+            AddChildren(srvText, Lbl("Rebuild & restart server", Fg, 14, true), Lbl("Pull latest main (when clean), run workspace tests, rebuild, and restart.", Faint, 12, m: new(0, 2, 0, 0)));
+            _pageStack.Children.Add(CardBox(new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(reinstallBtn, Dock.Right), srvText } }));
+            if (_nodes.Count > 0) {
+                _pageStack.Children.Add(Section("Connected devices"));
+                var rows = new StackPanel();
+                foreach (var n in _nodes) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    FrameworkElement state = _now - n.Seen < 90_000 ? (FrameworkElement)Chip("Connected", Good, GoodBg) : Lbl(Ago(_now, n.Seen), Faint, 12.5);
+                    rows.Children.Add(new DockPanel { Height = 48, Margin = new(14, 0, 14, 0), Children = { Docked(state, Dock.Right), Lbl(n.Name.Length == 0 ? n.Kind : n.Name, Fg, 14) } });
+                }
+                _pageStack.Children.Add(CardBox(rows));
             }
-            if (_nodes.Count > 0) { var card = CardBox(rows); card.Margin = new(0, 10, 0, 0); _pageStack.Children.Add(card); }
         } else if (_page == "accounts") {
             _pageStack.Children.Add(Section("On Hive Server"));
             var rows = new StackPanel();
@@ -849,15 +1033,15 @@ public sealed class MainWindow : Window {
 
     private void UpdateOptions() {
         var parts = new List<string>();
-        if (InFolder && _providers.FirstOrDefault(x => x.Id == _provider) is { } ai) parts.Add(ai.Label);
+        if (_providers.FirstOrDefault(x => x.Id == _provider) is { } ai) parts.Add(ai.Label);
         if (_mode == "plan") parts.Add("Plan");
         if (_effort != "default") parts.Add(char.ToUpperInvariant(_effort[0]) + _effort[1..]);
         _optSummary.Text = string.Join(" · ", parts);
     }
 
     private void UpdateSend() {
-        var blank = string.IsNullOrWhiteSpace(_composer.Text);
-        _send.Background = blank ? Sel : Honey; _send.Content = Glyph(IcoUp, blank ? Faint : HoneyInk, 14, 2); _send.IsEnabled = !blank;
+        var blank = string.IsNullOrWhiteSpace(_composer.Text) && _attachments.Count == 0;
+        _send.Background = blank ? Sel : Honey; _send.Content = Glyph(IcoUp, blank ? Faint : HoneyInk, 14, 2); _send.IsEnabled = !blank && !_sending;
     }
 
     // A note in the top bar. Finished notes clear themselves; one still in progress (ending in …) stays until it is replaced.

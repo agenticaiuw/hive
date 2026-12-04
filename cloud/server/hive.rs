@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,9 @@ pub struct Hive {
     monitors: Mutex<HashMap<i64, (i64, u8)>>,
     pub(crate) locks: Mutex<HashMap<String, (i64, i64)>>,
     assignments: Mutex<()>,
+    planning: AtomicBool,
+    pub(crate) pending_restart: AtomicBool,
+    pub(crate) reinstall_lock: Mutex<()>,
     changed: (Mutex<u64>, Condvar),
     pub(crate) mcp: Mutex<HashMap<String, i64>>,
     pub moved_to: Mutex<Option<String>>,
@@ -161,10 +165,22 @@ impl Hive {
             monitors: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             assignments: Mutex::new(()),
+            planning: AtomicBool::new(false),
+            pending_restart: AtomicBool::new(false),
+            reinstall_lock: Mutex::new(()),
             changed: (Mutex::new(0), Condvar::new()),
             mcp: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
         })
+    }
+
+    pub fn is_planning(&self) -> bool {
+        self.db
+            .get(
+                "select 1 from requests where status in ('new','planning') and node not like 'monitor:#%' limit 1",
+                &[],
+            )
+            .is_some()
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -327,12 +343,17 @@ impl Hive {
             "insert into requests(at,node,agent,text,context) values(?,?,'',?,?)",
             args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason}).to_string()),
         );
-        self.log(0, task, rid, "hive", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
+        self.log(0, task, rid, "monitor", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
         true
     }
 
     pub fn run(self: &Arc<Self>) {
+        self.db.run(
+            "update requests set status='dropped', reply='Skipped stale check-in from before restart.' where status in ('new','planning') and node like 'monitor:#%'",
+            &[],
+        );
         self.db.run("update requests set status='new' where status='planning'", &[]);
+        self.reconcile_statuses();
         {
             let me = self.clone();
             std::thread::spawn(move || me.resume_working());
@@ -346,11 +367,34 @@ impl Hive {
     }
 
     pub fn external_check_in(&self, agent: i64) {
-        self.db.run("update agents set status='working', updated=? where id=? and kind='claude'", args!(now(), agent));
+        self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where id=agents.task_id and status in ('idle','working'))", args!(now(), agent));
         self.db.run("update tasks set status='working', updated=? where agent_id=? and id=(select task_id from agents where id=?) and status in ('idle','working')", args!(now(), agent, agent));
     }
 
+    pub(crate) fn reconcile_statuses(&self) {
+        // A stopped worker cannot leave its task claiming to be running. Keep the
+        // activity timestamp so the watchdog can still supervise unfinished work.
+        self.db.run(
+            "update tasks set status='idle' where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where status='idle')",
+            args!(now() - 120_000),
+        );
+        self.db.run(
+            "update agents set status=case when (select status from tasks where id=agents.task_id)='done' then 'done' else 'idle' end where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs'))",
+            &[],
+        );
+    }
+
+    pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
+        self.db
+            .get(
+                "select id from requests where status='new' order by case when node like 'monitor:#%' then 2 when node like 'worker:#%' then 1 else 0 end, id limit 1",
+                &[],
+            )
+            .and_then(|r| r["id"].as_i64())
+    }
+
     fn tick(self: &Arc<Self>) {
+        self.reconcile_statuses();
         self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 120_000));
         self.db.run(
             "update agents set status='idle' where kind='claude' and status='working' and coalesce(updated,at,0)<?",
@@ -361,11 +405,15 @@ impl Hive {
             args!(now(), now() - 7 * 86_400_000),
         );
 
-        for r in self.db.all("select id from requests where status='new' order by id", &[]) {
-            let id = r["id"].as_i64().unwrap_or(0);
-            self.db.run("update requests set status='planning' where id=?", args!(id));
-            let me = self.clone();
-            std::thread::spawn(move || me.plan(id));
+        if self.planning.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if let Some(id) = self.next_request_to_plan() {
+                self.db.run("update requests set status='planning' where id=?", args!(id));
+                self.bump();
+                let me = self.clone();
+                std::thread::spawn(move || me.plan(id));
+            } else {
+                self.planning.store(false, Ordering::SeqCst);
+            }
         }
         for t in
             self.db.all("select id, depends_on from tasks where status='open' and agent_id is null order by id", &[])
@@ -418,7 +466,11 @@ impl Hive {
                 self.db.run("update tasks set updated=? where id=?", args!(now(), id));
             }
         }
-        for t in self.db.all("select t.id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and a.kind!='claude' and coalesce(t.updated,t.at,0)<=?", args!(now() - STALL_MS)) {
+        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and a.kind!='claude' and coalesce(t.updated,t.at,0)<=?", args!(now() - STALL_MS)) {
+            let aid = t["agent_id"].as_i64().unwrap_or(0);
+            if !self.running.lock().unwrap().contains_key(&aid) {
+                continue;
+            }
             let (id, title, mins) = (t["id"].as_i64().unwrap_or(0), s(&t["title"]), ((now() - t["last_act"].as_i64().unwrap_or(0)).max(0) / 60_000).max(1));
             self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
         }
@@ -506,10 +558,15 @@ impl Hive {
         if !proj.is_empty() {
             t += &format!("Project: {proj}\n");
         }
-        for e in
-            self.db.all("select text from log where task_id=? and who='owner' order by id", args!(task["id"].clone()))
-        {
-            t += &format!("\nOwner follow-up: {}\n", s(&e["text"]));
+        for e in self.db.all(
+            "select who,text from log where task_id=? and who in ('owner','orchestrator') order by id",
+            args!(task["id"].clone()),
+        ) {
+            t += &format!(
+                "\n{} follow-up: {}\n",
+                if e["who"] == "owner" { "Owner" } else { "Orchestrator" },
+                s(&e["text"])
+            );
         }
         for m in self.db.all(
             "select from_task, kind, text from messages where to_task=? and kind!='inbox' order by id limit 10",
@@ -742,6 +799,8 @@ impl Hive {
                     &format!("model_reasoning_effort=\"{effort}\""),
                     "-c",
                     &format!("mcp_servers.hive.url=\"{mcp_url}\""),
+                    "-c",
+                    "mcp_servers.hive.tool_timeout_sec=1200",
                     "--output-schema",
                     &schema_file.to_string_lossy(),
                 ]);
@@ -833,7 +892,15 @@ impl Hive {
                 }
             }
         }
-        let interrupted = self.running.lock().unwrap().remove(&agent).is_none();
+        let interrupted = {
+            let mut running = self.running.lock().unwrap();
+            if running.get(&agent).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+                running.remove(&agent);
+                false
+            } else {
+                true
+            }
+        };
         if let Some(mut c) = slot.lock().unwrap().take() {
             c.wait().ok();
         }
@@ -842,7 +909,9 @@ impl Hive {
         if let Some(h) = &agy_home {
             std::fs::remove_dir_all(h).ok();
         }
-        self.release_all(agent);
+        if !interrupted {
+            self.release_all(agent);
+        }
         if let Some(e) = err_msg {
             self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
         }
@@ -865,7 +934,7 @@ impl Hive {
             self.bump();
             return Ok(());
         }
-        if matches!(s(&task["status"]).as_str(), "needs" | "done" | "dropped") {
+        if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped") {
             self.db.run(
                 "update tasks set status='working', why=null, need=null, updated=? where id=?",
                 args!(now(), task_id),
@@ -929,13 +998,18 @@ impl Hive {
     }
 
     fn after_turn(self: &Arc<Self>, agent: i64, task: i64, status: &str) {
+        // The caller that interrupted this turn owns the replacement/drop state.
+        // A superseded turn must not mark the new turn idle or consume its result.
+        if status == "interrupted" {
+            return;
+        }
         let t = self
             .db
             .get("select status from tasks where id=?", args!(task))
             .map(|r| s(&r["status"]))
             .unwrap_or_default();
         let end = self.last.lock().unwrap().remove(&agent).and_then(|m| ended(&m));
-        if t != "working" || status == "interrupted" {
+        if t != "working" {
             self.db.run(
                 "update agents set status=?, updated=? where id=?",
                 args!(if t == "done" { "done" } else { "idle" }, now(), agent),
@@ -1361,7 +1435,9 @@ impl Hive {
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
             },
             "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
-            "reinstall" => ops::reinstall(self, Actor::orchestrator()).map(|r| r.message),
+            "reinstall" => {
+                ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
+            }
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
@@ -1562,7 +1638,7 @@ impl Hive {
             "lock" => return self.lock_files(&list(&a["files"]), agent),
             "reinstall" => {
                 self.require_node(task, "hive")?;
-                return ops::reinstall(self, actor).map(|r| json!(r.message));
+                return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message));
             }
             "rule" => {
                 return ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]))
@@ -1807,8 +1883,11 @@ pub mod runner {
         link_except(&real.join(".gemini"), &tmp.join(".gemini"), "antigravity");
         let agy_dir = tmp.join(".gemini").join("antigravity");
         link_except(&real.join(".gemini").join("antigravity"), &agy_dir, "mcp_config.json");
-        std::fs::write(agy_dir.join("mcp_config.json"), json!({"mcpServers":{"hive":{"url":url}}}).to_string())
-            .map_err(|e| format!("couldn't write agy mcp_config.json: {e}"))?;
+        std::fs::write(
+            agy_dir.join("mcp_config.json"),
+            json!({"mcpServers":{"hive":{"disabled":false,"serverUrl":url}}}).to_string(),
+        )
+        .map_err(|e| format!("couldn't write agy mcp_config.json: {e}"))?;
         let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME").cloned().collect();
         next.push(("HOME".into(), tmp.to_string_lossy().into()));
         Ok((Some(tmp), next))
@@ -2009,7 +2088,7 @@ pub mod runner {
                 if let Some(u) = mcp_url {
                     c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
                 }
-                let (out, err) = run_timed(c, input, 420)?;
+                let (out, err) = run_timed(c, input, 900)?;
                 parse_claude_plan(&out).map_err(|e| plan_err("Claude Code", &out, &err, e))
             }
             Engine::Codex { cmd, env } => {
@@ -2032,10 +2111,15 @@ pub mod runner {
                     &sf.to_string_lossy(),
                 ]);
                 if let Some(u) = mcp_url {
-                    c.args(["-c", &format!("mcp_servers.hive.url=\"{u}\"")]);
+                    c.args([
+                        "-c",
+                        &format!("mcp_servers.hive.url=\"{u}\""),
+                        "-c",
+                        "mcp_servers.hive.tool_timeout_sec=1200",
+                    ]);
                 }
                 c.arg("-");
-                let res = run_timed(c, &format!("{prompt}\n\n{input}"), 420);
+                let res = run_timed(c, &format!("{prompt}\n\n{input}"), 900);
                 std::fs::remove_file(&sf).ok();
                 let (out, err) = res?;
                 let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
@@ -2070,7 +2154,7 @@ pub mod runner {
                     "--print",
                     &short(&format!("{prompt}\n\n{input}"), 110_000),
                 ]);
-                let res = run_timed(c, "", 420);
+                let res = run_timed(c, "", 900);
                 std::fs::remove_file(&sf).ok();
                 if let Some(h) = agy_home {
                     std::fs::remove_dir_all(h).ok();
@@ -2168,9 +2252,18 @@ pub mod planner {
 
     impl Hive {
         pub fn plan(self: &Arc<Self>, id: i64) {
+            struct Guard<'a>(&'a Hive);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.planning.store(false, Ordering::SeqCst);
+                    self.0.bump();
+                }
+            }
+            let _guard = Guard(self);
             let Some(req) = self.db.get("select * from requests where id=?", args!(id)) else {
                 return;
             };
+            let is_monitor = s(&req["node"]).starts_with("monitor:#");
             self.log(0, 0, id, "orchestrator input", &self.planner_input(&req));
             match self.plan_inner(&req) {
                 Ok(reply) => {
@@ -2184,10 +2277,19 @@ pub mod planner {
                         "update requests set status='failed', reply=? where id=?",
                         args!(format!("Hive couldn't plan this: {e}"), id),
                     );
-                    self.log(0, 0, id, "hive", &format!("Couldn't plan this request: {e}"));
+                    self.log(
+                        0,
+                        0,
+                        id,
+                        if is_monitor { "monitor" } else { "hive" },
+                        &format!("Couldn't plan this request: {e}"),
+                    );
                 }
             }
             self.bump();
+            if self.pending_restart.swap(false, Ordering::SeqCst) {
+                crate::vm::restart_server();
+            }
         }
 
         pub fn history(&self, query: &str, project: &str, before: i64, limit: i64) -> Vec<Value> {
@@ -2428,7 +2530,7 @@ pub mod planner {
             }
             for m in plan["messages"].as_array().into_iter().flatten() {
                 let tid = m["task"].as_i64().unwrap_or(0);
-                if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "owner") {
+                if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "orchestrator") {
                     self.log(0, tid, id, "hive", &format!("Couldn't pass the message to task #{tid}: {e}"));
                 }
             }
@@ -2488,6 +2590,24 @@ mod tests {
             String::new(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn orchestrator_messages_keep_their_author_in_logs_inbox_and_resumed_context() {
+        let hive = mk(None);
+        hive.db.run("insert into requests(id,text) values(1,'Please inspect')", &[]);
+        hive.db.run("insert into agents(id,kind,task_id) values(1,'claude',1)", &[]);
+        hive.db.run("insert into tasks(id,request_id,agent_id,title) values(1,1,1,'Inspect')", &[]);
+        hive.apply_plan(1, &json!({}), &json!({"messages":[{"task":1,"text":"Pause while connectivity is repaired"}]}));
+        let row = hive.db.get("select who,text from log where task_id=1", &[]).unwrap();
+        assert_eq!(row["who"], "orchestrator");
+        let inbox = hive.db.get("select text from messages where to_task=1", &[]).unwrap();
+        assert!(s(&inbox["text"]).starts_with("From orchestrator"));
+        let task = hive.db.get("select * from tasks where id=1", &[]).unwrap();
+        assert!(hive.instructions(&task).contains("Orchestrator follow-up: Pause"));
+        assert!(!hive.instructions(&task).contains("Owner follow-up: Pause"));
+        hive.message_task(1, 0, "My direct reply", "owner").unwrap();
+        assert!(hive.instructions(&task).contains("Owner follow-up: My direct reply"));
     }
 
     #[test]
@@ -2702,5 +2822,81 @@ mod tests {
         assert!(hive.maybe_schedule_monitor(tid, "stall", "check"));
         assert!(!hive.maybe_schedule_monitor(tid, "stall", "dup"));
         assert!(hive.resolve_engine("bogus").is_err());
+    }
+
+    #[test]
+    fn idle_workers_and_completed_external_sessions_do_not_claim_to_be_working() {
+        let hive = mk(None);
+        for (id, kind, worker_status, task_status) in [
+            (1, "codex", "idle", "working"),
+            (2, "claude", "working", "done"),
+            (3, "codex", "working", "working"),
+            (4, "claude", "working", "needs"),
+        ] {
+            hive.db
+                .run("insert into agents(id,task_id,kind,status) values(?,?,?,?)", args!(id, id, kind, worker_status));
+            hive.db.run(
+                "insert into tasks(id,agent_id,status,updated) values(?,?,?,?)",
+                args!(id, id, task_status, now() - 300_000),
+            );
+        }
+        hive.reconcile_statuses();
+        assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "idle");
+        assert_eq!(hive.db.get("select status from agents where id=2", &[]).unwrap()["status"], "done");
+        assert_eq!(hive.db.get("select status from tasks where id=3", &[]).unwrap()["status"], "working");
+        assert_eq!(hive.db.get("select status from agents where id=4", &[]).unwrap()["status"], "idle");
+        hive.external_check_in(2);
+        assert_eq!(hive.db.get("select status from agents where id=2", &[]).unwrap()["status"], "done");
+        hive.db.run("update agents set kind='claude' where id=1", &[]);
+        hive.external_check_in(1);
+        assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "working");
+        hive.db.run("update agents set status='idle' where id=3", &[]);
+        hive.db.run("update tasks set updated=? where id=3", args!(now()));
+        hive.reconcile_statuses();
+        assert_eq!(hive.db.get("select status from tasks where id=3", &[]).unwrap()["status"], "working");
+    }
+
+    #[test]
+    fn interrupted_turn_cannot_idle_its_replacement_or_consume_its_completion() {
+        let hive = mk(None);
+        hive.db.run("insert into agents(id,task_id,status) values(1,1,'working')", &[]);
+        hive.db.run("insert into tasks(id,agent_id,status) values(1,1,'working')", &[]);
+        let completion = json!({"done":true,"outcome":"Replacement completed"}).to_string();
+        hive.last.lock().unwrap().insert(1, completion.clone());
+        hive.after_turn(1, 1, "interrupted");
+        assert_eq!(hive.db.get("select status from agents where id=1", &[]).unwrap()["status"], "working");
+        assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "working");
+        assert_eq!(hive.last.lock().unwrap().get(&1), Some(&completion));
+        hive.after_turn(1, 1, "completed");
+        assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "done");
+    }
+
+    #[test]
+    fn orchestrator_queue_prioritizes_owner_and_agy_mcp_uses_server_url() {
+        let hive = mk(None);
+        assert!(!hive.is_planning());
+        let m =
+            hive.db.run("insert into requests(at,node,text,status) values(?,'monitor:#1','check','new')", args!(now()));
+        assert!(!hive.is_planning());
+        let w =
+            hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
+        let o = hive.db.run("insert into requests(at,node,text,status) values(?,'mac','fix hive','new')", args!(now()));
+        assert!(hive.is_planning());
+        assert_eq!(hive.next_request_to_plan(), Some(o));
+        hive.db.run("update requests set status='planned' where id=?", args!(o));
+        assert_eq!(hive.next_request_to_plan(), Some(w));
+        hive.db.run("update requests set status='planned' where id=?", args!(w));
+        assert!(!hive.is_planning());
+        assert_eq!(hive.next_request_to_plan(), Some(m));
+
+        let tmp = std::env::temp_dir().join(format!("hive-agy-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (dir, _) = runner::agy_env(&tmp, &[], "tok1", Some("http://127.0.0.1:8800/mcp/tok1")).unwrap();
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.as_ref().unwrap().join(".gemini/antigravity/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["mcpServers"]["hive"]["serverUrl"], "http://127.0.0.1:8800/mcp/tok1");
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

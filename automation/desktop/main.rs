@@ -7,6 +7,60 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod os {
+    use serde_json::Value;
+    use std::process::Command;
+
+    pub const KIND: &str = "linux";
+    pub const NAME: &str = "Linux";
+    pub const SHELL: &str = "sh";
+    pub const KEYS: &str = "ctrl+c, alt+tab, enter, escape, down";
+
+    pub fn host() -> String {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Linux".into())
+    }
+    pub fn shell(cmd: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    }
+    fn unsupported<T>() -> Result<T, String> {
+        Err("desktop UI automation is only supported on macOS and Windows".into())
+    }
+    pub fn screenshot(_app: &str) -> Result<Value, String> {
+        unsupported()
+    }
+    pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> {
+        unsupported()
+    }
+    pub fn press_ui(_index: usize) -> Result<String, String> {
+        unsupported()
+    }
+    pub fn set_value_ui(_index: usize, _text: &str) -> Result<String, String> {
+        unsupported()
+    }
+    pub fn click(_x: f64, _y: f64, _right: bool, _count: i64) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn drag(_x: f64, _y: f64, _to_x: f64, _to_y: f64) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn scroll(_x: f64, _y: f64, _dx: i64, _dy: i64) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn type_text(_text: &str) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn key(_combo: &str) -> Result<(), String> {
+        unsupported()
+    }
+}
 use harness::{connect, hook, mcp};
 
 fn save(server: &str, token: &str, id: &str) -> Result<(), String> {
@@ -22,7 +76,14 @@ fn save(server: &str, token: &str, id: &str) -> Result<(), String> {
 }
 
 pub(crate) fn open(url: &str) {
-    os::shell(&format!("{} '{url}'", if cfg!(windows) { "Start-Process" } else { "open" })).status().ok();
+    let opener = if cfg!(windows) {
+        "Start-Process"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    os::shell(&format!("{opener} '{url}'")).status().ok();
 }
 
 fn connect_tailnet(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
@@ -552,6 +613,7 @@ mod tailnet {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod ui {
     pub const MAX_ITEMS: usize = 200;
 

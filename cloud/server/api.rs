@@ -100,6 +100,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["inter.woff2"]) => {
             return Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
         }
+        ("GET", ["chat.js"]) => {
+            return Res::new(200, "text/javascript", include_str!("../../product-design/browser/chat.js"))
+        }
         ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),
         ("GET", ["health"]) => return Res::json(&json!({"ok":true,"version":hive.version})),
@@ -181,15 +184,15 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,?,?,?)", args!(now(), s(&b["node"]), s(&b["agent"]), text, b["context"].clone()));
             hive.log(0, 0, rid, &format!("owner via {}", s(&b["node"])), &text); hive.bump();
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
-            hive.wait_until(170_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
+            hive.wait_until(430_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
             let r = hive.db.get("select * from requests where id=?", args!(rid)).unwrap_or(json!({}));
-            let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who='owner')", args!(rid));
+            let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(rid));
             let c = &b["context"];
             let rules = ops::rules_for(hive, &[s(&b["node"])], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
             Res::json(&json!({"id":rid,"status":r["status"],"reply":r["reply"],"tasks":tasks,"rules":rules}))
         }
         ("GET", ["api", "requests", _]) => match hive.db.get("select id,status,reply from requests where id=?", args!(id(2))) {
-            Some(r) => Res::json(&json!({"request":r,"tasks":hive.db.all("select id,title,status,outcome,why,need from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who='owner')", args!(id(2)))})),
+            Some(r) => Res::json(&json!({"request":r,"tasks":hive.db.all("select id,title,status,outcome,why,need from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(id(2)))})),
             None => Res::err(404, "There is no such request."),
         },
         ("GET", ["api", "instructions", name]) => match hive.prompt(name) { Some(t) => Res::json(&json!({"text":t})), None => Res::err(404, "No such instructions.") },
@@ -200,8 +203,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>? and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) order by l.id limit 2000", args!(id_q(&req, "after"))))),
         ("GET", ["api", "state"]) => Res::json(&json!({
-            "version": hive.version, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
-            "tasks": hive.db.all("select t.*, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t where coalesce(t.quote,'')!='Imported session' order by id desc", &[]),
+            "version": hive.version, "planning": hive.is_planning(), "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
+            "tasks": hive.db.all("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
             "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
             "nodes": hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]),
             "requests": if req.q("view") == "dashboard" { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
@@ -212,9 +215,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")), 400),
         ("GET", ["api", "tasks"]) => Res::json(&json!(hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") })))),
         ("GET", ["api", "tasks", _]) => {
-            let task = hive.db.get("select * from tasks where id=?", args!(id(2)));
+            let task = hive.db.get("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(id(2)));
             let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
-            Res::json(&json!({"task":task,"usage":usage,"log":hive.db.all("select * from log where id>?2 and task_id=?1 and agent_id>0 order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
+            Res::json(&json!({"task":task,"usage":usage,"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
         }
         ("POST", ["api", "tasks"]) => Res::json(&json!({"id": hive.add_task(b["request"].as_i64().unwrap_or(0), &b)})),
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
@@ -244,7 +247,16 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
-        ("POST", ["api", "files"]) => Res::json(&json!({"path": hive.save_file(if req.q("name").is_empty() { "upload" } else { req.q("name") }, &req.body, if req.q("node").is_empty() { "dashboard" } else { req.q("node") }).to_string_lossy()})),
+        ("POST", ["api", "files"]) => {
+            // JSON/base64 also works over the browser extension's string-only tailnet transport.
+            let data = if req.headers.get("content-type").is_some_and(|v| v.starts_with("application/json")) {
+                match hive_protocol::b64::decode(&s(&b["data"])) { Some(d) => d, None => return Res::err(400, "Invalid attachment data") }
+            } else { req.body.clone() };
+            if data.len() > 25 * 1024 * 1024 { return Res::err(413, "Attachments must be 25 MB or smaller"); }
+            let path = hive.save_file(if req.q("name").is_empty() { "upload" } else { req.q("name") }, &data, if req.q("node").is_empty() { "dashboard" } else { req.q("node") });
+            if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) { return Res::err(500, "Couldn't save attachment"); }
+            Res::json(&json!({"path":path.to_string_lossy()}))
+        },
         ("GET", ["api", "files", _]) => match hive.db.get("select * from files where id=?", args!(id(2))) {
             Some(f) => match std::fs::read(hive.state.join("files").join(format!("{}-{}", id(2), s(&f["name"])))) { Ok(d) => Res::new(200, mime(&s(&f["name"])), d).header("Content-Disposition", &format!("inline; filename=\"{}\"", s(&f["name"]))), Err(_) => Res::err(404, "file gone") },
             None => Res::err(404, "no such file"),
@@ -298,8 +310,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
             Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status from tasks where agent_id=? and status in ('working','needs')", args!(aid))}))
         }
-        ("POST", ["api", "reinstall"]) => match ops::reinstall(hive, Actor::owner()) {
-            Ok(v) => Res::json(&json!({"ok": true, "text": v.message, "commit": v.commit})),
+        ("POST", ["api", "reinstall"]) => match ops::reinstall(hive, Actor::owner(), b["pull"].as_bool().unwrap_or(true)) {
+            Ok(v) => Res::json(&json!({"ok": true, "text": v.message, "message": v.message, "commit": v.commit})),
             Err(e) => Res::err(500, &e),
         },
         _ => Res::err(404, "no such route"),
@@ -358,6 +370,70 @@ mod tests {
             body: body.to_vec(),
             peer: peer.into(),
         }
+    }
+
+    #[test]
+    fn attachments_roundtrip_binary_and_json_with_safe_names() {
+        let (hive, state) = test_hive("attachments", true);
+        let key = new_token(&hive, "test");
+        let auth = format!("Bearer {key}");
+        let bytes = b"\x00\xffpicture\n";
+        for (body, ctype) in [
+            (bytes.to_vec(), "application/octet-stream"),
+            (json!({"data":hive_protocol::b64::encode(bytes)}).to_string().into_bytes(), "application/json"),
+        ] {
+            let r = handle(
+                &hive,
+                req(
+                    "POST",
+                    "/api/files",
+                    &[("name", "../photo.png")],
+                    &[("authorization", &auth), ("content-type", ctype)],
+                    &body,
+                    "127.0.0.1",
+                ),
+            );
+            assert_eq!(r.status, 200);
+            let value: Value = serde_json::from_slice(&r.body).unwrap();
+            let path = std::path::PathBuf::from(value["path"].as_str().unwrap());
+            assert_eq!(path.parent(), Some(state.join("files").as_path()));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let bad = handle(
+            &hive,
+            req(
+                "POST",
+                "/api/files",
+                &[],
+                &[("authorization", &auth), ("content-type", "application/json")],
+                br#"{"data":"%%%"}"#,
+                "127.0.0.1",
+            ),
+        );
+        assert_eq!(bad.status, 400);
+        let denied = handle(&hive, req("POST", "/api/files", &[], &[], bytes, "192.0.2.1"));
+        assert_eq!(denied.status, 401);
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn historical_planner_messages_are_not_owner_replies() {
+        let (hive, state) = test_hive("authors", false);
+        hive.db
+            .run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
+        hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,0,'owner','Owner reply')", &[]);
+        hive.db.run(
+            "insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')",
+            &[],
+        );
+        drop(hive);
+        let db = crate::db::Db::open(&state.join("hive.db").to_string_lossy());
+        let rows = db.all("select who from log order by id", &[]);
+        assert_eq!(rows[0]["who"], "orchestrator");
+        assert_eq!(rows[1]["who"], "owner");
+        assert_eq!(rows[2]["who"], "owner via mac");
+        drop(db);
+        std::fs::remove_dir_all(state).ok();
     }
 
     #[test]
@@ -478,6 +554,41 @@ mod tests {
         );
         std::fs::remove_dir_all(state).ok();
     }
+
+    #[test]
+    fn task_chats_keep_context_and_state_reports_planning_and_idle() {
+        let (hive, state) = test_hive("task-chat-status", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let get = |path: &str, query: &[(&str, &str)]| -> Value {
+            let r = handle(&hive, req("GET", path, query, &[("authorization", &auth)], &[], "127.0.0.1"));
+            assert_eq!(r.status, 200);
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        hive.db.run("insert into requests(id,node,text,status) values(1,'mac','Fix chat','new')", &[]);
+        hive.db.run("insert into tasks(id,request_id,title,status,agent_id) values(1,1,'Fix chat','working',1)", &[]);
+        hive.db.run("insert into agents(id,task_id,kind,status) values(1,1,'codex','idle')", &[]);
+        hive.log(0, 0, 1, "owner via mac", "Fix chat");
+        hive.log(0, 1, 1, "hive", "New task #1: Fix chat");
+        hive.log(1, 1, 0, "session input", "Original instructions");
+        hive.log(0, 1, 0, "orchestrator", "Include original context");
+        hive.log(0, 1, 0, "monitor", "Internal watchdog noise");
+        hive.log(0, 2, 0, "hive", "Other task stays private");
+        let chat = get("/api/tasks/1", &[]);
+        let log = chat["log"].as_array().unwrap();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0]["text"], "Fix chat");
+        assert_eq!(log[2]["who"], "session input");
+        assert_eq!(log[3]["who"], "orchestrator");
+        let st = get("/api/state", &[]);
+        assert_eq!(st["planning"], true);
+        assert_eq!(st["tasks"][0]["status"], "idle");
+        hive.db.run("update requests set status='planned' where id=1", &[]);
+        hive.db.run("update agents set status='working' where id=1", &[]);
+        let st2 = get("/api/state", &[]);
+        assert_eq!(st2["planning"], false);
+        assert_eq!(st2["tasks"][0]["status"], "working");
+        std::fs::remove_dir_all(state).ok();
+    }
 }
 
 pub mod tools {
@@ -530,7 +641,12 @@ pub mod tools {
                 json!({"files":{"type":"array","items":{"type":"string"}}}),
                 &["files"],
             ),
-            tool("reinstall", "Test, build, and restart Hive server after direct self-edits.", json!({}), &[]),
+            tool(
+                "reinstall",
+                "Test workspace, build hive-server, and restart after your reply is saved.",
+                json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}),
+                &[],
+            ),
         ]
     }
 
@@ -583,7 +699,12 @@ pub mod tools {
                 json!({"files":{"type":"array","items":{"type":"string"}}}),
                 &["files"],
             ));
-            t.push(tool("reinstall", "Test, build, and restart Hive server.", json!({}), &[]));
+            t.push(tool(
+                "reinstall",
+                "Test workspace, build hive-server, and restart Hive server.",
+                json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}),
+                &[],
+            ));
         }
         t
     }
