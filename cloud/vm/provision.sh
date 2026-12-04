@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_URL="https://github.com/agenticaiuw/hive.git"
 REPO_DIR="$HOME/hive"
-TF_DIR="$REPO_DIR/vm"
+TF_DIR="$REPO_DIR/cloud/vm/terraform"
 
 die() {
   printf 'Error: %s\n' "$*" >&2
