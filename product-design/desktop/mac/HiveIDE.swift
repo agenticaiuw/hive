@@ -1031,6 +1031,14 @@ struct AttachmentPreview: View {
 struct Workspace: View {
     @ObservedObject var s: IdeStore
     @State private var files: [URL] = []
+    @State private var quotes: [String] = []
+    @State private var focusComposerToken = 0
+    private func addQuote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !quotes.contains(trimmed) { quotes.append(trimmed) }
+        focusComposerToken += 1
+    }
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -1055,8 +1063,8 @@ struct Workspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatView(s: s)
-            Composer(s: s, files: $files)
+            ChatView(s: s, onQuote: addQuote)
+            Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken)
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
         }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
     }
@@ -1083,11 +1091,228 @@ enum Prose {
         }
         return (try? AttributedString(markdown: lines.joined(separator: "\n"), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
     }
+    static func attributed(_ text: String, code: Bool) -> NSAttributedString {
+        if code {
+            return NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor(Ink.muted),
+            ])
+        }
+        let base = NSFont(name: "Inter", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5)
+        let bold = NSFont(name: "Inter-SemiBold", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5, weight: .semibold)
+        let italic = NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
+        let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+        let parsed = inline(text)
+        let out = NSMutableAttributedString()
+        for run in parsed.runs {
+            let s = String(parsed[run.range].characters)
+            let intent = run.inlinePresentationIntent ?? []
+            let font: NSFont
+            if intent.contains(.code) { font = monoFont }
+            else if intent.contains(.stronglyEmphasized) && intent.contains(.emphasized) { font = boldItalic }
+            else if intent.contains(.stronglyEmphasized) { font = bold }
+            else if intent.contains(.emphasized) { font = italic }
+            else { font = base }
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: run.link != nil ? NSColor(Ink.link) : NSColor(Ink.text),
+                .paragraphStyle: para,
+            ]
+            if intent.contains(.code) { attrs[.backgroundColor] = NSColor(Ink.card) }
+            if let link = run.link { attrs[.link] = link }
+            out.append(NSAttributedString(string: s, attributes: attrs))
+        }
+        return out
+    }
+}
+
+final class ReplyTextView: NSTextView {
+    @MainActor static weak var active: ReplyTextView?
+    var sourceText = ""
+    var isCode = false
+    var wraps = true
+    var onQuote: (String) -> Void = { _ in }
+    var onSelectionChange: ((String, CGRect)?) -> Void = { _ in }
+
+    var selectedSnippet: String {
+        let r = selectedRange()
+        guard r.length > 0 else { return "" }
+        let ns = string as NSString
+        guard r.location >= 0, r.location + r.length <= ns.length else { return "" }
+        return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func selectionRect() -> CGRect {
+        let r = selectedRange()
+        guard r.length > 0, let lm = layoutManager, let tc = textContainer else { return .zero }
+        let gr = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
+        var rect = lm.boundingRect(forGlyphRange: gr, in: tc)
+        rect.origin.x += textContainerOrigin.x
+        rect.origin.y += textContainerOrigin.y
+        return rect
+    }
+
+    func clearSelection() {
+        if selectedRange().length > 0 { setSelectedRange(NSRange(location: 0, length: 0)) }
+        onSelectionChange(nil)
+        if Self.active === self { Self.active = nil }
+    }
+
+    @objc func replyToSelection() {
+        let snippet = selectedSnippet
+        guard !snippet.isEmpty else { return }
+        onQuote(snippet)
+        clearSelection()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        if !selectedSnippet.isEmpty {
+            let item = NSMenuItem(title: "Reply to selection", action: #selector(replyToSelection), keyEquivalent: "")
+            item.target = self
+            menu.insertItem(.separator(), at: 0)
+            menu.insertItem(item, at: 0)
+        }
+        return menu
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "r",
+           !selectedSnippet.isEmpty {
+            replyToSelection()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func layout() {
+        super.layout()
+        if wraps, let tc = textContainer, bounds.width > 0, tc.containerSize.width != bounds.width {
+            tc.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+        }
+    }
+}
+
+private struct SelectableTextRepresentable: NSViewRepresentable {
+    let text: String
+    let code: Bool
+    let wraps: Bool
+    let onQuote: (String) -> Void
+    let onSelectionChange: ((String, CGRect)?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ReplyTextView {
+        let view = ReplyTextView(frame: .zero)
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.linkTextAttributes = [
+            .foregroundColor: NSColor(Ink.link),
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand,
+        ]
+        view.delegate = context.coordinator
+        apply(view)
+        return view
+    }
+
+    func updateNSView(_ view: ReplyTextView, context: Context) {
+        view.onQuote = onQuote
+        view.onSelectionChange = onSelectionChange
+        view.wraps = wraps
+        if view.sourceText != text || view.isCode != code {
+            apply(view)
+        }
+    }
+
+    private func apply(_ view: ReplyTextView) {
+        view.sourceText = text
+        view.isCode = code
+        view.wraps = wraps
+        view.textStorage?.setAttributedString(Prose.attributed(text, code: code))
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
+        guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
+        let targetWidth = wraps ? max(1, proposal.width ?? 680) : CGFloat.greatestFiniteMagnitude
+        tc.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        return CGSize(width: wraps ? targetWidth : max(1, ceil(used.width)), height: max(18, ceil(used.height)))
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? ReplyTextView else { return }
+            let snippet = view.selectedSnippet
+            if snippet.isEmpty {
+                view.onSelectionChange(nil)
+                if ReplyTextView.active === view { ReplyTextView.active = nil }
+            } else {
+                if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }
+                ReplyTextView.active = view
+                view.onSelectionChange((snippet, view.selectionRect()))
+            }
+        }
+    }
+}
+
+struct SelectableText: View {
+    let text: String
+    var code = false
+    var wraps = true
+    let onQuote: (String) -> Void
+    @State private var selection: (text: String, rect: CGRect)? = nil
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        SelectableTextRepresentable(text: text, code: code, wraps: wraps, onQuote: {
+            selection = nil
+            onQuote($0)
+        }, onSelectionChange: { selection = $0 })
+        .background(GeometryReader { g in
+            Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w }
+        })
+        .overlay(alignment: .topLeading) {
+            if let sel = selection {
+                let x = max(0, min(sel.rect.midX - 38, max(0, width - 78)))
+                let y = sel.rect.minY >= 34 ? sel.rect.minY - 32 : sel.rect.maxY + 6
+                Button {
+                    let snippet = sel.text
+                    selection = nil
+                    ReplyTextView.active?.clearSelection()
+                    onQuote(snippet)
+                } label: {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                        .font(inter(12, .semibold))
+                        .foregroundStyle(Ink.onHoney)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Ink.honey, in: Capsule())
+                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                }
+                .buttonStyle(.plain)
+                .help("Reply to selected text (⌘⇧R)")
+                .offset(x: x, y: y)
+                .zIndex(10)
+            }
+        }
+    }
 }
 
 struct MessageView: View, Equatable {
     let e: ChatEntry
     let openTask: (Int) -> Void
+    let quoteText: (String) -> Void
     static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e }
     var body: some View {
         if ["session input", "model input"].contains(e.who) {
@@ -1099,6 +1324,11 @@ struct MessageView: View, Equatable {
                 ForEach(Array(e.text.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, part in
                     if part.hasPrefix("Attachment: ") {
                         AttachmentPreview(path: String(part.dropFirst("Attachment: ".count)))
+                    } else if let quoted = Composer.extractQuote(part) {
+                        HStack(alignment: .top, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 1.5).fill(Ink.honey).frame(width: 2.5)
+                            Text(quoted).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
+                        }.padding(.vertical, 2)
                     } else {
                         Text(part).font(inter(14.5)).lineSpacing(3).textSelection(.enabled)
                     }
@@ -1114,9 +1344,12 @@ struct MessageView: View, Equatable {
                 if ["hive", "orchestrator"].contains(e.who) { Text("Orchestrator").font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                 ForEach(Array(Prose.blocks(e.text).enumerated()), id: \.offset) { _, b in
                     if b.code {
-                        ScrollView(.horizontal, showsIndicators: false) { Text(b.text).font(mono(12.5)).foregroundStyle(Ink.muted).textSelection(.enabled).padding(12) }
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
-                    } else { Text(Prose.inline(b.text)).font(inter(14.5)).lineSpacing(4).textSelection(.enabled).tint(Ink.link) }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            SelectableText(text: b.text, code: true, wraps: false, onQuote: quoteText).padding(12)
+                        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        SelectableText(text: b.text, onQuote: quoteText)
+                    }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1182,6 +1415,7 @@ private struct ChatHistoryTop: PreferenceKey {
 
 struct ChatView: View {
     @ObservedObject var s: IdeStore
+    let onQuote: (String) -> Void
     @State private var opened: Set<Int> = []
     @State private var visibleRow: Int?
     @State private var following = true
@@ -1211,7 +1445,7 @@ struct ChatView: View {
                 }
                 ForEach(list) { row in
                     Group { switch row {
-                    case .message(let e): MessageView(e: e) { s.open(task: $0) }.equatable()
+                    case .message(let e): MessageView(e: e, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
                     case .steps(let id, let steps):
                         StepsView(steps: steps, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                     } }.id(row.id)
@@ -1312,6 +1546,10 @@ final class ChatTextView: NSTextView {
         } catch { attachmentError(); return false }
         return super.performDragOperation(sender)
     }
+    override func becomeFirstResponder() -> Bool {
+        ReplyTextView.active?.clearSelection()
+        return super.becomeFirstResponder()
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 && !hasMarkedText() {
             if event.modifierFlags.contains(.shift) { insertNewline(nil) } else {
@@ -1329,6 +1567,7 @@ final class ChatTextView: NSTextView {
 }
 struct ChatEditor: NSViewRepresentable {
     @Binding var text: String
+    var focusToken = 0
     let submit: () -> Void
     let attach: (URL) -> Void
     let attachmentError: () -> Void
@@ -1351,12 +1590,17 @@ struct ChatEditor: NSViewRepresentable {
             view.string = text
             view.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
         }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
+        }
         view.submit = submit
         view.attach = attach
         view.attachmentError = attachmentError
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ChatEditor
+        var lastFocusToken = 0
         init(_ parent: ChatEditor) { self.parent = parent }
         func textDidChange(_ notification: Notification) { if let view = notification.object as? NSTextView { parent.text = view.string } }
     }
@@ -1366,6 +1610,8 @@ struct Composer: View {
     @ObservedObject var s: IdeStore
     @State private var draft = ""
     @Binding var files: [URL]
+    @Binding var quotes: [String]
+    var focusToken = 0
     @FocusState private var focus: Bool
 
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" }
@@ -1396,15 +1642,34 @@ struct Composer: View {
         guard !failed.isEmpty else { return current }
         return current.isEmpty ? failed : "\(failed)\n\(current)"
     }
+    static func formatMessage(draft: String, quotes: [String]) -> String {
+        var sections: [String] = []
+        for raw in quotes {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            sections.append(trimmed.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n"))
+        }
+        let body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty { sections.append(body) }
+        return sections.joined(separator: "\n\n")
+    }
+    static func extractQuote(_ part: String) -> String? {
+        let lines = part.components(separatedBy: "\n")
+        guard !lines.isEmpty, lines.allSatisfy({ $0 == ">" || $0.hasPrefix("> ") }) else { return nil }
+        return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
+    }
     private func send() {
         guard !blank else { return }
-        let text = draft, batch = files
+        let text = draft, batch = files, sentQuotes = quotes
+        let composed = Self.formatMessage(draft: text, quotes: sentQuotes)
         draft = ""
         files.removeAll { batch.contains($0) }
+        quotes.removeAll { sentQuotes.contains($0) }
         Task {
-            if !(await s.send(text, files: batch)) {
+            if !(await s.send(composed, files: batch)) {
                 draft = Self.mergeRestoredDraft(text, current: draft)
                 files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
+                quotes.insert(contentsOf: sentQuotes.filter { !quotes.contains($0) }, at: 0)
             }
         }
     }
@@ -1432,12 +1697,28 @@ struct Composer: View {
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
             }
             VStack(spacing: 4) {
+                if !quotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(quotes.enumerated()), id: \.offset) { i, quote in
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1.5).fill(Ink.honey).frame(width: 3)
+                                Text(quote).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button { quotes.remove(at: i) } label: {
+                                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
+                                }.buttonStyle(.plain).help("Remove quote")
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Ink.hover, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }.padding(.bottom, 4)
+                }
                 if !files.isEmpty {
                     ScrollView(.horizontal) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in
                         HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $draft, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $draft, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
                     modelMenu

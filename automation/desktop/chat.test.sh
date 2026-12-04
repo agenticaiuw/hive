@@ -77,6 +77,20 @@ struct ChatTests {
         precondition(Composer.mergeRestoredDraft("unsent", current: "") == "unsent", "Failed send must restore draft when composer is empty")
         precondition(Composer.mergeRestoredDraft("unsent", current: "next") == "unsent\nnext", "Failed send must preserve newly typed text")
         precondition(Composer.mergeRestoredDraft("", current: "next") == "next", "Empty failed draft must leave new text untouched")
+        let formatted = Composer.formatMessage(draft: "Fix both of these", quotes: ["first point", "line one\n\nline two", "   "])
+        precondition(formatted == "> first point\n\n> line one\n>\n> line two\n\nFix both of these", "Quoted selections must format as Markdown blockquotes before the reply")
+        precondition(Composer.extractQuote("> line one\n>\n> line two") == "line one\n\nline two", "Blockquote paragraphs must extract cleanly for display")
+        precondition(Composer.extractQuote("plain reply") == nil, "Plain text must not be treated as a quote")
+        let replyView = ReplyTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        replyView.textStorage?.setAttributedString(Prose.attributed("Check **this part** carefully", code: false))
+        let full = replyView.string as NSString
+        let range = full.range(of: "this part")
+        replyView.setSelectedRange(range)
+        precondition(replyView.selectedSnippet == "this part", "Selected agent text must be extracted accurately")
+        var quotedItems: [String] = []
+        replyView.onQuote = { quotedItems.append($0) }
+        replyView.replyToSelection()
+        precondition(quotedItems == ["this part"] && replyView.selectedRange().length == 0, "Replying to selection must emit the quote and clear selection")
         let sampleRules = [
             RuleItem(id: 1, text: "Always test", scope: "", code: ""),
             RuleItem(id: 2, text: "Use Safari", scope: "app:Safari", code: ""),
