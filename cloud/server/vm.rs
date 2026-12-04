@@ -298,28 +298,64 @@ pub mod setup {
         bin.join(if cfg!(windows) { format!("{name}.exe") } else { name.into() })
     }
 
-    pub fn engine(state: &Path) -> String {
-        if std::fs::read_to_string(state.join("engine")).unwrap_or_default().trim() == "claude" {
-            "claude".into()
-        } else {
-            "codex".into()
+    pub fn normalize_engine(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some("codex"),
+            "claude" | "claude-code" | "claude code" => Some("claude"),
+            "antigravity" | "agy" => Some("antigravity"),
+            _ => None,
         }
     }
 
+    pub fn engine(state: &Path) -> String {
+        normalize_engine(&std::fs::read_to_string(state.join("engine")).unwrap_or_default()).unwrap_or("codex").into()
+    }
+
+    pub fn find_bin(state: &Path, name: &str) -> Option<PathBuf> {
+        let cli = if name == "antigravity" { "agy" } else { name };
+        let b = exe(&state.join("bin"), cli);
+        if b.is_file() {
+            return Some(b);
+        }
+        if name == engine(state) {
+            if let Some(p) = std::fs::read_to_string(state.join("engine-bin"))
+                .ok()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|p| p.is_file())
+            {
+                return Some(p);
+            }
+        }
+        installed(cli)
+    }
+
     pub fn engine_bin(state: &Path, name: &str) -> PathBuf {
-        std::fs::read_to_string(state.join("engine-bin"))
-            .ok()
-            .map(|p| PathBuf::from(p.trim()))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| exe(&state.join("bin"), name))
+        find_bin(state, name)
+            .unwrap_or_else(|| exe(&state.join("bin"), if name == "antigravity" { "agy" } else { name }))
     }
 
     pub fn engine_env(state: &Path, name: &str) -> Vec<(String, String)> {
-        let var = if name == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" };
-        match std::fs::read_to_string(state.join("engine-home")) {
-            Ok(h) if h.trim().is_empty() => vec![],
-            Ok(h) => vec![(var.into(), h.trim().into())],
-            Err(_) => vec![(var.into(), state.join(name).to_string_lossy().into_owned())],
+        match name {
+            "codex" => {
+                if let Ok(h) = std::fs::read_to_string(state.join("engine-home")) {
+                    return if h.trim().is_empty() { vec![] } else { vec![("CODEX_HOME".into(), h.trim().into())] };
+                }
+                let d = state.join("codex");
+                if d.join("auth.json").exists() || !home().join(".codex/auth.json").exists() {
+                    vec![("CODEX_HOME".into(), d.to_string_lossy().into_owned())]
+                } else {
+                    vec![]
+                }
+            }
+            "claude" => {
+                let d = state.join("claude");
+                if d.exists() {
+                    vec![("CLAUDE_CONFIG_DIR".into(), d.to_string_lossy().into_owned())]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
         }
     }
 
@@ -343,6 +379,7 @@ pub mod setup {
         } else {
             vec![
                 h.join(format!(".local/bin/{name}")),
+                PathBuf::from(format!("/root/.local/bin/{name}")),
                 PathBuf::from(format!("/opt/homebrew/bin/{name}")),
                 PathBuf::from(format!("/usr/local/bin/{name}")),
             ]
@@ -600,82 +637,75 @@ pub mod setup {
             .exists()
     }
 
+    pub fn claude_signed_in(state: &Path) -> bool {
+        probe_account(state, "claude").1
+    }
+
     fn is_code(l: &str) -> bool {
         l.len() <= 12 && l.contains('-') && l.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
     }
 
-    pub(crate) fn sign_in_codex(state: &Path, ui: &dyn Ui) -> Result<(), String> {
-        if codex_signed_in(state) {
-            return Ok(());
-        }
-        for (_, h) in engine_env(state, "codex") {
+    fn spawn_login(state: &Path, id: &str, bin: &Path) -> Result<std::process::Child, String> {
+        for (_, h) in engine_env(state, id) {
             std::fs::create_dir_all(h).ok();
         }
-        let mut child = no_window(
-            Command::new(engine_bin(state, "codex")).args(["login", "--device-auth"]).envs(engine_env(state, "codex")),
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Couldn't start Codex: {e}"))?;
-        let (rx, mut url, mut code) = (lines(&mut child), String::new(), String::new());
-        while child.try_wait().ok().flatten().is_none() {
-            while let Ok(l) = rx.try_recv() {
-                if l.starts_with("https://") && url.is_empty() {
-                    url = l.clone();
-                }
-                if is_code(&l) {
-                    code = l.clone();
-                }
-                if !url.is_empty() && !code.is_empty() {
-                    ui.show(json!({ "step": "signin", "engine": "codex", "url": url, "code": code }));
-                }
+        let mut c = match id {
+            "codex" => {
+                let mut c = Command::new(bin);
+                c.args(["login", "--device-auth"]).envs(engine_env(state, "codex")).stdin(Stdio::null());
+                c
             }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if codex_signed_in(state) {
-            Ok(())
-        } else {
-            Err("ChatGPT sign-in didn't finish.".into())
-        }
+            "claude" => {
+                let mut c = Command::new(bin);
+                c.args(["auth", "login"]).envs(engine_env(state, "claude")).stdin(Stdio::piped());
+                c
+            }
+            _ => {
+                let py = "import os,pty,re,select,sys,time\npid,fd=pty.fork()\nif pid==0: os.environ['TERM']='xterm'; os.execv(sys.argv[1],[sys.argv[1]])\nbuf=''; sent=url=False; t0=time.time(); sfd=sys.stdin.fileno()\nwhile time.time()-t0<300:\n r,_,_=select.select([fd,sfd],[],[],0.25)\n if fd in r:\n  try: ch=os.read(fd,4096)\n  except OSError: break\n  if not ch: break\n  buf+=ch.decode('utf-8','ignore')\n  if not sent and 'Google OAuth' in buf: time.sleep(0.25); os.write(fd,b'\\r'); sent=True\n  if not url:\n   m=re.search(r'https://accounts\\.google\\.com/[^\\s\\x07\\x1b\"\\x27]+',buf)\n   if m: print('HIVE_OAUTH_URL '+m.group(0),flush=True); url=True\n if sfd in r:\n  ln=sys.stdin.readline()\n  if not ln: break\n  os.write(fd,(ln.strip()+'\\r').encode())\n try:\n  if os.waitpid(pid,os.WNOHANG)[0]==pid: break\n except ChildProcessError: break\n";
+                let mut c = Command::new("python3");
+                c.args(["-u", "-c", py, &bin.to_string_lossy()]).stdin(Stdio::piped());
+                c
+            }
+        };
+        no_window(&mut c)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Couldn't start {} login: {e}", label(id)))
     }
 
-    pub fn claude_signed_in(state: &Path) -> bool {
-        no_window(
-            Command::new(engine_bin(state, "claude"))
-                .args(["auth", "status", "--json"])
-                .envs(engine_env(state, "claude")),
-        )
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .is_some_and(|v| v["loggedIn"] == true)
+    pub(crate) fn sign_in_codex(state: &Path, ui: &dyn Ui) -> Result<(), String> {
+        sign_in_ui(state, "codex", ui)
     }
 
     fn sign_in_claude(state: &Path, ui: &dyn Ui) -> Result<(), String> {
-        if claude_signed_in(state) {
+        sign_in_ui(state, "claude", ui)
+    }
+
+    fn sign_in_ui(state: &Path, id: &str, ui: &dyn Ui) -> Result<(), String> {
+        if probe_account(state, id).1 {
             return Ok(());
         }
-        for (_, h) in engine_env(state, "claude") {
-            std::fs::create_dir_all(h).ok();
+        let mut child = spawn_login(state, id, &engine_bin(state, id))?;
+        let (mut stdin, rx, mut url, mut code) = (child.stdin.take(), lines(&mut child), String::new(), String::new());
+        if id == "claude" {
+            ui.show(json!({ "step": "signin", "engine": "claude" }));
         }
-        let mut child = no_window(
-            Command::new(engine_bin(state, "claude")).args(["auth", "login"]).envs(engine_env(state, "claude")),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Couldn't start Claude Code: {e}"))?;
-        let (mut stdin, rx, mut url) = (child.stdin.take(), lines(&mut child), String::new());
-        ui.show(json!({ "step": "signin", "engine": "claude" }));
         while child.try_wait().ok().flatten().is_none() {
             while let Ok(l) = rx.try_recv() {
-                if l.starts_with("https://") && url.is_empty() {
-                    url = l;
-                    ui.show(json!({ "step": "signin", "engine": "claude", "url": url }));
+                if url.is_empty() {
+                    if let Some(u) = extract_url(&l) {
+                        url = u;
+                        if id == "claude" {
+                            ui.show(json!({ "step": "signin", "engine": "claude", "url": url }));
+                        }
+                    }
+                }
+                if id == "codex" && is_code(&l) {
+                    code = l;
+                }
+                if id == "codex" && !url.is_empty() && !code.is_empty() {
+                    ui.show(json!({ "step": "signin", "engine": "codex", "url": url, "code": code }));
                 }
             }
             if let (Some(c), Some(i)) = (ui.pasted(), stdin.as_mut()) {
@@ -684,10 +714,11 @@ pub mod setup {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        if claude_signed_in(state) {
+        cache().lock().unwrap().remove(id);
+        if probe_account(state, id).1 {
             Ok(())
         } else {
-            Err("Claude sign-in didn't finish.".into())
+            Err(format!("{} sign-in didn't finish.", label(id)))
         }
     }
 
@@ -896,6 +927,179 @@ pub mod setup {
 
     pub fn dashboard() -> String {
         format!("http://{}/", std::env::var("HIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8790".into()))
+    }
+
+    // --- Live Server Account Status & Headless Sign-In (Codex / Claude Code / Antigravity) ---
+
+    struct PendingLogin {
+        info: Arc<Mutex<Value>>,
+        stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    }
+    fn cache() -> &'static Mutex<std::collections::HashMap<String, (bool, String, Instant)>> {
+        static C: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (bool, String, Instant)>>> =
+            std::sync::OnceLock::new();
+        C.get_or_init(|| Mutex::new(Default::default()))
+    }
+    fn logins() -> &'static Mutex<std::collections::HashMap<String, PendingLogin>> {
+        static L: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingLogin>>> =
+            std::sync::OnceLock::new();
+        L.get_or_init(|| Mutex::new(Default::default()))
+    }
+
+    pub fn label(id: &str) -> &'static str {
+        match id {
+            "claude" => "Claude Code",
+            "antigravity" => "Antigravity",
+            _ => "Codex",
+        }
+    }
+
+    pub fn probe_account(state: &Path, id: &str) -> (bool, bool, String) {
+        let Some(bin) = find_bin(state, id) else { return (false, false, "Not installed on server".into()) };
+        if let Some((ok, det, at)) = cache().lock().unwrap().get(id).cloned() {
+            if at.elapsed() < Duration::from_secs(12) {
+                return (true, ok, det);
+            }
+        }
+        let (ok, det) = match id {
+            "codex" => {
+                let s = codex_signed_in(state);
+                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
+            }
+            "claude" => {
+                let o =
+                    no_window(Command::new(&bin).args(["auth", "status", "--json"]).envs(engine_env(state, "claude")))
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok();
+                let v = o.as_ref().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+                if v.as_ref().is_some_and(|v| v["loggedIn"] == true) {
+                    (
+                        true,
+                        format!(
+                            "Signed in on server ({})",
+                            v.as_ref().and_then(|v| v["subscriptionType"].as_str()).unwrap_or("active")
+                        ),
+                    )
+                } else {
+                    (false, "Not signed in".into())
+                }
+            }
+            "antigravity" => {
+                let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
+                let s = o.as_ref().is_some_and(|o| {
+                    let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+                        .to_ascii_lowercase();
+                    o.status.success() && !t.contains("please sign in") && !t.contains("authentication required")
+                });
+                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
+            }
+            _ => (false, "Unknown provider".into()),
+        };
+        cache().lock().unwrap().insert(id.into(), (ok, det.clone(), Instant::now()));
+        (true, ok, det)
+    }
+
+    pub fn accounts_status(state: &Path) -> Value {
+        let def = engine(state);
+        let accounts: Vec<Value> = ["codex", "claude", "antigravity"].iter().map(|id| {
+            let (installed, signed_in, detail) = probe_account(state, id);
+            let login = logins().lock().unwrap().get(*id).map(|s| s.info.lock().unwrap().clone())
+                .filter(|l| !(signed_in && l["state"] == "pending"));
+            json!({"id":id,"label":label(id),"installed":installed,"signed_in":signed_in,"default":def==*id,"detail":detail,"login":login})
+        }).collect();
+        json!({"default": def, "accounts": accounts})
+    }
+
+    pub fn set_default_account(state: &Path, raw: &str) -> Result<Value, String> {
+        let id = normalize_engine(raw).ok_or_else(|| format!("Unknown provider '{raw}'"))?;
+        let (inst, signed, _) = probe_account(state, id);
+        if !inst {
+            return Err(format!("{} is not installed on this Hive Server.", label(id)));
+        }
+        if !signed {
+            return Err(format!("Sign in to {} on this Hive Server first.", label(id)));
+        }
+        std::fs::write(state.join("engine"), id).map_err(|e| e.to_string())?;
+        Ok(accounts_status(state))
+    }
+
+    fn extract_url(line: &str) -> Option<String> {
+        let s = &line[line.find("https://")?..];
+        let e = s.find(|c: char| c.is_whitespace() || matches!(c, '\x07' | '\x1b' | '"' | '\'')).unwrap_or(s.len());
+        let u = s[..e].trim_end_matches([')', '.', ',']);
+        (u.len() > 12).then(|| u.into())
+    }
+
+    pub fn start_account_login(state: &Path, raw: &str) -> Result<Value, String> {
+        let id = normalize_engine(raw).ok_or_else(|| format!("Unknown provider '{raw}'"))?;
+        let bin = find_bin(state, id).ok_or_else(|| format!("{} is not installed on this Hive Server.", label(id)))?;
+        cache().lock().unwrap().remove(id);
+        if probe_account(state, id).1 {
+            return Ok(accounts_status(state));
+        }
+        let mut child = spawn_login(state, id, &bin)?;
+        let info =
+            Arc::new(Mutex::new(json!({"state":"pending","url":"","code":"","needs_code":id!="codex","error":""})));
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let rx = lines(&mut child);
+        logins().lock().unwrap().insert(id.into(), PendingLogin { info: info.clone(), stdin: stdin.clone() });
+        let (st_c, id_c, info_c, in_c) = (state.to_path_buf(), id.to_string(), info.clone(), stdin);
+        std::thread::spawn(move || {
+            while let Ok(l) = rx.recv() {
+                let mut g = info_c.lock().unwrap();
+                if g["url"].as_str().unwrap_or("").is_empty() {
+                    if let Some(u) =
+                        l.strip_prefix("HIVE_OAUTH_URL ").map(str::trim).map(String::from).or_else(|| extract_url(&l))
+                    {
+                        g["url"] = json!(u);
+                    }
+                }
+                if is_code(&l) && g["code"].as_str().unwrap_or("").is_empty() {
+                    g["code"] = json!(l);
+                }
+            }
+            let _ = child.wait();
+            in_c.lock().unwrap().take();
+            cache().lock().unwrap().remove(&id_c);
+            let ok = probe_account(&st_c, &id_c).1;
+            let mut g = info_c.lock().unwrap();
+            g["state"] = json!(if ok { "signed_in" } else { "failed" });
+            if !ok {
+                g["error"] = json!("Sign-in did not complete.");
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < end
+            && info.lock().unwrap()["url"].as_str().unwrap_or("").is_empty()
+            && info.lock().unwrap()["state"] == "pending"
+        {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(accounts_status(state))
+    }
+
+    pub fn submit_account_code(state: &Path, raw: &str, code: &str) -> Result<Value, String> {
+        let id = normalize_engine(raw).ok_or_else(|| format!("Unknown provider '{raw}'"))?;
+        let code = code.trim();
+        if code.is_empty() {
+            return Err("Paste the sign-in code or callback URL.".into());
+        }
+        let stdin = logins()
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.stdin.clone())
+            .ok_or_else(|| format!("Start {} sign-in first.", label(id)))?;
+        if let Some(ref mut w) = *stdin.lock().unwrap() {
+            writeln!(w, "{code}").map_err(|e| e.to_string())?;
+            w.flush().ok();
+        } else {
+            return Err("Sign-in session ended; click Sign in again.".into());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        cache().lock().unwrap().remove(id);
+        Ok(accounts_status(state))
     }
 }
 

@@ -22,3 +22,10 @@ jobs:
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol
       - run: dotnet build product-design/desktop/windows/HiveIDE.csproj -c Release
+      # The window has to open and stay open: a build that compiles but closes at launch fails here.
+      - shell: pwsh
+        run: |
+          $exe = Get-ChildItem product-design/desktop/windows/bin/Release -Recurse -Filter HiveIDE.exe | Select-Object -First 1
+          $app = Start-Process $exe.FullName -PassThru; Start-Sleep 8
+          if ($app.HasExited) { throw "HiveIDE closed at launch (exit code $($app.ExitCode))" }
+          Stop-Process -Id $app.Id -Force

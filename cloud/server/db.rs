@@ -7,7 +7,7 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '');
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
@@ -64,6 +64,8 @@ impl Db {
         c.execute_batch(SCHEMA).expect("schema");
         for sql in [
             "alter table tasks add column external_ref text default ''",
+            "alter table tasks add column progress text default ''",
+            "alter table tasks add column provider text default ''",
             "alter table projects add column path text default ''",
             "alter table projects add column node text default ''",
             "alter table nodes add column display_name text",
@@ -1016,7 +1018,35 @@ pub mod ops {
         Ok(res)
     }
 
+    pub fn report_progress(
+        hive: &Hive,
+        actor: Actor,
+        phase: &str,
+        summary: &str,
+        blocker: &str,
+    ) -> Result<String, String> {
+        let (phase, summary, blocker) = (phase.trim(), summary.trim(), blocker.trim());
+        if summary.is_empty() && blocker.is_empty() {
+            return Err("Give a progress summary or blocker.".into());
+        }
+        let line = format!(
+            "{}{}{}",
+            if phase.is_empty() { String::new() } else { format!("[{phase}] ") },
+            short(summary, 300),
+            if blocker.is_empty() { String::new() } else { format!(" | blocker: {}", short(blocker, 200)) }
+        );
+        if actor.task_id > 0 {
+            hive.db.run("update tasks set progress=?, updated=? where id=?", args!(line.clone(), now(), actor.task_id));
+            hive.log(actor.agent_id, actor.task_id, 0, "progress", &line);
+            if !blocker.is_empty() {
+                hive.log(0, actor.task_id, 0, "worker", &format!("Task #{} blocker: {line}", actor.task_id));
+            }
+        }
+        Ok(format!("Progress recorded: {line}"))
+    }
+
     pub fn inspect(hive: &Hive, kind: &str, id: i64, name: &str) -> Result<Value, String> {
+        let t_now = now();
         match kind.trim() {
             "project" => {
                 let slug = name.trim();
@@ -1025,34 +1055,62 @@ pub mod ops {
                 }
                 Ok(json!({
                     "project": hive.db.get("select * from projects where lower(slug)=lower(?)", args!(slug)).unwrap_or(json!({"slug":slug})),
-                    "tasks": hive.db.all("select id,request_id,title,status,nodes,level,agent_id,depends_on,outcome,why,need,updated from tasks where lower(project)=lower(?) order by id desc limit 12", args!(slug)),
+                    "tasks": hive.db.all("select id,request_id,title,status,nodes,level,agent_id,depends_on,progress,outcome,why,need,at,updated from tasks where lower(project)=lower(?) order by id desc limit 15", args!(slug)),
                     "rules": hive.db.all("select id,text,scope from rules where active=1 and lower(scope)=lower(?) order by id", args!(format!("project:{slug}"))),
                 }))
             }
             "task" => {
                 let task = hive.db.get("select * from tasks where id=?", args!(id)).ok_or(format!("no task #{id}"))?;
                 let worker = task["agent_id"].as_i64().and_then(|aid| {
-                    hive.db
-                        .get("select id,role,kind,name,status,model,effort,task_id from agents where id=?", args!(aid))
+                    hive.db.get(
+                        "select id,role,kind,name,status,model,effort,task_id,updated from agents where id=?",
+                        args!(aid),
+                    )
                 });
-                let log = hive.db.all("select id,at,who,text from log where task_id=? and who not in ('session input','model input') order by id desc limit 15", args!(id));
+                let log = hive.db.all("select id,at,who,substr(text,1,1200) as text from log where task_id=? and who not in ('session input','model input') order by id desc limit 20", args!(id));
                 let messages = hive.db.all("select id,at,from_task,to_task,kind,hops,text from messages where from_task=? or to_task=? order by id desc limit 10", args!(id, id));
-                Ok(json!({"task":task,"worker":worker,"recent_log":log,"messages":messages}))
+                let last_at =
+                    log.first().and_then(|r| r["at"].as_i64()).or_else(|| task["updated"].as_i64()).unwrap_or(0);
+                let started_at = task["at"].as_i64().unwrap_or(last_at);
+                Ok(
+                    json!({"task":task,"worker":worker,"elapsed_sec":(t_now-started_at).max(0)/1000,"idle_sec":(t_now-last_at).max(0)/1000,"recent_log":log,"messages":messages,"locks":hive.locks()}),
+                )
             }
             "request" => Ok(json!({
                 "request": hive.db.get("select * from requests where id=?", args!(id)).ok_or(format!("no request #{id}"))?,
-                "tasks": hive.db.all("select id,title,project,status,nodes,outcome,why,need from tasks where request_id=? order by id", args!(id)),
+                "tasks": hive.db.all("select id,title,project,status,nodes,progress,outcome,why,need from tasks where request_id=? order by id", args!(id)),
             })),
             "rules" => Ok(
                 json!({"rules": if name.trim().is_empty() { hive.db.all("select id,text,scope,quote from rules where active=1 order by id", &[]) }
                 else { hive.db.all("select id,text,scope,quote from rules where active=1 and lower(scope) like lower(?) order by id", args!(format!("{}%", name.trim()))) }}),
             ),
-            "worker" if id <= 0 => Ok(
-                json!({"workers": hive.db.all("select a.id,a.role,a.kind,a.name,a.status,a.task_id,a.model,t.title,t.project from agents a left join tasks t on t.id=a.task_id where a.status in ('working','idle') order by a.id desc limit 20", &[]), "locks": hive.locks()}),
-            ),
-            "worker" => Ok(
-                json!({"worker": hive.db.get("select id,role,kind,name,status,task_id,model,effort,updated from agents where id=?", args!(id)).ok_or(format!("no worker #{id}"))?}),
-            ),
+            "worker" if id <= 0 => {
+                let mut workers = hive.db.all("select a.id,a.role,a.kind,a.name,a.status,a.task_id,a.model,a.effort,t.title,t.project,t.status as task_status,t.progress,t.why,t.need,t.updated as task_updated from agents a left join tasks t on t.id=a.task_id where a.status in ('working','idle') order by a.id desc limit 20", &[]);
+                for w in &mut workers {
+                    let last = hive.db.get("select at,who,substr(text,1,200) as text from log where task_id=? and who in ('progress','agent','command','tool-item','needs you','done') order by id desc limit 1", args!(w["task_id"].as_i64().unwrap_or(0)));
+                    let last_at = last
+                        .as_ref()
+                        .and_then(|r| r["at"].as_i64())
+                        .or_else(|| w["task_updated"].as_i64())
+                        .unwrap_or(0);
+                    w["idle_sec"] = json!((t_now - last_at).max(0) / 1000);
+                    if let Some(l) = last {
+                        w["last_event"] = json!(format!("[{}] {}", s(&l["who"]), short(&s(&l["text"]), 160)));
+                    }
+                }
+                Ok(json!({"workers": workers, "locks": hive.locks()}))
+            }
+            "worker" => {
+                let w = hive
+                    .db
+                    .get(
+                        "select id,role,kind,name,status,task_id,model,effort,updated from agents where id=?",
+                        args!(id),
+                    )
+                    .ok_or(format!("no worker #{id}"))?;
+                let recent = hive.db.all("select id,at,who,substr(text,1,400) as text from log where task_id=? and who not in ('session input','model input') order by id desc limit 10", args!(w["task_id"].as_i64().unwrap_or(0)));
+                Ok(json!({"worker": w, "recent_log": recent, "locks": hive.locks()}))
+            }
             other => Err(format!("unknown inspect kind '{other}'")),
         }
     }

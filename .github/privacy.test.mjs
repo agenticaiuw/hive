@@ -109,12 +109,12 @@ function commits(format, range = 'HEAD') {
   return log.split('\x01').filter(c => c.includes('\0')).map(c => c.trim().split('\0')).map(([h, m]) => [`commit ${h}`, m])
 }
 
-// Legacy commit 79c32df7 (PR #15) was merged onto public main with a personal author email;
-// keep scanning all commits *after* it so new commits never leak personal emails without failing CI forever.
+// Public main through 1724c57d634e includes legacy personal author emails (PRs #15–#17 and #20).
+// The owner approved this baseline; keep scanning every later commit's author and committer.
 function authorEmailRange() {
   try {
-    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '79c32df7', 'HEAD'], { stdio: 'ignore' })
-    return '79c32df7..HEAD'
+    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '1724c57d634e', 'HEAD'], { stdio: 'ignore' })
+    return '1724c57d634e..HEAD'
   } catch {
     return 'HEAD'
   }

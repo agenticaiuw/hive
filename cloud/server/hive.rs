@@ -21,9 +21,11 @@ struct TurnEvidence {
     done_checks: u8,
 }
 
+#[derive(Clone)]
 pub enum Engine {
     Codex { cmd: String, env: Vec<(String, String)> },
     Claude { cmd: String, env: Vec<(String, String)> },
+    Antigravity { cmd: String, env: Vec<(String, String)> },
 }
 
 pub struct Hive {
@@ -38,6 +40,7 @@ pub struct Hive {
     rechecked: Mutex<HashSet<i64>>,
     evidence: Mutex<HashMap<i64, TurnEvidence>>,
     last: Mutex<HashMap<i64, String>>,
+    monitors: Mutex<HashMap<i64, (i64, u8)>>,
     pub(crate) locks: Mutex<HashMap<String, (i64, i64)>>,
     assignments: Mutex<()>,
     changed: (Mutex<u64>, Condvar),
@@ -51,15 +54,25 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
     ("hard", "gpt-6.1-sol", "medium"),
     ("hardest", "gpt-6-astra", "high"),
 ];
-pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-terra", "low");
+pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
     ("easy", "claude-haiku-5-5", "low"),
     ("normal", "claude-sonnet-5-5", "medium"),
     ("hard", "claude-opus-5-5", "high"),
     ("hardest", "claude-opus-5-5", "xhigh"),
 ];
-pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "low");
+pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
+pub const AGY_LEVELS: [(&str, &str, &str); 4] = [
+    ("easy", "gemini-4-carbon-low", "low"),
+    ("normal", "gemini-4-neon-medium", "medium"),
+    ("hard", "gemini-4-neon-high", "high"),
+    ("hardest", "gemini-4-neon-xhigh", "xhigh"),
+];
+pub(crate) const AGY_PLANNER: (&str, &str) = ("gemini-4-neon-medium", "medium");
 const CLAUDE_AGENT: &str = "claude-agent";
+const AGY_AGENT: &str = "agy";
+const STALL_MS: i64 = 240_000;
+const MAX_STALL_CHECKS: u8 = 2;
 pub(crate) const PHONE_ID: &str = "phone-iphone";
 const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
 const RECHECK: &str = "Before stopping for the owner: is this truly only theirs (a decision, one-way door, or biometric)? If you need another device node, call request_help(kind=\"capability\", ...). Otherwise keep going; if truly theirs, end the same way again.";
@@ -145,6 +158,7 @@ impl Hive {
             rechecked: Mutex::new(HashSet::new()),
             evidence: Mutex::new(HashMap::new()),
             last: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             assignments: Mutex::new(()),
             changed: (Mutex::new(0), Condvar::new()),
@@ -154,25 +168,73 @@ impl Hive {
     }
 
     pub fn engine_name(&self) -> &'static str {
-        if matches!(self.engine, Engine::Claude { .. }) {
-            "claude"
-        } else {
-            "codex"
+        Self::engine_id(&self.engine)
+    }
+    fn engine_id(e: &Engine) -> &'static str {
+        match e {
+            Engine::Claude { .. } => "claude",
+            Engine::Antigravity { .. } => "antigravity",
+            Engine::Codex { .. } => "codex",
         }
     }
-
-    fn worker_kind(&self) -> &'static str {
-        if matches!(self.engine, Engine::Claude { .. }) {
-            CLAUDE_AGENT
-        } else {
-            "codex"
+    fn worker_kind_for(e: &Engine) -> &'static str {
+        match e {
+            Engine::Claude { .. } => CLAUDE_AGENT,
+            Engine::Antigravity { .. } => AGY_AGENT,
+            Engine::Codex { .. } => "codex",
         }
     }
-
+    pub fn model_for_engine(e: &Engine, level: &str) -> (&'static str, &'static str) {
+        let t = match e {
+            Engine::Claude { .. } => &CLAUDE_LEVELS,
+            Engine::Antigravity { .. } => &AGY_LEVELS,
+            Engine::Codex { .. } => &LEVELS,
+        };
+        let (_, m, eff) = t.iter().find(|l| l.0 == level).copied().unwrap_or(t[1]);
+        (m, eff)
+    }
     pub fn model_for(&self, level: &str) -> (&'static str, &'static str) {
-        let t = if matches!(self.engine, Engine::Claude { .. }) { &CLAUDE_LEVELS } else { &LEVELS };
-        let (_, m, e) = t.iter().find(|l| l.0 == level).copied().unwrap_or(t[1]);
-        (m, e)
+        Self::model_for_engine(&self.engine, level)
+    }
+    fn mk_engine(state: &Path, id: &str, bin: &Path) -> Engine {
+        let (cmd, env) = (bin.to_string_lossy().into(), crate::setup::engine_env(state, id));
+        match id {
+            "claude" => Engine::Claude { cmd, env },
+            "antigravity" => Engine::Antigravity { cmd, env },
+            _ => Engine::Codex { cmd, env },
+        }
+    }
+    pub fn resolve_engine(&self, requested: &str) -> Result<Engine, String> {
+        let req = requested.trim();
+        let target = if req.is_empty() || req.eq_ignore_ascii_case("auto") {
+            let def = crate::setup::engine(&self.state);
+            if def != self.engine_name() {
+                if let Some(bin) = crate::setup::find_bin(&self.state, &def) {
+                    if crate::setup::probe_account(&self.state, &def).1 {
+                        return Ok(Self::mk_engine(&self.state, &def, &bin));
+                    }
+                }
+            }
+            return Ok(self.engine.clone());
+        } else {
+            crate::setup::normalize_engine(req)
+                .ok_or_else(|| format!("Unknown AI provider '{req}' (use codex|claude|antigravity)."))?
+        };
+        let stub = match &self.engine {
+            Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } => cmd.is_empty(),
+        };
+        if target == self.engine_name() && stub {
+            return Ok(self.engine.clone());
+        }
+        let bin = crate::setup::find_bin(&self.state, target)
+            .ok_or_else(|| format!("{} is not installed on this Hive Server.", crate::setup::label(target)))?;
+        if !crate::setup::probe_account(&self.state, target).1 {
+            return Err(format!(
+                "{} is not signed in on this Hive Server. Open Accounts to sign in on the server.",
+                crate::setup::label(target)
+            ));
+        }
+        Ok(Self::mk_engine(&self.state, target, &bin))
     }
 
     pub fn start_phone(&self) {
@@ -216,13 +278,57 @@ impl Hive {
     }
 
     pub fn log(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
-        let body =
-            if matches!(who, "tool-item" | "orchestrator input" | "session input" | "model input") { text.to_string() } else { short(text, 20000) };
+        let t_now = now();
+        let body = if matches!(who, "tool-item" | "orchestrator input" | "session input" | "model input") {
+            text.to_string()
+        } else {
+            short(text, 20000)
+        };
         self.db.run(
             "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
-            args!(now(), agent, task, request, who, body),
+            args!(t_now, agent, task, request, who, body),
         );
+        if agent > 0 && task > 0 && matches!(who, "agent" | "command" | "tool-item" | "files" | "progress") {
+            self.db.run("update tasks set updated=? where id=? and status='working'", args!(t_now, task));
+        }
         self.bump();
+    }
+
+    pub(crate) fn maybe_schedule_monitor(&self, task: i64, reason: &str, prompt: &str) -> bool {
+        if task <= 0 {
+            return false;
+        }
+        let node = format!("monitor:#{task}");
+        if self
+            .db
+            .get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone()))
+            .is_some()
+        {
+            return false;
+        }
+        let t_now = now();
+        if reason == "stall" {
+            let last_act = self
+                .db
+                .get("select coalesce(updated,at,0) as u from tasks where id=?", args!(task))
+                .and_then(|r| r["u"].as_i64())
+                .unwrap_or(0);
+            let mut m = self.monitors.lock().unwrap();
+            let e = m.entry(task).or_insert((0, 0));
+            if last_act > e.0 {
+                e.1 = 0;
+            }
+            if e.1 >= MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < STALL_MS) {
+                return false;
+            }
+            *e = (t_now, e.1 + 1);
+        }
+        let rid = self.db.run(
+            "insert into requests(at,node,agent,text,context) values(?,?,'',?,?)",
+            args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason}).to_string()),
+        );
+        self.log(0, task, rid, "hive", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
+        true
     }
 
     pub fn run(self: &Arc<Self>) {
@@ -312,15 +418,20 @@ impl Hive {
                 self.db.run("update tasks set updated=? where id=?", args!(now(), id));
             }
         }
+        for t in self.db.all("select t.id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and a.kind!='claude' and coalesce(t.updated,t.at,0)<=?", args!(now() - STALL_MS)) {
+            let (id, title, mins) = (t["id"].as_i64().unwrap_or(0), s(&t["title"]), ((now() - t["last_act"].as_i64().unwrap_or(0)).max(0) / 60_000).max(1));
+            self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+        }
     }
 
     fn resume_working(self: &Arc<Self>) {
-        for a in self.db.all(
-            "select id from agents where kind=? and status='working' and thread is not null",
-            args!(self.worker_kind()),
-        ) {
-            let aid = a["id"].as_i64().unwrap_or(0);
-            self.spawn_turn(aid, "Hive restarted while you were working. Carry on with your task.".into());
+        for a in
+            self.db.all("select id from agents where kind!='claude' and status='working' and thread is not null", &[])
+        {
+            self.spawn_turn(
+                a["id"].as_i64().unwrap_or(0),
+                "Hive restarted while you were working. Carry on with your task.".into(),
+            );
         }
     }
 
@@ -334,6 +445,20 @@ impl Hive {
             }
         };
         let nodes = if t["nodes"].is_array() { t["nodes"].clone() } else { json!(["vm"]) };
+        let req_row = self.db.get("select agent, context from requests where id=?", args!(request));
+        let req_prov = req_row
+            .as_ref()
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .map(|c| s(&c["provider"]))
+            .unwrap_or_default();
+        let prov = {
+            let p = s(&t["provider"]);
+            if !p.trim().is_empty() {
+                p.trim().into()
+            } else {
+                req_prov
+            }
+        };
         let (every, dep, cont, proj) = (
             t["every"].as_i64().unwrap_or(0).max(0),
             t["depends_on"].as_i64().unwrap_or(0).max(0),
@@ -341,21 +466,12 @@ impl Hive {
             s(&t["project"]).trim().to_string(),
         );
         ops::touch_project(self, &proj, &nodes);
-        let tid = self.db.run(
-            "insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated) values(?,?,?,?,?,?,?,?,?,?,?)",
-            args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now()),
-        );
-        if let Some(req) = self
-            .db
-            .get("select agent from requests where id=?", args!(request))
-            .map(|r| s(&r["agent"]))
-            .filter(|x| !x.is_empty())
-        {
+        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider) values(?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov));
+        if let Some(req) = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()) {
             let aid = self.agent_for_session(&req, tid);
             self.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
         }
         self.log(0, tid, request, "hive", &format!("New task #{tid}: {}", s(&t["title"])));
-        self.bump();
         tid
     }
 
@@ -483,7 +599,19 @@ impl Hive {
         if !matches!(s(&task["status"]).as_str(), "open" | "working" | "queued") {
             return;
         }
-        let ((model, effort), kind) = (self.model_for(&s(&task["level"])), self.worker_kind());
+        let eng = match self.resolve_engine(&s(&task["provider"])) {
+            Ok(e) => e,
+            Err(e) => {
+                self.db.run(
+                    "update tasks set status='needs', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
+                    args!(e.clone(), now(), task_id),
+                );
+                self.log(0, task_id, 0, "hive", &e);
+                self.bump();
+                return;
+            }
+        };
+        let ((model, effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0
@@ -551,8 +679,9 @@ impl Hive {
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
+        let eng = self.resolve_engine(&s(&task["provider"]))?;
         let ((model, effort), cwd, token) =
-            (self.model_for(&s(&task["level"])), self.cwd(&task), crate::api::random(24));
+            (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
@@ -566,7 +695,8 @@ impl Hive {
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", now()));
-        let (mut cmd, prompt) = match &self.engine {
+        let mut agy_home: Option<PathBuf> = None;
+        let (mut cmd, prompt) = match &eng {
             Engine::Claude { cmd, env } => {
                 let mut c = runner::base_cmd(cmd, env, &cwd);
                 c.args([
@@ -623,16 +753,45 @@ impl Hive {
                     (c, text.to_string())
                 }
             }
+            Engine::Antigravity { cmd, env } => {
+                std::fs::write(&schema_file, end_schema().to_string()).ok();
+                let (h, e) = runner::agy_env(&self.state, env, &token, Some(&mcp_url))?;
+                agy_home = h;
+                let mut c = runner::base_cmd(cmd, &e, &cwd);
+                c.args([
+                    "--output-format",
+                    "stream-json",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--model",
+                    model,
+                    "--effort",
+                    effort,
+                    "--json-schema",
+                    &schema_file.to_string_lossy(),
+                ]);
+                if !fresh {
+                    c.args(["--conversation", &thread]);
+                }
+                let msg = if fresh { format!("{sys}\n\n{text}") } else { text.to_string() };
+                c.args(["--print", &short(&msg, 110_000)]);
+                (c, String::new())
+            }
         };
         let mut child = cmd.spawn().map_err(|e| {
             self.mcp.lock().unwrap().remove(&token);
             std::fs::remove_file(&schema_file).ok();
-            format!("couldn't start {}: {e}", self.engine_name())
+            if let Some(h) = &agy_home {
+                std::fs::remove_dir_all(h).ok();
+            }
+            format!("couldn't start {}: {e}", Self::engine_id(&eng))
         })?;
         if let Some(mut stdin) = child.stdin.take() {
-            std::thread::spawn(move || {
-                stdin.write_all(prompt.as_bytes()).ok();
-            });
+            if !prompt.is_empty() {
+                std::thread::spawn(move || {
+                    stdin.write_all(prompt.as_bytes()).ok();
+                });
+            }
         }
         let stdout = child.stdout.take().unwrap();
         let slot = Arc::new(Mutex::new(Some(child)));
@@ -680,6 +839,9 @@ impl Hive {
         }
         self.mcp.lock().unwrap().remove(&token);
         std::fs::remove_file(&schema_file).ok();
+        if let Some(h) = &agy_home {
+            std::fs::remove_dir_all(h).ok();
+        }
         self.release_all(agent);
         if let Some(e) = err_msg {
             self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
@@ -843,27 +1005,48 @@ impl Hive {
     }
 
     fn finish(&self, agent: i64, task: i64, e: &Value) -> bool {
-        let info = self.db.get("select project, title from tasks where id=?", args!(task)).unwrap_or(json!({}));
-        let (proj, title) = (s(&info["project"]), s(&info["title"]));
+        let info =
+            self.db.get("select request_id, project, title from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let (req_id, proj, title) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]));
         if e["done"] == true {
             let out = s(&e["outcome"]);
-            self.db.run("update tasks set status='done', outcome=?, updated=? where id=?", args!(out, now(), task));
+            let prog = format!("[done] {}", short(&out, 240));
+            self.db.run(
+                "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
+                args!(out, prog, now(), task),
+            );
             self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
             self.log(0, task, 0, "worker", &format!("Task #{task} ({title}) done: {}", short(&out, 240)));
+            if !self.local.is_empty() && req_id > 0 {
+                let total = self
+                    .db
+                    .get("select count(*) as n from tasks where request_id=?", args!(req_id))
+                    .and_then(|r| r["n"].as_i64())
+                    .unwrap_or(0);
+                let left = self.db.get("select count(*) as n from tasks where request_id=? and status in ('open','queued','working','needs')", args!(req_id)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+                if total > 1 && left == 0 {
+                    self.maybe_schedule_monitor(task, "complete", &format!("All {total} tasks for request #{req_id} finished (last #{task}: {title}). Inspect outcomes, verify quality, and synthesize a concise update (or reply empty string if already clear)."));
+                }
+            }
         } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
             let (why, need) = (s(&e["why"]), s(&e["need"]));
+            let prog = format!("[blocked] {}", short(&need, 240));
             self.db.run(
-                "update tasks set status='needs', why=?, need=?, updated=? where id=?",
-                args!(why, need, now(), task),
+                "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+                args!(why, need, prog, now(), task),
             );
             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
             self.log(0, task, 0, "worker", &format!("Task #{task} ({title}) needs owner: {}", short(&need, 200)));
+            if !self.local.is_empty() {
+                self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({title}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear)."));
+            }
         } else {
             return false;
         }
+        self.monitors.lock().unwrap().remove(&task);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
         self.evidence.lock().unwrap().remove(&agent);
@@ -1094,7 +1277,19 @@ impl Hive {
         }
     }
 
-    pub(crate) fn run_orchestrator_tool(&self, name: &str, a: &Value) -> (bool, String, Vec<String>) {
+    pub(crate) fn run_orchestrator_tool(self: &Arc<Self>, name: &str, a: &Value) -> (bool, String, Vec<String>) {
+        let id = crate::api::random(12);
+        let rec = |st: &str, out: &str| {
+            self.log(
+                0,
+                0,
+                0,
+                "tool-item",
+                &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)})
+                    .to_string(),
+            )
+        };
+        rec("inProgress", "");
         let res = match name {
             "inspect" => {
                 ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| v.to_string())
@@ -1107,11 +1302,77 @@ impl Hive {
             ))
             .unwrap_or_default()),
             "memory" => ops::memory(self, a).map(|v| v.to_string()),
-            _ => Err(format!("Orchestrator agent is read-only for tool '{name}'; delegate execution to a worker.")),
+            "manage_worker" => {
+                let (act, tid) = (s(&a["action"]), a["task"].as_i64().unwrap_or(0));
+                match act.trim() {
+                    "check_in" => {
+                        let msg = {
+                            let t = s(&a["text"]);
+                            if t.trim().is_empty() {
+                                "Orchestrator check-in: call report_progress with your current phase, progress, and any blockers.".into()
+                            } else {
+                                t
+                            }
+                        };
+                        self.message_task(tid, 0, &msg, "orchestrator")
+                            .map(|_| format!("Check-in sent to task #{tid}."))
+                    }
+                    "message" => self
+                        .message_task(tid, 0, &s(&a["text"]), "orchestrator")
+                        .map(|_| format!("Sent message to task #{tid}.")),
+                    "grant" => ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&a["nodes"])).map(|ns| {
+                        let _ = self.message_task(
+                            tid,
+                            0,
+                            "Orchestrator granted additional device nodes; updated tools are active.",
+                            "hive",
+                        );
+                        format!("Task #{tid} nodes: {}", ns.join(", "))
+                    }),
+                    "start" => self.start_now(tid).map(|_| format!("Started queued task #{tid}.")),
+                    "drop" => {
+                        self.drop_task(tid);
+                        Ok(format!("Dropped task #{tid}."))
+                    }
+                    other => {
+                        Err(format!("Unknown manage_worker action '{other}' (use check_in|message|grant|start|drop)."))
+                    }
+                }
+            }
+            "rule" => match s(&a["action"]).trim() {
+                "" | "add" => ops::add_rule_replacing(
+                    self,
+                    &s(&a["text"]),
+                    &s(&a["quote"]),
+                    &s(&a["scope"]),
+                    a["replaces"].as_i64().unwrap_or(0),
+                )
+                .map(|r| format!("Saved as R{r}.")),
+                "update" => ops::update_rule(
+                    self,
+                    Actor::orchestrator(),
+                    a["id"].as_i64().unwrap_or(0),
+                    a["text"].as_str(),
+                    a["scope"].as_str(),
+                )
+                .map(|v| format!("Updated R{}.", v["id"])),
+                "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0))
+                    .map(|_| "Deleted rule.".into()),
+                other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
+            },
+            "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
+            "reinstall" => ops::reinstall(self, Actor::orchestrator()).map(|r| r.message),
+            _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
-            Ok(t) => (true, t, vec![]),
-            Err(e) => (false, e, vec![]),
+            Ok(t) => {
+                rec("completed", &t);
+                (true, t, vec![])
+            }
+            Err(e) => {
+                rec("failed", &e);
+                (false, e, vec![])
+            }
         }
     }
 
@@ -1235,6 +1496,10 @@ impl Hive {
             }
             "request_help" => {
                 return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &s(&a["node"])).map(|m| json!(m))
+            }
+            "report_progress" => {
+                return ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))
+                    .map(|m| json!(m))
             }
             "history" => {
                 return Ok(json!(serde_json::to_string(&self.history(
@@ -1510,6 +1775,57 @@ pub mod runner {
         })
     }
 
+    pub fn agy_env(
+        state: &Path,
+        env: &[(String, String)],
+        token: &str,
+        mcp_url: Option<&str>,
+    ) -> Result<(Option<PathBuf>, Vec<(String, String)>), String> {
+        let Some(url) = mcp_url else { return Ok((None, env.to_vec())) };
+        let real = env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| state.to_path_buf());
+        let tmp = state.join(format!("agy-home-{token}"));
+        let link_except = |src: &Path, dst: &Path, skip: &str| {
+            std::fs::create_dir_all(dst).ok();
+            #[cfg(unix)]
+            if let Ok(rd) = std::fs::read_dir(src) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name();
+                    if name.to_string_lossy() != skip {
+                        std::os::unix::fs::symlink(ent.path(), dst.join(&name)).ok();
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (src, skip);
+        };
+        link_except(&real, &tmp, ".gemini");
+        link_except(&real.join(".gemini"), &tmp.join(".gemini"), "antigravity");
+        let agy_dir = tmp.join(".gemini").join("antigravity");
+        link_except(&real.join(".gemini").join("antigravity"), &agy_dir, "mcp_config.json");
+        std::fs::write(agy_dir.join("mcp_config.json"), json!({"mcpServers":{"hive":{"url":url}}}).to_string())
+            .map_err(|e| format!("couldn't write agy mcp_config.json: {e}"))?;
+        let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME").cloned().collect();
+        next.push(("HOME".into(), tmp.to_string_lossy().into()));
+        Ok((Some(tmp), next))
+    }
+
+    fn usage_obj(u: &Value) -> Option<Value> {
+        let o = u.as_object()?;
+        let g = |k: &str| o.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let (i, out) = (g("input_tokens"), g("output_tokens"));
+        let c = g("cached_input_tokens")
+            + g("cache_read_tokens")
+            + g("cache_read_input_tokens")
+            + g("cache_creation_input_tokens");
+        let tot = g("total_tokens").max(i + out + g("cache_read_input_tokens") + g("cache_creation_input_tokens"));
+        (tot > 0).then(|| json!({"totalTokens": tot, "inputTokens": i, "outputTokens": out, "cachedInputTokens": c}))
+    }
+
     #[derive(Default)]
     pub struct StreamParser {
         session: String,
@@ -1517,17 +1833,17 @@ pub mod runner {
     }
 
     impl StreamParser {
+        fn session(&mut self, id: Option<&str>, out: &mut Vec<Ev>) {
+            if let Some(id) = id {
+                self.session = id.into();
+                out.push(Ev::Session(id.into()));
+            }
+        }
+
         pub fn parse(&mut self, m: &Value) -> Vec<Ev> {
             let mut out = vec![];
-            let kind = m["type"].as_str().unwrap_or("");
-            match kind {
-                // Codex `exec --json` events
-                "thread.started" => {
-                    if let Some(id) = m["thread_id"].as_str() {
-                        self.session = id.into();
-                        out.push(Ev::Session(id.into()));
-                    }
-                }
+            match m["type"].as_str().unwrap_or("") {
+                "thread.started" => self.session(m["thread_id"].as_str(), &mut out),
                 "item.completed" => {
                     let it = &m["item"];
                     match it["type"].as_str().unwrap_or("") {
@@ -1540,40 +1856,32 @@ pub mod runner {
                         "command_execution" | "commandExecution" => {
                             let failed = it["exit_code"].as_i64().or(it["exitCode"].as_i64()).is_some_and(|c| c != 0)
                                 || s(&it["status"]) == "failed";
-                            let body = format!(
-                                "$ {}\n{}",
-                                s(&it["command"]),
-                                short(
-                                    &s(&it["aggregated_output"])
-                                        .is_empty()
-                                        .then(|| s(&it["aggregatedOutput"]))
-                                        .unwrap_or_else(|| s(&it["aggregated_output"])),
-                                    3000
-                                )
-                            );
-                            out.push(Ev::Command { text: body, failed });
+                            let agg = {
+                                let a = s(&it["aggregated_output"]);
+                                if a.is_empty() {
+                                    s(&it["aggregatedOutput"])
+                                } else {
+                                    a
+                                }
+                            };
+                            out.push(Ev::Command {
+                                text: format!("$ {}\n{}", s(&it["command"]), short(&agg, 3000)),
+                                failed,
+                            });
                         }
                         "file_change" | "fileChange" => out.push(Ev::Log("files", short(&it.to_string(), 400))),
                         _ => {}
                     }
                 }
                 "turn.completed" => {
-                    if let Some(u) = m["usage"].as_object() {
-                        let g = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
-                        let (i, o, c) = (g("input_tokens"), g("output_tokens"), g("cached_input_tokens"));
-                        if i + o > 0 && !self.session.is_empty() {
-                            out.push(Ev::Usage(self.session.clone(), json!({"totalTokens": i + o, "inputTokens": i, "outputTokens": o, "cachedInputTokens": c})));
+                    if !self.session.is_empty() {
+                        if let Some(u) = usage_obj(&m["usage"]) {
+                            out.push(Ev::Usage(self.session.clone(), u));
                         }
                     }
                 }
                 "turn.failed" => out.push(Ev::Error(s(&m["error"]["message"]))),
-                // Claude Code `stream-json` events
-                "system" if m["subtype"] == "init" => {
-                    if let Some(id) = m["session_id"].as_str() {
-                        self.session = id.into();
-                        out.push(Ev::Session(id.into()));
-                    }
-                }
+                "system" if m["subtype"] == "init" => self.session(m["session_id"].as_str(), &mut out),
                 "assistant" if m["parent_tool_use_id"].is_null() => {
                     for b in m["message"]["content"].as_array().into_iter().flatten() {
                         let i = &b["input"];
@@ -1614,97 +1922,124 @@ pub mod runner {
                         out.push(Ev::Error(if r.is_empty() { sub.into() } else { r }));
                     }
                 }
+                "" => match m["event"].as_str().unwrap_or("") {
+                    "init" => self.session(m["conversation_id"].as_str(), &mut out),
+                    "step_update" if m["step_update"]["state"] == "DONE" => {
+                        let su = &m["step_update"];
+                        match su["step_type"].as_str().unwrap_or("") {
+                            "run_command" => out.push(Ev::Command {
+                                text: format!("$ {}", s(&su["command"])),
+                                failed: su["exit_code"].as_i64().is_some_and(|c| c != 0),
+                            }),
+                            "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+                                out.push(Ev::Log("files", s(&su["path"])))
+                            }
+                            _ => {}
+                        }
+                    }
+                    "result" => {
+                        let r = &m["result"];
+                        if self.session.is_empty() {
+                            self.session(r["conversation_id"].as_str(), &mut out);
+                        }
+                        if !self.session.is_empty() {
+                            if let Some(u) = usage_obj(&r["usage"]) {
+                                out.push(Ev::Usage(self.session.clone(), u));
+                            }
+                        }
+                        let st = s(&r["status"]);
+                        if !st.is_empty() && st != "SUCCESS" {
+                            let err = s(&r["error"]);
+                            out.push(Ev::Error(if err.is_empty() { st } else { err }));
+                        } else if r["structured_output"].is_object() {
+                            out.push(Ev::Text(r["structured_output"].to_string()));
+                        } else if !text_of(&r["response"]).trim().is_empty() {
+                            out.push(Ev::Text(text_of(&r["response"])));
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
             out
         }
     }
 
-    pub fn plan_claude(
-        cmd: &str,
-        env: &[(String, String)],
-        cwd: &Path,
-        model: (&str, &str),
-        prompt: &str,
-        schema: &Value,
-        input: &str,
-        mcp: Option<&str>,
-    ) -> Result<(Value, Option<Value>), String> {
-        let mut c = base_cmd(cmd, env, cwd);
-        c.args([
-            "-p",
-            "--output-format",
-            "json",
-            "--json-schema",
-            &schema.to_string(),
-            "--model",
-            model.0,
-            "--effort",
-            model.1,
-            "--append-system-prompt",
-            prompt,
-            "--strict-mcp-config",
-            "--permission-mode",
-            "plan",
-            "--no-session-persistence",
-            "--settings",
-            NO_HOOKS,
-        ]);
-        if let Some(cfg) = mcp {
-            c.args(["--mcp-config", cfg]);
+    fn plan_err(who: &str, out: &str, err: &str, e: String) -> String {
+        if out.trim().is_empty() && !err.trim().is_empty() {
+            format!("{who} failed: {}", err.trim())
+        } else {
+            e
         }
-        let (out, err) = run_timed(c, input, 240)?;
-        parse_claude_plan(&out).map_err(|e| {
-            if out.trim().is_empty() && !err.trim().is_empty() {
-                format!("Claude Code failed: {}", err.trim())
-            } else {
-                e
-            }
-        })
     }
 
-    pub fn plan_codex(
-        cmd: &str,
-        env: &[(String, String)],
+    pub fn plan(
+        eng: &Engine,
         cwd: &Path,
         state: &Path,
-        model: (&str, &str),
         prompt: &str,
         schema: &Value,
         input: &str,
         mcp_url: Option<&str>,
     ) -> Result<(Value, Option<Value>), String> {
         let sf = state.join(format!("plan-schema-{}.json", now()));
-        std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
-        let mut c = base_cmd(cmd, env, cwd);
-        c.args([
-            "exec",
-            "--json",
-            "--ignore-user-config",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "-s",
-            "read-only",
-            "-C",
-            &cwd.to_string_lossy(),
-            "-m",
-            model.0,
-            "-c",
-            &format!("model_reasoning_effort=\"{}\"", model.1),
-            "--output-schema",
-            &sf.to_string_lossy(),
-        ]);
-        if let Some(url) = mcp_url {
-            c.args(["-c", &format!("mcp_servers.hive.url=\"{url}\"")]);
-        }
-        c.arg("-");
-        let res = run_timed(c, &format!("{prompt}\n\n{input}"), 240);
-        std::fs::remove_file(&sf).ok();
-        let (out, err) = res?;
-        let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
-        for l in out.lines() {
-            if let Ok(v) = serde_json::from_str::<Value>(l) {
-                for ev in p.parse(&v) {
+        match eng {
+            Engine::Claude { cmd, env } => {
+                let mut c = base_cmd(cmd, env, cwd);
+                c.args([
+                    "-p",
+                    "--output-format",
+                    "json",
+                    "--json-schema",
+                    &schema.to_string(),
+                    "--model",
+                    CLAUDE_PLANNER.0,
+                    "--effort",
+                    CLAUDE_PLANNER.1,
+                    "--append-system-prompt",
+                    prompt,
+                    "--strict-mcp-config",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--dangerously-skip-permissions",
+                    "--no-session-persistence",
+                    "--settings",
+                    NO_HOOKS,
+                ]);
+                if let Some(u) = mcp_url {
+                    c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
+                }
+                let (out, err) = run_timed(c, input, 420)?;
+                parse_claude_plan(&out).map_err(|e| plan_err("Claude Code", &out, &err, e))
+            }
+            Engine::Codex { cmd, env } => {
+                std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
+                let mut c = base_cmd(cmd, env, cwd);
+                c.args([
+                    "exec",
+                    "--json",
+                    "--ignore-user-config",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "-C",
+                    &cwd.to_string_lossy(),
+                    "-m",
+                    PLANNER_MODEL.0,
+                    "-c",
+                    &format!("model_reasoning_effort=\"{}\"", PLANNER_MODEL.1),
+                    "--output-schema",
+                    &sf.to_string_lossy(),
+                ]);
+                if let Some(u) = mcp_url {
+                    c.args(["-c", &format!("mcp_servers.hive.url=\"{u}\"")]);
+                }
+                c.arg("-");
+                let res = run_timed(c, &format!("{prompt}\n\n{input}"), 420);
+                std::fs::remove_file(&sf).ok();
+                let (out, err) = res?;
+                let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
+                for ev in out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).flat_map(|v| p.parse(&v)) {
                     match ev {
                         Ev::Text(t) => last = t,
                         Ev::Usage(_, u) => usage = Some(u),
@@ -1712,18 +2047,38 @@ pub mod runner {
                         _ => {}
                     }
                 }
+                if let Some(e) = fail {
+                    return Err(format!("planner error: {e}"));
+                }
+                parse_json_text(&last).map(|v| (v, usage)).map_err(|e| plan_err("Codex", &last, &err, e))
+            }
+            Engine::Antigravity { cmd, env } => {
+                std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
+                let (agy_home, e) = agy_env(state, env, &crate::api::random(12), mcp_url)?;
+                let mut c = base_cmd(cmd, &e, cwd);
+                c.args([
+                    "--output-format",
+                    "json",
+                    "--json-schema",
+                    &sf.to_string_lossy(),
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--model",
+                    AGY_PLANNER.0,
+                    "--effort",
+                    AGY_PLANNER.1,
+                    "--print",
+                    &short(&format!("{prompt}\n\n{input}"), 110_000),
+                ]);
+                let res = run_timed(c, "", 420);
+                std::fs::remove_file(&sf).ok();
+                if let Some(h) = agy_home {
+                    std::fs::remove_dir_all(h).ok();
+                }
+                let (out, err) = res?;
+                parse_agy_plan(&out).map_err(|e| plan_err("Antigravity", &out, &err, e))
             }
         }
-        if let Some(e) = fail {
-            return Err(format!("planner error: {e}"));
-        }
-        parse_json_text(&last).map(|v| (v, usage)).map_err(|e| {
-            if last.is_empty() && !err.trim().is_empty() {
-                format!("Codex failed: {}", err.trim())
-            } else {
-                e
-            }
-        })
     }
 
     fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String), String> {
@@ -1732,7 +2087,9 @@ pub mod runner {
             (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let data = input.to_string();
         std::thread::spawn(move || {
-            stdin.write_all(data.as_bytes()).ok();
+            if !data.is_empty() {
+                stdin.write_all(data.as_bytes()).ok();
+            }
         });
         let ((tx, rx), (etx, erx)) = (mpsc::channel(), mpsc::channel());
         std::thread::spawn(move || {
@@ -1754,6 +2111,31 @@ pub mod runner {
         ))
     }
 
+    fn extract_plan(r: &Value, key: &str) -> Result<(Value, Option<Value>), String> {
+        let usage = usage_obj(&r["usage"]);
+        if r["structured_output"].is_object() {
+            Ok((r["structured_output"].clone(), usage))
+        } else {
+            parse_json_text(&text_of(&r[key])).map(|v| (v, usage))
+        }
+    }
+
+    pub fn parse_agy_plan(out: &str) -> Result<(Value, Option<Value>), String> {
+        let t = out.trim();
+        let r: Value = serde_json::from_str(t).or_else(|_| {
+            t.lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .ok_or_else(|| format!("Antigravity said: {t}"))
+        })?;
+        let st = s(&r["status"]);
+        if !st.is_empty() && st != "SUCCESS" {
+            let msg = s(&r["error"]);
+            return Err(format!("planner error: {}", if msg.is_empty() { st } else { msg }));
+        }
+        extract_plan(&r, "response")
+    }
+
     pub fn parse_claude_plan(out: &str) -> Result<(Value, Option<Value>), String> {
         let t = out.trim();
         let parsed: Value = serde_json::from_str(t).or_else(|_| {
@@ -1773,20 +2155,7 @@ pub mod runner {
             let msg = text_of(&r["result"]);
             return Err(format!("planner error: {}", if msg.is_empty() { sub } else { &msg }));
         }
-        let usage = r.get("usage").and_then(Value::as_object).and_then(|u| {
-            let g = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
-            let (i, o, c) = (
-                g("input_tokens"),
-                g("output_tokens"),
-                g("cache_read_input_tokens") + g("cache_creation_input_tokens"),
-            );
-            (i + o + c > 0)
-                .then(|| json!({"totalTokens": i + o + c, "inputTokens": i, "outputTokens": o, "cachedInputTokens": c}))
-        });
-        if r["structured_output"].is_object() {
-            return Ok((r["structured_output"].clone(), usage));
-        }
-        parse_json_text(&text_of(&r["result"])).map(|v| (v, usage))
+        extract_plan(r, "result")
     }
 }
 
@@ -1806,7 +2175,9 @@ pub mod planner {
             match self.plan_inner(&req) {
                 Ok(reply) => {
                     self.db.run("update requests set status='planned', reply=? where id=?", args!(reply, id));
-                    self.log(0, 0, id, "hive", &reply);
+                    if !reply.trim().is_empty() {
+                        self.log(0, 0, id, "hive", &reply);
+                    }
                 }
                 Err(e) => {
                     self.db.run(
@@ -1878,25 +2249,85 @@ pub mod planner {
                     };
                 }
             }
-            t += "\n\nOpen tasks:\n";
-            for task in self.db.all("select t.id,t.title,t.status,t.nodes,t.project,t.agent_id,t.depends_on,t.need,a.task_id as on_task from tasks t left join agents a on a.id=t.agent_id where t.status in ('open','queued','working','needs','idle') order by t.id", &[]) {
+            let ledger = self.db.all("select key, value from memory where tier='profile' and key like 'ledger:%' order by updated desc limit 6", &[]);
+            if !ledger.is_empty() {
+                t += "\nActive ledger (Tier 1 memory `ledger:*`):\n";
+                for l in ledger {
+                    t += &format!("- {}: {}\n", s(&l["key"]), short(&s(&l["value"]), 300));
+                }
+            }
+            let t_now = now();
+            let open = self.db.all("select t.id,t.title,t.status,t.nodes,t.project,t.agent_id,t.depends_on,t.need,t.progress,t.provider,t.at,t.updated,a.task_id as on_task from tasks t left join agents a on a.id=t.agent_id where t.status in ('open','queued','working','needs','idle') order by t.id", &[]);
+            let cnt = |st: &str| open.iter().filter(|r| s(&r["status"]) == st).count();
+            t += &format!(
+                "\n\nOpen tasks ({} working, {} needs, {} queued):\n",
+                cnt("working"),
+                cnt("needs"),
+                cnt("queued")
+            );
+            for task in &open {
+                let tid = task["id"].as_i64().unwrap_or(0);
+                let last = self.db.get("select at, who, substr(text,1,160) as text from log where task_id=? and who in ('progress','agent','command','tool-item','needs you') order by id desc limit 1", args!(tid));
+                let last_at =
+                    last.as_ref().and_then(|r| r["at"].as_i64()).or_else(|| task["updated"].as_i64()).unwrap_or(t_now);
+                let age_m = (t_now - task["at"].as_i64().unwrap_or(t_now)).max(0) / 60_000;
+                let idle_m = (t_now - last_at).max(0) / 60_000;
                 let who = match (task["agent_id"].as_i64(), task["on_task"].as_i64()) {
-                    (Some(a), Some(on)) if on != task["id"].as_i64().unwrap_or(0) => format!(", worker {a}, on #{on}"),
+                    (Some(a), Some(on)) if on != tid => format!(", worker {a}, on #{on}"),
                     (Some(a), _) => format!(", worker {a}"),
                     _ => String::new(),
                 };
-                let dep = task["depends_on"].as_i64().filter(|&d| d > 0).map(|d| format!(", depends_on #{d}")).unwrap_or_default();
-                let need = if s(&task["status"]) == "needs" && !s(&task["need"]).is_empty() { format!(", needs: {}", short(&s(&task["need"]), 120)) } else { String::new() };
-                t += &format!("#{} [{}] {} (nodes {}, project {}{who}{dep}{need})\n", task["id"], s(&task["status"]), s(&task["title"]), s(&task["nodes"]), s(&task["project"]));
+                let dep = task["depends_on"]
+                    .as_i64()
+                    .filter(|&d| d > 0)
+                    .map(|d| format!(", depends_on #{d}"))
+                    .unwrap_or_default();
+                let prog = {
+                    let p = s(&task["progress"]);
+                    if p.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", progress: {}", short(&p, 140))
+                    }
+                };
+                let ev = last
+                    .map(|l| format!(", last [{}]: {}", s(&l["who"]), short(&s(&l["text"]), 120)))
+                    .unwrap_or_default();
+                let need = if s(&task["status"]) == "needs" && !s(&task["need"]).is_empty() {
+                    format!(", needs: {}", short(&s(&task["need"]), 140))
+                } else {
+                    String::new()
+                };
+                t += &format!(
+                    "#{tid} [{} | {age_m}m, idle {idle_m}m] {} (nodes {}, project {}{who}{dep}{prog}{ev}{need})\n",
+                    s(&task["status"]),
+                    s(&task["title"]),
+                    s(&task["nodes"]),
+                    s(&task["project"])
+                );
+            }
+            let locks = self.locks();
+            if let Some(arr) = locks.as_array().filter(|a| !a.is_empty()) {
+                t += &format!(
+                    "Active locks: {}\n",
+                    arr.iter()
+                        .map(|l| format!("{} (agent {})", s(&l["lock"]), l["agent"]))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
             }
             let recent = self.db.all(
-                "select id,node,text from requests where id<? order by id desc limit 5",
+                "select id,node,text,reply from requests where id<? and node not like 'monitor:#%' order by id desc limit 6",
                 args!(req["id"].as_i64().unwrap_or(i64::MAX)),
             );
             if !recent.is_empty() {
-                t += "\nRecent requests (use inspect or history for details):\n";
+                t += "\nRecent conversation (oldest to newest; use inspect/history for older):\n";
                 for r in recent.iter().rev() {
-                    t += &format!("- #{} [{}]: {}\n", r["id"], s(&r["node"]), short(&s(&r["text"]), 140));
+                    t += &format!("- #{} [{}] Owner: {}\n", r["id"], s(&r["node"]), short(&s(&r["text"]), 1200));
+                    let rep = s(&r["reply"]);
+                    if !rep.trim().is_empty() {
+                        t += &format!("  Orchestrator: {}\n", short(&rep, 1200));
+                    }
                 }
             }
             t += &format!("\nRequest #{} from {} ({}):\n{}\n", req["id"], rn, s(&req["agent"]), s(&req["text"]));
@@ -1936,6 +2367,8 @@ pub mod planner {
 
         fn plan_inner(self: &Arc<Self>, req: &Value) -> Result<String, String> {
             let id = req["id"].as_i64().unwrap_or(0);
+            let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+            let eng = self.resolve_engine(&s(&ctx["provider"]))?;
             let (cwd, tok) = (self.repo.as_deref().unwrap_or(&self.state), crate::api::random(24));
             let mcp_url = (!self.local.is_empty()).then(|| {
                 self.mcp.lock().unwrap().insert(tok.clone(), 0);
@@ -1943,25 +2376,9 @@ pub mod planner {
             });
             let (prompt, schema, input) =
                 (self.prompt("orchestrator").unwrap_or_default(), plan_schema(&self.kinds()), self.planner_input(req));
-            let res = match &self.engine {
-                Engine::Claude { cmd, env } => {
-                    let cfg =
-                        mcp_url.as_ref().map(|u| json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string());
-                    runner::plan_claude(cmd, env, cwd, CLAUDE_PLANNER, &prompt, &schema, &input, cfg.as_deref())
-                }
-                Engine::Codex { cmd, env } => runner::plan_codex(
-                    cmd,
-                    env,
-                    cwd,
-                    &self.state,
-                    PLANNER_MODEL,
-                    &prompt,
-                    &schema,
-                    &input,
-                    mcp_url.as_deref(),
-                ),
-            };
+            let res = runner::plan(&eng, cwd, &self.state, &prompt, &schema, &input, mcp_url.as_deref());
             self.mcp.lock().unwrap().remove(&tok);
+            self.release_all(0);
             let (plan, usage) = res?;
             if let Some(u) = usage {
                 self.db.save_usage(&format!("plan-{id}"), 0, &u);
@@ -2094,12 +2511,21 @@ mod tests {
     #[test]
     fn history_matches_request_and_owner_followups_with_indexed_lookups() {
         let hive = mk(None);
-        for (id, text, project) in [(1, "needle in request", "alpha"), (2, "direct followup", "alpha"), (3, "task followup", "alpha"), (4, "worker only", "alpha"), (5, "needle elsewhere", "beta")] {
+        for (id, text, project) in [
+            (1, "needle in request", "alpha"),
+            (2, "direct followup", "alpha"),
+            (3, "task followup", "alpha"),
+            (4, "worker only", "alpha"),
+            (5, "needle elsewhere", "beta"),
+        ] {
             hive.db.run("insert into requests(id,text) values(?,?)", args!(id, text));
             hive.db.run("insert into tasks(id,request_id,project) values(?,?,?)", args!(id, id, project));
         }
         for (request, task, who) in [(2, 2, "owner"), (99, 3, "owner"), (4, 4, "worker")] {
-            hive.db.run("insert into log(request_id,task_id,who,text) values(?,?,?,'Needle followup')", args!(request, task, who));
+            hive.db.run(
+                "insert into log(request_id,task_id,who,text) values(?,?,?,'Needle followup')",
+                args!(request, task, who),
+            );
         }
         let rows = hive.history("NEEDLE", "alpha", i64::MAX, 10);
         assert_eq!(rows.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![3, 2, 1]);
@@ -2249,5 +2675,50 @@ mod tests {
         assert!(events.contains(&runner::Ev::Command { text: "$ ls\nok".into(), failed: false }));
         let (plan, usage) = runner::parse_claude_plan(r#"[{"type":"result","subtype":"success","is_error":false,"structured_output":{"reply":"hi"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}]"#).unwrap();
         assert_eq!((plan, usage.unwrap()["totalTokens"].as_i64()), (json!({"reply":"hi"}), Some(115)));
+        let agy_evs: Vec<_> = [
+            json!({"event":"init","conversation_id":"c1"}),
+            json!({"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","structured_output":{"done":true,"outcome":"ok","why":"","need":""},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}}),
+        ].iter().flat_map(|v| p.parse(v)).collect();
+        assert!(agy_evs.contains(&runner::Ev::Session("c1".into())));
+        let (ap, au) = runner::parse_agy_plan(r#"{"conversation_id":"c1","status":"SUCCESS","structured_output":{"reply":"ok"},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}"#).unwrap();
+        assert_eq!((ap, au.unwrap()["totalTokens"].as_i64()), (json!({"reply":"ok"}), Some(50)));
+    }
+
+    #[test]
+    fn active_orchestrator_supervision_telemetry_and_provider_strictness() {
+        let hive = mk(Some(std::env::temp_dir()));
+        hive.tool_inner(
+            "memory",
+            &json!({"action":"save_profile","key":"ledger:sprint","value":"Fix orchestrator"}),
+            0,
+            0,
+        )
+        .unwrap();
+        let rid = hive.db.run("insert into requests(at,node,agent,text,reply,status) values(?,'dashboard','','Long preceding request body','Orchestrator prior answer','planned')", args!(now()));
+        let tid = hive.add_task(rid, &json!({"title":"Task A","project":"hive","nodes":["vm"]}));
+        assert!(hive
+            .tool_inner("report_progress", &json!({"phase":"working","summary":"Running tests","blocker":""}), 1, tid)
+            .is_ok());
+        let p_in =
+            hive.planner_input(&json!({"id": rid + 1, "node": "dashboard", "text": "Continue", "context": "{}"}));
+        assert!(
+            p_in.contains("ledger:sprint")
+                && p_in.contains("Running tests")
+                && p_in.contains("Long preceding request body")
+                && p_in.contains("Orchestrator prior answer")
+        );
+        assert!(
+            hive.run_orchestrator_tool(
+                "rule",
+                &json!({"action":"add","text":"Check workers","quote":"check","scope":"project:hive"})
+            )
+            .0
+        );
+        assert!(hive.run_orchestrator_tool("lock", &json!({"files":["cloud/server/hive.rs"]})).0);
+        assert!(hive.run_orchestrator_tool("manage_worker", &json!({"action":"drop","task":tid})).0);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]), "dropped");
+        assert!(hive.maybe_schedule_monitor(tid, "stall", "check"));
+        assert!(!hive.maybe_schedule_monitor(tid, "stall", "dup"));
+        assert!(hive.resolve_engine("bogus").is_err());
     }
 }

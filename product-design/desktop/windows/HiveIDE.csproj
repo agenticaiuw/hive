@@ -10,7 +10,11 @@
     <RootNamespace>HiveIDE</RootNamespace>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <StartupObject>HiveIDE.Program</StartupObject>
+    <ApplicationIcon>hive.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="fonts\*.ttf" />
+  </ItemGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
