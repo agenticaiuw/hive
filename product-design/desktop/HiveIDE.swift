@@ -1047,7 +1047,6 @@ struct Composer: View {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
         panel.begin { response in if response == .OK { files.append(contentsOf: panel.urls) } }
     }
-}
 
     var body: some View {
         VStack(spacing: 8) {
