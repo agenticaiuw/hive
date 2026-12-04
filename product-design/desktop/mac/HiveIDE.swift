@@ -177,6 +177,7 @@ final class IdeStore: ObservableObject {
     private var timer: Timer?
     private var loginPath: String
     private var pollingState = false
+    private var pollingProviders = false
     private var pollingChat: Int?? = nil
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
@@ -320,10 +321,15 @@ final class IdeStore: ObservableObject {
            let pick = providers.first(where: { $0.isDefault && $0.signedIn }) ?? providers.first(where: \.signedIn) { provider = pick.id }
     }
 
-    func refreshProviders() { Task {
-        applyAccounts(await api("GET", "/api/accounts"))
-        if let catalog = await api("GET", "/api/models") as? [String: [String]] { models = catalog }
-    } }
+    func refreshProviders() {
+        guard !pollingProviders else { return }
+        pollingProviders = true
+        Task {
+            defer { pollingProviders = false }
+            applyAccounts(await api("GET", "/api/accounts"))
+            if let catalog = await api("GET", "/api/models") as? [String: [String]] { models = catalog }
+        }
+    }
 
     func refreshState() {
         guard !pollingState else { return }
@@ -364,6 +370,7 @@ final class IdeStore: ObservableObject {
                 if next != facts { facts = next }
             }
             if page == .accounts { applyAccounts(await api("GET", "/api/accounts")) }
+            if models.isEmpty || providers.allSatisfy({ $0.defaultModel.isEmpty }) { refreshProviders() }
         }
     }
 
@@ -1453,7 +1460,7 @@ struct Composer: View {
         Menu {
             Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
             Picker("Model", selection: Binding(get: { s.activeModel }, set: { s.model = ($0 == s.defaultModel ? "" : $0) })) {
-                if s.defaultModel.isEmpty { Text("Default model").tag("") }
+                if s.modelChoices.isEmpty { Text("Loading models…").tag("") }
                 ForEach(s.modelChoices, id: \.self) { m in
                     Text(Self.modelOptionLabel(m, defaultModel: s.defaultModel)).tag(m)
                 }
