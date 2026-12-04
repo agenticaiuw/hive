@@ -1030,6 +1030,20 @@ enum ChatAttachments {
         try data.write(to: url, options: .atomic)
         return url
     }
+
+    static func receivePromises(_ board: NSPasteboard, attach: @escaping (URL) -> Void, failed: @escaping () -> Void) -> Bool {
+        guard let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !promises.isEmpty else { return false }
+        do {
+            let folder = try directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for promise in promises {
+                promise.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: .main) { url, error in
+                    if error == nil { attach(url) } else { failed() }
+                }
+            }
+            return true
+        } catch { failed(); return false }
+    }
 }
 
 struct AttachmentPreview: View {
@@ -1099,10 +1113,49 @@ struct Workspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatView(s: s, onQuote: addQuote)
+            ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
             Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken)
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
         }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
+    }
+}
+
+// The history host receives native file promises without covering the hosted scroll view
+// or intercepting mouse events used for scrolling and selecting text.
+final class ChatHistoryHostingView: NSHostingView<ChatView> {
+    var attach: (URL) -> Void = { _ in }
+    var failed: () -> Void = {}
+    private func acceptsPromise(_ board: NSPasteboard) -> Bool {
+        board.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil)
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        acceptsPromise(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        acceptsPromise(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender)
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        acceptsPromise(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        ChatAttachments.receivePromises(sender.draggingPasteboard, attach: attach, failed: failed) || super.performDragOperation(sender)
+    }
+}
+
+struct ChatHistoryDropHost: NSViewRepresentable {
+    @ObservedObject var s: IdeStore
+    let onQuote: (String) -> Void
+    let attach: (URL) -> Void
+    let failed: () -> Void
+    func makeNSView(context: Context) -> ChatHistoryHostingView {
+        let view = ChatHistoryHostingView(rootView: ChatView(s: s, onQuote: onQuote))
+        view.registerForDraggedTypes(NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+        view.attach = attach; view.failed = failed
+        return view
+    }
+    func updateNSView(_ view: ChatHistoryHostingView, context: Context) {
+        view.rootView = ChatView(s: s, onQuote: onQuote)
+        view.attach = attach; view.failed = failed
     }
 }
 
@@ -1560,14 +1613,7 @@ final class ChatTextView: NSTextView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let board = sender.draggingPasteboard
         do {
-            if let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !promises.isEmpty {
-                let folder = try ChatAttachments.directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                for promise in promises {
-                    promise.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: .main) { [weak self] url, error in
-                        if error == nil { self?.attach(url) } else { self?.attachmentError() }
-                    }
-                }
+            if ChatAttachments.receivePromises(board, attach: { [weak self] in self?.attach($0) }, failed: { [weak self] in self?.attachmentError() }) {
                 return true
             }
             if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
