@@ -2229,7 +2229,8 @@ enum HiveInstance {
 
     private static func executablePath(for app: NSRunningApplication) -> String {
         var buf = [CChar](repeating: 0, count: 4096)
-        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(app.processIdentifier, $0.baseAddress!, UInt32(buf.count - 1)) }
+        let capacity = UInt32(buf.count - 1)
+        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(app.processIdentifier, $0.baseAddress!, capacity) }
         if len > 0 { return String(cString: buf) }
         return app.executableURL?.standardizedFileURL.path ?? app.bundleURL?.standardizedFileURL.path ?? ""
     }
