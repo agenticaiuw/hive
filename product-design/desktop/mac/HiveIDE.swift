@@ -122,10 +122,21 @@ final class IdeStore: ObservableObject {
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
     @Published var runTarget = "all"
-    @Published var provider = "codex"
+    @Published var provider = "" {
+        didSet {
+            guard !restoringSelection, provider != oldValue else { return }
+            restoringSelection = true
+            model = savedModels[provider] ?? ""
+            effort = "default"
+            restoringSelection = false
+            saveSelection()
+        }
+    }
     @Published var mode = "build"
     @Published var effort = "default"
-    @Published var model = ""
+    @Published var model = "" {
+        didSet { if !restoringSelection { saveSelection() } }
+    }
     @Published var models: [String: [String]] = [:]
     @Published var rightTab = 0
     @Published var showRight = false
@@ -159,8 +170,61 @@ final class IdeStore: ObservableObject {
     private var rawTarget: Int? = nil
     private var rawActive = false
 
-    init() {
+    private let defaults: UserDefaults
+    private var savedModels: [String: String] = [:]
+    private var restoringSelection = false
+    private var selectionRevision = 0
+    private var selectionLoaded = false
+    private var selectionUpdated: TimeInterval = 0
+    private var selectionSave: Task<Void, Never>?
+
+    private var selection: [String: Any] { ["provider": provider, "models": savedModels, "updated": selectionUpdated] }
+
+    private func restoreSelection(_ value: [String: Any]) {
+        restoringSelection = true
+        selectionUpdated = value["updated"] as? TimeInterval ?? 0
+        savedModels = value["models"] as? [String: String] ?? [:]
+        provider = value["provider"] as? String ?? ""
+        model = savedModels[provider] ?? ""
+        restoringSelection = false
+        defaults.set(selection, forKey: "chat.selection")
+    }
+
+    private func saveSelection() {
+        selectionUpdated = Date().timeIntervalSince1970
+        savedModels[provider] = model
+        defaults.set(selection, forKey: "chat.selection")
+        selectionRevision += 1
+        guard syncSelection, let data = try? JSONSerialization.data(withJSONObject: selection),
+              let value = String(data: data, encoding: .utf8) else { return }
+        let previous = selectionSave
+        selectionSave = Task {
+            await previous?.value
+            _ = await api("POST", "/api/memory", body: ["action": "save_profile", "key": "chat.selection", "value": value])
+        }
+    }
+
+    private let syncSelection: Bool
+
+    init(defaults: UserDefaults = .standard, startPolling: Bool = true) {
+        self.defaults = defaults
+        self.syncSelection = startPolling
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
+        guard startPolling else { return }
+        Task {
+            let revision = selectionRevision
+            let response = await api("GET", "/api/memory?tier=profile&key=chat.selection") as? [String: Any]
+            guard revision == selectionRevision else { return }
+            selectionLoaded = true
+            if let rows = response?["profile"] as? [[String: Any]],
+               let value = rows.first?["value"] as? String, let data = value.data(using: .utf8),
+               let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (saved["updated"] as? TimeInterval ?? 0) >= selectionUpdated {
+                restoreSelection(saved)
+            } else if !provider.isEmpty { saveSelection() }
+            selectInitialProvider()
+        }
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let me = self
         Task.detached {
@@ -226,8 +290,12 @@ final class IdeStore: ObservableObject {
             )
         }
         providers = list
-        if list.first(where: { $0.id == provider })?.signedIn != true,
-           let pick = list.first(where: { $0.isDefault && $0.signedIn }) ?? list.first(where: \.signedIn) { provider = pick.id }
+        selectInitialProvider()
+    }
+
+    private func selectInitialProvider() {
+        if selectionLoaded && provider.isEmpty,
+           let pick = providers.first(where: { $0.isDefault && $0.signedIn }) ?? providers.first(where: \.signedIn) { provider = pick.id }
     }
 
     func refreshProviders() { Task {
@@ -1297,7 +1365,7 @@ struct Composer: View {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
                 if !summary.isEmpty { Text(summary).font(inter(12.5)) }
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Model and effort").onChange(of: s.provider) { _, _ in s.model = ""; s.effort = "default" }
+        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Model and effort")
     }
 }
 

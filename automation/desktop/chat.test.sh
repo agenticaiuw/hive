@@ -10,6 +10,22 @@ cat >> "$testdir/ChatTests.swift" <<'SWIFT'
 struct ChatTests {
     @MainActor static func main() {
         _ = NSApplication.shared
+        let suite = "hive-chat-selection-tests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = IdeStore(defaults: defaults, startPolling: false)
+        first.provider = "claude"
+        first.model = "chosen-claude"
+        let reopened = IdeStore(defaults: defaults, startPolling: false)
+        precondition(reopened.provider == "claude" && reopened.model == "chosen-claude", "Reopen must restore the last provider and model")
+        reopened.provider = "codex"
+        precondition(reopened.model.isEmpty, "A new provider must not inherit another provider's model")
+        reopened.model = "chosen-codex"
+        reopened.provider = "claude"
+        precondition(reopened.model == "chosen-claude", "Switching back must restore that provider's model")
+        reopened.model = ""
+        let defaultModel = IdeStore(defaults: defaults, startPolling: false)
+        precondition(defaultModel.provider == "claude" && defaultModel.model.isEmpty, "Explicit default model must also persist")
         let editor = ChatTextView()
         var sent = 0
         editor.submit = { sent += 1 }
