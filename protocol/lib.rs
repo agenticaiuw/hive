@@ -324,13 +324,9 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     std::fs::rename(app, &old).and_then(|_| std::fs::rename(&new, app)).map_err(|e| e.to_string())?;
     std::fs::remove_dir_all(&old).ok();
     std::fs::remove_dir_all(&dir).ok();
-    std::process::Command::new("open")
-        .args(["-n", "-g", "-j"])
-        .arg(app)
-        .args(["--args", "--replace"])
-        .status()
-        .map_err(|e| e.to_string())?;
-    std::process::exit(0)
+    // Restart only the bundled daemon in place; never close or replace an open Hive desktop window
+    // without the owner's explicit action (matching Windows, the new UI loads on next launch).
+    restart(app.join("Contents/MacOS").join(package))
 }
 
 #[cfg(test)]
