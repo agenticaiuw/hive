@@ -435,8 +435,8 @@ pub mod mcp {
             ),
             tool(
                 "hand_off",
-                "Hand work to Hive's orchestrator/agents (other devices or task follow-up). Always include relevant session context.",
-                json!({"request":s("What to do"),"task":n("Existing task id"),"context":s("Relevant background, paths, IDs, and decisions (never raw transcripts)")}),
+                "Hand work to Hive's orchestrator/agents (other devices or task follow-up). Say goal, decisions, done and open so it stands alone.",
+                json!({"request":s("What to do"),"task":n("Existing task id"),"goal":s("What the owner wants"),"decisions":s("Decisions made"),"done":s("Completed work"),"open":s("Unresolved issues"),"context":s("Other background, paths and IDs (never raw transcripts)")}),
                 &["request"],
             ),
             tool(
@@ -478,6 +478,12 @@ pub mod mcp {
         pub folder: String,
     }
     impl Session {
+        // Claude Code gives its MCP servers the session id its hooks report. Under that name, tasks made here show up
+        // in the same session's hook inbox and a hand-off says which session it came from.
+        fn claude(id: Option<String>, folder: &str) -> Option<Session> {
+            let id = id?;
+            (!id.trim().is_empty()).then(|| Session { name: format!("claude:{}", id.trim()), folder: folder.into() })
+        }
         fn new(client: &str, folder: String) -> Session {
             let c: String =
                 client.to_lowercase().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
@@ -520,11 +526,16 @@ pub mod mcp {
                     ),
                     None => String::new(),
                 };
+                let handoff: serde_json::Map<String, Value> = ["goal", "decisions", "done", "open"]
+                    .iter()
+                    .filter(|k| !text(k).trim().is_empty())
+                    .map(|k| (k.to_string(), json!(text(k))))
+                    .collect();
                 let r = hive(
                     "POST",
                     "/api/requests?wait=1",
                     Some(
-                        &json!({"text":format!("External agent {} sends on the owner's behalf: {target}{words}", me.name),"node":crate::os::KIND,"context":{"folder":me.folder,"external_agent":me.name,"target_task":a["task"]}}),
+                        &json!({"text":format!("External agent {} sends on the owner's behalf: {target}{words}", me.name),"node":crate::os::KIND,"context":{"folder":me.folder,"external_agent":me.name,"target_task":a["task"],"handoff":handoff}}),
                     ),
                 )?;
                 let tasks: Vec<String> = r["tasks"]
@@ -658,7 +669,8 @@ pub mod mcp {
             };
             call(m, p, b, secs)
         };
-        let (mut me, mut out) = (None, std::io::stdout().lock());
+        let mut me = Session::claude(std::env::var("CLAUDE_CODE_SESSION_ID").ok(), &folder);
+        let mut out = std::io::stdout().lock();
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
@@ -720,14 +732,37 @@ pub mod mcp {
             assert!(!tool("end_task", json!({"task":12,"done":true,"outcome":"ok"})).0);
             assert!(tool("end_task", json!({"done":true})).0);
             assert!(tool("get_rules", json!({})).1.contains("R3 Use tabs"));
-            assert!(tool("hand_off", json!({"request":"book"})).1.contains("request #8"));
+            assert!(tool("hand_off", json!({"request":"book","goal":"A table for six","open":"No time picked"}))
+                .1
+                .contains("request #8"));
             assert!(tool("task_status", json!({"request":8})).1.contains("Booked"));
             assert!(tool("add_rule", json!({"scope":"","rule":"r","quote":"q"})).0);
             assert!(tool("memory", json!({"action":"search","query":"Madison"})).1.contains("UW Madison"));
             assert!(tool("reinstall", json!({})).1.contains("abc123"));
             let calls = calls.into_inner();
             assert!(calls[0].1["agent"].as_str().unwrap().starts_with("codex-mcp:"));
+            let sent = &calls.iter().find(|c| c.0 == "POST /api/requests?wait=1").unwrap().1["context"];
+            assert_eq!(sent["handoff"], json!({"goal":"A table for six","open":"No time picked"}));
+            assert!(sent["external_agent"].as_str().unwrap().starts_with("codex-mcp:"));
             assert_eq!(calls[4].0, format!("GET /api/rules?folder=/work/my%20app&node={}", crate::os::KIND));
+        }
+
+        #[test]
+        fn a_claude_code_session_keeps_the_id_its_hooks_report() {
+            assert!(Session::claude(None, "/x").is_none() && Session::claude(Some(" ".into()), "/x").is_none());
+            let me = Session::claude(Some("sess-1".into()), "/repo/hive").unwrap();
+            assert_eq!(me.name, "claude:sess-1");
+            let calls = RefCell::new(Vec::new());
+            let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+                calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null)));
+                Ok(json!({"id":7}))
+            };
+            run("add_task", &json!({"title":"Fix","quote":"fix"}), &me, &hive).unwrap();
+            run("hand_off", &json!({"request":"book","done":"Found the bug"}), &me, &hive).unwrap();
+            let calls = calls.into_inner();
+            assert_eq!(calls[0].1["agent"], "claude:sess-1");
+            assert_eq!(calls[2].1["context"]["external_agent"], "claude:sess-1");
+            assert_eq!(calls[2].1["context"]["handoff"], json!({"done":"Found the bug"}));
         }
     }
 }
