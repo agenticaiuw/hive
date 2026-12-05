@@ -113,6 +113,8 @@ jobs:
           $zip = 'out/Hive-Windows.zip'
           $destination = Join-Path $env:RUNNER_TEMP 'hive-windows-smoke'
           $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $destination 'bundle'
+          $env:DOTNET_HOST_TRACE = '1'
+          $env:DOTNET_HOST_TRACEFILE = Join-Path $destination 'runtime-trace.log'
           Expand-Archive -LiteralPath $zip -DestinationPath $destination
 
           $executables = foreach ($name in 'HiveIDE.exe', 'hive.exe', 'hive-server.exe') {
@@ -128,17 +130,17 @@ jobs:
             if ($app.WaitForExit(8000)) {
               throw "Packaged HiveIDE closed at launch (exit code $($app.ExitCode))."
             }
-            $app.Refresh()
-            $runtime = $app.Modules | Where-Object ModuleName -eq 'coreclr.dll'
-            $bundleRoot = $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR + [IO.Path]::DirectorySeparatorChar
-            if (-not $runtime -or -not $runtime.FileName.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase)) {
-              throw 'Packaged HiveIDE did not load coreclr.dll from its own bundle.'
+            # Windows single-file apps link CoreCLR into the executable.
+            $trace = Get-Content -LiteralPath $env:DOTNET_HOST_TRACEFILE -Raw
+            $hostVersion = [regex]::Match($trace, '(?m)^--- Invoked hostpolicy \[version: (10\.0\.\d+) @Commit:')
+            $version = $hostVersion.Groups[1].Value
+            if (-not $hostVersion.Success -or
+                -not $trace.Contains('Detected Single-File app bundle') -or
+                -not $trace.Contains("Processing package runtimepack.Microsoft.NETCore.App.Runtime.win-x64/$version") -or
+                $trace -notmatch '(?m)^Launch host: ') {
+              throw 'Packaged HiveIDE startup did not confirm a bundled .NET 10.0 runtime.'
             }
-            $version = $runtime.FileVersionInfo
-            if ($version.ProductMajorPart -ne 10 -or $version.ProductMinorPart -ne 0) {
-              throw "Expected bundled .NET 10.0, found '$($version.ProductVersion)'."
-            }
-            Write-Host "Bundled runtime $($version.ProductVersion)"
+            Write-Host "Bundled runtime $version"
             Write-Host "Hive-Windows.zip SHA-256 $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
           } finally {
             if (-not $app.HasExited) {
