@@ -130,6 +130,54 @@ jobs:
           done
       - uses: actions/upload-artifact@v7.0.2
         with: { name: tailnet, path: out }
+  verify-artifact-round-trip:
+    if: github.repository == 'agenticaiuw/hive' && github.event_name == 'workflow_dispatch'
+    needs: [mac, windows, linux, tailnet]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with: { path: out, merge-multiple: true }
+      - name: Verify the merged release artifacts
+        run: |
+          python3 - <<'PY'
+          from hashlib import file_digest
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          out = Path("out")
+          expected = {
+              "Hive-Mac.dmg", "Hive-Mac.zip", "Hive-Server.dmg",
+              "hive-macos", "hive-server-macos", "hive-server-macos.zip",
+              "Hive-Windows.zip", "HiveIDE-Windows.exe", "hive-windows.exe", "hive-server-windows.exe",
+              "hive-server-linux-x86_64", "hive-server-linux-aarch64",
+              "hive-tailnet-macos-amd64", "hive-tailnet-macos-arm64",
+              "hive-tailnet-linux-amd64", "hive-tailnet-linux-arm64", "hive-tailnet-windows.exe",
+          }
+          files = {p.name for p in out.iterdir() if p.is_file() and p.stat().st_size > 0}
+          missing = expected - files
+          if missing:
+              raise SystemExit(f"Missing merged artifacts: {sorted(missing)}")
+          print(f"Verified {len(expected)} assets from the five build artifacts.")
+
+          package = out / "Hive-Windows.zip"
+          names = {
+              "HiveIDE.exe": "HiveIDE-Windows.exe",
+              "hive.exe": "hive-windows.exe",
+              "hive-server.exe": "hive-server-windows.exe",
+          }
+          with ZipFile(package) as archive:
+              if sorted(archive.namelist()) != sorted(names):
+                  raise SystemExit(f"Unexpected ZIP entries: {archive.namelist()}")
+              for member, filename in names.items():
+                  with archive.open(member) as inner, (out / filename).open("rb") as standalone:
+                      if file_digest(inner, "sha256").digest() != file_digest(standalone, "sha256").digest():
+                          raise SystemExit(f"Windows ZIP entry differs from the standalone artifact: {member}")
+                  print(f"Verified Windows ZIP entry {member}")
+          with package.open("rb") as downloaded:
+              print(f"Windows ZIP SHA-256 {file_digest(downloaded, 'sha256').hexdigest()}")
+          PY
   publish:
     if: github.repository == 'agenticaiuw/hive' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [mac, windows, linux, tailnet]
