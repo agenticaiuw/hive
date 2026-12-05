@@ -18,7 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: '8.0.x' }
+        with: { dotnet-version: '10.0.x' }
+      - name: Verify .NET SDK
+        shell: pwsh
+        run: |
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.\d+$') {
+            throw "Expected a stable .NET 10 SDK, found '$sdk'."
+          }
+          Write-Host ".NET SDK $sdk"
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol
       - run: dotnet build product-design/desktop/windows/HiveIDE.csproj -c Release

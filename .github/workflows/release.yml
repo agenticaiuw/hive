@@ -95,10 +95,66 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
       - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: '8.0.x' }
+        with: { dotnet-version: '10.0.x' }
+      - name: Verify .NET SDK
+        shell: pwsh
+        run: |
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.\d+$') {
+            throw "Expected a stable .NET 10 SDK, found '$sdk'."
+          }
+          Write-Host ".NET SDK $sdk"
       - run: cargo build --release -p hive -p hive-server
       - shell: bash
         run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out
+      - name: Smoke-test Windows download
+        shell: pwsh
+        run: |
+          $zip = 'out/Hive-Windows.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'hive-windows-smoke'
+          $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $destination 'bundle'
+          Expand-Archive -LiteralPath $zip -DestinationPath $destination
+
+          $executables = foreach ($name in 'HiveIDE.exe', 'hive.exe', 'hive-server.exe') {
+            $path = Join-Path $destination $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Hive-Windows.zip is missing $name."
+            }
+            $path
+          }
+
+          $app = Start-Process -FilePath $executables[0] -WorkingDirectory $destination -PassThru
+          try {
+            if ($app.WaitForExit(8000)) {
+              throw "Packaged HiveIDE closed at launch (exit code $($app.ExitCode))."
+            }
+            $app.Refresh()
+            $runtime = $app.Modules | Where-Object ModuleName -eq 'coreclr.dll'
+            $bundleRoot = $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR + [IO.Path]::DirectorySeparatorChar
+            if (-not $runtime -or -not $runtime.FileName.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Packaged HiveIDE did not load coreclr.dll from its own bundle.'
+            }
+            $version = $runtime.FileVersionInfo
+            if ($version.ProductMajorPart -ne 10 -or $version.ProductMinorPart -ne 0) {
+              throw "Expected bundled .NET 10.0, found '$($version.ProductVersion)'."
+            }
+            Write-Host "Bundled runtime $($version.ProductVersion)"
+            Write-Host "Hive-Windows.zip SHA-256 $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
+          } finally {
+            if (-not $app.HasExited) {
+              $app.Kill($true)
+              [void]$app.WaitForExit(5000)
+            }
+            # An early GUI exit can leave its companion running.
+            Get-Process -Name hive, hive-server -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -in $executables } |
+              ForEach-Object {
+                if (-not $_.HasExited) {
+                  $_.Kill($true)
+                  [void]$_.WaitForExit(5000)
+                }
+              }
+          }
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: out }
   linux:
