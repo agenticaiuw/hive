@@ -61,6 +61,7 @@ pub mod connect {
                     lines.push("Gemini CLI: wired MCP".into());
                 }
                 "antigravity" => {
+                    wire_json(&home.join(".gemini/config/mcp_config.json"), bin, false)?;
                     wire_json(&home.join(".gemini/antigravity/mcp_config.json"), bin, false)?;
                     lines.push("Antigravity: wired MCP".into());
                 }
@@ -205,6 +206,7 @@ pub mod connect {
                     && codex.matches("[mcp_servers.hive]").count() == 1
             );
             for path in [
+                ".gemini/config/mcp_config.json",
                 ".gemini/antigravity/mcp_config.json",
                 ".claude.json",
                 ".gemini/settings.json",

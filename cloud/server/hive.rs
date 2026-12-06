@@ -2139,13 +2139,13 @@ pub mod runner {
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| state.to_path_buf());
         let tmp = state.join(format!("agy-home-{token}"));
-        let link_except = |src: &Path, dst: &Path, skip: &str| {
+        let link_except = |src: &Path, dst: &Path, skip: &[&str]| {
             std::fs::create_dir_all(dst).ok();
             #[cfg(unix)]
             if let Ok(rd) = std::fs::read_dir(src) {
                 for ent in rd.flatten() {
                     let name = ent.file_name();
-                    if name.to_string_lossy() != skip {
+                    if !skip.iter().any(|s| name.to_string_lossy() == *s) {
                         std::os::unix::fs::symlink(ent.path(), dst.join(&name)).ok();
                     }
                 }
@@ -2153,15 +2153,15 @@ pub mod runner {
             #[cfg(not(unix))]
             let _ = (src, skip);
         };
-        link_except(&real, &tmp, ".gemini");
-        link_except(&real.join(".gemini"), &tmp.join(".gemini"), "antigravity");
-        let agy_dir = tmp.join(".gemini").join("antigravity");
-        link_except(&real.join(".gemini").join("antigravity"), &agy_dir, "mcp_config.json");
-        std::fs::write(
-            agy_dir.join("mcp_config.json"),
-            json!({"mcpServers":{"hive":{"disabled":false,"serverUrl":url}}}).to_string(),
-        )
-        .map_err(|e| format!("couldn't write agy mcp_config.json: {e}"))?;
+        link_except(&real, &tmp, &[".gemini"]);
+        link_except(&real.join(".gemini"), &tmp.join(".gemini"), &["antigravity", "config"]);
+        let mcp_cfg = json!({"mcpServers":{"hive":{"disabled":false,"url":url,"serverUrl":url}}}).to_string();
+        for sub in ["config", "antigravity"] {
+            let dir = tmp.join(".gemini").join(sub);
+            link_except(&real.join(".gemini").join(sub), &dir, &["mcp_config.json"]);
+            std::fs::write(dir.join("mcp_config.json"), &mcp_cfg)
+                .map_err(|e| format!("couldn't write agy {sub}/mcp_config.json: {e}"))?;
+        }
         let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME").cloned().collect();
         next.push(("HOME".into(), tmp.to_string_lossy().into()));
         Ok((Some(tmp), next))
@@ -3331,13 +3331,27 @@ mod tests {
         assert_eq!(hive.next_request_to_plan(), Some(m));
 
         let tmp = std::env::temp_dir().join(format!("hive-agy-mcp-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let (dir, _) = runner::agy_env(&tmp, &[], "tok1", Some("http://127.0.0.1:8800/mcp/tok1")).unwrap();
-        let cfg: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.as_ref().unwrap().join(".gemini/antigravity/mcp_config.json")).unwrap(),
+        let fake_home = tmp.join("home");
+        std::fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+        std::fs::write(fake_home.join(".gemini/config/config.json"), r#"{"ok":true}"#).unwrap();
+        let (dir, _) = runner::agy_env(
+            &tmp,
+            &[("HOME".into(), fake_home.to_string_lossy().into())],
+            "tok1",
+            Some("http://127.0.0.1:8800/mcp/tok1"),
         )
         .unwrap();
-        assert_eq!(cfg["mcpServers"]["hive"]["serverUrl"], "http://127.0.0.1:8800/mcp/tok1");
+        for rel in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
+            let cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.as_ref().unwrap().join(rel)).unwrap()).unwrap();
+            assert_eq!(cfg["mcpServers"]["hive"]["url"], "http://127.0.0.1:8800/mcp/tok1");
+            assert_eq!(cfg["mcpServers"]["hive"]["serverUrl"], "http://127.0.0.1:8800/mcp/tok1");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_to_string(dir.as_ref().unwrap().join(".gemini/config/config.json")).unwrap(),
+            r#"{"ok":true}"#
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
