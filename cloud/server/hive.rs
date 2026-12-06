@@ -1198,7 +1198,32 @@ impl Hive {
             .db
             .get("select * from tasks where id=?", args!(task_id))
             .ok_or(format!("there's no task #{task_id}"))?;
-        let agent = task["agent_id"].as_i64().ok_or("that task has no agent yet")?;
+        let Some(agent) = task["agent_id"].as_i64() else {
+            self.log(0, task_id, request, from, text);
+            if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done") {
+                let dep = task["depends_on"].as_i64().unwrap_or(0);
+                let dep_dropped = dep > 0
+                    && self
+                        .db
+                        .get("select status from tasks where id=?", args!(dep))
+                        .is_some_and(|r| s(&r["status"]) == "dropped");
+                if dep_dropped {
+                    self.db.run(
+                        "update tasks set status='open', depends_on=0, why=null, need=null, updated=? where id=?",
+                        args!(now(), task_id),
+                    );
+                } else {
+                    self.db.run(
+                        "update tasks set status='open', why=null, need=null, updated=? where id=?",
+                        args!(now(), task_id),
+                    );
+                }
+            } else {
+                self.db.run("update tasks set updated=? where id=?", args!(now(), task_id));
+            }
+            self.bump();
+            return Ok(());
+        };
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         if s(&a["kind"]) == "claude" {
@@ -3012,6 +3037,37 @@ mod tests {
         assert!(!hive.instructions(&task).contains("Owner follow-up: Pause"));
         hive.message_task(1, 0, "My direct reply", "owner").unwrap();
         assert!(hive.instructions(&task).contains("Owner follow-up: My direct reply"));
+    }
+
+    #[test]
+    fn messaging_pending_or_unassigned_task_saves_followup_and_reopens_needs() {
+        let hive = mk(None);
+        hive.db.run("insert into requests(id,text) values(1,'Restore Safari extension')", &[]);
+        hive.db.run("insert into tasks(id,request_id,title,status) values(1,1,'Prereq','working')", &[]);
+        hive.db.run(
+            "insert into tasks(id,request_id,title,status,depends_on) values(2,1,'Pending task','open',1)",
+            &[],
+        );
+        hive.message_task(2, 0, "continue", "owner").unwrap();
+        let row = hive.db.get("select who,text from log where task_id=2", &[]).unwrap();
+        assert_eq!(row["who"], "owner");
+        assert_eq!(row["text"], "continue");
+        let t2 = hive.db.get("select * from tasks where id=2", &[]).unwrap();
+        assert_eq!(t2["status"], "open");
+        assert!(hive.instructions(&t2).contains("Owner follow-up: continue"));
+
+        // If prerequisite was dropped and the unassigned task moved to needs, messaging clears depends_on and reopens it.
+        hive.db.run("update tasks set status='dropped' where id=1", &[]);
+        hive.db.run(
+            "update tasks set status='needs', why='Prerequisite task #1 was dropped.', need='Drop or proceed.' where id=2",
+            &[],
+        );
+        hive.message_task(2, 0, "go ahead anyway", "owner").unwrap();
+        let t2 = hive.db.get("select status,depends_on,why,need from tasks where id=2", &[]).unwrap();
+        assert_eq!(t2["status"], "open");
+        assert_eq!(t2["depends_on"], 0);
+        assert!(t2["why"].is_null());
+        assert!(t2["need"].is_null());
     }
 
     #[test]

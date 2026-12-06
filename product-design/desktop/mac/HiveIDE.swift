@@ -732,7 +732,7 @@ final class IdeStore: ObservableObject {
             if ok == nil {
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
-                flash("Can’t reach Hive; your draft is saved")
+                if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
             } else if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
                 pendingMessages[idx].sent = true
             }
