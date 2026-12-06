@@ -26,12 +26,12 @@ jobs:
     # (and Hive Server.app in hive-server-macos.zip, for older links): macOS warns about malware on any bare program a browser
     # downloads, notarized or not, since only an app can carry its ticket. Servers update from the bare hive-server-macos.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed (it's large), before
       # Hive for Safari takes in browser/.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       - run: |
           (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
@@ -86,15 +86,15 @@ jobs:
             approved -t open --context context:primary-signature "$d" && xcrun stapler validate "$d"
           done
           rm -rf "$v" check.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: mac, path: out }
   windows:
     if: github.repository == 'agenticaiuw/hive'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
       - name: Verify .NET SDK
         shell: pwsh
@@ -157,7 +157,7 @@ jobs:
                 }
               }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: windows, path: out }
   linux:
     if: github.repository == 'agenticaiuw/hive'
@@ -165,10 +165,10 @@ jobs:
       matrix: { os: [ubuntu-22.04, ubuntu-22.04-arm] }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
       - run: cargo build --release -p hive-server && mkdir out && cp target/release/hive-server out/hive-server-linux-$(uname -m)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.os }}", path: out }
   # Tailscale built into Hive (tailnet/): one Go build per computer, cross-compiled here. Hive fetches it with a program, not a
   # browser, so the Mac's copy needs no notarization (Go signs it ad hoc, which Apple silicon requires).
@@ -176,8 +176,8 @@ jobs:
     if: github.repository == 'agenticaiuw/hive'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       - working-directory: cloud/tailnet
         env: { CGO_ENABLED: "0" }
@@ -186,18 +186,18 @@ jobs:
           for t in darwin/arm64:macos-arm64 darwin/amd64:macos-x86_64 linux/amd64:linux-x86_64 linux/arm64:linux-aarch64 windows/amd64:windows.exe; do
             GOOS=${t%%/*} GOARCH=$(echo ${t%%:*} | cut -d/ -f2) go build -trimpath -ldflags=-s -o ../../out/hive-tailnet-${t#*:} .
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: tailnet, path: out }
   publish:
     if: github.repository == 'agenticaiuw/hive' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [mac, windows, linux, tailnet]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { path: out, merge-multiple: true }
       # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed: it's large.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       - run: |
           (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)

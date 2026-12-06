@@ -4,20 +4,20 @@ jobs:
   check:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
       - run: cargo build --workspace
       - run: cargo test --workspace
       - run: node --test .github/privacy.test.mjs
       - run: node --test automation/browser/browser.test.cjs
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       - run: cd cloud/tailnet && go vet ./... && go test ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
       - name: Verify .NET SDK
         shell: pwsh
