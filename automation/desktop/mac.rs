@@ -93,8 +93,50 @@ pub struct AppTarget {
     pub at: Point,
     pub size: Point,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Handover {
+    end: Instant,
+    granted_at_ms: u64,
+}
 static TARGET: Mutex<Target> = Mutex::new(Target::Mac);
-static HANDED: Mutex<Option<Instant>> = Mutex::new(None);
+static HANDED: Mutex<Option<Handover>> = Mutex::new(None);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn revoke_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-revoke")
+}
+fn revoked_since(granted_at_ms: u64) -> bool {
+    std::fs::read_to_string(revoke_file())
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|ts| ts >= granted_at_ms)
+}
+fn check_handed() -> Result<(), String> {
+    let mut held = HANDED.lock().unwrap();
+    let Some(h) = *held else {
+        return Err(
+            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
+                .into(),
+        );
+    };
+    if revoked_since(h.granted_at_ms) {
+        *held = None;
+        return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
+    }
+    if Instant::now() > h.end {
+        *held = None;
+        return Err(
+            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 pub fn read_ui(app: &str, query: &str) -> Result<String, String> {
     ax::read_ui(app, query)
@@ -133,7 +175,7 @@ pub fn give_back() {
     }
 }
 pub fn handed() -> bool {
-    HANDED.lock().unwrap().is_some_and(|end| Instant::now() <= end)
+    check_handed().is_ok()
 }
 pub fn find_app_target(app: &str) -> Result<(AppTarget, String), String> {
     windows(app)?
@@ -173,11 +215,8 @@ fn target() -> Result<Target, String> {
         return Err("macOS isn't letting Hive control this Mac yet: enable Hive in System Settings > Privacy & Security > Accessibility.".into());
     }
     let t = *TARGET.lock().unwrap();
-    if matches!(t, Target::Mac) && !handed() {
-        return Err(
-            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
-                .into(),
-        );
+    if matches!(t, Target::Mac) {
+        check_handed()?;
     }
     Ok(t)
 }
@@ -193,7 +232,7 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
     if reason.is_empty() || reason.chars().count() > 160 {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
-    let prompt = format!("{reason}\n\nAbout {minutes} min. You’ll see when your Mac is free again.");
+    let prompt = format!("{reason}\n\nAbout {minutes} min. Take back control anytime via the top bar or ⌃⌥⎋.");
     let ok = Command::new("/usr/bin/osascript")
         .args([
             "-e",
@@ -211,12 +250,14 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
     }
     let duration = std::time::Duration::from_secs(minutes * 60);
     let end = Instant::now() + duration;
-    *HANDED.lock().unwrap() = Some(end);
+    let _ = std::fs::remove_file(revoke_file());
+    let handover = Handover { end, granted_at_ms: now_ms() };
+    *HANDED.lock().unwrap() = Some(handover);
     control_indicator(Some(duration));
     std::thread::spawn(move || {
         std::thread::sleep(duration);
         let mut held = HANDED.lock().unwrap();
-        if *held == Some(end) {
+        if *held == Some(handover) {
             *held = None;
             control_indicator(None);
         }
@@ -266,6 +307,9 @@ fn point(t: Target, x: f64, y: f64) -> Result<Point, String> {
     Ok(Point { x: at.x + x, y: at.y + y })
 }
 fn post(t: Target, make: impl FnOnce(Ref) -> Ref) -> Result<(), String> {
+    if matches!(t, Target::Mac) {
+        check_handed()?;
+    }
     static PRIVATE: OnceLock<usize> = OnceLock::new();
     unsafe {
         let e = make(match t {
@@ -1125,9 +1169,29 @@ mod control_tests {
 
     #[test]
     fn shell_is_rejected_until_native_control_is_released() {
-        *HANDED.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let _ = std::fs::remove_file(revoke_file());
+        *HANDED.lock().unwrap() =
+            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms() });
         let result = crate::common::run("mac_shell", &json!({"command":"exit 99", "timeout":1}));
         *HANDED.lock().unwrap() = None;
         assert!(result.unwrap_err().contains("Hand back Mac control before running shell commands"));
+    }
+
+    #[test]
+    fn owner_revoke_file_immediately_releases_native_control() {
+        let path = revoke_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&path);
+        let granted = now_ms();
+        *HANDED.lock().unwrap() =
+            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: granted });
+        assert!(handed());
+        std::fs::write(&path, (granted + 1).to_string()).unwrap();
+        let err = check_handed().unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("The owner took back Mac control"));
+        assert!(!handed());
     }
 }

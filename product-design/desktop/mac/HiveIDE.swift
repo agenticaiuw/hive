@@ -94,7 +94,10 @@ struct ProviderInfo: Identifiable {
 }
 struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
-struct TaskItem: Identifiable, Equatable { let id: Int; let title, status, project, need: String; let updated: Int64 }
+struct TaskItem: Identifiable, Equatable {
+    let id: Int; let title, status, project, need: String; let updated: Int64
+    var progress = "", lastLog = "", lastLogWho = ""
+}
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
@@ -347,8 +350,17 @@ final class IdeStore: ObservableObject {
                     if next != projects { projects = next }
                 }
                 if let ts = v["tasks"] as? [[String: Any]] {
-                    let next = ts.prefix(200).map { TaskItem(id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "", status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "", need: $0["need"] as? String ?? "", updated: (($0["updated"] ?? $0["at"]) as? NSNumber)?.int64Value ?? 0) }
+                    let next = ts.prefix(200).map {
+                        TaskItem(
+                            id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "",
+                            status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "",
+                            need: $0["need"] as? String ?? "", updated: (($0["updated"] ?? $0["at"]) as? NSNumber)?.int64Value ?? 0,
+                            progress: $0["progress"] as? String ?? "", lastLog: $0["last_log"] as? String ?? "",
+                            lastLogWho: $0["last_log_who"] as? String ?? ""
+                        )
+                    }
                     if next != tasks { tasks = next }
+                    MacControlIndicator.shared.refreshDialogue()
                 }
                 if let ns = v["nodes"] as? [[String: Any]] {
                     let next = ns.map { NodeItem(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", kind: $0["kind"] as? String ?? "", seen: ($0["seen"] as? NSNumber)?.int64Value ?? 0) }
@@ -447,6 +459,42 @@ final class IdeStore: ObservableObject {
                 }
             }
         }
+    }
+
+    nonisolated static func liveActivity(who: String, text: String, progress: String) -> String {
+        func compact(_ s: String) -> String {
+            s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cleaned = compact(text)
+        let line: String
+        switch who {
+        case "thinking":
+            line = cleaned.isEmpty ? "" : "Thinking: \(cleaned)"
+        case "tool-item":
+            if let v = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], !v.isEmpty {
+                line = "Running: \(stepDetail(v).label)"
+            } else {
+                line = cleaned
+            }
+        case "command":
+            let first = text.split(separator: "\n").first.map(String.init) ?? ""
+            line = compact(first).isEmpty ? "" : "Running: \(compact(first))"
+        default:
+            line = cleaned
+        }
+        let chosen = line.isEmpty ? compact(progress) : line
+        return chosen.count > 160 ? String(chosen.prefix(159)) + "…" : chosen
+    }
+
+    var activeControlDialogue: String {
+        guard let t = tasks.first(where: { $0.status == "working" }) else { return "" }
+        let line = Self.liveActivity(who: t.lastLogWho, text: t.lastLog, progress: t.progress)
+        return line.isEmpty ? t.title : line
+    }
+
+    var activeChatStatus: String {
+        guard let tid = selectedChat, let t = tasks.first(where: { $0.id == tid && $0.status == "working" }) else { return "" }
+        return Self.liveActivity(who: t.lastLogWho, text: t.lastLog, progress: t.progress)
     }
 
     nonisolated static func stepDetail(_ v: [String: Any]) -> (label: String, detail: String) {
@@ -1415,6 +1463,13 @@ struct MessageView: View, Equatable {
             DisclosureGroup(e.who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input") {
                 Text(e.text).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(inter(13)).foregroundStyle(Ink.muted)
+        } else if e.who == "thinking" {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Thinking").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
+                Text(e.text).font(inter(13).italic()).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
+            }.padding(.leading, 10).overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1).fill(Ink.line).frame(width: 2)
+            }.frame(maxWidth: .infinity, alignment: .leading)
         } else if e.who.hasPrefix("owner") {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(e.text.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, part in
@@ -1572,7 +1627,14 @@ struct ChatView: View {
                         StepsView(steps: steps, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                     } }.id(row.id)
                 }
-                if s.waiting { Spinner().padding(.vertical, 3) }
+                if s.waiting {
+                    HStack(spacing: 8) {
+                        Spinner()
+                        if !s.activeChatStatus.isEmpty {
+                            Text(s.activeChatStatus).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2)
+                        }
+                    }.padding(.vertical, 3)
+                }
                 Color.clear.frame(height: 1).id("end")
                     .onAppear { if #unavailable(macOS 15.0) { following = true } }
                     .onDisappear { if #unavailable(macOS 15.0) { following = false } }
@@ -2550,14 +2612,30 @@ struct QuickBarView: View {
     }
 }
 
-// This nonactivating panel never takes the owner's keyboard focus or pointer.
+// Nonactivating floating bar showing live work/thinking dialogue and a Take Back button + ⌃⌥⎋ hotkey.
 @MainActor
 final class MacControlIndicator {
     static let shared = MacControlIndicator()
+    nonisolated static let revokePath = NSHomeDirectory() + "/.hive/control-revoke"
     private var observer: NSObjectProtocol?
     private var panel: NSPanel?
     private var expiry: Timer?
     private var dismissal: Timer?
+    private var dialogueTimer: Timer?
+    private var globalKeyMon: Any?
+    private var localKeyMon: Any?
+    private var isActive = false
+    private var lastStatusText = "You can use your Mac again"
+
+    nonisolated static func isTakeBackShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        keyCode == 53 && flags.intersection([.control, .option, .command, .shift]) == [.control, .option]
+    }
+
+    nonisolated static func writeRevokeMarker(at path: String = revokePath, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? "\(nowMs)\n".write(to: url, atomically: true, encoding: .utf8)
+    }
 
     func start() {
         observer = DistributedNotificationCenter.default().addObserver(
@@ -2568,29 +2646,114 @@ final class MacControlIndicator {
         }
     }
 
-    private func update(_ deadline: TimeInterval?) {
-        expiry?.invalidate(); dismissal?.invalidate()
-        let active = deadline.map { $0 > Date().timeIntervalSince1970 } ?? false
-        let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 54),
+    func refreshDialogue() {
+        guard isActive else { return }
+        render(active: true, statusText: lastStatusText)
+    }
+
+    func takeBackControl() {
+        Self.writeRevokeMarker()
+        lastStatusText = "You took back control"
+        update(nil, statusText: "You took back control")
+    }
+
+    private func stopMonitors() {
+        dialogueTimer?.invalidate(); dialogueTimer = nil
+        if let m = globalKeyMon { NSEvent.removeMonitor(m); globalKeyMon = nil }
+        if let m = localKeyMon { NSEvent.removeMonitor(m); localKeyMon = nil }
+    }
+
+    private func startMonitors() {
+        stopMonitors()
+        globalKeyMon = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if Self.isTakeBackShortcut(keyCode: e.keyCode, flags: e.modifierFlags) {
+                Task { @MainActor in self?.takeBackControl() }
+            }
+        }
+        localKeyMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if Self.isTakeBackShortcut(keyCode: e.keyCode, flags: e.modifierFlags) {
+                Task { @MainActor in self?.takeBackControl() }
+                return nil
+            }
+            return e
+        }
+        dialogueTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            Task { @MainActor in
+                IdeStore.shared.refreshState()
+                MacControlIndicator.shared.refreshDialogue()
+            }
+        }
+    }
+
+    private func render(active: Bool, statusText: String) {
+        let width: CGFloat = active ? 460 : 360
+        let height: CGFloat = active ? 82 : 54
+        let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel = window
         window.level = .statusBar
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isOpaque = false; window.backgroundColor = .clear
-        window.hasShadow = true; window.ignoresMouseEvents = true
-        window.contentView = NSHostingView(rootView:
-            HStack(spacing: 10) {
-                Image(systemName: active ? "cursorarrow" : "checkmark.circle.fill")
-                Text(active ? "Hive is using mouse & keyboard" : "You can use your Mac again")
-                    .font(.system(size: 14, weight: .semibold))
-            }.foregroundStyle(active ? Color.white : Color.green)
-                .frame(width: 360, height: 54).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
-        )
+        window.hasShadow = true; window.ignoresMouseEvents = !active
+        window.setContentSize(NSSize(width: width, height: height))
+        if active {
+            let line = IdeStore.shared.activeControlDialogue
+            window.contentView = NSHostingView(rootView:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "cursorarrow").foregroundStyle(Ink.honey)
+                        Text("Hive is using mouse & keyboard")
+                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                        Spacer(minLength: 6)
+                        Button { [weak self] in
+                            self?.takeBackControl()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "hand.raised.fill").font(.system(size: 11, weight: .semibold))
+                                Text("Take back · ⌃⌥⎋").font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.red.opacity(0.88), in: Capsule())
+                        }.buttonStyle(.plain)
+                    }
+                    Text(line.isEmpty ? "Working…" : line)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(width: width, height: height)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+            )
+        } else {
+            window.contentView = NSHostingView(rootView:
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(statusText).font(.system(size: 14, weight: .semibold))
+                }.foregroundStyle(Color.green)
+                    .frame(width: width, height: height).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+            )
+        }
         if let screen = NSScreen.main {
             let frame = screen.visibleFrame
-            window.setFrameOrigin(NSPoint(x: frame.midX - 180, y: frame.maxY - 70))
+            window.setFrameOrigin(NSPoint(x: frame.midX - width / 2, y: frame.maxY - height - 16))
         }
         window.orderFrontRegardless()
+    }
+
+    private func update(_ deadline: TimeInterval?, statusText: String = "You can use your Mac again") {
+        expiry?.invalidate(); dismissal?.invalidate()
+        let active = deadline.map { $0 > Date().timeIntervalSince1970 } ?? false
+        isActive = active
+        if active {
+            lastStatusText = "You can use your Mac again"
+            startMonitors()
+        } else {
+            stopMonitors()
+        }
+        render(active: active, statusText: statusText)
         if let deadline, active {
             expiry = Timer.scheduledTimer(withTimeInterval: max(0.1, deadline - Date().timeIntervalSince1970), repeats: false) { _ in
                 Task { @MainActor in self.update(nil) }

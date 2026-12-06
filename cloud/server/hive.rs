@@ -532,7 +532,7 @@ impl Hive {
             "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
             args!(t_now, agent, task, request, who, body),
         );
-        if agent > 0 && task > 0 && matches!(who, "agent" | "command" | "tool-item" | "files" | "progress") {
+        if agent > 0 && task > 0 && matches!(who, "agent" | "thinking" | "command" | "tool-item" | "files" | "progress") {
             self.db.run("update tasks set updated=? where id=? and status='working'", args!(t_now, task));
         }
         self.bump();
@@ -2206,6 +2206,15 @@ pub mod runner {
                                 out.push(Ev::Text(t));
                             }
                         }
+                        "reasoning" => {
+                            let mut t = text_of(&it["text"]);
+                            if t.trim().is_empty() {
+                                t = text_of(&it["summary"]);
+                            }
+                            if !t.trim().is_empty() {
+                                out.push(Ev::Log("thinking", t));
+                            }
+                        }
                         "command_execution" | "commandExecution" => {
                             let failed = it["exit_code"].as_i64().or(it["exitCode"].as_i64()).is_some_and(|c| c != 0)
                                 || s(&it["status"]) == "failed";
@@ -2243,6 +2252,12 @@ pub mod runner {
                                 let t = text_of(&b["text"]);
                                 if !t.trim().is_empty() {
                                     out.push(Ev::Text(t));
+                                }
+                            }
+                            ("thinking", _) => {
+                                let t = text_of(&b["thinking"]);
+                                if !t.trim().is_empty() {
+                                    out.push(Ev::Log("thinking", t));
                                 }
                             }
                             ("tool_use", "Bash") => {
@@ -2287,7 +2302,26 @@ pub mod runner {
                             "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
                                 out.push(Ev::Log("files", s(&su["path"])))
                             }
-                            _ => {}
+                            "thinking" | "thought" => {
+                                let t = ["thinking", "thought", "text", "message"]
+                                    .into_iter()
+                                    .map(|k| text_of(&su[k]))
+                                    .find(|v| !v.trim().is_empty())
+                                    .unwrap_or_default();
+                                if !t.is_empty() {
+                                    out.push(Ev::Log("thinking", t));
+                                }
+                            }
+                            _ => {
+                                let thought = ["thinking", "thought"]
+                                    .into_iter()
+                                    .map(|k| text_of(&su[k]))
+                                    .find(|v| !v.trim().is_empty())
+                                    .unwrap_or_default();
+                                if !thought.is_empty() {
+                                    out.push(Ev::Log("thinking", thought));
+                                }
+                            }
                         }
                     }
                     "result" => {
@@ -3149,23 +3183,31 @@ mod tests {
         let mut p = runner::StreamParser::default();
         let events: Vec<_> = [
             json!({"type":"thread.started","thread_id":"t1"}),
+            json!({"type":"item.completed","item":{"type":"reasoning","text":"Checking Outlook preferences"}}),
             json!({"type":"item.completed","item":{"type":"agent_message","text":"Done"}}),
             json!({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":2}}),
             json!({"type":"system","subtype":"init","session_id":"s1"}),
-            json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}]}}),
+            json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"thinking","thinking":"Inspecting the plist next"},{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}]}}),
             json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":"ok","is_error":false}]}}),
         ].iter().flat_map(|v| p.parse(v)).collect();
         assert!(
-            events.contains(&runner::Ev::Session("t1".into())) && events.contains(&runner::Ev::Text("Done".into()))
+            events.contains(&runner::Ev::Session("t1".into()))
+                && events.contains(&runner::Ev::Text("Done".into()))
+                && events.contains(&runner::Ev::Log("thinking", "Checking Outlook preferences".into()))
+                && events.contains(&runner::Ev::Log("thinking", "Inspecting the plist next".into()))
         );
         assert!(events.contains(&runner::Ev::Command { text: "$ ls\nok".into(), failed: false }));
         let (plan, usage) = runner::parse_claude_plan(r#"[{"type":"result","subtype":"success","is_error":false,"structured_output":{"reply":"hi"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}]"#).unwrap();
         assert_eq!((plan, usage.unwrap()["totalTokens"].as_i64()), (json!({"reply":"hi"}), Some(115)));
         let agy_evs: Vec<_> = [
             json!({"event":"init","conversation_id":"c1"}),
+            json!({"event":"step_update","step_update":{"state":"DONE","step_type":"thinking","thought":"Verifying menu bar"}}),
             json!({"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","structured_output":{"done":true,"outcome":"ok","why":"","need":""},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}}),
         ].iter().flat_map(|v| p.parse(v)).collect();
-        assert!(agy_evs.contains(&runner::Ev::Session("c1".into())));
+        assert!(
+            agy_evs.contains(&runner::Ev::Session("c1".into()))
+                && agy_evs.contains(&runner::Ev::Log("thinking", "Verifying menu bar".into()))
+        );
         let (ap, au) = runner::parse_agy_plan(r#"{"conversation_id":"c1","status":"SUCCESS","structured_output":{"reply":"ok"},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}"#).unwrap();
         assert_eq!((ap, au.unwrap()["totalTokens"].as_i64()), (json!({"reply":"ok"}), Some(50)));
     }
