@@ -401,6 +401,29 @@ pub mod setup {
         normalize_engine(&std::fs::read_to_string(state.join("engine")).unwrap_or_default()).unwrap_or("codex").into()
     }
 
+    const WINDOWS_CLI_EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
+
+    fn is_cli_file(path: &Path) -> bool {
+        if cfg!(windows) {
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            if !WINDOWS_CLI_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+                return false;
+            }
+        }
+        path.is_file()
+    }
+
+    fn saved_cli(path: PathBuf) -> Option<PathBuf> {
+        if is_cli_file(&path) {
+            return Some(path);
+        }
+        // Older Windows setups may have saved the shell shim from a mixed CLI install.
+        if cfg!(windows) && path.is_file() {
+            return WINDOWS_CLI_EXTENSIONS.into_iter().map(|ext| path.with_extension(ext)).find(|p| is_cli_file(p));
+        }
+        None
+    }
+
     pub fn find_bin(state: &Path, name: &str) -> Option<PathBuf> {
         let cli = if name == "antigravity" { "agy" } else { name };
         let b = exe(&state.join("bin"), cli);
@@ -411,7 +434,7 @@ pub mod setup {
             if let Some(p) = std::fs::read_to_string(state.join("engine-bin"))
                 .ok()
                 .map(|s| PathBuf::from(s.trim()))
-                .filter(|p| p.is_file())
+                .and_then(saved_cli)
             {
                 return Some(p);
             }
@@ -462,9 +485,19 @@ pub mod setup {
         c
     }
 
+    fn discovered_cli(output: &str) -> Option<PathBuf> {
+        let mut paths = output.lines().map(|line| PathBuf::from(line.trim()));
+        if cfg!(windows) {
+            // `where.exe` lists shell shims alongside Windows launchers.
+            paths.find(|path| is_cli_file(path))
+        } else {
+            paths.next().filter(|path| path.is_file())
+        }
+    }
+
     fn installed(name: &str) -> Option<PathBuf> {
         let h = home();
-        let mut places = if cfg!(windows) {
+        let places = if cfg!(windows) {
             vec![h.join(format!(".local/bin/{name}.exe")), h.join(format!("AppData/Roaming/npm/{name}.cmd"))]
         } else {
             vec![
@@ -475,18 +508,43 @@ pub mod setup {
             ]
         };
         let shell = if cfg!(windows) {
-            Command::new("where").arg(name).output()
+            Command::new("where.exe").arg(name).output()
         } else {
             Command::new(std::env::var("SHELL").unwrap_or("/bin/zsh".into()))
                 .args(["-lc", &format!("command -v {name}")])
                 .output()
         };
-        if let Some(p) =
-            shell.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| PathBuf::from(l.trim())))
-        {
-            places.insert(0, p);
+        shell.ok()
+            .and_then(|output| discovered_cli(&String::from_utf8_lossy(&output.stdout)))
+            .or_else(|| places.into_iter().find(|path| is_cli_file(path)))
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn windows_cli_uses_the_batch_launcher_after_shell_shims() {
+        let state = std::env::temp_dir().join(format!("hive cli {}", crate::api::random(12)));
+        std::fs::create_dir(&state).unwrap();
+        let posix = state.join("codex");
+        let powershell = state.join("codex.ps1");
+        let launcher = state.join("codex.cmd");
+        let marker = state.join("engine-bin");
+        std::fs::write(&posix, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&powershell, "Write-Output 'PowerShell shim'\n").unwrap();
+        std::fs::write(&launcher, "@echo off\r\necho hive-cli-fixture\r\n").unwrap();
+        std::fs::write(&marker, posix.to_str().unwrap()).unwrap();
+
+        let listing = format!("{}\r\n{}\r\n{}\r\n", posix.display(), powershell.display(), launcher.display());
+        assert_eq!(discovered_cli(&listing), Some(launcher.clone()));
+        let recovered = find_bin(&state, "codex").expect("saved shell shim has a Windows launcher");
+        assert_eq!(recovered, launcher);
+        let output = no_window(&mut Command::new(recovered)).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hive-cli-fixture");
+
+        for file in [posix, powershell, launcher, marker] {
+            std::fs::remove_file(file).unwrap();
         }
-        places.into_iter().find(|p| p.is_file())
+        std::fs::remove_dir(state).unwrap();
     }
 
     fn found(name: &str) -> Option<(Option<PathBuf>, String)> {
