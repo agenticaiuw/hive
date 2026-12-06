@@ -89,7 +89,12 @@ fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
 pub fn parse_agy_models(stdout: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let id = line.split_whitespace().next().unwrap_or("");
+        let line = line.trim();
+        let (id, label) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+        // agy prints a bare slug or a slug followed by an aligned label.
+        if label.starts_with(' ') && !label.starts_with("  ") {
+            continue;
+        }
         if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
@@ -166,28 +171,42 @@ pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
-    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) {
-        return None;
-    }
+fn discover_agy_models(cmd: &mut Command) -> Vec<String> {
+    cmd.arg("models")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_agy_models(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+fn resolve_agy_model(
+    raw_models: &[String], requested: Option<&str>, preferred: &str, effort: &str,
+) -> Result<(String, String), String> {
+    let first = raw_models.first().ok_or("No Antigravity models are available. Check Accounts and try again.")?;
+    let family = |model: &str| {
+        let base = strip_effort_suffix(model);
+        raw_models.iter().find(|candidate| strip_effort_suffix(candidate) == base)
+    };
+    let first_in_family = match requested {
+        Some(model) => family(model).ok_or_else(|| {
+            format!("Antigravity model '{model}' is unavailable. Choose an available model.")
+        })?,
+        None => family(preferred).unwrap_or(first),
+    };
+    let base = strip_effort_suffix(first_in_family);
     let exact = format!("{base}-{effort}");
-    if raw_models.iter().any(|m| m == &exact) {
-        return Some(exact);
-    }
-    if effort == "xhigh" {
-        let high = format!("{base}-high");
-        if raw_models.iter().any(|m| m == &high) {
-            return Some(high);
-        }
-    }
-    if raw_models.iter().any(|m| m == base) {
-        return Some(base.to_string());
-    }
-    let med = format!("{base}-medium");
-    if raw_models.iter().any(|m| m == &med) {
-        return Some(med);
-    }
-    raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
+    let medium = format!("{base}-medium");
+    let chosen = raw_models.iter().find(|model| **model == exact)
+        .or_else(|| raw_models.iter().find(|model| **model == medium))
+        .unwrap_or(first_in_family);
+    let effort = chosen.strip_prefix(base).and_then(|suffix| suffix.strip_prefix('-')).unwrap_or("");
+    Ok((chosen.clone(), effort.into()))
+}
+
+fn agy_model_args(model: &str) -> [&str; 2] {
+    // An advertised variant already encodes its effort. A fixed model uses its own default.
+    ["--model", model]
 }
 
 pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
@@ -204,11 +223,8 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
         _ => return Err("Unknown reasoning effort.".into()),
     };
     if matches!(eng, Engine::Antigravity { .. }) {
-        let raw = context["model"].as_str().filter(|s| !s.is_empty());
-        let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
-        let resolved = resolve_agy_model(raw_models, base, effort)
-            .ok_or_else(|| format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)))?;
-        return Ok((resolved, effort.into()));
+        let requested = context["model"].as_str().filter(|s| !s.is_empty());
+        return resolve_agy_model(raw_models, requested, default.0, effort);
     }
     let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
     if model != default.0 && !raw_models.iter().any(|m| m == model) {
@@ -354,12 +370,8 @@ impl Hive {
             "antigravity" if !self.is_stub() => {
                 if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
                     let mut cmd = Command::new(bin);
-                    cmd.arg("models").envs(crate::setup::engine_env(&self.state, "antigravity"));
-                    if let Ok(res) = cmd.output() {
-                        if res.status.success() {
-                            out = parse_agy_models(&String::from_utf8_lossy(&res.stdout));
-                        }
-                    }
+                    cmd.envs(crate::setup::engine_env(&self.state, "antigravity"));
+                    out = discover_agy_models(&mut cmd);
                 }
             }
             "codex" => {
@@ -385,8 +397,10 @@ impl Hive {
             }
             _ => {}
         }
-        for m in static_raw_models(provider) {
-            push_unique(&mut out, m);
+        if provider != "antigravity" || self.is_stub() {
+            for m in static_raw_models(provider) {
+                push_unique(&mut out, m);
+            }
         }
         self.model_cache.lock().unwrap().insert(provider.to_string(), (Instant::now(), out.clone()));
         out
@@ -394,6 +408,20 @@ impl Hive {
 
     pub fn provider_models(&self, provider: &str) -> Vec<String> {
         display_models(provider, &self.raw_provider_models(provider))
+    }
+
+    pub(crate) fn antigravity_default(&self) -> Option<(String, String)> {
+        resolve_agy_model(&self.raw_provider_models("antigravity"), None, AGY_PLANNER.0, AGY_PLANNER.1)
+            .ok()
+            .map(|(model, effort)| (strip_effort_suffix(&model).into(), effort))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_antigravity_models_for_test(&self, models: &[&str]) {
+        self.model_cache.lock().unwrap().insert(
+            "antigravity".into(),
+            (Instant::now(), models.iter().map(|s| (*s).to_owned()).collect()),
+        );
     }
 
     pub fn planning_folders(&self) -> Vec<String> {
@@ -439,6 +467,15 @@ impl Hive {
     }
     pub fn model_for(&self, level: &str) -> (&'static str, &'static str) {
         Self::model_for_engine(&self.engine, level)
+    }
+
+    fn worker_selection(&self, engine: &Engine, level: &str) -> Result<(String, String), String> {
+        let (model, effort) = Self::model_for_engine(engine, level);
+        if matches!(engine, Engine::Antigravity { .. }) {
+            resolve_agy_model(&self.raw_provider_models("antigravity"), None, model, effort)
+        } else {
+            Ok((model.into(), effort.into()))
+        }
     }
     fn mk_engine(state: &Path, id: &str, bin: &Path) -> Engine {
         let (cmd, env) = (bin.to_string_lossy().into(), crate::setup::engine_env(state, id));
@@ -923,15 +960,25 @@ impl Hive {
     }
 
     pub fn start_agent(self: &Arc<Self>, task_id: i64) {
-        let _lock = self.assignments.lock().unwrap();
-        let Some(task) = self.db.get("select * from tasks where id=?", args!(task_id)) else {
+        let assignable = "select * from tasks where id=? and status in ('open','working','queued')";
+        let Some(task) = self.db.get(assignable, args!(task_id)) else {
             return;
         };
-        if !matches!(s(&task["status"]).as_str(), "open" | "working" | "queued") {
+        let provider = &task["provider"];
+        let level = &task["level"];
+        // An account probe can start an external CLI. Keep it outside the assignment lock.
+        let selection = self.resolve_engine(&s(provider)).and_then(|eng| {
+            self.worker_selection(&eng, &s(level)).map(|selection| (eng, selection))
+        });
+        let _lock = self.assignments.lock().unwrap();
+        let Some(task) = self.db.get(assignable, args!(task_id)) else {
+            return;
+        };
+        if &task["provider"] != provider || &task["level"] != level {
             return;
         }
-        let eng = match self.resolve_engine(&s(&task["provider"])) {
-            Ok(e) => e,
+        let (eng, (model, effort)) = match selection {
+            Ok(selection) => selection,
             Err(e) => {
                 self.db.run(
                     "update tasks set status='needs', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
@@ -942,7 +989,7 @@ impl Hive {
                 return;
             }
         };
-        let ((model, effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
+        let kind = Self::worker_kind_for(&eng);
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0
@@ -1011,8 +1058,9 @@ impl Hive {
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
         let eng = self.resolve_engine(&s(&task["provider"]))?;
-        let ((model, effort), cwd, token) =
-            (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
+        let (model, effort) = self.worker_selection(&eng, &s(&task["level"]))?;
+        let (model, effort) = (model.as_str(), effort.as_str());
+        let (cwd, token) = (self.cwd(&task), crate::api::random(24));
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
@@ -1021,8 +1069,10 @@ impl Hive {
             self.log(agent, tid, 0, "session input", &sys);
         }
         self.log(agent, tid, 0, "model input", text);
-        self.db
-            .run("update agents set tools=?, status='working', updated=? where id=?", args!(want_tools, now(), agent));
+        self.db.run(
+            "update agents set tools=?, status='working', updated=?, model=?, effort=? where id=?",
+            args!(want_tools, now(), model, effort, agent),
+        );
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", now()));
@@ -1096,13 +1146,10 @@ impl Hive {
                     "stream-json",
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
-                    "--model",
-                    model,
-                    "--effort",
-                    effort,
                     "--json-schema",
                     &schema_file.to_string_lossy(),
                 ]);
+                c.args(agy_model_args(model));
                 if !fresh {
                     c.args(["--conversation", &thread]);
                 }
@@ -2481,13 +2528,10 @@ pub mod runner {
                     &sf.to_string_lossy(),
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
-                    "--model",
-                    selection.0,
-                    "--effort",
-                    selection.1,
                     "--print",
                     &short(&format!("{prompt}\n\n{input}"), 110_000),
                 ]);
+                c.args(agy_model_args(selection.0));
                 let res = run_timed(c, "", 900);
                 std::fs::remove_file(&sf).ok();
                 if let Some(h) = agy_home {
@@ -2948,6 +2992,67 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_catalog_drives_planner_and_worker_models() {
+        let hive = mk(None);
+        let agy = Engine::Antigravity { cmd: "agy".into(), env: vec![] };
+        let listing = "Available models:\ngemini-4-hydrogen-low\tHydrogen (Low)\ngemini-4-hydrogen-medium\tHydrogen (Medium)\n";
+        let models = parse_agy_models(listing);
+        assert_eq!(models, vec!["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"]);
+        hive.seed_antigravity_models_for_test(&["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"]);
+        let models = hive.raw_provider_models("antigravity");
+        assert_eq!(hive.provider_models("antigravity"), vec!["gemini-4-hydrogen"]);
+        assert_eq!(hive.antigravity_default(), Some(("gemini-4-hydrogen".into(), "medium".into())));
+        let planner = chat_selection_with_models(&agy, &json!({}), &models).unwrap();
+        let worker = hive.worker_selection(&agy, "hardest").unwrap();
+        assert_eq!(planner, ("gemini-4-hydrogen-medium".into(), "medium".into()));
+        assert_eq!(worker, planner);
+        let stale = chat_selection_with_models(&agy, &json!({"model":"gemini-4-neon"}), &models).unwrap_err();
+        assert!(stale.contains("Choose an available model"));
+
+        for (model, _) in [planner, worker] {
+            let mut fixture = if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/D", "/C", "echo"]);
+                cmd
+            } else {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf '%s\\n' \"$@\"", "agy-fixture"]);
+                cmd
+            };
+            let output = fixture.args(agy_model_args(&model)).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>(),
+                vec!["--model", "gemini-4-hydrogen-medium"]
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_discovery_failure_leaves_no_models() {
+        let mut failing = if cfg!(windows) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "exit", "/B", "1"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 1"]);
+            cmd
+        };
+        assert!(discover_agy_models(&mut failing).is_empty());
+        assert!(parse_agy_models("Available models:\nNo models available.\n").is_empty());
+
+        let hive = mk(None);
+        let agy = Engine::Antigravity { cmd: "agy".into(), env: vec![] };
+        hive.seed_antigravity_models_for_test(&[]);
+        let models = hive.raw_provider_models("antigravity");
+        assert!(hive.provider_models("antigravity").is_empty());
+        assert!(hive.antigravity_default().is_none());
+        assert!(chat_selection_with_models(&agy, &json!({}), &models).unwrap_err().contains("No Antigravity models"));
+        assert!(hive.worker_selection(&agy, "normal").unwrap_err().contains("No Antigravity models"));
+    }
+
+    #[test]
     fn chat_model_and_effort_selection_validates_provider_and_defaults() {
         let eng = Engine::Codex { cmd: String::new(), env: vec![] };
         assert_eq!(chat_selection(&eng, &json!({})).unwrap(), (PLANNER_MODEL.0.into(), PLANNER_MODEL.1.into()));
@@ -2984,7 +3089,7 @@ mod tests {
         );
         assert_eq!(
             chat_selection(&agy, &json!({"model":"gemini-4-carbon","effort":"xhigh"})).unwrap(),
-            ("gemini-4-carbon-high".into(), "xhigh".into())
+            ("gemini-4-carbon-medium".into(), "medium".into())
         );
         assert_eq!(
             chat_selection(&agy, &json!({"model":"gemini-4-neon-low","effort":"high"})).unwrap(),
@@ -3001,11 +3106,11 @@ mod tests {
         );
         assert_eq!(
             chat_selection_with_models(&agy, &json!({"model":"gemini-pro-orchestrator-neon","effort":"high"}), &parsed_agy).unwrap(),
-            ("gemini-pro-orchestrator-neon".into(), "high".into())
+            ("gemini-pro-orchestrator-neon".into(), String::new())
         );
         assert_eq!(
             chat_selection_with_models(&agy, &json!({"model":"claude-opus-5-5","effort":"xhigh"}), &parsed_agy).unwrap(),
-            ("claude-opus-5-5-high".into(), "xhigh".into())
+            ("claude-opus-5-5-high".into(), "high".into())
         );
 
         let hive = mk(None);

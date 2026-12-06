@@ -92,6 +92,19 @@ fn ok_or(r: Result<Value, String>, code: u16) -> Res {
     }
 }
 
+fn with_account_model_defaults(hive: &Hive, mut status: Value) -> Value {
+    if let Some(antigravity) = status
+        .get_mut("accounts")
+        .and_then(Value::as_array_mut)
+        .and_then(|accounts| accounts.iter_mut().find(|account| account["id"] == "antigravity"))
+    {
+        let (model, effort) = hive.antigravity_default().unwrap_or_default();
+        antigravity["default_model"] = json!(model);
+        antigravity["default_effort"] = json!(effort);
+    }
+    status
+}
+
 pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     let m = req.method.as_str();
@@ -258,10 +271,19 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
-        ("GET", ["api", "accounts"]) => Res::json(&crate::setup::accounts_status(&hive.state)),
-        ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
-        ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
-        ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
+        ("GET", ["api", "accounts"]) => Res::json(&with_account_model_defaults(hive, crate::setup::accounts_status(&hive.state))),
+        ("POST", ["api", "accounts", "default"]) => ok_or(
+            crate::setup::set_default_account(&hive.state, &s(&b["provider"])).map(|status| with_account_model_defaults(hive, status)),
+            400,
+        ),
+        ("POST", ["api", "accounts", "login"]) => ok_or(
+            crate::setup::start_account_login(&hive.state, &s(&b["provider"])).map(|status| with_account_model_defaults(hive, status)),
+            400,
+        ),
+        ("POST", ["api", "accounts", "code"]) => ok_or(
+            crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])).map(|status| with_account_model_defaults(hive, status)),
+            400,
+        ),
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
         ("POST", ["api", "files"]) => {
             // JSON/base64 also works over the browser extension's string-only tailnet transport.
@@ -567,6 +589,41 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(valid(&hive, &t) && !valid(&hive, "nope") && !valid(&hive, ""));
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn antigravity_account_defaults_follow_available_models() {
+        let (hive, state) = test_hive("agy-account-models", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let status = json!({
+            "default": "claude",
+            "accounts": [
+                {"id":"claude","default_model":"claude-sonnet-5-5","default_effort":"medium"},
+                {"id":"antigravity","installed":true,"signed_in":true,"default_model":"gemini-4-neon","default_effort":"medium"}
+            ]
+        });
+        let check = |slugs: &[&str], picker: Value, model: &str, effort: &str| {
+            hive.seed_antigravity_models_for_test(slugs);
+            let res = handle(&hive, req("GET", "/api/models", &[], &[("authorization", &auth)], &[], "192.0.2.10"));
+            assert_eq!(res.status, 200);
+            let catalog: Value = serde_json::from_slice(&res.body).unwrap();
+            assert_eq!(catalog["antigravity"], picker);
+
+            let accounts = with_account_model_defaults(&hive, status.clone());
+            assert_eq!(accounts["default"], "claude");
+            assert_eq!(accounts["accounts"][0], status["accounts"][0]);
+            assert_eq!(accounts["accounts"][1]["signed_in"], true);
+            assert_eq!(accounts["accounts"][1]["default_model"], model);
+            assert_eq!(accounts["accounts"][1]["default_effort"], effort);
+        };
+        check(
+            &["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"],
+            json!(["gemini-4-hydrogen"]),
+            "gemini-4-hydrogen",
+            "medium",
+        );
+        check(&[], json!([]), "", "");
         std::fs::remove_dir_all(state).ok();
     }
 
