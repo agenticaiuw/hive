@@ -664,6 +664,7 @@ mod tests {
             call("GET", "/api/instructions/worker", &[], Value::Null).1["text"],
             call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]
         );
+        hive.seed_antigravity_models_for_test(&["gemini-4-neon-medium"]);
         let models = call("GET", "/api/models", &[], Value::Null).1;
         let accounts = call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap().clone();
         for a in &accounts {
