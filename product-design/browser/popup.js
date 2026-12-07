@@ -92,14 +92,16 @@ async function show() {
 // The tasks the last thing sent from here went to.
 async function work(c) {
   const { last = [] } = await chrome.storage.local.get('last');
-  const tasks = (await Promise.all(last.map((id) => api(c, `/api/tasks/${id}`).catch(() => null)))).filter(Boolean);
-  $('work').replaceChildren(...tasks.map(({ task, log }) => {
-    const last = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text;
+  const tasks = (await Promise.all(last.map((id) => api(c, `/api/tasks/${id}?view=popup`).catch(() => null)))).filter((card) => card?.task);
+  $('work').replaceChildren(...tasks.map(({ task, latest, log = [] }) => {
+    const excerpt = latest === undefined
+      ? log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text
+      : latest;
     const row = document.createElement('div'), body = document.createElement('span');
     row.className = 'row'; body.textContent = `Open worker #${task.id} · ${task.title}`; row.role = 'button'; row.tabIndex = 0;
     row.onclick = () => openDashboard(c, task.id).catch(e => { $('reply').textContent = e.message; });
     row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
-    if (last) body.append(Object.assign(document.createElement('small'), { textContent: last.slice(0, 240) }));
+    if (excerpt) body.append(Object.assign(document.createElement('small'), { textContent: excerpt.slice(0, 240) }));
     if (task.status === 'working') row.append(Object.assign(document.createElement('i'), { className: 'spin' }));
     row.append(body); return row;
   }));
