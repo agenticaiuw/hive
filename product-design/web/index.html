@@ -185,6 +185,7 @@ async function api(path, body, method) {
 
 // view: chat (chat 0 is Hive itself, otherwise a task id), rules, knowledge, devices or screen.
 let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', reinstalling = false, reinstallNote = '';
+let chatRenderSig = null;
 const opened = new Set();
 const task = () => state.tasks.find(t => t.id === chat);
 
@@ -299,14 +300,19 @@ function message(r) {
 }
 
 function renderChat(stick) {
+  const status = chat ? task()?.status : undefined;
+  const waiting = chat ? status === 'working' : !!state.planning;
+  // Rows only grow within a view generation. An unchanged poll can skip formatting the transcript.
+  const signature = JSON.stringify([gen, rows.length, status, waiting]);
+  if (signature === chatRenderSig) return;
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
   let html = list.map(message).join('');
-  const waiting = chat ? task()?.status === 'working' : !!state.planning;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting) {
-    const st = chat ? STATUS[task()?.status] : '';
+    const st = chat ? STATUS[status] : '';
     html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:13.5px">${esc(st)}</div>` : ''}</div></div>`;
   }
+  chatRenderSig = signature;
   if (html === viewSig) return;
   $('#view').innerHTML = viewSig = html;
   if (atEnd) el.scrollTop = el.scrollHeight;
@@ -324,7 +330,12 @@ async function loadChat(stick) {
       rows.push(...got.filter(r => !seen.has(r.id)));
     }
     renderChat(stick);
-  } catch (e) { if (g === gen && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
+  } catch (e) {
+    if (g === gen && !rows.length) {
+      chatRenderSig = null;
+      $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
   finally { busy = false; }
   if (g === gen) loadOlder();
 }
