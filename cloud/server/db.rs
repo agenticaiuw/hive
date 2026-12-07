@@ -23,8 +23,10 @@ create index if not exists log_task on log(task_id, id);
 create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
 create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
+create index if not exists tasks_agent_status on tasks(agent_id, status);
 create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
+create index if not exists calls_queued_by_node on calls(node, id) where status='queued';
 create index if not exists memory_tier_key on memory(tier, key);
 ";
 
