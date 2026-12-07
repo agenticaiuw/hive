@@ -120,11 +120,14 @@ public sealed class MainWindow : Window {
     public MainWindow() {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
         SourceInitialized += (_, _) => DarkTitle(this);
-        Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); } };
+        Closing += (_, a) => {
+            if (_quitting) return;
+            a.Cancel = true; _timer.Stop(); Hide();
+        };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
         BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon();
         _noteTimer.Tick += (_, _) => SetStatus("");
-        _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
+        _timer.Tick += async (_, _) => await PollVisibleAsync();
         _timer.Start();
         Loaded += async (_, _) => { _composer.Focus(); await RefreshAllAsync(); };
     }
@@ -265,14 +268,30 @@ public sealed class MainWindow : Window {
         }
     };
 
+    private async Task PollVisibleAsync() {
+        if (!IsVisible || _quitting) return;
+        await RefreshStateAsync();
+        if (IsVisible && !_quitting) await RefreshChatAsync();
+    }
+
+    private async Task OpenFromTrayAsync() {
+        if (_quitting) return;
+        var wasHidden = !IsVisible;
+        Show(); WindowState = WindowState.Normal; Activate();
+        if (wasHidden) {
+            _timer.Start();
+            await PollVisibleAsync();
+        }
+    }
+
     private void SetupTray() {
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        menu.Items.Add("Open Hive", null, (_, _) => Dispatcher.Invoke(() => { Show(); WindowState = WindowState.Normal; Activate(); }));
+        menu.Items.Add("Open Hive", null, async (_, _) => await Dispatcher.Invoke(OpenFromTrayAsync));
         menu.Items.Add("Quit Hive", null, (_, _) => Dispatcher.Invoke(QuitApp));
         System.Drawing.Icon? own = null;   // Hive's own icon, the one the app itself carries
         try { own = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? ""); } catch { }
         _tray = new System.Windows.Forms.NotifyIcon { Text = "Hive", Icon = own ?? System.Drawing.SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
-        _tray.DoubleClick += (_, _) => Dispatcher.Invoke(() => { Show(); WindowState = WindowState.Normal; Activate(); });
+        _tray.DoubleClick += async (_, _) => await Dispatcher.Invoke(OpenFromTrayAsync);
     }
 
     private void StartDaemon() {
