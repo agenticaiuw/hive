@@ -9,7 +9,7 @@ jobs:
       - run: cargo build --workspace
       - run: cargo test --workspace
       - run: node --test .github/privacy.test.mjs
-      - run: node --test automation/browser/browser.test.cjs
+      - run: node --test automation/browser/browser.test.cjs product-design/web/dashboard.test.cjs
       - uses: actions/setup-go@v7
         with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
       - run: cd cloud/tailnet && go vet ./... && go test ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .
