@@ -230,6 +230,15 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "projects", slug]) => { hive.db.run("delete from projects where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")), 400),
         ("GET", ["api", "tasks"]) => Res::json(&json!(hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") })))),
+        ("GET", ["api", "tasks", _]) if req.q("view") == "popup" => {
+            let tid = id(2);
+            let Some(task) = hive.db.get("select t.id, t.title, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else {
+                return Res::err(404, "There is no such task.");
+            };
+            let latest = hive.db.get("select substr(text, 1, 240) as text from log where task_id=? and who in ('agent','needs you','done') order by id desc limit 1", args!(tid))
+                .map(|row| row["text"].clone());
+            Res::json(&json!({"task":task,"latest":latest}))
+        }
         ("GET", ["api", "tasks", _]) => {
             let task = hive.db.get("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(id(2)));
             let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
@@ -386,6 +395,35 @@ mod tests {
             body: body.to_vec(),
             peer: peer.into(),
         }
+    }
+
+    #[test]
+    fn popup_task_view_returns_only_the_latest_visible_excerpt() {
+        let (hive, state) = test_hive("popup-task-view", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        hive.db.run("insert into tasks(id,title,status,agent_id) values(1,'Fixture','working',1), (2,'Other','open',null)", &[]);
+        hive.db.run("insert into agents(id,task_id,status) values(1,1,'idle')", &[]);
+        hive.log(1, 1, 0, "agent", "Earlier worker message");
+        let excerpt = "λ".repeat(240);
+        hive.log(1, 1, 0, "needs you", &format!("{excerpt} beyond the preview"));
+        hive.log(1, 1, 0, "tool-item", "Internal tool trace");
+        hive.log(2, 3, 0, "done", "Another worker's outcome");
+        let get = |path: &str, query: &[(&str, &str)]| {
+            handle(&hive, req("GET", path, query, &[("authorization", &auth)], &[], "127.0.0.1"))
+        };
+        let popup = [("view", "popup")];
+        let compact = get("/api/tasks/1", &popup);
+        assert_eq!(compact.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&compact.body).unwrap(),
+            json!({"task":{"id":1,"title":"Fixture","status":"idle"},"latest":excerpt}));
+        let empty = get("/api/tasks/2", &popup);
+        assert_eq!(serde_json::from_slice::<Value>(&empty.body).unwrap()["latest"], Value::Null);
+        assert_eq!(get("/api/tasks/9", &popup).status, 404);
+        let detail = get("/api/tasks/1", &[]);
+        let body: Value = serde_json::from_slice(&detail.body).unwrap();
+        assert!(body["log"].as_array().unwrap().iter().any(|line| line["text"] == "Internal tool trace"));
+        assert!(body.get("usage").is_some());
+        std::fs::remove_dir_all(state).ok();
     }
 
     #[test]

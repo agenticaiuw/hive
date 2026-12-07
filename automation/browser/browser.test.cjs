@@ -79,3 +79,42 @@ test('410 moved_to switches the extension to join the new Hive Server', async ()
   await assert.rejects(() => lib.api({ server: 'http://127.0.0.1:8790', token: 'tok' }, '/api/node/next?id=b1'), /moved/);
   assert.equal(stored.joining, 'http://hive-1.tail1234.ts.net');
 });
+
+test('popup task cards support compact and older server responses', async () => {
+  const popup = code('../../product-design/browser/popup.js');
+  const workSource = popup.slice(popup.indexOf('async function work(c)'), popup.indexOf('let signIn'));
+  const elements = {
+    work: { replaceChildren(...rows) { this.rows = rows; } },
+    workBox: {},
+  };
+  const calls = [];
+  const cards = new Map([
+    [1, { task: { id: 1, title: 'Compact', status: 'working' }, latest: 'a'.repeat(241) }],
+    [2, { task: { id: 2, title: 'Legacy' }, log: [
+      { who: 'agent', text: 'old' }, { who: 'done', text: 'latest visible' },
+      { who: 'tool-item', text: 'not visible' },
+    ] }],
+    [3, { task: null, log: [] }],
+    [5, { task: { id: 5, title: 'Empty' }, latest: null }],
+  ]);
+  const work = vm.runInNewContext(workSource + '\nwork', {
+    $: (id) => elements[id],
+    chrome: { storage: { local: { get: async () => ({ last: [1, 2, 3, 4, 5] }) } } },
+    api: async (_, path) => {
+      calls.push(path);
+      const id = Number(path.match(/\/([^/]+)\?view=popup$/)?.[1]);
+      if (!cards.has(id)) throw new Error('Missing task');
+      return cards.get(id);
+    },
+    document: { createElement: (tag) => ({ tag, children: [], append(child) { this.children.push(child); } }) },
+  });
+  await work({});
+  assert.deepEqual(calls, [1, 2, 3, 4, 5].map((id) => `/api/tasks/${id}?view=popup`));
+  const [compact, legacy, empty] = elements.work.rows;
+  assert.equal(elements.work.rows.length, 3);
+  assert.equal(compact.children[0].className, 'spin');
+  assert.equal(compact.children[1].children[0].textContent, 'a'.repeat(240));
+  assert.equal(legacy.children[0].children[0].textContent, 'latest visible');
+  assert.equal(empty.children[0].children.length, 0);
+  assert.equal(elements.workBox.hidden, false);
+});
