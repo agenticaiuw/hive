@@ -1,101 +1,47 @@
 # Hive
 
-The club's one project: agents that use your computer, phone and browser the way you do.
+Open-source personal agents that use your computer, phone, and browser the way you do—self-hosted on your own devices over encrypted peer-to-peer Iroh QUIC.
 
-## Install
+## Download & Start
 
-**On a Mac, it's one download.** Get [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it and double-click **Hive**. It moves itself into Applications and opens a setup page in your browser:
+- **Mac:** Download [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it, and double-click **Hive**. Sign in with your Claude or ChatGPT account, allow Accessibility when prompted, and press **fn** anywhere.
+- **Windows:** Download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe) and open it.
+- **Browser extension:** Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip), unzip, and load unpacked in Chrome, Edge, or Brave (`Safari` comes inside the Mac app — enable it in **Safari → Settings → Extensions**).
+- **Android (11+):** Download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) and paste your pairing link from **Devices**.
+- **iPhone:** Install `Hive.ipa` (currently requires device registration while we build self-signing) and paste your pairing link from **Devices**.
 
-1. **Pick the AI** Hive's agents use: Claude (Claude Code) or ChatGPT (Codex). If one is already signed in on this Mac, Hive uses it as it is.
-2. **Sign in** to that account, if you aren't already. Hive downloads Claude Code or Codex for you.
-3. When macOS asks, allow Hive under **System Settings → Privacy & Security → Accessibility**, so agents can use the keyboard and mouse.
+Everything runs locally on your computer by default—no cloud hosting, third-party VPN accounts, or router setup. Pair additional devices anytime using the `hive://…` link under **Devices**.
 
-That's it. This Mac is now your **Hive Server**, where Hive's agents run, and one of its devices. It starts with the Mac, keeps itself updated, and your dashboard is at **http://127.0.0.1:8790**. Other devices connect to it peer-to-peer over encrypted Iroh QUIC using the pairing link under **Devices** — no third-party accounts, VPN apps, or router setup. Press **fn** anywhere to ask Hive something.
+## Optional
 
-On Windows it's the same: download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe) and open it.
-
-### Browser extension (Chrome, Edge, Brave)
-
-1. Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip) and unzip it somewhere it can stay.
-2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and pick the unzipped folder.
-
-On the computer that runs your Hive, the extension connects by itself. On any other computer, click its icon and paste the `hive://…` pairing link from **Devices** on your Hive Server.
-
-**Safari:** Hive for Safari comes inside the Mac app. Turn it on in **Safari → Settings → Extensions**; **Control+Shift+H** opens it.
-
-### Your phone and other computers
-
-Open **Devices** on your Hive Server and copy its peer-to-peer pairing link (`hive://…`). On another Mac or PC, setup's first page asks you to pick an AI; choose **"Connect this computer to it instead"** at the bottom and paste the link (or run `hive join 'hive://…'`).
-
-**iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, tap **Connect to Hive** to paste your pairing link, and plug the iPhone into a Mac running Hive once to finish its setup.
-
-**Android (11 or newer):** download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) on the phone and open it (allow your browser to install apps when Android asks). Follow Hive's three setup steps: **Connect** (paste your `hive://…` pairing link), **Turn on phone control** (Settings → Accessibility → Hive), and **Allow in the background**. The phone connects peer-to-peer with Iroh built in (no VPN app needed) and shows your dashboard. It offers each newer build itself; Android asks you to confirm the install.
-
-### Connect your coding agents (optional)
-
-If you use Claude Code, Codex or Antigravity, run this once, and they save your work as Hive tasks and follow your rules:
+**Connect your coding agents** (Claude Code, Codex, Gemini CLI, Antigravity) so they share your Hive rules, memory, and tasks:
 
 ```bash
 /Applications/Hive.app/Contents/MacOS/hive connect
 ```
 
-It adds Hive's MCP tools and hooks to the settings of all three; add `claude`, `codex` or `antigravity` to set up just one. On Windows use the path of `hive-windows.exe`. See [Adding Hive to your agents](#adding-hive-to-your-agents) for what it sets up.
-
-### A server that's always on (optional)
-
-Hive runs wherever its server runs, so a laptop that sleeps pauses your agents. To keep them working around the clock, put Hive Server on a computer that stays on, such as an old laptop, a desktop or a cloud VM, and install Hive on your laptop as a device that connects to it instead. On Linux, one command fetches the build for its processor and walks you through the same setup in the terminal:
+**Run 24/7 on an always-on server** (old laptop, home desktop, or Linux VM) so agents keep working while your laptop sleeps:
 
 ```bash
 curl -fLo hive-server https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server
 ```
 
-It runs as its own `hive` user, never root. A Mac or PC that's only a server can use [Hive-Server.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) or [hive-server-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe).
+Standalone server installers are also available for [Mac](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) and [Windows](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe). Move your Hive to another computer anytime via **Devices → Backup**.
 
-### Move your Hive Server to another device
-
-Start on your laptop, then move Hive to an old computer or cloud VM anytime without losing tasks, rules, your Knowledge Base, files or iPhone pairing:
-
-- **Backup file:** In **Dashboard → Devices**, export or restore a SQLite backup (`hive-server export backup.db` / `hive-server import backup.db` on a headless server), then start Hive Server on the new computer and share its new pairing link.
-
-### Updates
-
-Hive Server updates itself to the latest build, and every app follows its server. You never reinstall.
-
-## How it fits together
-
-- **One brain.** The server is the only place agents run, on whichever computer the owner made their Hive; every computer starts it the same way. Hive on that computer, and its browser, reach it directly; the owner's other devices reach it peer-to-peer over Iroh QUIC (end-to-end encrypted by Ed25519 keys, zero accounts; optional `HIVE_RELAY_URL` override for self-hosted/community relays). Your AI engine (Claude Code or Codex) is signed in there and nowhere else.
-- **Every request goes to the orchestrator first**, which answers from available context and routes work to the agent already on that task, or to a new one. Agent progress, answers and requests for input return to the orchestrator chat, labeled with their task. The agent that takes it writes the rules (standing instructions, scoped to everywhere, a node, a site, an app or a folder) and any further tasks, since it has the context; an agent outside Hive (Claude Code, Codex, Cursor, …) does the same with Hive's MCP tools (below).
-- **Agents can claim several tasks** and run them sequentially, with the tools each task needs. Related tasks reuse their project’s agent. A turn ends with done and the outcome, or exactly why it stopped and what the owner must do; there is no "stuck".
-- **Nodes bring their own tools.** A Mac or Windows computer, the iPhone, a browser or a wearable says what agents can do with it when it connects. Tools that share a lock (the Mac's keyboard and mouse, the phone's screen) go to one agent at a time; everything else runs in parallel.
-- **Context carries forward.** The orchestrator sees recent requests, and agents receive earlier work and owner corrections from the same project. Agents can retrieve original requests, outcomes and follow-ups with `history`. Historical context stays separate from explicit standing rules.
-- **Everything is kept** in one database the dashboard shows: requests, tasks, rules, every agent's log and tool calls, files, and the owner's info catalogue.
-- **Hive changes itself.** An agent on a "hive" task edits this repo on the VM, rebuilds and restarts Hive and pushes to GitHub, which builds and signs what every device downloads and updates to.
-
-The desktop app streams Claude Code and Codex session messages and tool activity into separate dashboard chats for sessions that explicitly created Hive tasks. Transcript imports do not create tasks. It reads local session transcripts, imports recent context (up to 1 MiB per existing transcript), then follows new records every two seconds while connected. Restarting resumes from acknowledged offsets. Completion records clear the running indicator; silent sessions expire after two minutes. Provider-private reasoning is not imported.
-
-## Adding Hive to your agents
-
-On a Mac, download and open Hive, then click its menu bar icon → **Connect agents…** → **Connect**. Open a new provider session after setup. Ask your agent: “Ask Hive to find purchase links for these electronics and confirm the specifications.” It can use `hand_off` to send the request and `task_status` to read Hive's reply and completed results. Follow-ups can name a Hive task; all messages go through Hive's orchestrator. Only the explicit request and supplied context are shared by these tools.
-
-The connector configures Claude Code, Codex, Gemini CLI and Antigravity. For T3 Code it also configures existing Antigravity provider directories under the default `.t3` home. T3 sessions using other providers depend on those providers loading their own MCP configuration; custom homes and provider versions that ignore it are not automatically covered. A newly added T3 provider requires connecting again. Other MCP clients can use Hive's stdio MCP interface. Signed Mac installation and the installed T3 provider's live reply flow must be verified before claiming support for that installation.
-
-## Where things are
-
-Folders are organized around **buildable parts**, with team review ownership mapped in `.github/CODEOWNERS`:
+## Repo Layout & Contributing
 
 | Folder | What it is | Team |
 |---|---|---|
-| `cloud/` | The brain (`server/` Rust `hive-server`, `prompts/` orchestrator & worker prompts, shared `hive-protocol` + Iroh P2P transport at `cloud/lib.rs` & `cloud/p2p.rs`, `p2p-wasm/` Rust Iroh WASM client, `vm/` optional self-host installer) | Cloud |
-| `automation/desktop/` | Complete macOS/Windows desktop client: Rust node (`hive`), Accessibility/input drivers, `hive mcp` / `hive hook`, plus native `mac/` SwiftUI and `windows/` WPF UIs | Automation + Product Design (UI) |
-| `automation/browser/` | Complete Chrome/Edge/Brave/Safari WebExtension: `browser_*` tools, content script, Iroh P2P WASM, and `popup.html`/`popup.js` UI | Automation + Product Design (UI) |
-| `automation/phone/` | Complete mobile clients: iPhone node driver (`hive-phone`) + `ios/` XCUITest/tunnel engine & `ui/App.swift`, and `android/` Kotlin AccessibilityService node & `ui/MainActivity.kt` | Automation + Product Design (UI) |
-| `product-design/` | Shared web UI (`web/`: `index.html`, `setup.html`, `chat.js` — also rendered in mobile WebViews) & brand/design assets (`icon.png`, `inter.woff2`) | Product Design |
+| `cloud/` | Server (`hive-server`), prompts, shared `hive-protocol`, Iroh P2P (`p2p.rs`), browser WASM (`p2p-wasm/`), Linux installer (`vm/`) | Cloud |
+| `automation/desktop/` | macOS/Windows desktop node (`hive`), Accessibility/input drivers, `hive mcp`/`hive hook`, native SwiftUI & WPF UIs | Automation + Product Design |
+| `automation/browser/` | Chrome/Edge/Brave/Safari WebExtension (`browser_*` tools, Iroh WASM client, popup UI) | Automation + Product Design |
+| `automation/phone/` | iPhone driver (`hive-phone`) + XCUITest/Swift UI (`ios/`) and Android Kotlin AccessibilityService node (`android/`) | Automation + Product Design |
+| `product-design/` | Shared web dashboard/setup UI (`web/`) and brand assets | Product Design |
 
-Research works across the codebase on experiment branches and benchmarks (`evals/` when added), merging architectural improvements into `main` once validated. A folder appears with its first code.
+Research works on experiment branches and benchmarks, merging validated improvements into `main`.
 
-## Working together
-
-- Change anything inside a part freely. Parts meet at the 4-endpoint HTTP node contract (`cloud/lib.rs`), so changes there follow its rules: add, never alter, in a pull request of its own.
-- Keep pull requests small and merge them into `main` within a day or two; long-lived branches drift.
-- Tests sit next to the code they test: `#[cfg(test)]` in the same file, or a `tests/` folder inside the part.
-- `cargo build --release` builds everything and `cargo test` tests it. Every push and pull request runs both, plus a check that keeps personal details out of this public repo (`.github/`).
+```bash
+cargo test --workspace
+node --test .github/privacy.test.mjs
+node --test automation/browser/browser.test.cjs
+```
