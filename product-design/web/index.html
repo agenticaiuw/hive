@@ -351,7 +351,8 @@ $('#scroll').onscroll = () => loadOlder();
 
 const WHERE = { site: v => `On ${v}`, app: v => `In ${v}`, node: v => `On ${v}`, project: v => `In the ${v} project`, folder: v => `In the ${v.split('/').filter(Boolean).pop() || v} folder` };
 const scopeName = s => { const [, k, v] = s.match(/^(\w+):(.*)$/) || []; return !s ? 'Everywhere' : WHERE[k]?.(v) || s; };
-const KIND = { phone: '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><path d="M8 13.6h2"/>', browser: '<circle cx="9" cy="9" r="7"/><path d="M2 9h14M9 2c2.2 2 2.2 12 0 14M9 2c-2.2 2-2.2 12 0 14"/>' };
+const PHONE_ICON = '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><path d="M8 13.6h2"/>';
+const KIND = { phone: PHONE_ICON, android: PHONE_ICON, browser: '<circle cx="9" cy="9" r="7"/><path d="M2 9h14M9 2c2.2 2 2.2 12 0 14M9 2c-2.2 2-2.2 12 0 14"/>' };
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
 function renderDevices() {
   const now = state.now || Date.now();

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- android_input key=wake turns the screen on. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Updates: the app installs GitHub's newer build; Android asks the owner to confirm each one. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- android_open_app finds apps by the name on the home screen. -->
+    <queries>
+        <!-- Setup checks the Tailscale app is installed, and opens it. -->
+        <package android:name="com.tailscale.ipn" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <!-- Plain HTTP to the Hive Server inside the owner's tailnet: WireGuard already encrypts it, as on every other device. -->
+    <application
+        android:label="Hive"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Phone control, and the node itself: while the owner keeps it on, this phone is one of Hive's devices. -->
+        <service
+            android:name=".Control"
+            android:exported="false"
+            android:label="Hive phone control"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/control" />
+        </service>
+
+        <receiver android:name=".Update$Installed" android:exported="false" />
+    </application>
+</manifest>

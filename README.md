@@ -30,6 +30,8 @@ Install Hive there and sign in to **the same Tailscale account**: it finds your 
 
 **iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, then plug the iPhone into a Mac running Hive once to finish its setup.
 
+**Android (11 or newer):** download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) on the phone and open it (allow your browser to install apps when Android asks). Install the Tailscale app and sign in with the same account, then follow Hive's four setup steps: Tailscale, **Connect**, **Turn on phone control** (Settings → Accessibility → Hive), and **Allow in the background**. The phone is then one of your Hive's devices, and the app shows your dashboard. It offers each newer build itself; Android asks you to confirm the install.
+
 ### Connect your coding agents (optional)
 
 If you use Claude Code, Codex or Antigravity, run this once, and they save your work as Hive tasks and follow your rules:
@@ -88,7 +90,7 @@ Folders are organized around **buildable parts**, with team review ownership map
 | `cloud/` | The brain (`server/` Rust `hive-server`, `prompts/` orchestrator & worker prompts, shared `hive-protocol` node library at `cloud/lib.rs`, `tailnet/` Go binary + WASM, `vm/` optional self-host installer) | Cloud |
 | `automation/desktop/` | Complete macOS/Windows desktop client: Rust node (`hive`), Accessibility/input drivers, `hive mcp` / `hive hook`, plus native `mac/` SwiftUI and `windows/` WPF UIs | Automation + Product Design (UI) |
 | `automation/browser/` | Complete Chrome/Edge/Brave/Safari WebExtension: `browser_*` tools, content script, tailnet WASM, and `popup.html`/`popup.js` UI | Automation + Product Design (UI) |
-| `automation/phone/` | Complete mobile clients: iPhone node driver (`hive-phone`) + `ios/` XCUITest/tunnel engine & `ui/App.swift` | Automation + Product Design (UI) |
+| `automation/phone/` | Complete mobile clients: iPhone node driver (`hive-phone`) + `ios/` XCUITest/tunnel engine & `ui/App.swift`, and `android/` Kotlin AccessibilityService node & `ui/MainActivity.kt` | Automation + Product Design (UI) |
 | `product-design/` | Shared web UI (`web/`: `index.html`, `setup.html`, `chat.js` — also rendered in mobile WebViews) & brand/design assets (`icon.png`, `inter.woff2`) | Product Design |
 
 Research works across the codebase on experiment branches and benchmarks (`evals/` when added), merging architectural improvements into `main` once validated. A folder appears with its first code.

@@ -10,6 +10,8 @@
 /automation/browser/popup.html  @agenticaiuw/product-design @agenticaiuw/automation
 /automation/browser/popup.js    @agenticaiuw/product-design @agenticaiuw/automation
 /automation/browser/icon.png    @agenticaiuw/product-design
-/automation/phone/ios/ui/       @agenticaiuw/product-design @agenticaiuw/automation
+/automation/phone/ios/ui/                                      @agenticaiuw/product-design @agenticaiuw/automation
+/automation/phone/android/app/src/main/java/app/hive/android/ui/ @agenticaiuw/product-design @agenticaiuw/automation
+/automation/phone/android/app/src/main/res/                     @agenticaiuw/product-design @agenticaiuw/automation
 
 /product-design/                @agenticaiuw/product-design

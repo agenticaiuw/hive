@@ -2,7 +2,7 @@
 
 Hive is an open-source, self-evolving personal agent system with cohesive buildable folders and team review ownership in `.github/CODEOWNERS`:
 - `cloud/` — Cloud Team (`server/` Rust crate `hive-server`, `prompts/` `orchestrator.md` & `worker.md`, shared `hive-protocol` node library at `cloud/lib.rs`, `tailnet/` Go module, `vm/` optional self-host installer)
-- `automation/` — Automation Team (`desktop/` Rust crate `hive` + `hive mcp`/`hive hook` + `mac/` SwiftUI + `windows/` WPF, `phone/` Rust crate `hive-phone` + `ios/` driver & `ui/App.swift`, `browser/` complete WebExtension engine + `popup.html`/`popup.js`)
+- `automation/` — Automation Team (`desktop/` Rust crate `hive` + `hive mcp`/`hive hook` + `mac/` SwiftUI + `windows/` WPF, `phone/` Rust crate `hive-phone` + `ios/` driver & `ui/App.swift` + `android/` Kotlin AccessibilityService node & `ui/MainActivity.kt`, `browser/` complete WebExtension engine + `popup.html`/`popup.js`)
 - `product-design/` — Product Design Team (`web/` shared dashboard, setup & `chat.js`, plus brand/design assets `icon.png` & `inter.woff2`, plus UI review ownership over native UI views in `automation/` via `CODEOWNERS`)
 - Research Team — works across the codebase on experiment branches and benchmarks (`evals/` when added), merging improvements into `main` once validated.
 

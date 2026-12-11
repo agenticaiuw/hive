@@ -60,8 +60,12 @@ fn owners(hive: &Hive, req: &Req) -> bool {
         return false;
     }
     if req.headers.contains_key("x-forwarded-for") {
-        let ours = crate::tailnet::address(&hive.state)
-            .is_some_and(|a| a.trim_start_matches("http://").trim_end_matches('/').eq_ignore_ascii_case(&name))
+        let ours = crate::tailnet::address(&hive.state).is_some_and(|a| {
+            let fqdn = a.trim_start_matches("http://").trim_end_matches('/');
+            fqdn.eq_ignore_ascii_case(&name)
+                || (fqdn.ends_with(".ts.net")
+                    && fqdn.split('.').next().is_some_and(|short| !short.is_empty() && short.eq_ignore_ascii_case(&name)))
+        })
             || name
                 .parse::<std::net::Ipv4Addr>()
                 .is_ok_and(|ip| ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
@@ -529,6 +533,8 @@ mod tests {
             for ok in [
                 via("hive.tail1234.ts.net"),
                 via("HIVE.tail1234.ts.net:80"),
+                via("hive"),
+                via("HIVE:80"),
                 via("100.101.1.2"),
                 via("[fd7a:115c:a1e0::1]"),
             ] {

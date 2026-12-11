@@ -1,0 +1,54 @@
+# Hive for Android (automation/phone/android/): every push and pull request that touches it runs its tests and builds Hive-Android.apk.
+# On main of agenticaiuw/hive, the build is signed with the club's key and added to the `latest` release with `android-version`
+# (the last commit to automation/phone/android/), from which installed phones offer the newer build (Update.kt).
+# On its own here, like phone.yml, so an Android build that fails never holds back the server and the other devices.
+#
+# Every build must be signed with the same key, or Android refuses to install it over the last one. It's kept in the
+# repository's secrets: HIVE_ANDROID_KEYSTORE (the keystore, base64) and HIVE_ANDROID_KEY_PASSWORD. Without them main
+# still builds and tests, and publishes nothing.
+name: android
+on:
+  push:
+    paths: [automation/phone/android/**, .github/workflows/android.yml]
+  pull_request:
+    paths: [automation/phone/android/**, .github/workflows/android.yml]
+permissions:
+  contents: write
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: automation/phone/android }
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 } # the app's version is the last commit to this folder
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: 17, cache: gradle }
+      - uses: android-actions/setup-android@v3
+        # Only what the build needs: the action's default list asks for `tools`, which Google no longer ships.
+        with: { packages: "platform-tools platforms;android-35" }
+      - name: Key
+        if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env: { KEY: "${{ secrets.HIVE_ANDROID_KEYSTORE }}" }
+        run: |
+          if [ -n "$KEY" ]; then echo "$KEY" | base64 -d > "$RUNNER_TEMP/hive.keystore" && echo "HIVE_ANDROID_KEYSTORE=$RUNNER_TEMP/hive.keystore" >> "$GITHUB_ENV"
+          else echo "::warning::No HIVE_ANDROID_KEYSTORE secret: built and tested, not published."; fi
+      - name: Test and build
+        env: { HIVE_ANDROID_KEY_PASSWORD: "${{ secrets.HIVE_ANDROID_KEY_PASSWORD }}" }
+        run: |
+          VERSION=$(git log -1 --format=%h --abbrev=12 -- .)
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease -PhiveVersion="$VERSION" -PhiveBuild="${{ github.run_number }}"
+          mkdir -p out && cp app/build/outputs/apk/release/app-release.apk out/Hive-Android.apk && echo "$VERSION" > out/android-version
+      - uses: actions/upload-artifact@v7
+        with: { name: android, path: automation/phone/android/out }
+      - name: Publish
+        if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name == 'push' && env.HIVE_ANDROID_KEYSTORE != ''
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view latest > /dev/null 2>&1 || gh release create latest --title "Hive" --notes "Built from main on every push."
+          # The APK first: a phone that sees the new version must find its build there.
+          gh release upload latest out/Hive-Android.apk --clobber
+          gh release upload latest out/android-version --clobber
