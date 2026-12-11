@@ -70,6 +70,7 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; }
 .msg code { padding:1px 5px; } .msg pre { margin:8px 0; padding:12px 14px; border-radius:10px; border:1px solid var(--line); background:var(--surface); overflow-x:auto; white-space:pre; }
 .tag { display:block; max-width:100%; margin-bottom:3px; font-size:13px; font-weight:600; color:var(--muted); text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn { color:var(--alert); }
+.who { display:flex; align-items:baseline; gap:8px; margin:0 0 4px; font-size:12.5px; font-weight:600; line-height:1.4; color:var(--faint); white-space:nowrap; } .who .tag { min-width:0; margin:0; font-size:12.5px; }
 .steps, .step { margin:-10px 0 22px; font-size:13.5px; color:var(--faint); }
 .steps summary { cursor:pointer; width:fit-content; list-style:none; border-radius:6px; } .steps summary::-webkit-details-marker { display:none; } .steps summary:hover { color:var(--muted); }
 .steps summary::after { content:"›"; display:inline-block; margin-left:6px; transition:transform .15s; } .steps[open] summary::after { transform:rotate(90deg); }
@@ -97,10 +98,17 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 #send { flex:none; width:36px; height:36px; border-radius:50%; background:var(--honey); color:var(--ink); display:grid; place-items:center; transition:background-color .12s, color .12s; }
 #send:hover { background:var(--honey-hover); } #send svg { width:17px; height:17px; } #send:disabled { background:var(--surface-3); color:var(--faint); cursor:default; }
 #note { padding:8px 18px 0; font-size:13px; color:var(--alert); } #note:empty { display:none; }
+#s-folder { display:block; width:104px; height:30px; margin:0 0 8px 4px; padding:0 12px; border-radius:999px; border:1px solid var(--line-strong); background:none; font-size:13px; transition:width .15s, border-color .12s; }
+#s-folder::placeholder { color:var(--muted); } #s-folder:focus, #s-folder:not(:placeholder-shown) { width:min(100% - 8px, 420px); font-family:var(--mono); } #s-folder:focus { border-color:var(--honey); }
+#bar { flex:none; width:100%; max-width:780px; max-height:40vh; overflow-y:auto; margin:0 auto; padding:0 24px; } #bar:empty { display:none; }
+.banner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 8px; padding:10px 10px 10px 16px; border-radius:16px; font-size:14px; background:var(--honey-surface); border:1px solid color-mix(in srgb,var(--honey) 30%,transparent); }
+.banner > span { flex:1 1 240px; min-width:0; overflow-wrap:anywhere; } .banner small { display:block; font-size:12.5px; color:var(--muted); } .banner .btn { min-height:32px; padding:0 14px; }
+.banner.off { background:var(--alert-surface); border-color:var(--alert-border); } .banner.off b { font-weight:600; color:var(--alert); }
+.n { display:inline-block; padding:0 6px; border:1px solid var(--line-strong); border-radius:999px; font:500 11px/16px var(--sans); color:var(--faint); }
 
-.add { display:flex; gap:8px; margin:4px 0 8px; }
+.add { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 8px; }
 .add input { min-width:0; height:40px; padding:0 14px; border-radius:10px; border:1px solid var(--line-strong); background:var(--bg); transition:border-color .12s, box-shadow .12s; }
-.add input:focus { border-color:var(--honey); box-shadow:var(--ring); } .add input { flex:1; }
+.add input:focus { border-color:var(--honey); box-shadow:var(--ring); } .add input { flex:1; } #rule { flex:2 1 240px; } #rule-check { flex:1 1 180px; font:13px var(--mono); }
 .col > .label, #rules-list > .label { padding:22px 4px 8px; font-size:14px; color:var(--muted); }
 .card { background:var(--surface); border:1px solid var(--line); border-radius:16px; box-shadow:0 1px 0 rgb(255 255 255 / .03) inset, 0 1px 2px rgb(0 0 0 / .4); overflow:hidden; }
 .row { display:flex; align-items:baseline; gap:14px; padding:11px 16px; border-top:1px solid var(--line); } .row:first-child { border-top:0; }
@@ -125,16 +133,16 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rule-card p { margin:0; font-size:13.5px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; white-space:pre-wrap; }
 .rule-card:hover .x { opacity:1; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
-#view.wide { max-width:1180px; }
+#view.wide, #bar.wide { max-width:1180px; }
 #new { width:auto; margin:0 12px 6px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
 .end { margin-left:auto; }
 #panes { margin:0; padding:3px; gap:2px; border-radius:999px; background:var(--surface); border:1px solid var(--line); } #panes .tab { height:26px; }
 #dash { flex:1; min-height:0; margin:0 24px 16px; border:1px solid var(--line); border-radius:16px; background:var(--surface); }
-button.row { width:100%; text-align:left; transition:background-color .12s; } button.row:hover { background:var(--surface-2); } button.row span small { display:block; }
+button.row { width:100%; text-align:left; transition:background-color .12s; } button.row:hover { background:var(--surface-2); } .row span small { display:block; } .row .warn { color:var(--alert); } a.btn, #addon-list .btn { text-decoration:none; border-color:var(--line-strong); }
 button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > span { flex:1 1 280px; }
 .check { flex:1 1 280px; display:flex; align-items:baseline; gap:10px; min-width:0; cursor:pointer; } .check input { flex:none; margin:0; accent-color:var(--honey); } .check small { font-family:var(--mono); }
-.check span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; } .check :checked ~ span { color:var(--faint); text-decoration:line-through; }
+.check span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; cursor:pointer; } .check span.open { display:block; } .check :checked ~ span { color:var(--faint); text-decoration:line-through; }
 .acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; } .acts .btn, .label .btn { border-color:var(--line-strong); text-decoration:none; }
 .changes { margin:0; padding:12px 18px 12px 36px; font-size:14px; color:var(--muted); overflow-wrap:anywhere; }
 .start { width:min(100%,520px); } .start p { margin:12px 0 18px; }
@@ -145,7 +153,7 @@ button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > spa
   aside { position:fixed; z-index:3; inset:0 auto 0 0; width:min(86vw,330px); transform:translateX(-100%); transition:transform .24s cubic-bezier(.16,1,.3,1); }
   body.menu aside { transform:none; box-shadow:0 0 60px rgb(0 0 0 / .6); }
   body.menu #scrim { display:block; position:fixed; z-index:2; inset:0; background:rgb(0 0 0 / .5); }
-  #menu { display:block; } .top { padding-left:18px; padding-right:14px; min-height:54px; } .col { padding-left:18px; padding-right:18px; } #ask { padding-left:12px; padding-right:12px; }
+  #menu { display:block; } .top { padding-left:18px; padding-right:14px; min-height:54px; } .col { padding-left:18px; padding-right:18px; } #ask, #bar { padding-left:12px; padding-right:12px; }
   .row b { width:112px; }
   #dash { margin:0 12px 12px; } #panes:not([hidden]) ~ #status { display:none; }
 }
@@ -173,12 +181,13 @@ button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > spa
     <button id="menu" aria-label="Menu"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6.5h14M3 13.5h14"/></svg></button>
     <h1 id="title">Orchestrator</h1><div class="tabs" id="panes" role="group" aria-label="Task view" hidden><button class="tab" data-pane="dashboard">Dashboard</button><button class="tab" data-pane="chat">Chat</button></div><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
   </header>
+  <div id="bar" aria-live="polite"></div>
   <div id="scroll"><div class="col" id="view"></div></div>
   <iframe id="dash" sandbox="allow-scripts" title="Task dashboard" hidden></iframe>
   <form id="ask">
     <div id="inbox"></div>
     <div id="need" hidden></div>
-    <div id="attachments"></div><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask Orchestrator…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
+    <div id="attachments"></div><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for this session (optional)" autocomplete="off" spellcheck="false" hidden onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask Orchestrator…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
     <div id="note" role="status"></div>
   </form>
 </main>
@@ -192,6 +201,14 @@ const PENDING = ['open', 'queued', 'idle'];
 const ACTIVE = ['working', 'open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
 const TITLES = { new: 'New session', tasks: 'Tasks', rules: 'Rules', knowledge: 'Knowledge Base', apps: 'Apps', devices: 'Devices', screen: 'Screen' };
+const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor']];
+// Where a task came from. Workers are named after their task title, so only non-worker agents match by session name (claude:…, codex-mcp:…).
+const sourceLabel = t => {
+  const n = String(t?.agent_name || '').toLowerCase(), hit = t?.agent_role !== 'worker' && SOURCES.find(([p]) => n.startsWith(p));
+  return hit ? hit[1] : t?.agent_role === 'external' || t?.mode === 'external' ? 'External' : t?.mode === 'direct' ? 'Direct' : 'Orchestrator';
+};
+const external = t => !['Orchestrator', 'Direct'].includes(sourceLabel(t));
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 async function api(path, body, method) {
   const r = await fetch(path, { method: method || (body ? 'POST' : 'GET'), headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -202,15 +219,17 @@ async function api(path, body, method) {
 
 // view: chat (chat 0 is Hive itself, otherwise a task id), new (a direct session), tasks, rules, knowledge, apps, devices or screen.
 let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', taskProject = null, showDone = false, build = null, dashAt = 0, dashHtml = '';
-const opened = new Set(), panes = {};
+let offline = '', barSig = '', byId = new Map(), addons = null, addonQ = '', addonAt = 0, addonTimer = 0;
+const opened = new Set(), panes = {}, expanded = new Set(), addonMsg = {};
 const task = () => state.tasks.find(t => t.id === chat);
 // A task with its own live dashboard shows either it or the chat; the first open of such a task starts on the dashboard.
 const pane = () => view === 'chat' && task()?.has_view ? panes[chat] || 'chat' : 'chat';
-const direct = t => t.mode === 'direct' ? '<i class="badge">Direct</i>' : '';
+const badge = t => { const s = sourceLabel(t); return s === 'Orchestrator' ? '' : `<i class="badge">${esc(s)}</i>`; };
 
 function go(v, id = 0) {
   view = v; chat = id; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
   if (task()?.has_view) panes[id] ??= 'dashboard';
+  if (v === 'new') $('#s-folder').value = '';
   document.body.classList.remove('menu'); $('#view').innerHTML = ''; note('');
   renderSide(); renderTop(); refresh(true);
   if ((v === 'chat' || v === 'new') && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
@@ -218,17 +237,29 @@ function go(v, id = 0) {
 
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
 function renderSide() {
-  const now = state.now || Date.now(), q = $('#find').value.trim().toLowerCase();
+  const now = state.now || Date.now(), q = $('#find').value.trim().toLowerCase(), aps = state.approvals || [];
   const on = t => view === 'chat' && chat === t.id ? ' on' : '';
-  const live = t => `<button class="item live${on(t)}" onclick="go('chat',${t.id})">${t.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(t.title)}${t.status === 'needs' && t.need ? `<small>${esc(t.need)}</small>` : ''}</span>${direct(t)}</button>`;
-  const past = t => `<button class="item${on(t)}" onclick="go('chat',${t.id})"><span>${esc(t.title)}</span>${direct(t)}<time>${ago(now, t.updated || t.at || now)}</time></button>`;
-  const group = (label, list, row, count) => list.length ? `<div class="label">${label}${count ? `<span class="count">${list.length}</span>` : ''}</div>${list.map(row).join('')}` : '';
-  const needs = state.tasks.filter(t => t.status === 'needs'), working = state.tasks.filter(t => t.status === 'working'), pending = state.tasks.filter(t => PENDING.includes(t.status)), rest = state.tasks.filter(t => t.status !== 'needs' && !ACTIVE.includes(t.status));
+  // A session row: its latest task, where it came from, and how many tasks it holds.
+  const row = (t, n = 1) => {
+    const s = sourceLabel(t), sub = [s === 'Orchestrator' ? '' : esc(s), n > 1 ? `<b class="n">${plural(n, 'task')}</b>` : ''].filter(Boolean).join(' ');
+    return `<button class="item${ACTIVE.includes(t.status) ? ' live' : ''}${on(t)}" onclick="go('chat',${t.id})">${t.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(t.title)}${sub ? `<small>${sub}</small>` : ''}</span><time>${ago(now, t.updated || t.at || now)}</time></button>`;
+  };
+  const ask = t => `<button class="item live${on(t)}" onclick="go('chat',${t.id})"><span>${esc(t.title)}<small>${esc(t.need || 'Needs you')}</small></span></button>`;
+  const apr = a => `<button class="item live" onclick="go('chat',${Number(a.task_id) || 0})"><span>${esc(a.summary)}<small>${a.tool === 'human_rescue' ? 'Rescue' : 'One-way door'}</small></span></button>`;
+  const needs = state.tasks.filter(t => t.status === 'needs'), groups = new Map();
+  // Sessions, not tasks: tasks sharing an agent or an outside session fold into one row; queued work with no agent yet stays in Tasks.
+  for (const t of state.tasks) {
+    if (t.status === 'needs' || !(t.agent_id > 0 || t.mode === 'direct' || external(t))) continue;
+    const k = external(t) && t.agent_name ? `x${t.agent_name}` : t.agent_id > 0 ? `a${t.agent_id}` : `t${t.id}`;
+    if (groups.has(k)) groups.get(k).n++; else groups.set(k, { t, n: 1 });
+  }
+  const sessions = [...groups.values()].sort((a, b) => ACTIVE.includes(b.t.status) - ACTIVE.includes(a.t.status) || (b.t.updated || b.t.at || 0) - (a.t.updated || a.t.at || 0));
   let html;
-  if (q) html = state.tasks.filter(t => t.title.toLowerCase().includes(q)).slice(0, 60).map(t => t.status === 'needs' || ACTIVE.includes(t.status) ? live(t) : past(t)).join('');
-  else html = group('Needs you', needs, live, true) + group('Working', working, live) + group('Pending', pending, live) + group('Recent', rest.slice(0, shown), past)
-    + (rest.length > shown ? `<button class="item" onclick="showMore()"><span>Show more</span></button>` : '');
-  $('#home').classList.toggle('on', view === 'chat' && !chat); $('#new').classList.toggle('on', view === 'new'); $('#menu').classList.toggle('alert', needs.length > 0);
+  if (q) html = state.tasks.filter(t => t.title.toLowerCase().includes(q)).slice(0, 60).map(t => t.status === 'needs' ? ask(t) : row(t)).join('');
+  else html = (needs.length + aps.length ? `<div class="label">Needs you<span class="count">${needs.length + aps.length}</span></div>${aps.map(apr).join('')}${needs.map(ask).join('')}` : '')
+    + (sessions.length ? `<div class="label">Sessions</div>${sessions.slice(0, shown).map(g => row(g.t, g.n)).join('')}` : '')
+    + (sessions.length > shown ? `<button class="item" onclick="showMore()"><span>Show more</span></button>` : '');
+  $('#home').classList.toggle('on', view === 'chat' && !chat); $('#new').classList.toggle('on', view === 'new'); $('#menu').classList.toggle('alert', needs.length + aps.length > 0);
   const todo = (state.instructions || []).filter(i => i.status === 'open').length + needs.length; $('#todo').textContent = todo; $('#todo').hidden = !todo;
   document.querySelectorAll('.foot .item').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   if (html === sideSig) return;
@@ -245,11 +276,31 @@ function renderTop() {
   const waiting = view === 'chat' && !chat ? state.tasks.filter(x => x.status === 'needs') : [];
   $('#inbox').innerHTML = waiting.slice(0, 2).map(x => `<button type="button" class="ask" onclick="go('chat',${x.id})"><b>${esc(x.title)}</b><span>${esc(x.need || 'Needs you')}</span></button>`).join('')
     + (waiting.length > 2 ? `<button type="button" class="btn" onclick="document.body.classList.add('menu')">${waiting.length - 2} more need you</button>` : '');
-  $('#ask').hidden = view !== 'chat' && view !== 'new'; $('#prompt').placeholder = view === 'new' ? 'What should this session do?' : chat ? 'Reply…' : 'Ask Orchestrator…';
-  $('#view').classList.toggle('wide', view === 'screen' || view === 'rules');
+  $('#ask').hidden = view !== 'chat' && view !== 'new'; $('#s-folder').hidden = view !== 'new'; $('#prompt').placeholder = view === 'new' ? 'What should this session do?' : chat ? 'Reply…' : 'Ask Orchestrator…';
+  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules');
   const p = pane(); $('#panes').hidden = !t?.has_view; $('#scroll').hidden = p === 'dashboard'; $('#dash').hidden = p !== 'dashboard';
   document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === p); b.setAttribute('aria-pressed', b.dataset.pane === p); });
 }
+
+// Above every view: why Hive can't be reached, then each approval an agent is blocked on (one-way doors, Touch ID / CAPTCHA rescues).
+function renderBar() {
+  const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '')
+    + (state.approvals || []).map(a => {
+      const url = a.tool === 'human_rescue' && /^https?:\/\//i.test(a.target_url || '') && a.target_url, t = state.tasks.find(x => x.id === a.task_id);
+      return `<div class="banner" data-id="${esc(a.id)}"><span>${esc(a.summary)}<small>${[a.tool === 'human_rescue' ? 'Rescue' : 'One-way door', a.target_app, t?.title].filter(Boolean).map(esc).join(' · ')}</small></span>`
+        + (url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a><button class="btn primary" onclick="decide(this,true)">Done</button>` : '<button class="btn primary" onclick="decide(this,true)">Approve once</button>')
+        + '<button class="btn" onclick="decide(this,false)">Deny</button></div>';
+    }).join('');
+  if (html !== barSig) $('#bar').innerHTML = barSig = html;
+}
+async function decide(btn, approved) {
+  const box = btn.closest('[data-id]'), id = box.dataset.id;
+  box.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  try { await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { approved }); state.approvals = (state.approvals || []).filter(a => a.id !== id); renderBar(); renderSide(); }
+  catch (e) { alert(e.message); box.querySelectorAll('button').forEach(b => { b.disabled = false; }); }
+  tick();
+}
+async function retry(btn) { btn.disabled = true; btn.textContent = 'Retrying…'; await tick(); barSig = ''; renderBar(); }
 
 const md = t => esc(t.trim())
   .replace(/```\w*\n?([\s\S]*?)```/g, (_, c) => `<pre>${c.trim()}</pre>`)
@@ -305,10 +356,11 @@ function message(r) {
     const title = single ? esc(r.steps[0].label) : `${r.steps.length} steps`;
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
-  if (['session input', 'model input'].includes(r.who)) return `<details class="input-record"><summary>${r.who === 'session input' ? 'Worker instructions · Orchestrator' : 'Worker turn input'}</summary><pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`;
+  const t = byId.get(r.task_id || chat), src = t ? sourceLabel(t) : 'Orchestrator', ext = !['Orchestrator', 'Direct'].includes(src);
+  if (['session input', 'model input'].includes(r.who)) return `<details class="input-record"><summary>${r.who === 'session input' ? `Worker instructions · ${esc(src)}` : 'Worker turn input'}</summary><pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`;
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<a class="shot" href="${u}" target="_blank"><img src="${u}" loading="lazy" alt=""></a>`; } catch { return ''; }
   const worker = !chat && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
-  if (worker) return `<button class="worker-link" onclick="go('chat',${r.task_id})">Open worker #${r.task_id} · ${esc(r.task_title || r.text)}</button>`;
+  if (worker) return `<button class="worker-link" onclick="go('chat',${r.task_id})">Open ${src === 'Orchestrator' ? 'worker' : `${esc(src)} session`} #${r.task_id} · ${esc(r.task_title || r.text)}</button>`;
   let text = r.text.replace(/<!--[\s\S]*?-->/g, '').trim();
   if (r.who.startsWith('owner')) return `<div class="msg me"><div>${esc(text)}</div></div>`;
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Needs you</span>' : '';
@@ -318,12 +370,14 @@ function message(r) {
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
     tag = `<button class="tag${done ? ' ok' : ''}" onclick="go('chat',${r.task_id})">${esc(r.task_title || `Task #${r.task_id}`)}</button>`;
   }
-  const author = ['hive', 'orchestrator'].includes(r.who) ? 'Orchestrator' : r.who === 'handoff' ? 'Worker handoff' : 'Worker';
-  return `<div class="msg"><div class="label">${author}</div>${tag}${md(text)}</div>`;
+  // Name who really spoke: an outside session (Claude Code, Codex…) never reads as the Orchestrator or a Worker.
+  const author = (ext || ['hive', 'orchestrator'].includes(r.who) ? src : 'Worker') + (r.who === 'handoff' ? ' handoff' : '');
+  return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${md(text)}</div>`;
 }
 
 function renderChat(stick) {
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
+  byId = new Map(state.tasks.map(t => [t.id, t]));
   let html = list.map(message).join('');
   const waiting = chat ? task()?.status === 'working' : !!state.planning;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
@@ -373,18 +427,19 @@ async function loadOlder() {
 }
 $('#scroll').onscroll = () => loadOlder();
 
-const WHERE = { site: v => `On ${v}`, app: v => `In ${v}`, node: v => `On ${v}`, project: v => `In the ${v} project`, folder: v => `In the ${v.split('/').filter(Boolean).pop() || v} folder` };
-const scopeName = s => { const [, k, v] = s.match(/^(\w+):(.*)$/) || []; return !s ? 'Everywhere' : WHERE[k]?.(v) || s; };
+// A rule's exact scope: Global, a folder's full path, or the canonical project:/site:/app:/node: key.
+const scopeName = s => !s ? 'Global' : s.startsWith('folder:') ? s.slice(7) : s;
 const PHONE_ICON = '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><path d="M8 13.6h2"/>';
 const KIND = { phone: PHONE_ICON, android: PHONE_ICON, browser: '<circle cx="9" cy="9" r="7"/><path d="M2 9h14M9 2c2.2 2 2.2 12 0 14M9 2c-2.2 2-2.2 12 0 14"/>' };
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
 function renderDevices() {
   const now = state.now || Date.now();
   const pair = `<div class="label">Connect another device</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Peer-to-peer pairing link (no accounts or router setup)<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTicket || pairNote || 'Starting P2P endpoint…')}</small></span><button class="btn primary" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><button class="btn" onclick="loadPairTicket(true)">New code</button></div></div>`;
-  const srv = `<div class="label">Hive Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Rebuild &amp; restart server<br><small>Pull latest main (when clean), run workspace tests, rebuild, and restart.${reinstallNote ? ` ${esc(reinstallNote)}` : ''}</small></span><button class="btn" ${reinstalling ? 'disabled' : ''} onclick="reinstallServer()">${reinstalling ? 'Reinstalling…' : 'Reinstall'}</button></div></div>`;
+  const srv = `<div class="label">Hive Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Rebuild &amp; restart server<br><small>Pull latest main (when clean), run workspace tests, rebuild, and restart.${reinstallNote ? ` ${esc(reinstallNote)}` : ''}</small></span><button class="btn" ${reinstalling ? 'disabled' : ''} onclick="reinstallServer()">${reinstalling ? 'Reinstalling…' : 'Reinstall'}</button></div><div class="row"><span><small>Tip: an old laptop left plugged in at home keeps your agents working 24/7, on your home internet, which websites trust more than cloud servers.</small></span></div></div>`;
+  const ext = `<div class="label">Browser extension</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND.browser}</svg><span>Chrome, Edge &amp; Brave<small>Unzip, then Load unpacked on the Extensions page. For Safari, it comes with the Mac and iPhone apps: turn it on in Safari's extension settings.</small></span><a class="btn" href="https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip">Hive-Browser.zip</a></div></div>`;
   const devs = state.nodes.length ? '<div class="label">Connected devices</div><div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '';
   const log = build?.changes.length ? `<div class="label">${build.head}</div><div class="card"><ul class="changes">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>` : '';
-  const html = pair + srv + log + devs;
+  const html = pair + ext + srv + log + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
 }
 async function loadChangelog() {
@@ -433,7 +488,7 @@ function ruleListHtml(list, scope, query) {
   });
   if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser extension site tweaks yet.')}</div>`;
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
-    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
+    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small>${String(r.check_cmd || '').trim() ? `<i class="badge" title="${esc(r.check_cmd)}">Executable</i>` : ''}<button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
     + '</div>').join('');
 }
 function renderExtra() {
@@ -449,14 +504,14 @@ function renderExtra() {
       return scopeName(a).localeCompare(scopeName(b));
     });
     if (rulesScope !== null && !(rulesScope in counts)) rulesScope = null;
-    const addPrompt = rulesScope ? `Add a rule ${scopeName(rulesScope).toLowerCase()}` : 'Something Hive should always do';
+    const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
     const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Site tweaks${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div>`;
-    const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
+    const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${counts[s]}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml(list, rulesScope, rulesQuery)}</div>`;
   } else {
     const section = (name, list, cells) => list?.length ? `<div class="label">${name}</div><div class="card">` + list.map(m => { const [k, v] = cells(m); return `<div class="row"><b>${esc(k)}</b><span>${esc(v)}</span></div>`; }).join('') + '</div>' : '';
-    html = section('About you', extra.profile, m => [m.key.replace(/_/g, ' '), m.value])
+    html = section('About you', extra.profile?.filter(m => !String(m.key).startsWith('ledger:')), m => [m.key.replace(/_/g, ' '), m.value])
       + section('People', extra.contacts, m => [m.name, [m.relation, m.email, m.phone, m.org, m.notes].filter(Boolean).join(' · ')])
       + section('How-tos', extra.playbooks, m => [m.title || m.host, m.steps]) || '<div class="empty"><img src="icon.png" alt=""></div>';
   }
@@ -480,28 +535,30 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
-// New session: one agent starts on the prompt right away; project and folder are optional.
+// New session: one agent starts on the prompt right away, in no folder unless + Folder in the composer picks one (its project follows).
 function renderNew() {
   if (viewSig !== null) return;
-  const opts = k => [...new Set((state.projects || []).map(p => p[k]).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
-  $('#view').innerHTML = viewSig = `<div class="empty"><div class="start"><img src="icon.png" alt=""><p>One agent starts on your prompt right away, without the Orchestrator.</p>`
-    + `<div class="add"><input id="s-project" list="s-projects" placeholder="Project (optional)" aria-label="Project (optional)" autocomplete="off"><input id="s-folder" list="s-folders" placeholder="Folder (optional)" aria-label="Folder (optional)" autocomplete="off"></div>`
-    + `<datalist id="s-projects">${opts('slug')}</datalist><datalist id="s-folders">${opts('path')}</datalist></div></div>`;
+  $('#s-folders').innerHTML = [...new Set((state.projects || []).map(p => p.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
+  $('#view').innerHTML = viewSig = '<div class="empty"><div class="start"><img src="icon.png" alt=""><p>One agent starts on your prompt right away, without the Orchestrator.</p></div></div>';
 }
 // Tasks: logged instructions to check off, then every task by where it stands, for all projects or one.
+// A project gets its own pill once it's registered with a folder or holds 3+ items; everything else is Personal.
 function renderTasks() {
-  const now = state.now || Date.now(), ins = state.instructions || [], counts = {};
+  const now = state.now || Date.now(), ins = state.instructions || [], counts = {}, size = {};
+  const known = new Set((state.projects || []).filter(p => String(p.path || '').trim()).map(p => p.slug));
+  for (const x of [...ins, ...state.tasks]) if (x.project) size[x.project] = (size[x.project] || 0) + 1;
+  const bucket = x => x.project && (known.has(x.project) || size[x.project] >= 3) ? x.project : 'Personal';
   const open = [...ins.filter(i => i.status === 'open'), ...state.tasks.filter(t => t.status === 'needs' || ACTIVE.includes(t.status))];
-  for (const x of open) if (x.project) counts[x.project] = (counts[x.project] || 0) + 1;
+  for (const x of open) counts[bucket(x)] = (counts[bucket(x)] || 0) + 1;
   if (taskProject) counts[taskProject] ??= 0;
-  const mine = x => !taskProject || x.project === taskProject, tag = p => p && !taskProject ? `<small>${esc(p)}</small>` : '';
+  const mine = x => !taskProject || bucket(x) === taskProject, tag = x => !taskProject && bucket(x) !== 'Personal' ? `<small>${esc(x.project)}</small>` : '';
   const done = ins.filter(i => i.status === 'done' && mine(i)), list = ins.filter(i => i.status === 'open' && mine(i)).concat(showDone ? done : []), tasks = state.tasks.filter(mine);
   const pill = (p, n) => `<button class="rules-pill${p === taskProject ? ' on' : ''}"${p ? ` data-p="${esc(p)}"` : ''} onclick="setTaskProject(this.dataset.p)">${p ? esc(p) : 'All'}<b>${n}</b></button>`;
-  const item = i => `<div class="row"><label class="check"><input type="checkbox"${i.status === 'done' ? ' checked' : ''} onchange="setInstruction(${i.id},this.checked)"><small>#I${i.id}</small><span>${esc(i.text)}</span></label>${i.harness ? `<i class="badge">${esc(i.harness)}</i>` : ''}${tag(i.project)}<button class="x" onclick="dropInstruction(this,${i.id})" aria-label="Drop instruction">✕</button></div>`;
-  const row = t => `<button class="row" onclick="go('chat',${t.id})"><span>${esc(t.title)}${t.status === 'needs' && t.need ? `<small>${esc(t.need)}</small>` : ''}</span>${direct(t)}${tag(t.project)}<small>${ago(now, t.updated || t.at || now)}</small></button>`;
+  const item = i => `<div class="row"><label class="check"><input type="checkbox"${i.status === 'done' ? ' checked' : ''} onchange="setInstruction(${i.id},this.checked)"><small>#I${i.id}</small><span${expanded.has(i.id) ? ' class="open"' : ''} onclick="event.preventDefault();expand(this,${i.id})">${esc(i.text)}</span></label>${i.harness ? `<i class="badge">${esc(i.harness)}</i>` : ''}${tag(i)}<button class="x" onclick="dropInstruction(this,${i.id})" aria-label="Drop instruction">✕</button></div>`;
+  const row = t => `<button class="row" onclick="go('chat',${t.id})"><span>${esc(t.title)}${t.status === 'needs' && t.need ? `<small>${esc(t.need)}</small>` : ''}</span>${badge(t)}${tag(t)}${t.tool_calls > 0 ? `<small>${plural(t.tool_calls, 'tool')} · ${plural(t.tool_errors || 0, 'error')}</small>` : ''}<small>${ago(now, t.updated || t.at || now)}</small></button>`;
   const group = (label, list, count) => list.length ? `<div class="label">${label}${count ? `<span class="count">${list.length}</span>` : ''}</div><div class="card">${list.map(row).join('')}</div>` : '';
   const projects = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || a.localeCompare(b));
-  paint((projects.length ? `<div class="rules-pills">${pill(null, open.length)}${projects.map(p => pill(p, counts[p])).join('')}</div>` : '')
+  paint((projects.length > 1 || taskProject ? `<div class="rules-pills">${pill(null, open.length)}${projects.map(p => pill(p, counts[p])).join('')}</div>` : '')
     + `<div class="label">Logged instructions${done.length ? `<button class="tab end${showDone ? ' on' : ''}" aria-pressed="${showDone}" onclick="toggleDone()">Completed<b>${done.length}</b></button>` : ''}</div>`
     + `<div class="add"><input id="instruction" placeholder="+ Add instruction" aria-label="Add instruction" onkeydown="if(event.key==='Enter')addInstruction()"><button class="btn primary" onclick="addInstruction()">Add</button></div>`
     + (list.length ? `<div class="card">${list.map(item).join('')}</div>` : '')
@@ -514,7 +571,23 @@ function renderApps() {
   const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}`
     + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a><button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Export</a></div></div>`;
   paint(`<div class="label">${apps.length ? 'Your apps' : 'No apps yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
-    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '<div class="card"><div class="row"><span>Ask any Hive agent to build an interactive app or a game for your next event, like “make a trivia game for Friday’s club night”. It shows up here to open on any of your devices, share, or export.</span></div></div>'));
+    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '<div class="card"><div class="row"><span>Ask any Hive agent to build an interactive app or a game for your next event, like “make a trivia game for Friday’s club night”. It shows up here to open on any of your devices, share, or export.</span></div></div>')
+    + `<div class="label">Add-on marketplace<label class="rules-find end"><input id="addon-find" value="${esc(addonQ)}" placeholder="Search add-ons" aria-label="Search add-ons" autocomplete="off" oninput="searchAddons(this.value)"></label></div><div class="card" id="addon-list">${addonList()}</div>`);
+}
+// Add-ons from the marketplace (local ones like parakeet-voice included), installed in one click; results swap in without touching the search box.
+const addonList = () => !addons ? '<div class="row"><span>Loading add-ons…</span></div>'
+  : (addons.addons || []).map(a => `<div class="row"><span>${esc(a.title || a.slug)}<small${addonMsg[a.slug] ? ' class="warn"' : ''}>${esc(addonMsg[a.slug] || a.description || a.slug)}</small></span>${(state.apps || []).some(x => x.slug === a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}</div>`).join('')
+    || `<div class="row"><span>${esc(addons.error || 'No add-ons match.')}</span></div>`;
+async function findAddons() {
+  const n = ++addonAt, r = await api(`/api/addons/marketplace?q=${encodeURIComponent(addonQ.trim())}`).catch(e => ({ error: e.message }));
+  if (n !== addonAt) return;
+  addons = r; const el = $('#addon-list'); if (el) el.innerHTML = addonList();
+}
+const searchAddons = q => { addonQ = q; clearTimeout(addonTimer); addonTimer = setTimeout(findAddons, 300); };
+async function installAddon(btn) {
+  const slug = btn.dataset.slug; btn.disabled = true; btn.textContent = 'Installing…';
+  try { await api('/api/addons/install', { slug }); delete addonMsg[slug]; await tick(); } catch (e) { addonMsg[slug] = e.message; }
+  const el = $('#addon-list'); if (el) el.innerHTML = addonList();
 }
 // A task's own live dashboard: refetch only after the task changed, and reload the frame only when its HTML did.
 async function loadDash() {
@@ -534,7 +607,7 @@ async function refresh(stick) {
   if (view === 'chat') return pane() === 'dashboard' ? loadDash() : loadChat(stick);
   if (view === 'new') return renderNew();
   if (view === 'tasks') return renderTasks();
-  if (view === 'apps') return renderApps();
+  if (view === 'apps') { if (!addonAt) findAddons(); return renderApps(); }
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
   try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
@@ -542,8 +615,8 @@ async function refresh(stick) {
 }
 
 async function addRule() {
-  const text = $('#rule').value.trim(); if (!text) return $('#rule').focus();
-  try { await api('/api/rules', { text, quote: text, scope: rulesScope || '' }); $('#rule').value = ''; viewSig = null; await refresh(); $('#rule')?.focus(); }
+  const text = $('#rule').value.trim(), check_cmd = $('#rule-check')?.value.trim() || ''; if (!text) return $('#rule').focus();
+  try { await api('/api/rules', { text, quote: text, scope: rulesScope || '', check_cmd }); $('#rule').value = ''; if ($('#rule-check')) $('#rule-check').value = ''; viewSig = null; await refresh(); $('#rule')?.focus(); }
   catch (e) { alert(e.message); }
 }
 // Removing asks once: the first tap turns ✕ into the word, a second tap within 3 seconds confirms.
@@ -558,9 +631,11 @@ async function delRule(btn, id) {
 }
 async function addInstruction() {
   const box = $('#instruction'), text = box.value.trim(); if (!text) return box.focus();
-  try { await api('/api/instructions', { text, project: taskProject || '', harness: 'web' }); box.value = ''; await tick(); $('#instruction')?.focus(); }
+  try { await api('/api/instructions', { text, project: taskProject === 'Personal' ? '' : taskProject || '', harness: 'web' }); box.value = ''; await tick(); $('#instruction')?.focus(); }
   catch (e) { alert(e.message); }
 }
+// Long instructions stay at two lines; a tap on the text opens it (and keeps it open across refreshes) without checking it off.
+function expand(el, id) { if (!expanded.delete(id)) expanded.add(id); el.classList.toggle('open', expanded.has(id)); }
 async function setInstruction(id, done) { await api(`/api/instructions/${id}`, { status: done ? 'done' : 'open' }, 'PATCH').catch(e => alert(e.message)); tick(); }
 async function dropInstruction(btn, id) { if (sure(btn, 'Drop')) { await api(`/api/instructions/${id}`, { status: 'dropped' }, 'PATCH').catch(e => alert(e.message)); tick(); } }
 async function delApp(btn, slug) { if (sure(btn)) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); } }
@@ -585,8 +660,8 @@ $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coa
 $('#ask').onsubmit = e => {
   e.preventDefault();
   const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat;
-  // From New session: start a direct session with the optional project and folder, then open its chat.
-  const session = view === 'new' && { project: $('#s-project')?.value.trim() || '', folder: $('#s-folder')?.value.trim() || '' };
+  // From New session: start a direct session (in the + Folder folder, if one was added), then open its chat.
+  const session = view === 'new' && { project: '', folder: $('#s-folder').value.trim() };
   if (!draft.trim() && !batch.length) return;
   box.value = ''; files.clear(batch); grow(); note(batch.length ? 'Uploading attachments…' : '');
   sendQueue = sendQueue.then(async () => {
@@ -603,7 +678,8 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, setRulesScope, setRulesQuery, reinstallServer, loadPairTicket, copyPairTicket,
-  setTaskProject: p => { taskProject = p || null; renderTasks(); }, toggleDone: () => { showDone = !showDone; renderTasks(); }, addInstruction, setInstruction, dropInstruction, delApp, importApp, copyLink });
+  setTaskProject: p => { taskProject = p || null; renderTasks(); }, toggleDone: () => { showDone = !showDone; renderTasks(); }, addInstruction, setInstruction, dropInstruction, delApp, importApp, copyLink,
+  decide, retry, expand, searchAddons, installAddon });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
 $('#new').onclick = () => go('new');
@@ -622,8 +698,8 @@ addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key.toLower
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('.find kbd').textContent = 'Ctrl K';
 
 async function tick() {
-  try { state = await api('/api/state?view=dashboard'); renderSide(); renderTop(); } catch {}
-  refresh();
+  try { state = await api('/api/state?view=dashboard'); offline = ''; renderSide(); renderTop(); } catch (e) { offline = e.message || String(e); }
+  renderBar(); refresh();
 }
 async function start() {
   const keyMatch = location.hash.match(/key=([^&]+)/) || [null, new URLSearchParams(location.search).get('key')];

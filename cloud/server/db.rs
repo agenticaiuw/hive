@@ -8,7 +8,8 @@ pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', mode text default 'worker', view_html text default '');
-create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
+create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', at integer, active integer default 1);
+create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0);
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
@@ -29,6 +30,7 @@ create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
 create index if not exists memory_tier_key on memory(tier, key);
 create index if not exists instructions_scope on instructions(status, folder, project, id);
+create index if not exists approvals_status on approvals(status, at);
 ";
 
 pub fn now() -> i64 {
@@ -75,6 +77,8 @@ impl Db {
             "alter table projects add column node text default ''",
             "alter table nodes add column display_name text",
             "alter table tokens add column node_id text default ''",
+            "alter table rules add column check_cmd text default ''",
+            "alter table rules add column when_json text default ''",
         ] {
             c.execute_batch(sql).ok();
         }
@@ -837,7 +841,7 @@ pub mod ops {
             return ex["id"].as_i64().unwrap_or(0);
         }
         let title = format!("Weekly tech-debt & dead-code sweep ({slug})");
-        let quote = format!("Run a weekly Garbage Collection sweep on canonical origin/main for project '{slug}' in a clean temporary worktree (never edit dirty local checkouts): (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) remove unused dependencies and stale comments; (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC, then open a small draft PR.");
+        let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules), delete text restating code, and convert mechanically enforceable rules into types, lints, tests, or executable Hive rule check_cmd predicates; (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
         let t = now();
         let st = if run_now { "open" } else { "done" };
         hive.db.run(
@@ -928,7 +932,7 @@ pub mod ops {
         let eff_proj = resolve_project(hive, folder, project);
         let mut rows: Vec<Value> = hive
             .db
-            .all("select id, text, scope, code from rules where active=1 order by id", &[])
+            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd from rules where active=1 order by id", &[])
             .into_iter()
             .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
             .collect();
@@ -1026,6 +1030,112 @@ pub mod ops {
         hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
         hive.bump();
         Ok(hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex))
+    }
+
+    pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
+        if id <= 0 {
+            return;
+        }
+        let cmd = check_cmd.trim();
+        let wj = match when {
+            Value::Null => String::new(),
+            Value::String(s) => s.trim().to_string(),
+            other if other.is_object() && !other.as_object().unwrap().is_empty() => other.to_string(),
+            _ => String::new(),
+        };
+        if !cmd.is_empty() || !wj.is_empty() {
+            hive.db.run(
+                "update rules set check_cmd=case when ?!='' then ? else check_cmd end, when_json=case when ?!='' then ? else when_json end where id=?",
+                args!(cmd, cmd, wj, wj, id),
+            );
+            hive.bump();
+        }
+    }
+
+    pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
+        let st = status.trim();
+        if st.is_empty() || st == "all" {
+            hive.db.all("select * from approvals order by case when status='pending' then 0 else 1 end, at desc limit 50", &[])
+        } else {
+            hive.db.all("select * from approvals where status=? order by at desc limit 50", args!(st))
+        }
+    }
+
+    pub fn create_approval(
+        hive: &Hive,
+        task_id: i64,
+        agent_id: i64,
+        tool: &str,
+        action: &str,
+        summary: &str,
+        payload_hash: &str,
+        target_app: &str,
+        target_url: &str,
+    ) -> Value {
+        if let Some(ex) = hive.db.get(
+            "select * from approvals where status='pending' and tool=? and payload_hash=? order by at desc limit 1",
+            args!(tool, payload_hash),
+        ) {
+            return ex;
+        }
+        let id = format!("apr-{}", crate::api::random(8));
+        hive.db.run(
+            "insert into approvals(id,at,task_id,agent_id,tool,action,summary,payload_hash,target_app,target_url,status) values(?,?,?,?,?,?,?,?,?,?,'pending')",
+            args!(id.clone(), now(), task_id, agent_id, tool, action, short(summary, 280), payload_hash, target_app.trim(), target_url.trim()),
+        );
+        hive.log(agent_id, task_id, 0, "needs you", &format!("Approval {id}: {}", short(summary, 220)));
+        hive.bump();
+        hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(json!({}))
+    }
+
+    pub fn decide_approval(hive: &Hive, id: &str, approved: bool) -> Result<Value, String> {
+        let id = id.trim();
+        let ex = hive.db.get("select * from approvals where id=?", args!(id)).ok_or("No such approval request.")?;
+        if s(&ex["status"]) != "pending" {
+            return Ok(ex);
+        }
+        let st = if approved { "approved" } else { "denied" };
+        hive.db.run("update approvals set status=?, decided_at=? where id=?", args!(st, now(), id));
+        let tid = ex["task_id"].as_i64().unwrap_or(0);
+        if tid > 0 {
+            hive.log(0, tid, 0, "owner", &format!("{} approval {id}: {}", if approved { "Approved" } else { "Denied" }, s(&ex["summary"])));
+        }
+        hive.bump();
+        Ok(hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(ex))
+    }
+
+    pub fn consume_approval(hive: &Hive, id: &str, payload_hash: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        let Some(row) = hive.db.get("select id from approvals where id=? and status='approved' and payload_hash=?", args!(id, payload_hash)) else {
+            return false;
+        };
+        if s(&row["id"]) != id {
+            return false;
+        }
+        hive.db.run("update approvals set status='used', decided_at=? where id=? and status='approved'", args!(now(), id));
+        hive.bump();
+        true
+    }
+
+    pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
+        let aid = hive.db.get("select agent_id, at, updated, status from tasks where id=?", args!(task_id)).unwrap_or(json!({}));
+        let agent_id = aid["agent_id"].as_i64().unwrap_or(0);
+        let calls = hive.db.get("select count(*) as total, sum(case when status='failed' then 1 else 0 end) as errors from calls where agent_id=? and ?>0", args!(agent_id, agent_id)).unwrap_or(json!({}));
+        let tool_logs = hive.db.get("select count(*) as total from log where task_id=? and who in ('tool-item','command')", args!(task_id)).unwrap_or(json!({}));
+        let aprs = hive.db.get("select sum(case when status='used' then 1 else 0 end) as used, sum(case when status='pending' then 1 else 0 end) as pending from approvals where task_id=?", args!(task_id)).unwrap_or(json!({}));
+        let elapsed_s = ((aid["updated"].as_i64().unwrap_or(0) - aid["at"].as_i64().unwrap_or(0)).max(0)) / 1000;
+        json!({
+            "task_id": task_id,
+            "status": s(&aid["status"]),
+            "tool_calls": calls["total"].as_i64().unwrap_or(0) + tool_logs["total"].as_i64().unwrap_or(0),
+            "tool_errors": calls["errors"].as_i64().unwrap_or(0),
+            "approvals_used": aprs["used"].as_i64().unwrap_or(0),
+            "approvals_pending": aprs["pending"].as_i64().unwrap_or(0),
+            "elapsed_sec": elapsed_s,
+        })
     }
 
     pub fn delete_rule(hive: &Hive, actor: Actor, id: i64) -> Result<(), String> {
@@ -1243,8 +1353,15 @@ pub mod ops {
             "" | "orchestrator" => "orchestrator",
             "capability" => "capability",
             "propose_task" => "propose_task",
+            "rescue" => "rescue",
             o => return Err(format!("invalid help kind '{o}'")),
         };
+        if kind == "rescue" {
+            let (app, url) = node.split_once('|').unwrap_or((node, ""));
+            let ph = crate::api::hash(&format!("rescue:{}:{}:{text}", app.trim(), url.trim()));
+            let row = create_approval(hive, actor.task_id, actor.agent_id, "human_rescue", "rescue", text, &ph, app, url);
+            return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
+        }
         if kind == "capability" && node.is_empty() {
             return Err("Name the needed node kind.".into());
         }
@@ -1313,10 +1430,17 @@ pub mod ops {
         session: &str,
         harness: &str,
     ) -> Result<Value, String> {
-        let text = text.trim();
-        if text.is_empty() {
+        let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
             return Err("Give the instruction text.".into());
         }
+        let text: String = if cleaned.chars().count() > 320 {
+            let cut: String = cleaned.chars().take(319).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            cleaned
+        };
+        let text = text.as_str();
         let canon = crate::db::canonical_folder(folder);
         let proj = resolve_project(hive, &canon, project);
         let (sess, harn) = (session.trim(), harness.trim());
@@ -1454,21 +1578,102 @@ pub mod ops {
     pub fn export_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
         let slug = clean_slug(slug)?;
         let app = hive.db.get("select slug,title,description,html from apps where slug=?", args!(slug.clone())).ok_or(format!("no app '{slug}'"))?;
-        let rules = hive.db.all("select text,scope,code from rules where active=1 and lower(scope)=lower(?)", args!(format!("project:{slug}")));
-        Ok(json!({"format": "hive-addon-v1", "app": app, "rules": rules}))
+        let rules = hive.db.all("select text,scope,code,coalesce(check_cmd,'') as check_cmd from rules where active=1 and lower(scope)=lower(?)", args!(format!("project:{slug}")));
+        let sha256 = crate::api::hash(&s(&app["html"]));
+        Ok(json!({"format": "hive-addon-v1", "permissions": [], "sha256": sha256, "app": app, "rules": rules}))
     }
 
     pub fn import_addon(hive: &Hive, bundle: &Value) -> Result<Value, String> {
         let app = &bundle["app"];
-        let saved = save_app(hive, &s(&app["slug"]), &s(&app["title"]), &s(&app["description"]), &s(&app["html"]))?;
+        let html = s(&app["html"]);
+        let want_hash = s(&bundle["sha256"]);
+        if !want_hash.is_empty() && crate::api::hash(&html) != want_hash.trim().to_ascii_lowercase() {
+            return Err("Add-on SHA-256 integrity check failed; refused to install.".into());
+        }
+        let saved = save_app(hive, &s(&app["slug"]), &s(&app["title"]), &s(&app["description"]), &html)?;
         let mut added_rules = 0;
         for r in bundle["rules"].as_array().into_iter().flatten() {
             let text = s(&r["text"]);
-            if !text.trim().is_empty() && add_rule(hive, &text, "Imported Hive add-on", &s(&r["scope"])).is_ok() {
-                added_rules += 1;
+            if !text.trim().is_empty() {
+                if let Ok(rid) = add_rule(hive, &text, "Imported Hive add-on", &s(&r["scope"])) {
+                    set_rule_meta(hive, rid, &s(&r["check_cmd"]), &r["when"]);
+                    added_rules += 1;
+                }
             }
         }
-        Ok(json!({"app": saved, "rules_added": added_rules}))
+        Ok(json!({"app": saved, "rules_added": added_rules, "permissions": bundle["permissions"]}))
+    }
+
+    pub fn marketplace_url() -> String {
+        std::env::var("HIVE_MARKETPLACE_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "https://agenticaiuw.github.io/hive-addons/index.json".into())
+    }
+
+    pub fn search_addons(query: &str) -> Value {
+        let q = query.trim().to_ascii_lowercase();
+        let url = marketplace_url();
+        let mut items: Vec<Value> = ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .call()
+            .ok()
+            .and_then(|r| r.into_string().ok())
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+            .and_then(|v| v["addons"].as_array().cloned().or_else(|| v.as_array().cloned()))
+            .unwrap_or_default();
+        if items.is_empty() {
+            items.push(json!({
+                "slug": "parakeet-voice",
+                "title": "NVIDIA Parakeet Local Voice STT",
+                "description": "On-device NVIDIA Parakeet TDT speech-to-text add-on for fn bar push-to-talk (runs locally via ~/.config/hive/stt-cmd; zero core bloat).",
+                "permissions": ["mic"],
+                "source": "builtin-catalog"
+            }));
+        }
+        if !q.is_empty() {
+            items.retain(|it| format!("{} {} {}", s(&it["slug"]), s(&it["title"]), s(&it["description"])).to_ascii_lowercase().contains(&q));
+        }
+        json!({"registry": url, "addons": items})
+    }
+
+    pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
+        let target = slug_or_url.trim();
+        if target.is_empty() {
+            return Err("Give an add-on slug or https:// .hive-addon.json URL.".into());
+        }
+        let (url, expected_hash) = if target.starts_with("https://") {
+            (target.to_string(), String::new())
+        } else {
+            let found = search_addons(target)["addons"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|it| s(&it["slug"]).eq_ignore_ascii_case(target))
+                .ok_or_else(|| format!("Add-on '{target}' not found in marketplace."))?;
+            let dl = s(&found["url"]);
+            if dl.is_empty() {
+                if s(&found["slug"]).eq_ignore_ascii_case("parakeet-voice") {
+                    let html = "<!doctype html><meta charset=utf-8><style>body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.6 Inter,system-ui,sans-serif}code{background:#25211d;padding:2px 6px;border-radius:6px;color:#f0b43a}pre{background:#1c1916;border:1px solid #2d2924;border-radius:12px;padding:12px;overflow:auto}</style><h2>NVIDIA Parakeet Local Voice STT</h2><p>Runs on-device with zero core app bloat. Point <code>~/.config/hive/stt-cmd</code> at your local Parakeet binary (reads audio path from <code>$1</code>, prints transcript to stdout):</p><pre>mkdir -p ~/.config/hive\nprintf '#!/bin/sh\\nparakeet-mlx \"$1\"\\n' &gt; ~/.config/hive/stt-cmd\nchmod +x ~/.config/hive/stt-cmd</pre><p>Once configured, press <b>fn</b> on Mac to speak directly to Hive locally.</p>";
+                    let saved = save_app(hive, "parakeet-voice", "NVIDIA Parakeet Local Voice STT", "On-device NVIDIA Parakeet TDT speech-to-text add-on (~/.config/hive/stt-cmd).", html)?;
+                    return Ok(json!({"app": saved, "rules_added": 0, "permissions": ["mic"]}));
+                }
+                return Err(format!("Add-on '{target}' is listed in the catalog without a hosted bundle URL yet."));
+            }
+            (dl, s(&found["sha256"]))
+        };
+        let body = ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .call()
+            .map_err(|e| format!("Failed downloading add-on: {e}"))?
+            .into_string()
+            .map_err(|e| format!("Invalid add-on response: {e}"))?;
+        let mut bundle: Value = serde_json::from_str(&body).map_err(|e| format!("Invalid add-on JSON: {e}"))?;
+        if !expected_hash.is_empty() {
+            bundle["sha256"] = json!(expected_hash);
+        }
+        import_addon(hive, &bundle)
     }
 
     #[cfg(test)]

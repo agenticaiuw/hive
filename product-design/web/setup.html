@@ -29,6 +29,8 @@ button.plain{min-height:42px;background:var(--surface);color:var(--fg);border:1p
 .ticket{font:12.5px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace;word-break:break-all;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:0 0 18px;color:var(--fg);-webkit-user-select:all;user-select:all}
 .paste{display:flex;gap:8px;margin-top:16px}.paste input{flex:1;min-width:0;height:42px;background:var(--bg);color:var(--fg);border:1px solid var(--line-strong);border-radius:12px;padding:0 14px;font:inherit;outline:0}.paste input::placeholder{color:var(--faint)}.paste input:focus{border-color:var(--honey);box-shadow:0 0 0 3px rgb(240 180 58 / .16)}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.err{color:var(--alert)}
+.tip{display:flex;gap:12px;align-items:center;margin:22px 0 0;padding:12px 14px;border-radius:14px;background:var(--surface);border:1px solid var(--line);font-size:13px;line-height:1.5;color:var(--muted)}.tip+.tip{margin-top:10px}.tip span{flex:1;min-width:0}.tip b{color:var(--fg);font-weight:600}
+a.chip{flex:none;display:inline-flex;align-items:center;min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);color:var(--fg);font-weight:550;text-decoration:none}a.chip:hover{background:var(--surface-2)}
 </style>
 </head>
 <body>
@@ -37,6 +39,9 @@ button.plain{min-height:42px;background:var(--surface);color:var(--fg);border:1p
 const token = location.hash.slice(1), logo = '<img class="logo" src="icon.png" alt="">';
 const api = (p, b) => fetch(p, { method: b ? 'POST' : 'GET', headers: { 'x-hive-setup': token, 'content-type': 'application/json' }, body: b ? JSON.stringify(b) : undefined }).then(r => r.json());
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// Hive runs on this computer by default; one left on at home keeps agents going around the clock.
+const TIP = '<div class="tip"><span><b>Want 24/7 background agents?</b> Leave Hive running on an old laptop plugged into home Wi-Fi — always on, zero datacenter anti-bot blocks.</span></div>';
+const EXT = 'https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip', mac = /Mac/.test(navigator.platform);
 let shown = '', typing = false, joining = false, lastTicket = '';
 
 function render(s) {
@@ -44,17 +49,18 @@ function render(s) {
   const key = JSON.stringify(s); if (key === shown || typing) return; shown = key;
   const v = document.getElementById('view');
   if (s.step === 'checking') v.innerHTML = `${logo}<h1>Getting ready…</h1><div class="bar busy"><i></i></div>`;
-  else if (s.step === 'choose') v.innerHTML = `${logo}<h1>Welcome to Hive</h1><p>Pick the AI your agents think with.</p><div class="choices">
+  else if (s.step === 'choose') v.innerHTML = `${logo}<h1>Welcome to Hive</h1><p>Hive runs right here on this computer, no cloud VM needed: your agents use your real browser and home internet. Pick the AI they think with.</p><div class="choices">
     <button class="choice" onclick="choose('claude')"><div class="mark claude">C</div><div><b>Claude</b><span>${s.found?.claude ? 'Signed in' : 'Claude Pro or Max'}</span></div></button>
     <button class="choice" onclick="choose('codex')"><div class="mark codex">G</div><div><b>ChatGPT</b><span>${s.found?.codex ? 'Signed in' : 'ChatGPT Plus or Pro'}</span></div></button>
-  </div>${s.joinable ? '<p class="small" style="margin:22px 0 0">Already have a Hive Server? <a href="#" onclick="showJoin();return false">Connect this computer to it instead</a>.</p>' : ''}`;
+  </div>${s.joinable ? '<p class="small" style="margin:22px 0 0">Already have a Hive Server? <a href="#" onclick="showJoin();return false">Connect this computer to it instead</a>.</p>' : ''}${TIP}`;
   else if (s.step === 'download') { const mb = n => Math.round(n / 1048576), pct = s.total ? Math.min(100, 100 * s.done / s.total) : 0; v.innerHTML = `${logo}<h1>Downloading ${esc(s.label)}</h1><div class="bar${s.total ? '' : ' busy'}"><i style="width:${pct}%"></i></div><div class="small">${mb(s.done)}${s.total ? ` of ${mb(s.total)}` : ''} MB</div>`; }
   else if (s.step === 'signin' && s.engine === 'codex') v.innerHTML = s.code ? `${logo}<h1>Sign in to ChatGPT</h1><p>Enter this code on the sign-in page.</p><div class="code">${esc(s.code)}</div><div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Open the sign-in page</a></div>` : `${logo}<h1>Sign in to ChatGPT</h1><div class="bar busy"><i></i></div>`;
   else if (s.step === 'signin') v.innerHTML = `${logo}<h1>Sign in to Claude</h1><p>Allow access in your browser.</p>${s.url ? `<div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Open the sign-in page</a></div><div class="paste"><input id="code" placeholder="Code from the sign-in page" onfocus="typing=true" onblur="typing=false"><button class="plain" onclick="paste()">Continue</button></div>` : '<div class="bar busy"><i></i></div>'}`;
   else if (s.step === 'starting') v.innerHTML = `${logo}<h1>Starting Hive</h1><div class="bar busy"><i></i></div>`;
   else if (s.step === 'done') {
     lastTicket = s.devices || '';
-    v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It starts automatically with your computer. Connect your phone, browser, or another computer peer-to-peer with this pairing link:</p>${lastTicket ? `<div class="ticket">${esc(lastTicket)}</div>` : ''}<div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a>${lastTicket ? '<button class="plain" id="copy-ticket" onclick="copyTicket()">Copy pairing link</button>' : ''}</div>`;
+    v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It runs right here and starts automatically with your computer. Connect your phone, browser, or another computer peer-to-peer with this pairing link:</p>${lastTicket ? `<div class="ticket">${esc(lastTicket)}</div>` : ''}<div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a>${lastTicket ? '<button class="plain" id="copy-ticket" onclick="copyTicket()">Copy pairing link</button>' : ''}</div>`
+      + `<div class="tip"><span><b>Browser extensions</b>${mac && s.app ? ' Safari’s is already inside Hive.app: turn it on in Safari → Settings → Extensions.' : ''}</span><a class="chip" href="${EXT}">Chrome / Edge</a></div>${TIP}`;
   }
   else if (s.step === 'error') v.innerHTML = `${logo}<h1>Something went wrong</h1><p class="err">${esc(s.message)}</p><div class="row"><button class="go" onclick="retry()">Try again</button></div>`;
 }

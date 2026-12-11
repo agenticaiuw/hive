@@ -21,6 +21,9 @@ fn powershell(script: &str) -> Command {
         .creation_flags(0x0800_0000);
     c
 }
+pub fn tcc_status() -> (bool, bool) {
+    (true, true)
+}
 pub fn shell(cmd: &str) -> Command {
     powershell(cmd)
 }

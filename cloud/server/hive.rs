@@ -51,6 +51,7 @@ pub struct Hive {
     pub(crate) mcp: Mutex<HashMap<String, i64>>,
     pub moved_to: Mutex<Option<String>>,
     model_cache: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
 }
 
 pub const LEVELS: [(&str, &str, &str); 4] = [
@@ -335,6 +336,7 @@ impl Hive {
             mcp: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
             model_cache: Mutex::new(HashMap::new()),
+            call_loops: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1915,7 +1917,88 @@ impl Hive {
         }
     }
 
+    fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
+        if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
+            let site = s(&a["site"]);
+            return Some(("payment_card", format!("Enter saved payment card '{}' ({}) — one-way door", if site.is_empty() { "default" } else { &site }, s(&a["field"]))));
+        }
+        if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
+            return Some(("delete_apple", format!("Delete Apple {} ({}) — one-way door", s(&a["action"]), s(&a["external_id"]))));
+        }
+        if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
+            let cmd = s(&a["command"]);
+            let low = cmd.to_ascii_lowercase();
+            let destructive_rm = (low.contains("rm -rf") || low.contains("rm -fr"))
+                && (low.contains(" /") || low.contains(" ~") || low.contains("$home") || low.contains(".."));
+            let force_push = low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"));
+            let sql_drop = low.contains("drop table") || low.contains("drop database");
+            let outbound_send = (low.contains("osascript") && (low.contains("messages") || low.contains("mail")) && low.contains("send"))
+                || low.contains("sendmail ");
+            if destructive_rm || force_push || sql_drop || outbound_send {
+                return Some(("destructive_shell", format!("Run irreversible shell command ({}) — one-way door", short(&cmd, 120))));
+            }
+        }
+        if name == "ui" && s(&a["action"]).trim() == "install_addon" {
+            return Some(("install_addon", format!("Install external Hive add-on '{}' — one-way door", s(&a["slug"]))));
+        }
+        if a["one_way_door"] == true {
+            return Some(("one_way_door", format!("Execute one-way door action on {name}")));
+        }
+        None
+    }
+
+    fn one_way_hash(name: &str, a: &Value) -> String {
+        let mut clean = a.clone();
+        if let Some(m) = clean.as_object_mut() {
+            m.remove("approval_id");
+            m.remove("confirmed");
+        }
+        crate::api::hash(&format!("{name}:{clean}"))
+    }
+
+    fn check_loop_breaker(&self, agent: i64, sig: &str) -> Result<(), String> {
+        if agent <= 0 {
+            return Ok(());
+        }
+        let loops = self.call_loops.lock().unwrap();
+        let Some(hist) = loops.get(&agent) else { return Ok(()) };
+        let same_fail = hist.iter().rev().take_while(|(k, ok)| k == sig && !*ok).count();
+        let same_any = hist.iter().rev().take_while(|(k, _)| k == sig).count();
+        if same_fail >= 3 || same_any >= 5 {
+            return Err("LOOP_CIRCUIT_BREAKER: Repeated identical tool call without progress. Change strategy or escalate via request_help.".into());
+        }
+        Ok(())
+    }
+
+    fn record_loop_call(&self, agent: i64, sig: String, ok: bool) {
+        if agent <= 0 {
+            return;
+        }
+        let mut loops = self.call_loops.lock().unwrap();
+        let hist = loops.entry(agent).or_default();
+        hist.push((sig, ok));
+        if hist.len() > 8 {
+            hist.drain(0..hist.len() - 8);
+        }
+    }
+
     pub(crate) fn tool_inner(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
+        let loop_sig = crate::api::hash(&format!("{name}:{a}"));
+        self.check_loop_breaker(agent, &loop_sig)?;
+        if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
+            let ph = Self::one_way_hash(name, a);
+            if !ops::consume_approval(self, &s(&a["approval_id"]), &ph) {
+                let row = ops::create_approval(self, task, agent, name, action, &summary, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
+                let aid = s(&row["id"]);
+                return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+            }
+        }
+        let res = self.tool_dispatch(name, a, agent, task);
+        self.record_loop_call(agent, loop_sig, res.is_ok());
+        res
+    }
+
+    fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
         match name {
             "inspect" => {
@@ -1960,7 +2043,12 @@ impl Hive {
                 return self.run_instructions_tool(a, &folder, &proj).map(|m| json!(m));
             }
             "request_help" => {
-                return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &s(&a["node"])).map(|m| json!(m))
+                let node_or_target = if s(&a["kind"]).trim() == "rescue" {
+                    format!("{}|{}", s(&a["target_app"]), s(&a["target_url"]))
+                } else {
+                    s(&a["node"])
+                };
+                return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &node_or_target).map(|m| json!(m));
             }
             "report_progress" => {
                 return ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))
@@ -1983,13 +2071,8 @@ impl Hive {
                     o => return Err(format!("kind must be 'login' or 'card', got '{o}'")),
                 };
                 let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
-                if kind == "card" {
-                    if a["confirmed"] != true {
-                        return Err("Payment card entry is a one-way door: confirm with the owner first, then retry with confirmed=true.".into());
-                    }
-                    if field.trim().is_empty() {
-                        return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
-                    }
+                if kind == "card" && field.trim().is_empty() {
+                    return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
                 }
                 if tool.is_empty() {
                     return (if kind == "card" {
@@ -2030,8 +2113,9 @@ impl Hive {
                 return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message));
             }
             "rule" => {
-                return ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]))
-                    .map(|r| json!(format!("Saved as R{r}.")))
+                let rid = ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]))?;
+                ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
+                return Ok(json!(format!("Saved as R{rid}.")));
             }
             "page_code" => {
                 self.require_node(task, "browser")?;
@@ -2176,7 +2260,9 @@ impl Hive {
                 .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
             "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|publish_app|list_apps|export_addon).")),
+            "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
+            "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|publish_app|list_apps|export_addon|search_addons|install_addon).")),
         }
     }
 
@@ -3568,5 +3654,41 @@ mod tests {
             r#"{"ok":true}"#
         );
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn one_way_door_requires_owner_nonce_and_loop_breaker_halts_repeats() {
+        let hive = mk(None);
+        // Even passing confirmed=true in JSON cannot bypass a one-way door without a server-minted owner approval nonce.
+        let card = json!({"kind":"card","site":"personal","field":"number","username":"","tool":"","args":"","confirmed":true});
+        let err = hive.tool_inner("type_password", &card, 9, 0).unwrap_err();
+        assert!(err.contains("one-way door") && err.contains("approval=apr-"), "got: {err}");
+        let aid = err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+        // Owner approves -> single-use consumption succeeds once, then replay is rejected!
+        ops::decide_approval(&hive, &aid, true).unwrap();
+        let mut with_apr = card.clone();
+        with_apr["approval_id"] = json!(aid.clone());
+        let err2 = hive.tool_inner("type_password", &with_apr, 9, 0).unwrap_err();
+        assert!(!err2.contains("Blocked one-way door"), "approved nonce should pass gate, got: {err2}");
+        let replay = hive.tool_inner("type_password", &with_apr, 9, 0).unwrap_err();
+        assert!(replay.contains("Blocked one-way door"), "replayed nonce must be rejected: {replay}");
+
+        // Destructive shell command is also blocked programmatically.
+        let bad_sh = hive.tool_inner("mac_shell", &json!({"command":"rm -rf ~/Documents","timeout":5}), 9, 0).unwrap_err();
+        assert!(bad_sh.contains("Blocked one-way door"));
+
+        // Touch ID human rescue creates clickable approval with target_app & target_url.
+        let rescue = hive.tool_inner("request_help", &json!({"kind":"rescue","text":"Touch ID required","target_app":"Safari","target_url":"https://secure.chase.com"}), 9, 1).unwrap();
+        assert!(rescue.as_str().unwrap().contains("Human rescue popup shown"));
+        let aprs = ops::list_approvals(&hive, "pending");
+        assert!(aprs.iter().any(|r| r["tool"] == "human_rescue" && r["target_url"] == "https://secure.chase.com"));
+
+        // Loop circuit breaker halts after 3 identical failing calls from the same agent.
+        let bad = json!({"action":"bogus_action"});
+        for _ in 0..3 {
+            assert!(hive.tool_inner("memory", &bad, 77, 0).is_err());
+        }
+        let tripped = hive.tool_inner("memory", &bad, 77, 0).unwrap_err();
+        assert!(tripped.contains("LOOP_CIRCUIT_BREAKER"), "expected loop breaker, got: {tripped}");
     }
 }

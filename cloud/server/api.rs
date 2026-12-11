@@ -85,7 +85,39 @@ fn ok_or(r: Result<Value, String>, code: u16) -> Res {
     }
 }
 
+fn safe_origin_and_host(req: &Req) -> bool {
+    if let Some(host) = req.headers.get("host").map(String::as_str).filter(|h| !h.is_empty()) {
+        let name = match host.strip_prefix('[') {
+            Some(v6) => v6.split_once(']').map(|(n, _)| n).unwrap_or(v6),
+            None => host.split_once(':').map(|(n, _)| n).unwrap_or(host),
+        }
+        .to_ascii_lowercase();
+        let allowed_host = matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
+            || (req.peer.starts_with("iroh:") && name == "hive");
+        if !allowed_host {
+            return false;
+        }
+    }
+    if let Some(origin) = req.headers.get("origin").map(String::as_str).filter(|o| !o.is_empty()) {
+        let low = origin.to_ascii_lowercase();
+        let ok = low == "null"
+            || low.starts_with("http://127.0.0.1")
+            || low.starts_with("http://localhost")
+            || low.starts_with("http://[::1]")
+            || low.starts_with("chrome-extension://")
+            || low.starts_with("safari-web-extension://")
+            || low.starts_with("moz-extension://");
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
+    if !safe_origin_and_host(&req) {
+        return Res::err(403, "Forbidden origin or host header (DNS rebinding / CSRF blocked).");
+    }
     let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     let m = req.method.as_str();
     match (m, parts.as_slice()) {
@@ -228,7 +260,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let planning_folders = hive.planning_folders();
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
-                "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select text from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
+                "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, (select count(*) from calls where agent_id=t.agent_id and t.agent_id>0) as tool_calls, (select count(*) from calls where agent_id=t.agent_id and t.agent_id>0 and status='failed') as tool_errors, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select text from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
+                "approvals": ops::list_approvals(hive, "pending"),
                 "instructions": hive.db.all("select * from instructions order by case when status='open' then 0 else 1 end, id desc limit 150", &[]),
                 "apps": ops::list_apps(hive),
                 "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
@@ -254,7 +287,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "tasks", _]) => {
             let task = hive.db.get("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(id(2)));
             let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
-            Res::json(&json!({"task":task,"usage":usage,"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
+            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, id(2)),"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
         }
         ("POST", ["api", "tasks"]) => Res::json(&json!({"id": hive.add_task(b["request"].as_i64().unwrap_or(0), &b)})),
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
@@ -274,6 +307,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "instructions"]) => ok_or(ops::add_instruction(hive, &s(&b["text"]), &s(&b["folder"]), &s(&b["project"]), &s(&b["session"]), &s(&b["harness"])), 400),
         ("PATCH", ["api", "instructions", _]) => ok_or(ops::update_instruction(hive, id(2), &s(&b["status"]), &s(&b["note"])), 400),
         ("DELETE", ["api", "instructions", _]) => { hive.db.run("delete from instructions where id=?", args!(id(2))); hive.bump(); Res::json(&json!({"ok":true})) }
+        ("GET", ["api", "addons", "marketplace"]) => Res::json(&ops::search_addons(req.q("q"))),
+        ("POST", ["api", "addons", "install"]) => ok_or(ops::install_addon(hive, &s(&b["slug"])), 400),
         ("GET", ["api", "apps"]) => Res::json(&json!(ops::list_apps(hive))),
         ("POST", ["api", "apps"]) => ok_or(ops::save_app(hive, &s(&b["slug"]), &s(&b["title"]), &s(&b["description"]), &s(&b["html"])), 400),
         ("POST", ["api", "apps", "import"]) => ok_or(ops::import_addon(hive, &b), 400),
@@ -309,8 +344,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "log"]) => Res::json(&json!(hive.db.all("select * from log where id > ? and (?=0 or request_id=?) order by id desc limit ?", args!(id_q(&req, "after"), id_q(&req, "request"), id_q(&req, "request"), req.q("limit").parse::<i64>().unwrap_or(300))))),
         ("GET", ["api", "rules"]) => Res::json(&json!(if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { hive.db.all("select * from rules where active=1 order by id", &[]) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) })),
-        ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| json!({"id":rid})), 400),
-        ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)), 400),
+        ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
+        ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, b["approved"] == true), 400),
+        ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
+        ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).map(|r| { if b.get("check_cmd").is_some() || b.get("when").is_some() { ops::set_rule_meta(hive, id(2), &s(&b["check_cmd"]), &b["when"]); } r }), 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
@@ -882,6 +919,36 @@ mod tests {
         assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &exp.body, "127.0.0.1")).status, 200);
         std::fs::remove_dir_all(state).ok();
     }
+
+    #[test]
+    fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
+        let (hive, state) = test_hive("sec-approvals", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        // DNS rebinding and external web Origin must be rejected with 403 on both local and Iroh proxy.
+        assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("host", "evil.attacker.com:8791")], &[], "127.0.0.1")).status, 403);
+        assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("origin", "https://evil.attacker.com")], &[], "iroh:aaaa")).status, 403);
+        assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("host", "127.0.0.1:8791"), ("origin", "http://127.0.0.1:8791")], &[], "iroh:aaaa")).status, 200);
+        assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("origin", "safari-web-extension://hive")], &[], "127.0.0.1")).status, 200);
+
+        // Approvals API + deterministic task receipt.
+        let tid = hive.db.run("insert into tasks(request_id,title,quote,status,at,updated) values(0,'Deploy','deploy','working',1000,6000)", &[]);
+        let apr = ops::create_approval(&hive, tid, 1, "human_rescue", "rescue", "Touch ID needed on chase.com", "h1", "Safari", "https://chase.com");
+        let aid = apr["id"].as_str().unwrap().to_string();
+        let list: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/approvals", &[("status", "pending")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["target_url"], "https://chase.com");
+        let dec = handle(&hive, req("POST", &format!("/api/approvals/{aid}/decide"), &[], &[("authorization", &auth)], br#"{"approved":true}"#, "127.0.0.1"));
+        assert_eq!(dec.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&dec.body).unwrap()["status"], "approved");
+        let td: Value = serde_json::from_slice(&handle(&hive, req("GET", &format!("/api/tasks/{tid}"), &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert_eq!(td["receipt"]["elapsed_sec"], 5);
+        // Add-on marketplace search + SHA-256 tamper rejection + One-Way Door gate on install_addon.
+        let bad_addon = json!({"format":"hive-addon-v1","sha256":"0000","app":{"slug":"bad","title":"Bad","description":"","html":"<h1>x</h1>"}}).to_string().into_bytes();
+        assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &bad_addon, "127.0.0.1")).status, 400);
+        let inst_err = hive.tool_inner("ui", &json!({"action":"install_addon","slug":"parakeet-voice"}), 2, 0).unwrap_err();
+        assert!(inst_err.contains("Blocked one-way door"), "install_addon must require owner approval, got: {inst_err}");
+        std::fs::remove_dir_all(state).ok();
+    }
 }
 
 pub mod tools {
@@ -942,8 +1009,8 @@ pub mod tools {
             ),
             tool(
                 "ui",
-                "Publish live per-task HTML dashboards or shareable P2P mini-apps/games/add-ons.",
-                json!({"action":s("task_view|publish_app|list_apps|export_addon"),"task":n("task id for task_view"),"slug":s("app slug"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
+                "Publish live per-task HTML dashboards, shareable P2P mini-apps, or search/install local Hive add-ons.",
+                json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id for task_view"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
                 &["action"],
             ),
             tool(
@@ -972,22 +1039,22 @@ pub mod tools {
             ),
             tool(
                 "request_help",
-                "Escalate to orchestrator (max 2/task).",
-                json!({"kind":s("orchestrator|capability|propose_task"),"text":s("details"),"node":s("node kind")}),
-                &["kind", "text", "node"],
+                "Escalate to orchestrator or pop up a clickable Touch ID / CAPTCHA rescue HUD on Mac (kind='rescue', target_app, target_url).",
+                json!({"kind":s("orchestrator|capability|propose_task|rescue"),"text":s("details"),"node":s("node kind"),"target_app":s("app to jump to on rescue"),"target_url":s("tab URL to focus on rescue")}),
+                &["kind", "text"],
             ),
             history_tool(),
             memory_tool(),
             tool(
                 "rule",
-                "Save a scoped owner rule.",
-                json!({"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''")}),
+                "Save a deterministic scoped owner rule (optional `when` JSON condition: event/path_glob/keywords, and optional executable `check_cmd` verified by Stop hooks).",
+                json!({"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}),
                 &["text", "quote", "scope"],
             ),
             tool(
                 "ui",
-                "Publish a live HTML dashboard for your task (action='task_view') or a shareable P2P app/game (action='publish_app').",
-                json!({"action":s("task_view|publish_app|list_apps|export_addon"),"slug":s("app slug"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
+                "Publish a live HTML dashboard (`task_view`), shareable P2P app (`publish_app`), or search/install local add-ons (`search_addons`/`install_addon`).",
+                json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
                 &["action"],
             ),
             tool(

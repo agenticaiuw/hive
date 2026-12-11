@@ -43,7 +43,7 @@ import WebKit
     }
 
     private let status = UILabel(), control = UILabel(), card = UIView(), actions = UIStackView()
-    private let connectBtn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system)
+    private let connectBtn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system), safari = UIButton(type: .system)
     private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
     private var shown: URL?, page = "nothing yet"
 
@@ -83,10 +83,13 @@ import WebKit
         r.baseForegroundColor = Dashboard.muted; r.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 0)
         reload.configuration = r; reload.accessibilityLabel = "Reload"
         reload.addAction(UIAction { [weak self] _ in Dashboard.taps += 1; guard let self else { return }; self.shown = nil; Link.shared.retryNow(); self.refresh() }, for: .touchUpInside)
+        r.image = UIImage(systemName: "safari", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        safari.configuration = r; safari.accessibilityLabel = "Safari Extension"
+        safari.addAction(UIAction { [weak self] _ in self?.showSafariExtension() }, for: .touchUpInside)
         Dashboard.pill(install, "Update Hive", primary: false)
         install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
-        for b in [install, connectBtn, reload] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let top = UIStackView(arrangedSubviews: [status, reload]); top.alignment = .center; top.spacing = 8
+        for b in [install, connectBtn, reload, safari] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let top = UIStackView(arrangedSubviews: [status, safari, reload]); top.alignment = .center; top.spacing = 8
         for v in [connectBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
         control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; control.translatesAutoresizingMaskIntoConstraints = false
         card.backgroundColor = Dashboard.surface; card.layer.cornerRadius = 16; card.layer.borderWidth = 1; card.layer.borderColor = Dashboard.line.cgColor; card.addSubview(control)
@@ -128,6 +131,17 @@ import WebKit
             self.install.isEnabled = true; self.install.configuration?.showsActivityIndicator = false
             self.showNotice(ok ? "Hive update" : "Couldn't open the installer", ok ? "Confirm Install in the iOS prompt, then reopen Hive when the download finishes." : "iOS couldn't open the Hive install link.")
         }
+    }
+
+    // The extension ships inside this app; iOS only lets people switch it on in Settings.
+    private func showSafariExtension() {
+        guard presentedViewController == nil else { return }
+        let a = UIAlertController(title: "Safari Extension", message: "Hive’s mobile Safari extension is bundled inside this app. Enable it in Settings → Apps → Safari → Extensions → Hive.", preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "Not Now", style: .cancel))
+        a.addAction(UIAlertAction(title: "Open Settings", style: .default) { _ in
+            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        })
+        present(a, animated: true)
     }
 
     private func showNotice(_ title: String, _ message: String) {

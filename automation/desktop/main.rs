@@ -57,6 +57,9 @@ mod os {
     pub fn type_text(_text: &str) -> Result<(), String> {
         unsupported()
     }
+    pub fn tcc_status() -> (bool, bool) {
+        (true, true)
+    }
     pub fn key(_combo: &str) -> Result<(), String> {
         unsupported()
     }
@@ -179,6 +182,11 @@ fn main() {
         Some("hook") => hook::run(&args[1..]),
         Some("mcp") => mcp::serve(),
         Some("detect") => println!("{}", connect::detect_json()),
+        Some("doctor") => println!("{}", status::doctor_json()),
+        Some("local-start") => match local::start_headless() {
+            Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})),
+            Err(e) => fail(e),
+        },
         Some("connect") => match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
@@ -192,41 +200,54 @@ fn main() {
         },
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None | Some("daemon") => {
+            #[allow(unused_variables)]
+            let background = args.iter().any(|a| a == "--background");
             #[cfg(target_os = "macos")]
-            os::install();
+            {
+                os::install();
+                if !background && os::ensure_daemon_agent() {
+                    return;
+                }
+            }
             #[cfg(unix)]
             let _daemon_lock = match daemon_guard::acquire(&hive_protocol::conf_path("daemon").with_extension("lock")) {
                 Some(lock) => lock,
                 None => return,
             };
             #[cfg(unix)]
-            daemon_guard::watch_parent();
+            if !background {
+                daemon_guard::watch_parent();
+            }
+            connect::auto();
             loop {
+                let raw_server = hive_protocol::load("node").map(|c| c.server).unwrap_or_default();
                 let paired = hive_protocol::load("node").map(|c| {
                     if local::is(&c.server) {
                         if local::up() || local::service_installed() {
                             Ok(c)
                         } else {
-                            join()
+                            local::start_headless().or_else(|_| join())
                         }
                     } else {
                         let t = c.server.clone();
                         connect_p2p(&t, Some(c))
                     }
                 });
-                match paired.unwrap_or_else(join) {
+                match paired.unwrap_or_else(|| local::start_headless().or_else(|_| join())) {
                     Ok(c) => {
+                        status::write(true, &c.server, "");
                         serve(c);
-                        break;
+                        status::write(false, &raw_server, "Disconnected from Hive Server; reconnecting…");
                     }
                     Err(e) => {
+                        status::write(false, &raw_server, &e);
                         eprintln!("Hive connect retrying: {e}");
                         std::thread::sleep(std::time::Duration::from_secs(5));
                     }
                 }
             }
         }
-        _ => fail("usage: hive [daemon] | hive join <ticket> | hive hook | hive mcp | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
+        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
     }
 }
 
@@ -564,6 +585,37 @@ mod local {
         Err("Hive Server's setup didn't finish.".into())
     }
 
+    pub fn start_headless() -> Result<hive_protocol::Conf, String> {
+        if !up() {
+            let exe = program()?;
+            let mut c = Command::new(&exe);
+            c.arg("run")
+                .env_remove("HIVE_REPO")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            c.spawn().map_err(|e| format!("Couldn't start local Hive Server: {e}"))?;
+            for _ in 0..40 {
+                if up() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !up() {
+                return Err("Local Hive Server didn't start on 127.0.0.1:8790.".into());
+            }
+        }
+        let id = hive_protocol::stable_id(crate::os::KIND);
+        let token = pair_at(SERVER, "", crate::os::KIND, &crate::os::host())?;
+        crate::save(SERVER, &token, &id)?;
+        Ok(hive_protocol::Conf { server: SERVER.into(), token, id })
+    }
+
     fn program() -> Result<std::path::PathBuf, String> {
         let name = if cfg!(windows) { "hive-server.exe" } else { "hive-server" };
         if let Some(p) =
@@ -576,6 +628,90 @@ mod local {
             "hive-server",
         )
         .map_err(|e| format!("Couldn't download Hive Server: {e}"))
+    }
+}
+
+mod status {
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn now_ms() -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    }
+
+    fn exe_mtime() -> i64 {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn write(online: bool, server: &str, error: &str) {
+        let p = hive_protocol::conf_path("status");
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).ok();
+        }
+        let (tcc_ax, tcc_screen) = crate::os::tcc_status();
+        let prev_mtime = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["app_mtime"].as_i64())
+            .unwrap_or(0);
+        let cur_mtime = exe_mtime();
+        let tcc_stale = cfg!(target_os = "macos")
+            && prev_mtime > 0
+            && cur_mtime != prev_mtime
+            && (!tcc_ax || !tcc_screen);
+        let payload = json!({
+            "online": online,
+            "server": server,
+            "error": error,
+            "tcc_ax": tcc_ax,
+            "tcc_screen": tcc_screen,
+            "tcc_stale": tcc_stale,
+            "app_mtime": cur_mtime,
+            "updated": now_ms(),
+        });
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, payload.to_string()).is_ok() {
+            std::fs::rename(&tmp, &p).ok();
+        }
+    }
+
+    pub fn doctor_json() -> String {
+        let (tcc_ax, tcc_screen) = crate::os::tcc_status();
+        let cfg = hive_protocol::load("node");
+        let server = cfg.as_ref().map(|c| c.server.clone()).unwrap_or_default();
+        let online = crate::p2p::load()
+            .and_then(|c| {
+                ureq::get(&format!("{}/api/me", c.server))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .set("authorization", &format!("Bearer {}", c.token))
+                    .call()
+                    .ok()
+            })
+            .is_some();
+        let legacy_ts = server.contains(".ts.net");
+        let hint = if legacy_ts {
+            "Legacy Tailscale server URL detected in node.json. Switch to your server's iroh:// address or run locally."
+        } else if cfg!(target_os = "macos") && (!tcc_ax || !tcc_screen) {
+            "macOS Accessibility or Screen Recording permission is missing (after updates, remove Hive with '-' in Privacy & Security and re-add, or run tccutil reset)."
+        } else {
+            ""
+        };
+        json!({
+            "online": online,
+            "server": server,
+            "legacy_tailscale": legacy_ts,
+            "local_server_up": crate::local::up(),
+            "tcc_ax": tcc_ax,
+            "tcc_screen": tcc_screen,
+            "hint": hint,
+        })
+        .to_string()
     }
 }
 

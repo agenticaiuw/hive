@@ -38,6 +38,7 @@ pub fn setup(state: &Path, _say: &dyn Fn(&str)) -> Result<PathBuf, String> {
 }
 
 pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()>, String> {
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let engine = match setup::engine(&c.state).as_str() {
         "claude" => hive::Engine::Claude {
             cmd: setup::engine_bin(&c.state, "claude").to_string_lossy().into(),
@@ -48,7 +49,12 @@ pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()
             env: vec![],
         },
         _ => hive::Engine::Codex {
-            cmd: setup(&c.state, say)?.to_string_lossy().into(),
+            cmd: if interactive {
+                setup(&c.state, say)?.to_string_lossy().into()
+            } else {
+                let p = setup::engine_bin(&c.state, "codex");
+                if p.exists() { p.to_string_lossy().into() } else { String::new() }
+            },
             env: setup::engine_env(&c.state, "codex"),
         },
     };

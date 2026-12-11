@@ -41,7 +41,7 @@ if [ -n "$CI" ]; then
 else
   swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/mac/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
-plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
+plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSMicrophoneUsageDescription</key><string>Hive allows installed local voice add-ons to capture microphone input.</string><key>NSAppleEventsUsageDescription</key><string>Hive focuses the exact browser tab or app window when you click a rescue alert.</string>' >"$new/Contents/Info.plist"
 icon=product-design/icon.png
 mkdir "$tmp/Hive.iconset"
 for s in 16 32 128 256 512; do

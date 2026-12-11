@@ -43,6 +43,12 @@ pub mod ledger {
         if !rules.trim().is_empty() { md.push_str(&format!("\n## Active Rules\n{}\n", rules.trim())); }
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, md).is_ok() { std::fs::rename(&tmp, &path).ok(); }
+        let jp = path.with_extension("json");
+        let jtmp = jp.with_extension("tmp");
+        let jv = serde_json::json!({"project":project,"instructions":instructions,"tasks":tasks});
+        if let Ok(jb) = serde_json::to_vec_pretty(&jv) {
+            if std::fs::write(&jtmp, jb).is_ok() { std::fs::rename(&jtmp, &jp).ok(); }
+        }
         Some(path)
     }
 
@@ -54,6 +60,13 @@ pub mod ledger {
             std::fs::write(&path, format!("{cur}{}{line}\n", if cur.ends_with('\n') { "" } else { "\n" })).ok();
         }
         Some(path)
+    }
+
+    pub fn offline_open(folder: &str, session: &str) -> String {
+        let p = Path::new(folder).join(".hive/ledger.md");
+        let Ok(raw) = std::fs::read_to_string(&p) else { return String::new() };
+        let tag = format!("- [ ] [{session}] ");
+        raw.lines().filter(|l| l.starts_with(&tag)).take(10).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -75,7 +88,15 @@ pub mod connect {
     }
 
     pub fn run(target: &str) -> Result<String, String> { connect_in(&home()?, &hive_bin(), target) }
+    pub fn auto() { if let Ok(h) = home() { auto_in(&h, &hive_bin()); } }
     pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in(&h)).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| "[]".into()) }
+    fn auto_in(home: &Path, bin: &str) {
+        for h in detect_in(home) {
+            if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || (matches!(h["id"].as_str(), Some("antigravity" | "claude" | "cursor")) && !h["hooks"].as_bool().unwrap_or(false))) {
+                if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); }
+            }
+        }
+    }
 
     fn read_json(p: &Path) -> Value { std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) }
     fn has_mcp(p: &Path) -> bool { read_json(p)["mcpServers"]["hive"].is_object() }
@@ -265,6 +286,90 @@ pub mod hook {
         if let Ok(b) = serde_json::to_vec(&list) { let tmp = path.with_extension("tmp"); if std::fs::write(&tmp, b).is_ok() { std::fs::rename(&tmp, path).ok(); } }
         false
     }
+    fn clear_seen(path: &Path, key: &str) {
+        let Ok(b) = std::fs::read(path) else { return };
+        let Ok(mut list) = serde_json::from_slice::<Vec<String>>(&b) else { return };
+        let before = list.len();
+        list.retain(|k| k != key);
+        if list.len() != before {
+            if let Ok(nb) = serde_json::to_vec(&list) { let tmp = path.with_extension("tmp"); if std::fs::write(&tmp, nb).is_ok() { std::fs::rename(&tmp, path).ok(); } }
+        }
+    }
+    fn when_matches(r: &Value, event: &str, folder: &str, prompt_low: &str) -> bool {
+        let raw = r["when_json"].as_str().unwrap_or("").trim();
+        let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
+        let Some(obj) = w.as_object() else { return true };
+        if let Some(ev) = obj.get("event").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
+            if !ev.split('|').any(|e| e.trim().eq_ignore_ascii_case(event)) { return false; }
+        }
+        if let Some(glob) = obj.get("path_glob").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
+            let needle = glob.trim_end_matches("/**").trim_end_matches("/*").trim_end_matches('*');
+            if !needle.is_empty() && !folder.starts_with(needle) { return false; }
+        }
+        if let Some(kws) = obj.get("keywords").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            if !prompt_low.is_empty() && !kws.iter().filter_map(Value::as_str).any(|k| !k.is_empty() && prompt_low.contains(&k.to_lowercase())) {
+                return false;
+            }
+        }
+        true
+    }
+    fn select_rules(rows: &Value, event: &str, folder: &str, prompt: &str, full: bool) -> String {
+        let prompt_low = prompt.to_lowercase();
+        let prose: Vec<&Value> = rows.as_array().into_iter().flatten().filter(|x| {
+            (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
+                && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
+                && when_matches(x, event, folder, &prompt_low)
+        }).collect();
+        if prose.is_empty() { return String::new(); }
+        let words: Vec<String> = prompt_low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).map(String::from).collect();
+        let score = |r: &&Value| -> usize {
+            let has_when = !r["when_json"].as_str().unwrap_or("").trim().is_empty() || r["when"].is_object();
+            let hay = format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or("")).to_lowercase();
+            words.iter().filter(|w| hay.contains(w.as_str())).count() + if has_when { 2 } else { 0 }
+        };
+        let rid = |r: &&Value| r["id"].as_i64().unwrap_or(0);
+        let fmt = |r: &Value| {
+            let sc = r["scope"].as_str().unwrap_or("").trim();
+            if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) }
+        };
+        if !full {
+            let mut hits: Vec<(usize, i64, &Value)> = prose.iter().copied().filter_map(|r| {
+                let sc = score(&r);
+                (sc > 0).then_some((sc, rid(&r), r))
+            }).collect();
+            hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let (mut lines, mut used) = (Vec::new(), 0usize);
+            for (_, _, r) in hits.into_iter().take(4) {
+                let line = fmt(r);
+                if used + line.len() + 1 > 600 && !lines.is_empty() { break; }
+                used += line.len() + 1;
+                lines.push(line);
+            }
+            return lines.join("\n");
+        }
+        // Full compact kernel (SessionStart / post-compaction): balance newest project/scoped rules (~800 chars) + newest global rules (~600 chars), prioritizing prompt matches.
+        let (mut scoped, mut global): (Vec<&Value>, Vec<&Value>) = prose.into_iter().partition(|r| !r["scope"].as_str().unwrap_or("").trim().is_empty());
+        let ord = |a: &&Value, b: &&Value| score(b).cmp(&score(a)).then_with(|| rid(b).cmp(&rid(a)));
+        scoped.sort_by(ord);
+        global.sort_by(ord);
+        let (mut lines, mut omitted) = (Vec::new(), 0usize);
+        let mut pack = |items: Vec<&Value>, cap: usize| {
+            let mut used = 0usize;
+            for r in items {
+                let line = fmt(r);
+                if used + line.len() + 1 > cap && used > 0 { omitted += 1; continue; }
+                used += line.len() + 1;
+                lines.push(line);
+            }
+        };
+        pack(scoped, 800);
+        pack(global, 600);
+        if omitted > 0 { lines.push(format!("(+{omitted} more rules via get_rules)")); }
+        lines.join("\n")
+    }
+    fn stop_bucket() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0)
+    }
     fn open_lines(rows: &[Value]) -> String {
         rows.iter().filter(|r| r["status"].as_str().unwrap_or("open") == "open").take(15)
             .map(|r| format!("- [ ] #I{} {}", r["id"], r["text"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(220).collect::<String>()))
@@ -280,8 +385,9 @@ pub mod hook {
         let t = text.trim();
         (!t.is_empty()).then(|| if agy { json!({"injectSteps":[{"systemMessage":{"systemMessage":t}}]}) } else { json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":t}}) })
     }
-    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str) -> (String, Vec<Value>, Vec<Value>, Vec<Value>) {
-        let rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None).map(|r| rules(&r)).unwrap_or_default();
+    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str) -> (Value, String, Vec<Value>, Vec<Value>, Vec<Value>) {
+        let raw_rules = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None).unwrap_or(Value::Null);
+        let rs = rules(&raw_rules);
         let ins = hive("GET", &format!("/api/instructions?folder={}&project={}&session={}&status=open", urlencode(folder), urlencode(project), urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let (mut msgs, mut tasks) = (Vec::new(), Vec::new());
         if !session.is_empty() {
@@ -290,7 +396,7 @@ pub mod hook {
                 tasks = r["tasks"].as_array().cloned().unwrap_or_default();
             }
         }
-        (rs, ins, msgs, tasks)
+        (raw_rules, rs, ins, msgs, tasks)
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
@@ -303,11 +409,38 @@ pub mod hook {
             if e["continuationActive"].as_bool().unwrap_or(false) || e["stop_hook_active"].as_bool().unwrap_or(false) || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() {
                 return None;
             }
-            let open = hive("GET", &format!("/api/instructions?session={}&status=open", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-            let list = open_lines(&open);
+            let open_res = hive("GET", &format!("/api/instructions?session={}&status=open", urlencode(session)), None);
+            let list = match open_res {
+                Ok(v) => open_lines(&v.as_array().cloned().unwrap_or_default()),
+                Err(_) if !folder.is_empty() => ledger::offline_open(&folder, session),
+                Err(_) => String::new(),
+            };
             if !list.is_empty() {
+                if seen_file.is_some_and(|p| already_seen(p, &format!("stop:{session}:{:016x}:{}", fnv1a(&list), stop_bucket()))) {
+                    return None;
+                }
                 let msg = format!("Unfinished logged instructions remain for this session:\n{list}\nKeep working through EVERY unchecked item and mark each complete via Hive `instructions(action=\"done\", id=...)` (or drop/explain exact owner blocker) before stopping.");
                 return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
+            }
+            if !folder.is_empty() {
+                if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
+                    for r in rv.as_array().into_iter().flatten() {
+                        let cmd = r["check_cmd"].as_str().unwrap_or("").trim();
+                        if cmd.is_empty() { continue; }
+                        let out = if cfg!(windows) {
+                            std::process::Command::new("cmd").args(["/C", cmd]).current_dir(&folder).output()
+                        } else {
+                            std::process::Command::new("sh").args(["-c", cmd]).current_dir(&folder).output()
+                        };
+                        if let Ok(o) = out {
+                            if !o.status.success() {
+                                let err = String::from_utf8_lossy(&o.stderr);
+                                let msg = format!("Executable Hive rule R{} failed (`{cmd}`):\n{}\nFix before stopping.", r["id"], err.chars().take(400).collect::<String>());
+                                return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
+                            }
+                        }
+                    }
+                }
             }
             if !folder.is_empty() && bloat_warning(&folder) {
                 let msg = "Your uncommitted diff adds >300 lines with 0 deletions. Run a quick code-simplifier pass: consolidate repeated helpers, remove replaced/legacy code, and verify tests before stopping.";
@@ -318,8 +451,12 @@ pub mod hook {
 
         let mut out = String::new();
         if event == "SessionStart" {
-            let (rs, ins, _, tasks) = fetch_scope(hive, &folder, &project, session);
-            if !rs.is_empty() { out += &format!("The owner's Hive rules here (follow every one):\n{rs}\n"); }
+            let (raw_rs, rs, ins, _, tasks) = fetch_scope(hive, &folder, &project, session);
+            let compact = select_rules(&raw_rs, "session_start", &folder, "", true);
+            if !compact.is_empty() {
+                if let Some(p) = seen_file { if !session.is_empty() { let _ = already_seen(p, &format!("rules:{session}")); } }
+                out += &format!("The owner's Hive rules here (follow every one):\n{compact}\n");
+            }
             out += "Hive default engineering invariant: write the minimum code necessary, reuse/consolidate existing helpers instead of duplicating, delete replaced/legacy code in the same commit, and verify all tests before stopping.\n";
             let il = open_lines(&ins);
             if !il.is_empty() { out += &format!("Open logged owner instructions (finish all & mark done via `instructions`):\n{il}\n"); }
@@ -331,23 +468,31 @@ pub mod hook {
             return emit(agy, event, &out);
         }
         if event == "PreCompact" {
+            if let Some(p) = seen_file { if !session.is_empty() { clear_seen(p, &format!("rules:{session}")); } }
             return emit(agy, event, "Before compaction: save confirmed rules (`add_rule`), memory (`memory`, never secrets), and check `.hive/ledger.md` so no open instructions are lost.");
         }
 
         let inv = e["invocationNum"].as_i64().unwrap_or(0);
         let prompt = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim();
-        let from_owner = !prompt.is_empty() && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>"].iter().any(|t| prompt.starts_with(t));
-        if matches!(event, "UserPromptSubmit" | "PreInvocation") && inv == 0 && from_owner && !seen_file.is_some_and(|p| already_seen(p, &format!("{session}:{:016x}", fnv1a(prompt)))) {
+        if prompt.starts_with("<CONTEXT_SUMMARY>") {
+            if let Some(p) = seen_file { if !session.is_empty() { clear_seen(p, &format!("rules:{session}")); } }
+        }
+        let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || prompt.len() > 2500;
+        let from_owner = !prompt.is_empty() && !is_subagent && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>"].iter().any(|t| prompt.starts_with(t));
+        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen_file.is_some_and(|p| already_seen(p, &format!("{session}:{:016x}", fnv1a(prompt)))) {
             let rec = hive("POST", "/api/instructions", Some(&json!({"text":prompt,"folder":folder,"project":project,"session":session,"harness":harness})));
-            let (rs, ins, msgs, tasks) = fetch_scope(hive, &folder, &project, session);
-            if !rs.is_empty() { out += &format!("The owner's Hive rules here (follow every one):\n{rs}\n"); }
+            let (raw_rs, rs, ins, msgs, tasks) = fetch_scope(hive, &folder, &project, session);
+            let need_full = seen_file.is_none_or(|p| session.is_empty() || !already_seen(p, &format!("rules:{session}")));
+            let ev_tag = if need_full { "after_compact" } else { "on_prompt" };
+            let compact = select_rules(&raw_rs, ev_tag, &folder, prompt, need_full);
+            if !compact.is_empty() { out += &format!("The owner's Hive rules here (follow every one):\n{compact}\n"); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             if let Ok(r) = &rec {
                 ledger::sync(&folder, &project, &rs, &ins, &tasks);
                 out += &format!("Owner prompt immediately logged externally as Hive instruction #I{} (and synced to `.hive/ledger.md`).\n", r["id"]);
                 let il = open_lines(&ins);
                 if !il.is_empty() { out += &format!("Open instructions:\n{il}\n"); }
-                out += "Keep working through EVERY open instruction/task until all are done; mark each complete via `instructions(action=\"done\", id=...)` / `end_task`. Keep code minimal (reuse helpers, delete replaced legacy code in the same commit). Stay in this session; use `hand_off` only when you need Hive's orchestrator or another device.\n";
+                out += "Immediate capture default: if this prompt sets any standing preference/rule, call `add_rule` now (with deterministic `when` JSON or `check_cmd`); if it opens distinct tracked work, call `add_task`. Keep working through EVERY open instruction/task until all are done; mark each complete via `instructions(action=\"done\", id=...)` / `end_task`. Keep code minimal (reuse helpers, delete replaced legacy code in the same commit). Stay in this session; use `hand_off` only when you need Hive's orchestrator or another device.\n";
             } else if let Some(p) = ledger::record_offline(&folder, session, prompt) {
                 out += &format!("Hive offline; owner prompt logged locally to {}. Work through every open item until complete.\n", p.display());
             }
@@ -393,12 +538,42 @@ pub mod hook {
             let mut ev2 = ev.clone(); ev2["invocationNum"] = json!(1);
             assert!(handle_with_seen(&ev2, "antigravity", "PreInvocation", &hive, Some(&seen)).is_none());
             assert_eq!((reqs.load(Ordering::SeqCst), ins_n.load(Ordering::SeqCst), rules_n.load(Ordering::SeqCst)), (0, 1, 1));
+            // Queued mid-run owner prompt with invocationNum > 0 STILL records immediately (deduped by content hash, not inv == 0).
+            let ev_mid = json!({"hookEventName":"PreInvocation","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"lastUserInput":"also fix reinstall button","invocationNum":7});
+            let mid = handle_with_seen(&ev_mid, "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
+            assert!(mid["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("#I42"));
+            assert_eq!(ins_n.load(Ordering::SeqCst), 2);
+            assert!(handle_with_seen(&ev_mid, "antigravity", "PreInvocation", &hive, Some(&seen)).is_none());
             let stop = json!({"hookEventName":"Stop","conversationId":"conv-1","terminationReason":"NO_TOOL_CALL","continuationActive":false});
             let sout = handle_with_seen(&stop, "antigravity", "Stop", &hive, Some(&seen)).unwrap();
             assert_eq!(sout["decision"], "continue");
             assert!(sout["reason"].as_str().unwrap().contains("#I42"));
+            // Second immediate Stop with unchanged open instructions yields cleanly (no infinite Stop loop while waiting on async tasks).
+            assert!(handle_with_seen(&stop, "antigravity", "Stop", &hive, Some(&seen)).is_none());
             let mut stop2 = stop.clone(); stop2["continuationActive"] = json!(true);
             assert!(handle_with_seen(&stop2, "antigravity", "Stop", &hive, Some(&seen)).is_none());
+            // Executable rule check_cmd blocks Stop when failing, allows when passing.
+            let exec_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+                if m == "GET" && p.starts_with("/api/instructions?") { return Ok(json!([])); }
+                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":99,"text":"Must pass","scope":"","check_cmd":"exit 1"}])); }
+                Ok(json!({}))
+            };
+            let stop_exec = json!({"hookEventName":"Stop","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+            let blocked = handle_with_seen(&stop_exec, "antigravity", "Stop", &exec_hive, Some(&seen)).unwrap();
+            assert_eq!(blocked["decision"], "continue");
+            assert!(blocked["reason"].as_str().unwrap().contains("R99"));
+            // Offline Stop hook still guards local .hive/ledger.md open items without looping.
+            let off_dir = std::env::temp_dir().join(format!("hive-agy-off-{}", std::process::id()));
+            std::fs::remove_dir_all(&off_dir).ok();
+            std::fs::create_dir_all(&off_dir).unwrap();
+            let offline = |_: &str, _: &str, _: Option<&Value>| -> Result<Value, String> { Err("offline".into()) };
+            let off_ev = json!({"hookEventName":"PreInvocation","conversationId":"conv-off","workspacePaths":[off_dir.to_string_lossy()],"lastUserInput":"finish offline task","invocationNum":0});
+            assert!(handle_with_seen(&off_ev, "antigravity", "PreInvocation", &offline, Some(&seen)).is_some());
+            let off_stop = json!({"hookEventName":"Stop","conversationId":"conv-off","workspacePaths":[off_dir.to_string_lossy()],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+            let ob = handle_with_seen(&off_stop, "antigravity", "Stop", &offline, Some(&seen)).unwrap();
+            assert!(ob["decision"] == "continue" && ob["reason"].as_str().unwrap().contains("finish offline task"));
+            assert!(handle_with_seen(&off_stop, "antigravity", "Stop", &offline, Some(&seen)).is_none());
+            std::fs::remove_dir_all(&off_dir).ok();
             std::fs::remove_dir_all(&dir).ok();
         }
 
@@ -419,6 +594,39 @@ pub mod hook {
             assert!(ctx.contains("R1 Stay concise") && ctx.contains("hand_off") && ctx.contains("#I7"));
             assert!(handle_with_seen(&ev, "", "", &hive, Some(&seen)).is_none());
             assert_eq!((posts.load(Ordering::SeqCst), rule_gets.load(Ordering::SeqCst)), (0, 1));
+            std::fs::remove_file(&seen).ok();
+        }
+
+        #[test]
+        fn rules_injection_is_token_budgeted_skips_check_cmd_and_reinjects_after_compaction() {
+            let seen = std::env::temp_dir().join(format!("hive-hook-budget-{}.json", std::process::id()));
+            std::fs::remove_file(&seen).ok();
+            let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+                if m == "POST" && p == "/api/instructions" { return Ok(json!({"id":9,"status":"open","text":"ok"})); }
+                if m == "GET" && p.starts_with("/api/instructions?") { return Ok(json!([])); }
+                if m == "GET" && p.starts_with("/api/rules?") {
+                    return Ok(json!([
+                        {"id":1,"text":"Answer first before running tools","scope":"","code":null},
+                        {"id":2,"text":"Never use fallback codecs for omni","scope":"","code":null,"when_json":"{\"keywords\":[\"omni\",\"codec\"]}"},
+                        {"id":3,"text":"Executable privacy gate","scope":"","code":null,"check_cmd":"node --test .github/privacy.test.mjs"},
+                        {"id":4,"text":"Only inside repo alpha","scope":"","code":null,"when_json":"{\"path_glob\":\"/other/**\"}"}
+                    ]));
+                }
+                Ok(json!({"messages":[],"tasks":[]}))
+            };
+            // Turn 1 (first prompt): gets matching compact rules, skips zero-token check_cmd R3 & unmatched path_glob R4.
+            let t1 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"hello omni"}), "", "", &hive, Some(&seen)).unwrap();
+            let c1 = t1["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert!(c1.contains("R1 Answer first") && c1.contains("R2 Never use fallback") && !c1.contains("R3 Executable") && !c1.contains("R4 Only inside"));
+            // Turn 2 (follow-up without compaction): only prompt-matched rule R2 injected, not unrelated R1.
+            let t2 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"check omni codecs"}), "", "", &hive, Some(&seen)).unwrap();
+            let c2 = t2["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert!(c2.contains("R2 Never use fallback") && !c2.contains("R1 Answer first"));
+            // PreCompact clears session marker -> Turn 3 automatically re-injects full compact kernel!
+            assert!(handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"s-b","cwd":"/repo"}), "", "", &hive, Some(&seen)).is_some());
+            let t3 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"status update"}), "", "", &hive, Some(&seen)).unwrap();
+            let c3 = t3["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert!(c3.contains("R1 Answer first") && !c3.contains("R4 Only inside"));
             std::fs::remove_file(&seen).ok();
         }
     }
@@ -462,7 +670,7 @@ pub mod mcp {
             tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message.", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
             tool("end_task", "Finish a Hive task (done+outcome or not done+why+need).", json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Outcome"),"why":s("Why stopped"),"need":s("Owner action needed")}), &["task", "done"]),
             tool("task_status", "Inspect a task, request reply, or all open tasks.", json!({"task":n("Task id"),"request":n("Request id")}), &[]),
-            tool("add_rule", "Save a standing rule (scope: project:/folder:/node:/site:/app: or \"\").", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id")}), &["scope", "rule", "quote"]),
+            tool("add_rule", "Save a deterministic standing rule (scope: project:/folder:/node:/site:/app: or \"\"; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
             tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
             tool("memory", "Read/write shared 3-tier memory (profile/contacts/playbooks, never secrets).", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
             tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
@@ -524,12 +732,12 @@ pub mod mcp {
                 other => Err(format!("Unknown sessions action '{other}' (use list|message).")),
             },
             "add_task" => {
-                let (folder, _) = scope();
+                let (folder, project) = scope();
                 let req = match a["request"].as_i64() {
                     Some(r) => r,
-                    None => hive("POST", "/api/requests", Some(&json!({"text":text("quote"),"node":crate::os::KIND,"agent":me.name,"context":{"folder":folder}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
+                    None => hive("POST", "/api/requests", Some(&json!({"text":text("quote"),"node":crate::os::KIND,"agent":me.name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
                 };
-                let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"title":text("title"),"quote":text("quote"),"nodes":[crate::os::KIND]})))?;
+                let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"project":project,"title":text("title"),"quote":text("quote"),"nodes":[crate::os::KIND]})))?;
                 Ok(format!("Task #{} is saved in Hive, and it's yours. When it ends, call end_task.", t["id"]))
             }
             "hand_off" => {
@@ -570,6 +778,9 @@ pub mod mcp {
             "add_rule" => {
                 let mut body = json!({"scope":text("scope"),"text":text("rule"),"quote":text("quote")});
                 if let Some(rep) = a["replaces"].as_i64().filter(|&n| n > 0) { body["replaces"] = json!(rep); }
+                let chk = text("check_cmd");
+                if !chk.trim().is_empty() { body["check_cmd"] = json!(chk.trim()); }
+                if a["when"].is_object() { body["when"] = a["when"].clone(); }
                 Ok(format!("Rule R{} is saved; every agent follows it now.", hive("POST", "/api/rules", Some(&body))?["id"]))
             }
             "get_rules" => {

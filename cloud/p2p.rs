@@ -218,18 +218,26 @@ mod runtime {
         slot: &Mutex<Option<Connection>>,
     ) -> Result<(SendStream, RecvStream), String> {
         for attempt in 0..2 {
-            let conn = {
+            let (conn, reused) = {
                 let mut guard = slot.lock().await;
                 let reuse = guard.as_ref().filter(|c| c.close_reason().is_none()).cloned();
                 if let Some(c) = reuse {
-                    c
+                    (c, true)
                 } else {
                     let c = ep.connect(remote.clone(), ALPN).await.map_err(|e| format!("P2P connect failed: {e}"))?;
                     *guard = Some(c.clone());
-                    c
+                    (c, false)
                 }
             };
-            match conn.open_bi().await {
+            let open = if reused {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), conn.open_bi()).await {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(_) => Err("stale connection timed out".into()),
+                }
+            } else {
+                conn.open_bi().await.map_err(|e| e.to_string())
+            };
+            match open {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
                     *slot.lock().await = None;
