@@ -31,6 +31,8 @@ create index if not exists messages_inbox on messages(to_agent, kind, seen);
 create index if not exists memory_tier_key on memory(tier, key);
 create index if not exists instructions_scope on instructions(status, folder, project, id);
 create index if not exists approvals_status on approvals(status, at);
+create index if not exists calls_agent_status on calls(agent_id, status);
+create index if not exists calls_node_status on calls(node, status, id);
 ";
 
 pub fn now() -> i64 {
