@@ -74,11 +74,10 @@ sign_and_pack() {
   # Emit an unsigned Hive-Unsigned.ipa alongside the signed build so unlimited users can self-sign with their own
   # free Apple ID (SideStore / AltStore / Sideloadly / Hive Desktop idevice) with zero developer UDID cap.
   if [ -n "$HIVE_IOS_IDENTITY" ]; then
-    uout="$out/UnsignedPayload"
-    rm -rf "$uout" && mkdir -p "$uout"
-    ditto "$app" "$uout/Hive.app"
-    find "$uout/Hive.app" \( -name 'embedded.mobileprovision' -o -name '_CodeSignature' \) -exec rm -rf {} + 2>/dev/null || true
-    (cd "$out" && rm -f ../Hive-Unsigned.ipa && mv "$uout" UnsignedWrap && mkdir -p UnsignedWrap/Payload && mv UnsignedWrap/Hive.app UnsignedWrap/Payload/ && (cd UnsignedWrap && zip -qry ../../Hive-Unsigned.ipa Payload) && rm -rf UnsignedWrap)
+    uout="$out/UnsignedWrap"
+    rm -rf "$uout" && mkdir -p "$uout/Payload" && ditto "$app" "$uout/Payload/Hive.app"
+    find "$uout/Payload/Hive.app" \( -name 'embedded.mobileprovision' -o -name '_CodeSignature' \) -exec rm -rf {} + 2>/dev/null || true
+    (cd "$uout" && rm -f ../../Hive-Unsigned.ipa && zip -qry ../../Hive-Unsigned.ipa Payload) && rm -rf "$uout"
     echo target/Hive-Unsigned.ipa
   fi
   if [ -n "$HIVE_IOS_IDENTITY" ]; then
