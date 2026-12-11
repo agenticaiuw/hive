@@ -63,7 +63,22 @@ pub fn head_sha(repo: &Path) -> String {
 
 pub struct Reinstall {
     pub commit: String,
+    pub previous: String,
+    pub changes: Vec<String>,
     pub message: String,
+}
+
+pub fn recent_changes(repo: &Path, since: &str, limit: usize) -> Vec<String> {
+    let range = if !since.is_empty() && since != head_sha(repo) {
+        format!("{since}..HEAD")
+    } else {
+        "HEAD".into()
+    };
+    let (ok, out) = run_cmd("git", &["log", "--no-merges", "--pretty=format:%s", "-n", &limit.to_string(), &range], repo, &[]);
+    if !ok {
+        return vec![];
+    }
+    out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
 fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
@@ -109,6 +124,7 @@ fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
 }
 
 pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
+    let previous = head_sha(repo);
     let mut note = String::new();
     if pull {
         let (ok_b, b_out) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
@@ -125,6 +141,7 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
         }
     }
     let commit = head_sha(repo);
+    let changes = recent_changes(repo, &previous, 8);
     let (ok, test_out) = run_cargo(&["test", "--workspace"], repo);
     if !ok {
         return Err(format!("Tests failed:\n{}", tail(&test_out, 4000)));
@@ -133,9 +150,18 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     if !ok {
         return Err(format!("Build failed:\n{}", tail(&build_out, 4000)));
     }
+    let summary = if changes.is_empty() {
+        String::new()
+    } else if previous != commit && !previous.is_empty() {
+        format!("\nWhat changed ({previous} → {commit}):\n- {}", changes.join("\n- "))
+    } else {
+        format!("\nLatest changes in this build ({commit}):\n- {}", changes.iter().take(5).cloned().collect::<Vec<_>>().join("\n- "))
+    };
     Ok(Reinstall {
         commit: commit.clone(),
-        message: format!("Verified workspace tests and built at {commit}{note}. Restarting Hive server."),
+        previous,
+        changes,
+        message: format!("Verified workspace tests and rebuilt Hive ({commit}){note}.{summary}\nRestarting Hive server."),
     })
 }
 

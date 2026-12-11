@@ -7,8 +7,10 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '');
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', mode text default 'worker', view_html text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
+create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
+create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0);
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
 create table if not exists log(id integer primary key, at integer, agent_id integer, task_id integer, request_id integer, who text, text text);
@@ -26,6 +28,7 @@ create index if not exists tasks_status on tasks(status);
 create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
 create index if not exists memory_tier_key on memory(tier, key);
+create index if not exists instructions_scope on instructions(status, folder, project, id);
 ";
 
 pub fn now() -> i64 {
@@ -66,6 +69,8 @@ impl Db {
             "alter table tasks add column external_ref text default ''",
             "alter table tasks add column progress text default ''",
             "alter table tasks add column provider text default ''",
+            "alter table tasks add column mode text default 'worker'",
+            "alter table tasks add column view_html text default ''",
             "alter table projects add column path text default ''",
             "alter table projects add column node text default ''",
             "alter table nodes add column display_name text",
@@ -161,6 +166,8 @@ impl Db {
     }
 }
 
+pub use hive_protocol::{canonical_folder, folder_matches, infer_project as infer_project_from_folder};
+
 pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> bool {
     let Some((kind, val)) = scope.split_once(':') else { return scope.is_empty() };
     let val = val.trim();
@@ -172,12 +179,7 @@ pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folde
             !s.is_empty() && (s == v || s.ends_with(&format!(".{v}")) || s.starts_with(v))
         }
         "app" => !app.is_empty() && app.eq_ignore_ascii_case(val),
-        "folder" => {
-            let (f, v) = (folder.trim().trim_end_matches(&['/', '\\'][..]), val.trim_end_matches(&['/', '\\'][..]));
-            !f.is_empty()
-                && !v.is_empty()
-                && (f == v || f.strip_prefix(v).is_some_and(|r| r.starts_with('/') || r.starts_with('\\')))
-        }
+        "folder" => folder_matches(folder, val),
         _ => false,
     }
 }
@@ -822,9 +824,26 @@ pub mod ops {
             node.map(|n| n.trim().to_string()).unwrap_or_else(|| get("node")),
         );
         hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,updated=excluded.updated",
-            args!(slug, title, summary, nodes.to_string(), path, node, now()));
+            args!(slug, title, summary, nodes.to_string(), path.clone(), node, now()));
+        if !path.is_empty() && std::path::Path::new(&path).join(".git").exists() {
+            ensure_project_sweep(hive, slug, false);
+        }
         hive.bump();
         Ok(hive.db.get("select * from projects where slug=?", args!(slug)).unwrap_or(json!({"slug":slug})))
+    }
+
+    pub fn ensure_project_sweep(hive: &Hive, slug: &str, run_now: bool) -> i64 {
+        if let Some(ex) = hive.db.get("select id from tasks where lower(project)=lower(?) and every>0 and status!='dropped' and title like 'Weekly tech-debt%'", args!(slug)) {
+            return ex["id"].as_i64().unwrap_or(0);
+        }
+        let title = format!("Weekly tech-debt & dead-code sweep ({slug})");
+        let quote = format!("Run a weekly Garbage Collection sweep on canonical origin/main for project '{slug}' in a clean temporary worktree (never edit dirty local checkouts): (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) remove unused dependencies and stale comments; (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC, then open a small draft PR.");
+        let t = now();
+        let st = if run_now { "open" } else { "done" };
+        hive.db.run(
+            "insert into tasks(request_id,project,title,quote,nodes,level,status,every,at,updated,mode) values(0,?,?,?,'[\"vm\"]','normal',?,168,?,?,'worker')",
+            args!(slug, title, quote, st, t, t),
+        )
     }
 
     pub fn touch_project(hive: &Hive, slug: &str, nodes: &Value) {
@@ -889,12 +908,29 @@ pub mod ops {
         ta.len() >= 4 && tb.len() >= 4 && (ta.intersection(&tb).count() as f64 / ta.union(&tb).count() as f64) >= 0.78
     }
 
+    pub fn resolve_project(hive: &Hive, folder: &str, project: &str) -> String {
+        let p = project.trim();
+        if !p.is_empty() {
+            return p.to_string();
+        }
+        if !folder.trim().is_empty() {
+            for row in hive.db.all("select slug, path from projects where path!=''", &[]) {
+                if crate::db::folder_matches(folder, &s(&row["path"])) {
+                    return s(&row["slug"]);
+                }
+            }
+            return crate::db::infer_project_from_folder(folder);
+        }
+        String::new()
+    }
+
     pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
+        let eff_proj = resolve_project(hive, folder, project);
         let mut rows: Vec<Value> = hive
             .db
             .all("select id, text, scope, code from rules where active=1 order by id", &[])
             .into_iter()
-            .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, project))
+            .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
             .collect();
         rows.sort_by_key(|r| {
             (
@@ -1161,15 +1197,6 @@ pub mod ops {
             return Err(format!("task #{to_task} is not active"));
         }
         if actor.role == Role::Worker && actor.task_id > 0 {
-            let src = hive
-                .db
-                .get("select project, request_id from tasks where id=?", args!(actor.task_id))
-                .unwrap_or(json!({}));
-            let (sp, tp) = (s(&src["project"]).trim().to_string(), s(&target["project"]).trim().to_string());
-            let (sr, tr) = (src["request_id"].as_i64().unwrap_or(0), target["request_id"].as_i64().unwrap_or(0));
-            if !sp.is_empty() && !tp.is_empty() && !sp.eq_ignore_ascii_case(&tp) && !(sr > 0 && sr == tr) {
-                return Err("Handoffs stay within the same project or request; use request_help.".into());
-            }
             let hops = hive.db.get("select count(*) as n from messages where at>? and ((from_task=? and to_task=?) or (from_task=? and to_task=?))",
                 args!(reset_at(hive, actor.task_id, to_task), actor.task_id, to_task, to_task, actor.task_id)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
             if hops >= MAX_HANDOFF_HOPS {
@@ -1276,6 +1303,172 @@ pub mod ops {
             );
         }
         Ok(res)
+    }
+
+    pub fn add_instruction(
+        hive: &Hive,
+        text: &str,
+        folder: &str,
+        project: &str,
+        session: &str,
+        harness: &str,
+    ) -> Result<Value, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("Give the instruction text.".into());
+        }
+        let canon = crate::db::canonical_folder(folder);
+        let proj = resolve_project(hive, &canon, project);
+        let (sess, harn) = (session.trim(), harness.trim());
+        if !sess.is_empty() {
+            if let Some(ex) = hive.db.get(
+                "select * from instructions where status='open' and session=? and lower(trim(text))=lower(trim(?)) order by id desc limit 1",
+                args!(sess, text),
+            ) {
+                return Ok(ex);
+            }
+        }
+        let t = now();
+        let id = hive.db.run(
+            "insert into instructions(at,updated,project,folder,session,harness,text,status) values(?,?,?,?,?,?,?,'open')",
+            args!(t, t, proj, canon, sess, harn, text),
+        );
+        hive.bump();
+        Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": "open", "text": text})))
+    }
+
+    pub fn list_instructions(hive: &Hive, folder: &str, project: &str, session: &str, status: &str) -> Vec<Value> {
+        let eff_proj = resolve_project(hive, folder, project);
+        let st = status.trim();
+        let rows = if st.is_empty() || st == "all" {
+            hive.db.all("select * from instructions order by case when status='open' then 0 else 1 end, id desc limit 200", &[])
+        } else {
+            hive.db.all("select * from instructions where status=? order by id desc limit 200", args!(st))
+        };
+        let (f_q, s_q) = (folder.trim(), session.trim());
+        rows.into_iter()
+            .filter(|r| {
+                if !s_q.is_empty() && s(&r["session"]) == s_q {
+                    return true;
+                }
+                if !s_q.is_empty() && f_q.is_empty() && eff_proj.is_empty() {
+                    return false;
+                }
+                let rf = s(&r["folder"]);
+                let rp = s(&r["project"]);
+                if f_q.is_empty() && eff_proj.is_empty() {
+                    return true;
+                }
+                (!f_q.is_empty() && !rf.is_empty() && (crate::db::folder_matches(f_q, &rf) || crate::db::folder_matches(&rf, f_q)))
+                    || (!eff_proj.is_empty() && !rp.is_empty() && rp.eq_ignore_ascii_case(&eff_proj))
+            })
+            .collect()
+    }
+
+    pub fn update_instruction(hive: &Hive, id: i64, status: &str, note: &str) -> Result<Value, String> {
+        let st = match status.trim() {
+            "" | "done" => "done",
+            "open" => "open",
+            "dropped" => "dropped",
+            other => return Err(format!("invalid status '{other}' (use open|done|dropped)")),
+        };
+        if hive.db.get("select id from instructions where id=?", args!(id)).is_none() {
+            return Err(format!("no instruction #I{id}"));
+        }
+        hive.db.run(
+            "update instructions set status=?, note=case when ?='' then note else ? end, updated=? where id=?",
+            args!(st, note.trim(), note.trim(), now(), id),
+        );
+        hive.bump();
+        Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": st})))
+    }
+
+    pub fn list_sessions(hive: &Hive) -> Vec<Value> {
+        hive.db.all(
+            "select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role from tasks t left join agents a on a.id=t.agent_id where t.status in ('working','open','queued','needs','idle') and coalesce(t.quote,'')!='Imported session' order by t.updated desc limit 50",
+            &[],
+        )
+    }
+
+    pub fn set_task_view(hive: &Hive, task_id: i64, html: &str) -> Result<String, String> {
+        if task_id <= 0 || hive.db.get("select id from tasks where id=?", args!(task_id)).is_none() {
+            return Err(format!("no task #{task_id}"));
+        }
+        if html.len() > 512 * 1024 {
+            return Err("Task dashboard HTML must be under 512 KB.".into());
+        }
+        hive.db.run("update tasks set view_html=?, updated=? where id=?", args!(html, now(), task_id));
+        hive.bump();
+        Ok(format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view)."))
+    }
+
+    fn clean_slug(raw: &str) -> Result<String, String> {
+        let slug: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        if slug.is_empty() || slug.len() > 64 {
+            return Err("Give a short app slug (1-64 letters, digits, or dashes).".into());
+        }
+        Ok(slug)
+    }
+
+    pub fn save_app(hive: &Hive, slug: &str, title: &str, description: &str, html: &str) -> Result<Value, String> {
+        let slug = clean_slug(slug)?;
+        if html.trim().is_empty() || html.len() > 1024 * 1024 {
+            return Err("Give non-empty app HTML under 1 MB.".into());
+        }
+        let title = if title.trim().is_empty() { slug.clone() } else { title.trim().into() };
+        hive.db.run(
+            "insert into apps(slug,title,description,html,updated) values(?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,updated=excluded.updated",
+            args!(slug.clone(), title, description.trim(), html, now()),
+        );
+        hive.bump();
+        Ok(hive.db.get("select slug,title,description,version,updated from apps where slug=?", args!(slug)).unwrap_or(json!({})))
+    }
+
+    pub fn list_apps(hive: &Hive) -> Vec<Value> {
+        hive.db.all("select slug,title,description,version,updated from apps order by updated desc limit 100", &[])
+    }
+
+    pub fn update_app_state(hive: &Hive, slug: &str, patch: &Value) -> Result<Value, String> {
+        let slug = clean_slug(slug)?;
+        let cur = hive.db.get("select state_json, version from apps where slug=?", args!(slug.clone())).ok_or(format!("no app '{slug}'"))?;
+        let mut obj = serde_json::from_str::<Value>(&s(&cur["state_json"])).unwrap_or_else(|_| json!({}));
+        if let (Some(dst), Some(src)) = (obj.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                if v.is_null() { dst.remove(k); } else { dst.insert(k.clone(), v.clone()); }
+            }
+        } else {
+            obj = patch.clone();
+        }
+        let ver = cur["version"].as_i64().unwrap_or(1) + 1;
+        hive.db.run("update apps set state_json=?, version=?, updated=? where slug=?", args!(obj.to_string(), ver, now(), slug));
+        hive.bump();
+        Ok(json!({"version": ver, "state": obj}))
+    }
+
+    pub fn export_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
+        let slug = clean_slug(slug)?;
+        let app = hive.db.get("select slug,title,description,html from apps where slug=?", args!(slug.clone())).ok_or(format!("no app '{slug}'"))?;
+        let rules = hive.db.all("select text,scope,code from rules where active=1 and lower(scope)=lower(?)", args!(format!("project:{slug}")));
+        Ok(json!({"format": "hive-addon-v1", "app": app, "rules": rules}))
+    }
+
+    pub fn import_addon(hive: &Hive, bundle: &Value) -> Result<Value, String> {
+        let app = &bundle["app"];
+        let saved = save_app(hive, &s(&app["slug"]), &s(&app["title"]), &s(&app["description"]), &s(&app["html"]))?;
+        let mut added_rules = 0;
+        for r in bundle["rules"].as_array().into_iter().flatten() {
+            let text = s(&r["text"]);
+            if !text.trim().is_empty() && add_rule(hive, &text, "Imported Hive add-on", &s(&r["scope"])).is_ok() {
+                added_rules += 1;
+            }
+        }
+        Ok(json!({"app": saved, "rules_added": added_rules}))
     }
 
     #[cfg(test)]

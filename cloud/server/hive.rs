@@ -788,7 +788,12 @@ impl Hive {
             s(&t["project"]).trim().to_string(),
         );
         ops::touch_project(self, &proj, &nodes);
-        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider) values(?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov));
+        let mode = match s(&t["mode"]).trim() {
+            "direct" => "direct",
+            "external" => "external",
+            _ => "worker",
+        };
+        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider,mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov, mode));
         if let Some(req) = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()) {
             let aid = self.agent_for_session(&req, tid);
             self.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
@@ -799,6 +804,63 @@ impl Hive {
         }
         self.log(0, tid, request, "hive", &format!("New task #{tid}: {}", s(&t["title"])));
         tid
+    }
+
+    pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
+        let prompt = {
+            let p = s(&b["prompt"]);
+            if p.trim().is_empty() { s(&b["text"]) } else { p }
+        };
+        if prompt.trim().is_empty() {
+            return Err("Give a starting prompt for the session.".into());
+        }
+        let folder = crate::db::canonical_folder(&s(&b["folder"]));
+        let proj = ops::resolve_project(self, &folder, &s(&b["project"]));
+        let title = {
+            let t = s(&b["title"]);
+            if t.trim().is_empty() {
+                short(prompt.lines().next().unwrap_or(&prompt).trim(), 72)
+            } else {
+                t.trim().into()
+            }
+        };
+        let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else { vec!["vm".into()] };
+        if nodes.is_empty() {
+            nodes.push("vm".into());
+        }
+        if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") {
+            nodes.push("hive".into());
+        }
+        let ctx = json!({
+            "folder": folder,
+            "project": proj,
+            "provider": s(&b["provider"]),
+            "model": s(&b["model"]),
+            "effort": s(&b["effort"]),
+            "direct": true,
+        });
+        let rid = self.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",
+            args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx),
+        );
+        let _ = ops::add_instruction(self, prompt.trim(), &folder, &proj, &format!("direct:{rid}"), "hive");
+        let tid = self.add_task(
+            rid,
+            &json!({
+                "title": title,
+                "quote": prompt.trim(),
+                "project": proj,
+                "nodes": nodes,
+                "level": s(&b["level"]),
+                "provider": s(&b["provider"]),
+                "mode": "direct",
+            }),
+        );
+        self.log(0, tid, 0, "owner", prompt.trim());
+        self.bump();
+        let me = self.clone();
+        std::thread::spawn(move || me.start_agent(tid));
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open"}))
     }
 
     fn agent_for_session(&self, name: &str, task: i64) -> i64 {
@@ -864,7 +926,15 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        t += "\nUse `memory`, `history`, `handoff`, `request_help` on demand.\n\nRules (most-specific first):\n";
+        t += "\nUse `memory`, `history`, `handoff` (action='list'|'send'), `instructions`, `ui` (live HTML task dashboard / shareable apps), `request_help` on demand.\n";
+        let open_ins = ops::list_instructions(self, &folder, &proj, "", "open");
+        if !open_ins.is_empty() {
+            t += "\nOpen logged owner instructions (complete every item and check off with `instructions(action=\"done\", id=...)`):\n";
+            for ins in open_ins.iter().take(15) {
+                t += &format!("- [ ] #I{} {}\n", ins["id"], short(&s(&ins["text"]), 240));
+            }
+        }
+        t += "\nRules (most-specific first):\n";
         let rules = ops::format_rules_organized(&ops::rules_for(self, &nodes, &site, &app, &folder, &proj));
         if !rules.is_empty() {
             t += &rules;
@@ -1737,6 +1807,8 @@ impl Hive {
             "reinstall" => {
                 ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
             }
+            "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
+            "instructions" => self.run_instructions_tool(a, "", ""),
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
@@ -1860,6 +1932,9 @@ impl Hive {
                 return Ok(json!(serde_json::to_string(&self.db.all("select id, coalesce(display_name,name) as name, seen from nodes where kind='browser' order by seen desc", &[])).unwrap()));
             }
             "handoff" => {
+                if s(&a["action"]).trim() == "list" {
+                    return Ok(json!(serde_json::to_string(&ops::list_sessions(self)).unwrap_or_default()));
+                }
                 return ops::handoff(
                     self,
                     actor,
@@ -1868,6 +1943,21 @@ impl Hive {
                     &s(&a["text"]),
                 )
                 .map(|m| json!(m))
+            }
+            "ui" => {
+                let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
+                return self.run_ui_tool(a, target_tid).map(|m| json!(m));
+            }
+            "instructions" => {
+                let (proj, folder) = self
+                    .db
+                    .get("select t.project, r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task))
+                    .map(|r| {
+                        let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or(json!({}));
+                        (s(&r["project"]), s(&ctx["folder"]))
+                    })
+                    .unwrap_or_default();
+                return self.run_instructions_tool(a, &folder, &proj).map(|m| json!(m));
             }
             "request_help" => {
                 return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &s(&a["node"])).map(|m| json!(m))
@@ -2077,6 +2167,33 @@ impl Hive {
             r = json!({ "text": format!("{}Saved at {}", r["text"].as_str().map(|t| format!("{t}\n")).unwrap_or_default(), path.display()) });
         }
         Ok(r)
+    }
+
+    fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
+        match s(&a["action"]).trim() {
+            "task_view" => ops::set_task_view(self, task_id, &s(&a["html"])),
+            "publish_app" => ops::save_app(self, &s(&a["slug"]), &s(&a["title"]), &s(&a["description"]), &s(&a["html"]))
+                .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
+            "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
+            "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|publish_app|list_apps|export_addon).")),
+        }
+    }
+
+    fn run_instructions_tool(&self, a: &Value, default_folder: &str, default_project: &str) -> Result<String, String> {
+        let folder = { let f = s(&a["folder"]); if f.trim().is_empty() { default_folder.to_string() } else { f } };
+        let project = { let p = s(&a["project"]); if p.trim().is_empty() { default_project.to_string() } else { p } };
+        let act = s(&a["action"]);
+        match act.trim() {
+            "" | "list" => Ok(serde_json::to_string(&ops::list_instructions(self, &folder, &project, "", "open")).unwrap_or_default()),
+            "add" => ops::add_instruction(self, &s(&a["text"]), &folder, &project, "", "hive").map(|v| format!("Logged instruction #I{}.", v["id"])),
+            "done" | "open" | "drop" | "dropped" => {
+                let st = if act.trim() == "drop" { "dropped" } else { act.trim() };
+                ops::update_instruction(self, a["id"].as_i64().ok_or("give instruction id")?, st, &s(&a["note"]))
+                    .map(|v| format!("Instruction #I{} marked {}.", v["id"], s(&v["status"])))
+            }
+            other => Err(format!("Unknown instructions action '{other}' (use list|add|done|drop).")),
+        }
     }
 
     pub fn save_file(&self, name: &str, data: &[u8], node: &str) -> PathBuf {

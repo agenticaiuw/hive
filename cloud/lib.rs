@@ -79,6 +79,24 @@ pub fn n(d: &str) -> Value {
 pub fn str_val(v: &Value) -> String {
     v.as_str().map(String::from).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() })
 }
+
+pub fn canonical_folder(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches(&['/', '\\'][..]);
+    if t.is_empty() || t == "/" { return String::new(); }
+    std::fs::canonicalize(t).map(|p| p.to_string_lossy().trim_end_matches(&['/', '\\'][..]).into()).unwrap_or_else(|_| t.into())
+}
+
+pub fn infer_project(folder: &str) -> String {
+    Path::new(&canonical_folder(folder)).file_name().and_then(|n| n.to_str())
+        .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "/" && s != ".").unwrap_or_default()
+}
+
+pub fn folder_matches(folder: &str, scope_folder: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches(&['/', '\\'][..]).to_string();
+    let (fr, vr, fc, vc) = (norm(folder), norm(scope_folder), canonical_folder(folder), canonical_folder(scope_folder));
+    let within = |f: &str, v: &str| !f.is_empty() && !v.is_empty() && (f == v || f.strip_prefix(v).is_some_and(|r| r.starts_with('/') || r.starts_with('\\')));
+    within(&fr, &vr) || within(&fc, &vc) || within(&fc, &vr) || within(&fr, &vc)
+}
 pub fn short(t: &str, n: usize) -> String {
     if t.chars().count() <= n {
         t.into()

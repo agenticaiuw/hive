@@ -71,6 +71,16 @@ build_launcher() {
 
 sign_and_pack() {
   app=$1; ver=$2; bld=$3; rm -rf target/pages
+  # Emit an unsigned Hive-Unsigned.ipa alongside the signed build so unlimited users can self-sign with their own
+  # free Apple ID (SideStore / AltStore / Sideloadly / Hive Desktop idevice) with zero developer UDID cap.
+  if [ -n "$HIVE_IOS_IDENTITY" ]; then
+    uout="$out/UnsignedPayload"
+    rm -rf "$uout" && mkdir -p "$uout"
+    ditto "$app" "$uout/Hive.app"
+    find "$uout/Hive.app" \( -name 'embedded.mobileprovision' -o -name '_CodeSignature' \) -exec rm -rf {} + 2>/dev/null || true
+    (cd "$out" && rm -f ../Hive-Unsigned.ipa && mv "$uout" UnsignedWrap && mkdir -p UnsignedWrap/Payload && mv UnsignedWrap/Hive.app UnsignedWrap/Payload/ && (cd UnsignedWrap && zip -qry ../../Hive-Unsigned.ipa Payload) && rm -rf UnsignedWrap)
+    echo target/Hive-Unsigned.ipa
+  fi
   if [ -n "$HIVE_IOS_IDENTITY" ]; then
     find "$app" -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none {}
     for b in "$app"/PlugIns/*.appex "$app"; do
@@ -81,10 +91,16 @@ sign_and_pack() {
     done
     codesign --verify --deep --strict "$app"; mkdir -p target/pages
     printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>%s/Hive.ipa</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>%s</string><key>bundle-version</key><string>%s</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict></dict></array></dict></plist>\n' "$site" "$id" "$bld" > target/pages/manifest.plist
-    printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","devices":%s}\n' "$ver" "$bld" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
+    printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","sidestore_source":"%s/source.json","devices":%s}\n' "$ver" "$bld" "$site" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
   fi
   (cd "$out" && rm -f ../Hive.ipa && zip -qry ../Hive.ipa Payload) && echo target/Hive.ipa
-  [ -d target/pages ] && cp target/Hive.ipa target/pages/ || true
+  if [ -d target/pages ]; then
+    cp target/Hive.ipa target/pages/ || true
+    [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa target/pages/ || true
+    usize=$(stat -f%z target/Hive-Unsigned.ipa 2>/dev/null || stat -c%s target/Hive-Unsigned.ipa 2>/dev/null || echo 0)
+    udate=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over peer-to-peer Iroh QUIC. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#E5A93B","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
+  fi
 }
 
 if [ "$1" = resign ]; then

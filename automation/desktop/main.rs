@@ -176,8 +176,9 @@ fn main() {
         std::process::exit(1)
     };
     match args.first().map(|s| s.as_str()) {
-        Some("hook") => hook::run(),
+        Some("hook") => hook::run(&args[1..]),
         Some("mcp") => mcp::serve(),
+        Some("detect") => println!("{}", connect::detect_json()),
         Some("connect") => match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
@@ -225,7 +226,7 @@ fn main() {
                 }
             }
         }
-        _ => fail("usage: hive [daemon] | hive join <ticket> | hive hook | hive mcp | hive connect [claude|codex|antigravity|all]".into()),
+        _ => fail("usage: hive [daemon] | hive join <ticket> | hive hook | hive mcp | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
     }
 }
 

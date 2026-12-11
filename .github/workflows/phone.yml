@@ -108,7 +108,11 @@ jobs:
           clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
           automation/phone/ios/build.sh
       - uses: actions/upload-artifact@v4
-        with: { name: Hive, path: target/Hive.ipa }
+        with:
+          name: Hive
+          path: |
+            target/Hive.ipa
+            target/Hive-Unsigned.ipa
       - if: env.SIGN == 'true'
         uses: actions/upload-pages-artifact@v3
         with: { path: target/pages }
@@ -122,7 +126,9 @@ jobs:
         with: { name: Hive, path: target }
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
+        run: |
+          gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
+          [ -f target/Hive-Unsigned.ipa ] && gh release upload latest target/Hive-Unsigned.ipa --clobber --repo "${{ github.repository }}" || true
 
   pages:
     needs: [ipa]
