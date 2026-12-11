@@ -104,7 +104,9 @@ jobs:
           cargo test --locked --manifest-path automation/phone/ios/Cargo.toml
           cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
       - if: env.RESIGNED != 'true'
-        run: automation/phone/ios/build.sh
+        run: |
+          clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
+          automation/phone/ios/build.sh
       - uses: actions/upload-artifact@v4
         with: { name: Hive, path: target/Hive.ipa }
       - if: env.SIGN == 'true'

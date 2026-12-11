@@ -3,9 +3,30 @@
 set -e
 cd "$(dirname "$0")"
 
+# Older Apple Clang (e.g. Xcode 16 on GitHub macos-latest) lacks the wasm32 target needed by `ring`.
+# Prefer default clang if it supports wasm32-unknown-unknown, otherwise fall back to Homebrew LLVM / Emscripten.
+cc_supports_wasm() {
+  [ -n "$1" ] && [ -x "$1" ] && "$1" --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null >/dev/null 2>&1
+}
+WASM_CC="${CC_wasm32_unknown_unknown:-$(command -v clang || true)}"
+if ! cc_supports_wasm "$WASM_CC"; then
+  WASM_CC=""
+  for p in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang /opt/homebrew/Cellar/emscripten/*/libexec/llvm/bin/clang; do
+    if cc_supports_wasm "$p"; then WASM_CC="$p"; break; fi
+  done
+fi
+[ -n "$WASM_CC" ] || { echo "A clang with wasm32-unknown-unknown support is required (on macOS: brew install llvm)" >&2; exit 1; }
+export CC_wasm32_unknown_unknown="$WASM_CC"
+
 # macOS BSD `ar` cannot archive wasm32 .o files (producing empty libring_core*.a and broken `env` imports).
-# Always use llvm-ar (from PATH, rustup llvm-tools, or Homebrew LLVM/Emscripten).
-LLVM_AR=$(command -v llvm-ar || true)
+# Always use llvm-ar (paired with WASM_CC, on PATH, from rustup llvm-tools, or Homebrew LLVM/Emscripten).
+LLVM_AR=""
+CC_DIR=$(dirname "$WASM_CC")
+if [ -x "$CC_DIR/llvm-ar" ]; then
+  LLVM_AR="$CC_DIR/llvm-ar"
+else
+  LLVM_AR=$(command -v llvm-ar || true)
+fi
 if [ -z "$LLVM_AR" ]; then
   SYSROOT=$(rustc --print sysroot)
   HOST=$(rustc -vV | awk '/^host:/{print $2}')

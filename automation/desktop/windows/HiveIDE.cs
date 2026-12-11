@@ -973,7 +973,7 @@ public sealed class MainWindow : Window {
         } else if (_page == "devices") {
             if (_pairTicket.Length == 0) _ = LoadPairTicketAsync(false);
             _pageStack.Children.Add(Section("Connect another device"));
-            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } }, primary: true);
+            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } return Task.CompletedTask; }, primary: true);
             copyBtn.IsEnabled = _pairTicket.Length > 0;
             var newBtn = Pill("New code", () => LoadPairTicketAsync(true)); newBtn.Margin = new(8, 0, 0, 0);
             var pairBtns = Row(0, 0, 0, 0); pairBtns.Children.Add(copyBtn); pairBtns.Children.Add(newBtn);

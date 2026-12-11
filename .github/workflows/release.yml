@@ -29,6 +29,7 @@ jobs:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin wasm32-unknown-unknown && rustup component add llvm-tools
+      - run: clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
       # The extension's Iroh P2P WASM (cloud/p2p-wasm/ into automation/browser/p2p/), built here and never committed, before
       # Hive for Safari takes in automation/browser/.
       - run: cloud/p2p-wasm/build.sh

@@ -11,6 +11,7 @@ jobs:
       - run: node --test .github/privacy.test.mjs
       - run: node --test automation/browser/browser.test.cjs
       - run: rustup target add wasm32-unknown-unknown && rustup component add llvm-tools
+      - run: clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
       - run: cloud/p2p-wasm/build.sh
       - run: |
           node --input-type=module -e '
