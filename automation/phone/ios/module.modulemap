@@ -1,4 +1,4 @@
-module Tailscale {
-  header "../../../target/libtailscale/include/tailscale.h"
+module HiveP2p {
+  header "p2p/include/hive_p2p.h"
   export *
 }

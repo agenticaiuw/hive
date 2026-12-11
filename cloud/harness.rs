@@ -3,7 +3,7 @@
 mod os {
     pub const KIND: &str = "test";
 }
-mod tailnet {
+mod p2p {
     pub fn load() -> Option<hive_protocol::Conf> {
         None
     }

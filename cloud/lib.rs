@@ -1,4 +1,5 @@
-//! Shared Hive node protocol: HTTP client, device loop, auto-update, Base64, and MCP JSON-RPC.
+//! Shared Hive node protocol: HTTP client, Iroh P2P transport, device loop, auto-update, Base64, and MCP JSON-RPC.
+pub mod p2p;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -103,15 +104,6 @@ pub fn stable_id(kind: &str) -> String {
     }
     std::fs::write(&p, &id).ok();
     id
-}
-
-pub fn tailnet_asset() -> String {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "hive-tailnet-macos-arm64".into(),
-        ("macos", _) => "hive-tailnet-macos-x86_64".into(),
-        ("windows", _) => "hive-tailnet-windows.exe".into(),
-        (_, arch) => format!("hive-tailnet-linux-{arch}"),
-    }
 }
 
 static UPDATING: AtomicBool = AtomicBool::new(false);

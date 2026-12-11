@@ -8,10 +8,9 @@ The club's one project: agents that use your computer, phone and browser the way
 
 1. **Pick the AI** Hive's agents use: Claude (Claude Code) or ChatGPT (Codex). If one is already signed in on this Mac, Hive uses it as it is.
 2. **Sign in** to that account, if you aren't already. Hive downloads Claude Code or Codex for you.
-3. **Sign in to Tailscale**, free and built into Hive. It's how your phone and other computers reach your Hive from anywhere, privately; nothing on this Mac needs it.
-4. When macOS asks, allow Hive under **System Settings → Privacy & Security → Accessibility**, so agents can use the keyboard and mouse.
+3. When macOS asks, allow Hive under **System Settings → Privacy & Security → Accessibility**, so agents can use the keyboard and mouse.
 
-That's it. This Mac is now your **Hive Server**, where Hive's agents run, and one of its devices. It starts with the Mac, keeps itself updated, and your dashboard is at **http://127.0.0.1:8790**. Hive has no window: press **fn** anywhere to ask it something.
+That's it. This Mac is now your **Hive Server**, where Hive's agents run, and one of its devices. It starts with the Mac, keeps itself updated, and your dashboard is at **http://127.0.0.1:8790**. Other devices connect to it peer-to-peer over encrypted Iroh QUIC using the pairing link under **Devices** — no third-party accounts, VPN apps, or router setup. Press **fn** anywhere to ask Hive something.
 
 On Windows it's the same: download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe) and open it.
 
@@ -20,17 +19,17 @@ On Windows it's the same: download [hive-windows.exe](https://github.com/agentic
 1. Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip) and unzip it somewhere it can stay.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and pick the unzipped folder.
 
-On the computer that runs your Hive, the extension connects by itself: no sign-in. On any other computer, click its icon and sign in to Tailscale.
+On the computer that runs your Hive, the extension connects by itself. On any other computer, click its icon and paste the `hive://…` pairing link from **Devices** on your Hive Server.
 
 **Safari:** Hive for Safari comes inside the Mac app. Turn it on in **Safari → Settings → Extensions**; **Control+Shift+H** opens it.
 
 ### Your phone and other computers
 
-Install Hive there and sign in to **the same Tailscale account**: it finds your Hive Server by itself. On another Mac or PC, setup's first page asks you to pick an AI; choose **"Connect this computer to it instead"** at the bottom.
+Open **Devices** on your Hive Server and copy its peer-to-peer pairing link (`hive://…`). On another Mac or PC, setup's first page asks you to pick an AI; choose **"Connect this computer to it instead"** at the bottom and paste the link (or run `hive join 'hive://…'`).
 
-**iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, then plug the iPhone into a Mac running Hive once to finish its setup.
+**iPhone:** builds currently go only to iPhones registered with the project's Apple developer account. Install the Hive app, tap **Connect to Hive** to paste your pairing link, and plug the iPhone into a Mac running Hive once to finish its setup.
 
-**Android (11 or newer):** download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) on the phone and open it (allow your browser to install apps when Android asks). Install the Tailscale app and sign in with the same account, then follow Hive's four setup steps: Tailscale, **Connect**, **Turn on phone control** (Settings → Accessibility → Hive), and **Allow in the background**. The phone is then one of your Hive's devices, and the app shows your dashboard. It offers each newer build itself; Android asks you to confirm the install.
+**Android (11 or newer):** download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) on the phone and open it (allow your browser to install apps when Android asks). Follow Hive's three setup steps: **Connect** (paste your `hive://…` pairing link), **Turn on phone control** (Settings → Accessibility → Hive), and **Allow in the background**. The phone connects peer-to-peer with Iroh built in (no VPN app needed) and shows your dashboard. It offers each newer build itself; Android asks you to confirm the install.
 
 ### Connect your coding agents (optional)
 
@@ -56,8 +55,7 @@ It runs as its own `hive` user, never root. A Mac or PC that's only a server can
 
 Start on your laptop, then move Hive to an old computer or cloud VM anytime without losing tasks, rules, your Knowledge Base, files or iPhone pairing:
 
-- **Direct move over Tailscale (no file copying):** Install Hive Server on the new computer and sign in to the same Tailscale account. Setup (and **Dashboard → Nodes → Hive Server**) spots your running Hive and offers a one-click **Move from … here** button, which copies everything over Tailscale, turns off the old server, and points your devices to the new one automatically.
-- **Backup file (works offline or across accounts):** In **Dashboard → Nodes → Hive Server**, click **Download backup** (`hive-backup.tar`) and **Turn off server here**, then click **Restore backup** on the new server's setup page or dashboard. On a headless server, `hive-server export backup.tar`, `hive-server import backup.tar`, and `hive-server retire` do the same thing.
+- **Backup file:** In **Dashboard → Devices**, export or restore a SQLite backup (`hive-server export backup.db` / `hive-server import backup.db` on a headless server), then start Hive Server on the new computer and share its new pairing link.
 
 ### Updates
 
@@ -65,7 +63,7 @@ Hive Server updates itself to the latest build, and every app follows its server
 
 ## How it fits together
 
-- **One brain.** The server is the only place agents run, on whichever computer the owner made their Hive; every computer starts it the same way. Hive on that computer, and its browser, reach it directly; the owner's other devices reach it through their own Tailscale network, built in. Your AI engine (Claude Code or Codex) is signed in there and nowhere else.
+- **One brain.** The server is the only place agents run, on whichever computer the owner made their Hive; every computer starts it the same way. Hive on that computer, and its browser, reach it directly; the owner's other devices reach it peer-to-peer over Iroh QUIC (end-to-end encrypted by Ed25519 keys, zero accounts; optional `HIVE_RELAY_URL` override for self-hosted/community relays). Your AI engine (Claude Code or Codex) is signed in there and nowhere else.
 - **Every request goes to the orchestrator first**, which answers from available context and routes work to the agent already on that task, or to a new one. Agent progress, answers and requests for input return to the orchestrator chat, labeled with their task. The agent that takes it writes the rules (standing instructions, scoped to everywhere, a node, a site, an app or a folder) and any further tasks, since it has the context; an agent outside Hive (Claude Code, Codex, Cursor, …) does the same with Hive's MCP tools (below).
 - **Agents can claim several tasks** and run them sequentially, with the tools each task needs. Related tasks reuse their project’s agent. A turn ends with done and the outcome, or exactly why it stopped and what the owner must do; there is no "stuck".
 - **Nodes bring their own tools.** A Mac or Windows computer, the iPhone, a browser or a wearable says what agents can do with it when it connects. Tools that share a lock (the Mac's keyboard and mouse, the phone's screen) go to one agent at a time; everything else runs in parallel.
@@ -87,9 +85,9 @@ Folders are organized around **buildable parts**, with team review ownership map
 
 | Folder | What it is | Team |
 |---|---|---|
-| `cloud/` | The brain (`server/` Rust `hive-server`, `prompts/` orchestrator & worker prompts, shared `hive-protocol` node library at `cloud/lib.rs`, `tailnet/` Go binary + WASM, `vm/` optional self-host installer) | Cloud |
+| `cloud/` | The brain (`server/` Rust `hive-server`, `prompts/` orchestrator & worker prompts, shared `hive-protocol` + Iroh P2P transport at `cloud/lib.rs` & `cloud/p2p.rs`, `p2p-wasm/` Rust Iroh WASM client, `vm/` optional self-host installer) | Cloud |
 | `automation/desktop/` | Complete macOS/Windows desktop client: Rust node (`hive`), Accessibility/input drivers, `hive mcp` / `hive hook`, plus native `mac/` SwiftUI and `windows/` WPF UIs | Automation + Product Design (UI) |
-| `automation/browser/` | Complete Chrome/Edge/Brave/Safari WebExtension: `browser_*` tools, content script, tailnet WASM, and `popup.html`/`popup.js` UI | Automation + Product Design (UI) |
+| `automation/browser/` | Complete Chrome/Edge/Brave/Safari WebExtension: `browser_*` tools, content script, Iroh P2P WASM, and `popup.html`/`popup.js` UI | Automation + Product Design (UI) |
 | `automation/phone/` | Complete mobile clients: iPhone node driver (`hive-phone`) + `ios/` XCUITest/tunnel engine & `ui/App.swift`, and `android/` Kotlin AccessibilityService node & `ui/MainActivity.kt` | Automation + Product Design (UI) |
 | `product-design/` | Shared web UI (`web/`: `index.html`, `setup.html`, `chat.js` — also rendered in mobile WebViews) & brand/design assets (`icon.png`, `inter.woff2`) | Product Design |
 

@@ -28,14 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
-      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-      # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed (it's large), before
-      # Hive for Safari takes in browser/.
-      - uses: actions/setup-go@v7
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: |
-          (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
-          cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin wasm32-unknown-unknown && rustup component add llvm-tools
+      # The extension's Iroh P2P WASM (cloud/p2p-wasm/ into automation/browser/p2p/), built here and never committed, before
+      # Hive for Safari takes in automation/browser/.
+      - run: cloud/p2p-wasm/build.sh
       - run: |
           cargo build --release -p hive -p hive-server --target aarch64-apple-darwin
           cargo build --release -p hive -p hive-server --target x86_64-apple-darwin
@@ -68,7 +64,7 @@ jobs:
           hdiutil create -volname "Install Hive Server" -srcfolder sdmg -format UDZO out/Hive-Server.dmg
           codesign -s "$id" --timestamp out/Hive-Server.dmg && notarize out/Hive-Server.dmg && xcrun stapler staple out/Hive-Server.dmg
           rm -rf sdmg
-          # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (desktop/mac/mac.rs).
+          # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (automation/desktop/mac.rs).
           mkdir dmg && mv out/Hive.app dmg/
           hdiutil create -volname "Install Hive" -srcfolder dmg -format UDZO out/Hive-Mac.dmg
           codesign -s "$id" --timestamp out/Hive-Mac.dmg && notarize out/Hive-Mac.dmg && xcrun stapler staple out/Hive-Mac.dmg
@@ -88,6 +84,8 @@ jobs:
           rm -rf "$v" check.log
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: out }
+      - uses: actions/upload-artifact@v7
+        with: { name: browser-p2p, path: automation/browser/p2p }
   windows:
     if: github.repository == 'agenticaiuw/hive'
     runs-on: windows-latest
@@ -112,38 +110,16 @@ jobs:
       - run: cargo build --release -p hive-server && mkdir out && cp target/release/hive-server out/hive-server-linux-$(uname -m)
       - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.os }}", path: out }
-  # Tailscale built into Hive (tailnet/): one Go build per computer, cross-compiled here. Hive fetches it with a program, not a
-  # browser, so the Mac's copy needs no notarization (Go signs it ad hoc, which Apple silicon requires).
-  tailnet:
-    if: github.repository == 'agenticaiuw/hive'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - working-directory: cloud/tailnet
-        env: { CGO_ENABLED: "0" }
-        run: |
-          mkdir -p ../../out
-          for t in darwin/arm64:macos-arm64 darwin/amd64:macos-x86_64 linux/amd64:linux-x86_64 linux/arm64:linux-aarch64 windows/amd64:windows.exe; do
-            GOOS=${t%%/*} GOARCH=$(echo ${t%%:*} | cut -d/ -f2) go build -trimpath -ldflags=-s -o ../../out/hive-tailnet-${t#*:} .
-          done
-      - uses: actions/upload-artifact@v7
-        with: { name: tailnet, path: out }
   publish:
     if: github.repository == 'agenticaiuw/hive' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [mac, windows, linux, tailnet]
+    needs: [mac, windows, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        with: { path: out, merge-multiple: true }
-      # The extension's Tailscale (tailnet/wasm.go into browser/tailnet/), built here and never committed: it's large.
-      - uses: actions/setup-go@v7
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: |
-          (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
-          cp "$(go env GOROOT)"/*/wasm/wasm_exec.js automation/browser/wasm_exec.js
+        with: { pattern: "mac|windows|linux-*", path: out, merge-multiple: true }
+      - uses: actions/download-artifact@v8
+        with: { name: browser-p2p, path: automation/browser/p2p }
       - run: cp product-design/web/chat.js product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md'
       - env:
           GH_TOKEN: ${{ github.token }}

@@ -8,7 +8,7 @@ name = "hive"
 path = "main.rs"
 
 [dependencies]
-hive-protocol = { path = "../../cloud" }
+hive-protocol = { path = "../../cloud", features = ["p2p"] }
 ureq = "2"
 serde_json = "1"
 

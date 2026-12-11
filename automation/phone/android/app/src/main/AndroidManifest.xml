@@ -10,15 +10,13 @@
 
     <!-- android_open_app finds apps by the name on the home screen. -->
     <queries>
-        <!-- Setup checks the Tailscale app is installed, and opens it. -->
-        <package android:name="com.tailscale.ipn" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 
-    <!-- Plain HTTP to the Hive Server inside the owner's tailnet: WireGuard already encrypts it, as on every other device. -->
+    <!-- Local loopback HTTP (127.0.0.1) to the in-app Iroh P2P proxy, which encrypts traffic end-to-end over QUIC TLS. -->
     <application
         android:label="Hive"
         android:icon="@mipmap/ic_launcher"

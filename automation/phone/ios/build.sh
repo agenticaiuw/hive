@@ -2,8 +2,8 @@
 # Builds target/Hive.ipa (or `build.sh test` for simulator smoke + icon probe, `build.sh resign <ipa>` for UDID re-sign).
 set -e
 cd "$(dirname "$0")/../../.."
-ts=target/libtailscale; lib=target/libtailscale.xcframework; out=target/HivePhone
-rev=dacde75057ff350e146505829beff446e6823966; id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
+lib=target/libhive_p2p.xcframework; out=target/HivePhone
+id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
 archive=${CARGO_TARGET_DIR:-target/phone-launcher}/aarch64-apple-ios/release/libhive_phone_launcher.a
 
 write_scheme() {
@@ -28,9 +28,8 @@ EOF
 
 build_safari() {
   dest=target/HivePhone/HiveSafari.appex; mkdir -p "$dest"
-  if [ ! -f automation/browser/tailnet.wasm ]; then
-    (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
-    cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" automation/browser/wasm_exec.js 2>/dev/null || cp "$(go env GOROOT)/misc/wasm/wasm_exec.js" automation/browser/wasm_exec.js
+  if [ ! -f automation/browser/p2p/hive_p2p_bg.wasm ]; then
+    cloud/p2p-wasm/build.sh
   fi
   cat > "$dest/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -38,7 +37,7 @@ build_safari() {
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.hive.xctrunner.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive for Safari</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>18.0</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
   cp automation/browser/*.js automation/browser/*.html automation/browser/icon.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
-  [ -f automation/browser/tailnet.wasm ] && cp automation/browser/tailnet.wasm "$dest/"
+  rm -rf "$dest/p2p" && cp -R automation/browser/p2p "$dest/p2p"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())
@@ -95,16 +94,19 @@ if [ "$1" = resign ]; then
   sign_and_pack "$app" "$(plutil -extract HiveVersion raw "$app/Info.plist" 2>/dev/null || echo dev)" "$(plutil -extract CFBundleVersion raw "$app/Info.plist" 2>/dev/null || echo 1)"; exit 0
 fi
 
-if [ ! -d $lib ]; then
-  [ -d $ts/.git ] || { git init -q $ts && git -C $ts fetch -q --depth 1 https://github.com/tailscale/libtailscale $rev && git -C $ts checkout -q FETCH_HEAD; }
-  for p in ios ios-sim-arm; do (cd $ts && GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$PWD/swift/script/clangwrap-$p.sh" go build -trimpath -ldflags -w -tags ios -buildmode=c-archive -o libtailscale-$p.a); done
-  mkdir -p $ts/include && cp $ts/tailscale.h $ts/include/
-  xcodebuild -create-xcframework -library $ts/libtailscale-ios.a -headers $ts/include -library $ts/libtailscale-ios-sim-arm.a -headers $ts/include -output $lib
+if [ ! -d "$lib" ]; then
+  p2p_target=${CARGO_TARGET_DIR:-target/ios-p2p}
+  for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+    IPHONEOS_DEPLOYMENT_TARGET=18.0 CARGO_TARGET_DIR="$p2p_target" cargo build --release --target "$t" --manifest-path automation/phone/ios/p2p/Cargo.toml
+  done
+  xcodebuild -create-xcframework \
+    -library "$p2p_target/aarch64-apple-ios/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
+    -library "$p2p_target/aarch64-apple-ios-sim/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
+    -output "$lib"
 fi
-[ -f $ts/include/tailscale.h ] || { mkdir -p $ts/include && cp $lib/ios-arm64/Headers/tailscale.h $ts/include/; }
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/tailnet 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs cloud/p2p-wasm 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {

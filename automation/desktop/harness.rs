@@ -397,7 +397,7 @@ pub mod mcp {
     pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
     pub fn call(method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result<Value, String> {
-        let c = crate::tailnet::load().ok_or("This computer hasn't joined a Hive yet: open the Hive app.")?;
+        let c = crate::p2p::load().ok_or("This computer hasn't joined a Hive yet: open the Hive app.")?;
         match hive_protocol::call(&c, method, path, body, secs).map_err(|e| format!("Couldn't reach Hive: {e}"))? {
             (200, v) => Ok(v),
             (_, v) => Err(v["error"].as_str().unwrap_or("Hive refused").to_string()),

@@ -1,5 +1,5 @@
 // Browser node worker: registers browser_* tools, executes agent tool calls, and applies site rules on page load.
-import { api, conf, joinLocal, joinTailnet, LOCAL, tailnet, startTailnet, tailnetStorage as storage } from './hive.js';
+import { api, conf, isP2p, joinLocal, joinTicket, p2p, startP2p, p2pStorage as storage } from './hive.js';
 
 const str = (d) => ({ type: 'string', description: d }), num = (d) => ({ type: 'number', description: d });
 const tool = (name, description, properties, required, extra) => ({ name, description, inputSchema: { type: 'object', properties, required }, ...extra });
@@ -140,13 +140,11 @@ async function loop() {
     }
   } catch (e) {
     console.warn('Hive:', e.message);
-    const { hive, tailnet: t, joining } = await chrome.storage.local.get(['hive', 'tailnet', 'joining']);
-    if (!joining && hive?.server === LOCAL && t?.state === 'Running') { await chrome.storage.local.set({ joining: true }); pending(); }
   } finally { running = false; }
 }
 chrome.alarms.create('hive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => { here(); loop(); pending(); });
-chrome.storage.onChanged.addListener((ch) => { if (ch.hive?.newValue) loop(); if (ch.joining?.newValue || ch.tailnet?.newValue?.state === 'Running') pending(); });
+chrome.storage.onChanged.addListener((ch) => { if (ch.hive?.newValue) loop(); if (ch.joining?.newValue) pending(); });
 loop();
 
 async function here() { if (!(await conf())) await joinLocal().catch(() => {}); }
@@ -154,30 +152,27 @@ here();
 
 if (!chrome.offscreen) {
   let node;
-  tailnet.call = (op, ...args) => (node ||= startTailnet(storage)).then((n) => n[op](...args)).catch((e) => ({ error: String(e?.message || e) }));
+  p2p.call = (op, ...args) => (node ||= startP2p(storage)).then((n) => n[op](...args)).catch((e) => ({ error: String(e?.message || e) }));
 }
 chrome.runtime.onMessage.addListener((m, _, reply) => {
   if (m.hiveJoin) { pending().then(() => reply(true)); return true; }
-  if (m.tailnet === 'load') { storage.load().then(reply); return true; }
-  if (m.tailnet === 'save') storage.save(m.key, m.value);
-  if (m.tailnet === 'status') storage.status(m.status);
-  if (m.tailnet === 'call' && !chrome.offscreen) { tailnet.call(m.op, ...m.args).then(reply); return true; }
+  if (m.p2p === 'load') { storage.load().then(reply); return true; }
+  if (m.p2p === 'save') storage.save(m.key, m.value);
+  if (m.p2p === 'status') storage.status(m.status);
+  if (m.p2p === 'call' && !chrome.offscreen) { p2p.call(m.op, ...m.args).then(reply); return true; }
 });
 
 let busy = false;
 async function pending() {
   const { joining } = await chrome.storage.local.get('joining');
-  if (!joining || busy) return;
+  if (!joining || typeof joining !== 'string' || busy) return;
   busy = true;
   try {
-    await joinTailnet(typeof joining === 'string' ? joining : undefined);
-    await chrome.storage.local.remove(['joining', 'pairNote', 'serverChoices']);
+    await joinTicket(joining);
+    await chrome.storage.local.remove(['joining', 'pairNote']);
   } catch (e) {
-    if (e.servers) { await chrome.storage.local.set({ serverChoices: e.servers, pairNote: e.message }); await chrome.storage.local.remove('joining'); }
-    else if ((await chrome.storage.local.get('tailnet')).tailnet?.state === 'Running' || !e.again) {
-      await chrome.storage.local.set({ pairNote: e.message });
-      if (!e.again) await chrome.storage.local.remove('joining');
-    }
+    await chrome.storage.local.set({ pairNote: e.message });
+    await chrome.storage.local.remove('joining');
   } finally { busy = false; }
 }
 pending();
@@ -186,7 +181,7 @@ const cache = new Map();
 async function pageCode(url) {
   let u; try { u = new URL(url); } catch { return []; }
   const c = await conf();
-  if (!c || !/^https?:$/.test(u.protocol) || u.origin === new URL(c.server).origin) return [];
+  if (!c || !/^https?:$/.test(u.protocol) || (!isP2p(c.server) && u.origin === new URL(c.server).origin)) return [];
   const key = `${c.server}/${u.hostname}`, hit = cache.get(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.code;
   const rules = await api(c, `/api/rules?site=${encodeURIComponent(u.hostname)}&node=browser`).catch(() => []);

@@ -8,28 +8,25 @@ const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async fu
 const handlers = (tabs) => vm.runInNewContext(`${workerSrc}\nRUN`, { chrome: { tabs }, setTimeout });
 
 const hiveSrc = code('hive.js').replace(/^export /gm, '');
-function hive({ peers = [], answers = {}, fetch } = {}) {
+function hive({ answers = {}, fetch } = {}) {
   const seen = [], stored = {};
-  const answer = (url) => answers[url] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
-  const lib = vm.runInNewContext(`${hiveSrc}\n({ api, findServer, joinTailnet, joinLocal })`, {
-    URL, Response, AbortSignal, JSON, crypto, fetch,
+  const answer = (key) => answers[key] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
+  const lib = vm.runInNewContext(`${hiveSrc}\n({ api, parseTicket, isP2p, joinTicket, joinLocal })`, {
+    URL, URLSearchParams, Response, AbortSignal, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
       storage: { local: { get: async () => stored, set: async (o) => Object.assign(stored, o) } },
       runtime: {
-        sendMessage: async ({ tailnet, op, args }) => {
-          if (op === 'peers') return peers;
-          const [u, i] = args;
-          seen.push([tailnet, op, u, i.method, i.headers?.authorization, i.body]);
-          return answer(u);
+        sendMessage: async ({ p2p, op, args }) => {
+          const [id, path, init] = args;
+          seen.push([p2p, op, id, path, init?.method, init?.headers?.authorization, init?.body]);
+          return answer(`iroh://${id}${path}`);
         },
       },
     },
   });
   return { lib, seen, stored };
 }
-
-const peer = (hostName, dnsName, online = true, ips = ['100.64.0.9']) => ({ online, hostName, dnsName, ips });
 
 test('background screenshots never select or capture another tab', async () => {
   await assert.rejects(handlers({ get: async () => ({ active: false }) }).browser_screenshot({ tab: 12 }), /background/);
@@ -42,23 +39,30 @@ test('new agent tabs open in the background', async () => {
   }).browser_open({ tab: 0, url: 'https://example.com' });
 });
 
-test('tailnet discovery picks the healthy online hive peer', async () => {
-  const { lib } = hive({
-    peers: [
-      peer('hive', 'hive.example.ts.net.', false),
-      peer('hive-1', 'hive-1.example.ts.net.'),
-      peer('hive-2', 'hive-2.example.ts.net.'),
-    ],
-    answers: { 'http://hive-1.example.ts.net/health': { status: 200, headers: {}, body: '{"ok":false}' } },
+test('P2P pairing ticket pairs over Iroh WASM and saves canonical iroh:// server', async () => {
+  const eid = 'a'.repeat(64);
+  const { lib, seen, stored } = hive({
+    answers: { [`iroh://${eid}/api/pair`]: { status: 200, headers: { 'content-type': 'application/json' }, body: '{"token":"p2p-token"}' } },
   });
-  assert.equal(await lib.findServer(), 'http://hive-2.example.ts.net');
+  assert.deepEqual({ ...lib.parseTicket(`hive://${eid}#secret123456`) }, { id: eid, code: 'secret123456' });
+  assert.equal(lib.parseTicket('http://127.0.0.1:8790'), null);
+  const c = await lib.joinTicket(`hive://${eid}#secret123456`);
+  assert.equal(c.server, `iroh://${eid}`);
+  assert.equal(stored.hive.token, 'p2p-token');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0][2], eid);
+  assert.equal(seen[0][3], '/api/pair');
+  assert.equal(JSON.parse(seen[0][6]).code, 'secret123456');
+  await lib.api(c, '/api/node/hello', {});
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1][5], 'Bearer p2p-token');
 });
 
-test('local Hive Server is reached directly without tailnet', async () => {
+test('local Hive Server is reached directly without P2P WASM', async () => {
   const direct = [];
   const fetch = async (url, init) => {
     direct.push([url, init.method, init.credentials]);
-    const body = url.endsWith('/api/pair/tailnet') ? '{"token":"local-token"}' : '{"ok":true}';
+    const body = url.endsWith('/api/pair') ? '{"token":"local-token"}' : '{"ok":true}';
     return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
   };
   const { lib, seen, stored } = hive({ fetch });
@@ -71,11 +75,12 @@ test('local Hive Server is reached directly without tailnet', async () => {
 });
 
 test('410 moved_to switches the extension to join the new Hive Server', async () => {
+  const next = `iroh://${'b'.repeat(64)}`;
   const fetch = async () => new Response(
-    '{"error":"This Hive Server has moved.","moved_to":"http://hive-1.tail1234.ts.net"}',
+    JSON.stringify({ error: 'This Hive Server has moved.', moved_to: next }),
     { status: 410, headers: { 'content-type': 'application/json' } }
   );
   const { lib, stored } = hive({ fetch });
   await assert.rejects(() => lib.api({ server: 'http://127.0.0.1:8790', token: 'tok' }, '/api/node/next?id=b1'), /moved/);
-  assert.equal(stored.joining, 'http://hive-1.tail1234.ts.net');
+  assert.equal(stored.joining, next);
 });

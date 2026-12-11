@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-//! Hive desktop node & native IDE: runs macOS/Windows tools, menu bar + native T3-Code IDE, local Tailnet proxy, and AI harness hooks/MCP.
+//! Hive desktop node & native IDE: runs macOS/Windows tools, menu bar + native IDE, local Iroh P2P proxy, and AI harness hooks/MCP.
 mod harness;
 #[cfg(target_os = "macos")]
 #[path = "mac.rs"]
@@ -86,33 +86,64 @@ pub(crate) fn open(url: &str) {
     os::shell(&format!("{opener} '{url}'")).status().ok();
 }
 
-fn connect_tailnet(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
-    let (door, found) = tailnet::open(target, &format!("{}-{}", os::KIND, os::host()), &open)?;
-    if let Some(c) = existing {
-        if ureq::get(&format!("{door}/api/me"))
-            .timeout(std::time::Duration::from_secs(5))
-            .set("authorization", &format!("Bearer {}", c.token))
-            .call()
-            .is_ok()
-        {
-            if found != c.server && found != "auto" {
-                save(&found, &c.token, &c.id).ok();
+fn connect_p2p(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
+    let raw = target.trim();
+    if let Some(ticket) = hive_protocol::p2p::parse_ticket(raw) {
+        let door = p2p::open(&ticket.endpoint_id)?;
+        let canonical = format!("iroh://{}", ticket.endpoint_id);
+        if let Some(c) = existing {
+            if ureq::get(&format!("{door}/api/me"))
+                .timeout(std::time::Duration::from_secs(5))
+                .set("authorization", &format!("Bearer {}", c.token))
+                .call()
+                .is_ok()
+            {
+                if canonical != c.server {
+                    save(&canonical, &c.token, &c.id).ok();
+                }
+                return Ok(hive_protocol::Conf { server: door, ..c });
             }
-            return Ok(hive_protocol::Conf { server: door, ..c });
         }
+        let code = ticket.code.as_deref().unwrap_or("");
+        if code.is_empty() {
+            return Err("This computer needs a fresh pairing link from Hive → Devices (hive://<id>#<code>).".into());
+        }
+        let id = hive_protocol::stable_id(os::KIND);
+        let token = local::pair_at(&door, code, os::KIND, &os::host())?;
+        save(&canonical, &token, &id)?;
+        return Ok(hive_protocol::Conf { server: door, token, id });
     }
-    let id = hive_protocol::stable_id(os::KIND);
-    let token = local::pair_at(&door, os::KIND, &os::host())?;
-    save(&found, &token, &id)?;
-    Ok(hive_protocol::Conf { server: door, token, id })
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let (base, code) = raw
+            .split_once('#')
+            .map(|(u, c)| (u.trim_end_matches('/'), c.strip_prefix("code=").unwrap_or(c)))
+            .unwrap_or((raw.trim_end_matches('/'), ""));
+        if let Some(c) = existing {
+            if ureq::get(&format!("{base}/api/me"))
+                .timeout(std::time::Duration::from_secs(5))
+                .set("authorization", &format!("Bearer {}", c.token))
+                .call()
+                .is_ok()
+            {
+                return Ok(hive_protocol::Conf { server: base.into(), ..c });
+            }
+        }
+        let id = hive_protocol::stable_id(os::KIND);
+        let token = local::pair_at(base, code, os::KIND, &os::host())?;
+        save(base, &token, &id)?;
+        return Ok(hive_protocol::Conf { server: base.into(), token, id });
+    }
+    Err("Paste a Hive pairing link (hive://<id>#<code>) from your Hive Server's Devices page.".into())
 }
 
 fn join() -> Result<hive_protocol::Conf, String> {
     let set_up = !local::up();
-    if set_up && local::setup(&open)? == local::Setup::Elsewhere {
-        return connect_tailnet("auto", None);
+    if set_up {
+        if let local::Setup::Elsewhere(ticket) = local::setup(&open)? {
+            return connect_p2p(&ticket, None);
+        }
     }
-    let (id, token) = (hive_protocol::stable_id(os::KIND), local::pair_at(local::SERVER, os::KIND, &os::host())?);
+    let (id, token) = (hive_protocol::stable_id(os::KIND), local::pair_at(local::SERVER, "", os::KIND, &os::host())?);
     save(local::SERVER, &token, &id)?;
     Ok(hive_protocol::Conf { server: local::SERVER.into(), token, id })
 }
@@ -151,6 +182,13 @@ fn main() {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
+        Some("join") => match args.get(1) {
+            Some(ticket) => match connect_p2p(ticket, None) {
+                Ok(c) => println!("Connected to Hive Server ({}).", c.server),
+                Err(e) => fail(e),
+            },
+            None => fail("usage: hive join <hive://endpoint_id#code>".into()),
+        },
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None | Some("daemon") => {
             #[cfg(target_os = "macos")]
@@ -168,11 +206,11 @@ fn main() {
                         if local::up() || local::service_installed() {
                             Ok(c)
                         } else {
-                            connect_tailnet("auto", Some(c))
+                            join()
                         }
                     } else {
                         let t = c.server.clone();
-                        connect_tailnet(&t, Some(c))
+                        connect_p2p(&t, Some(c))
                     }
                 });
                 match paired.unwrap_or_else(join) {
@@ -187,7 +225,7 @@ fn main() {
                 }
             }
         }
-        _ => fail("usage: hive [daemon] | hive hook | hive mcp | hive connect [claude|codex|antigravity|all]".into()),
+        _ => fail("usage: hive [daemon] | hive join <ticket> | hive hook | hive mcp | hive connect [claude|codex|antigravity|all]".into()),
     }
 }
 
@@ -406,7 +444,7 @@ mod local {
     #[derive(Debug, PartialEq)]
     pub enum Setup {
         Here,
-        Elsewhere,
+        Elsewhere(String),
     }
 
     pub fn is(server: &str) -> bool {
@@ -445,11 +483,11 @@ mod local {
         }
     }
 
-    pub fn pair_at(base: &str, kind: &str, name: &str) -> Result<String, String> {
-        let r = ureq::post(&format!("{base}/api/pair/tailnet"))
-            .timeout(Duration::from_secs(10))
+    pub fn pair_at(base: &str, code: &str, kind: &str, name: &str) -> Result<String, String> {
+        let r = ureq::post(&format!("{base}/api/pair"))
+            .timeout(Duration::from_secs(15))
             .set("content-type", "application/json")
-            .send_string(&serde_json::json!({ "kind": kind, "name": name }).to_string());
+            .send_string(&serde_json::json!({ "code": code, "kind": kind, "name": name }).to_string());
         let body = match r {
             Ok(r) => r.into_string().unwrap_or_default(),
             Err(ureq::Error::Status(_, r)) => r.into_string().unwrap_or_default(),
@@ -479,12 +517,28 @@ mod local {
             c.creation_flags(0x0800_0000);
         }
         let mut child = c.spawn().map_err(|e| format!("Couldn't start Hive Server's setup: {e}"))?;
-        let mut url = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut url).ok();
-        if url.trim().is_empty() {
-            return Err("Hive Server's setup stopped before it opened.".into());
-        }
-        open(url.trim());
+        let out = child.stdout.take().unwrap();
+        let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
+        let (tkt_tx, tkt_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut sent_url = false;
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if !sent_url {
+                    let _ = url_tx.send(l.to_string());
+                    sent_url = true;
+                } else if let Some(rest) = l.strip_prefix("TICKET ") {
+                    let _ = tkt_tx.send(rest.trim().to_string());
+                }
+            }
+        });
+        let url = url_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "Hive Server's setup stopped before it opened.".to_string())?;
+        open(&url);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3 * 3600) {
             if up() {
@@ -492,7 +546,8 @@ mod local {
             }
             if let Ok(Some(st)) = child.try_wait() {
                 if st.code() == Some(ELSEWHERE) {
-                    return Ok(Setup::Elsewhere);
+                    let ticket = tkt_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+                    return Ok(Setup::Elsewhere(ticket));
                 }
                 for _ in 0..20 {
                     if up() {
@@ -515,7 +570,7 @@ mod local {
         {
             return Ok(p);
         }
-        crate::tailnet::fetch(
+        crate::p2p::fetch(
             if cfg!(windows) { "hive-server-windows.exe" } else { "hive-server-macos" },
             "hive-server",
         )
@@ -523,82 +578,66 @@ mod local {
     }
 }
 
-mod tailnet {
-    use std::io::{BufRead, BufReader};
+mod p2p {
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     const DOOR: &str = "127.0.0.1:8791";
+    static DAEMON_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
+    static CLI_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
 
-    pub fn load() -> Option<hive_protocol::Conf> {
-        let mut c = hive_protocol::load("node")?;
-        if !crate::local::is(&c.server) {
-            c.server = format!("http://{DOOR}");
-        }
-        Some(c)
-    }
     pub fn dir() -> PathBuf {
         hive_protocol::conf_path("node").with_file_name("")
     }
 
-    pub fn open(server: &str, label: &str, login: &dyn Fn(&str)) -> Result<(String, String), String> {
+    fn door_open() -> bool {
+        std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(250)).is_ok()
+    }
+
+    pub fn load() -> Option<hive_protocol::Conf> {
+        let mut c = hive_protocol::load("node")?;
+        if crate::local::is(&c.server) {
+            return Some(c);
+        }
+        let Some(ticket) = hive_protocol::p2p::parse_ticket(&c.server) else {
+            return Some(c);
+        };
+        if door_open() {
+            c.server = format!("http://{DOOR}");
+            return Some(c);
+        }
+        let slot = CLI_PROXY.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap();
+        if let Some((ref id, ref h)) = *guard {
+            if id == &ticket.endpoint_id {
+                c.server = format!("http://127.0.0.1:{}", h.port);
+                return Some(c);
+            }
+        }
+        let handle = hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), &ticket.endpoint_id, "127.0.0.1:0").ok()?;
+        let port = handle.port;
+        *guard = Some((ticket.endpoint_id, handle));
+        c.server = format!("http://127.0.0.1:{port}");
+        Some(c)
+    }
+
+    pub fn open(endpoint_id: &str) -> Result<String, String> {
         let door = format!("http://{DOOR}");
-        if server != "auto"
-            && std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(300)).is_ok()
-        {
-            return Ok((door, server.into()));
-        }
-        let exe = fetch(&hive_protocol::tailnet_asset(), "hive-tailnet")
-            .map_err(|e| format!("Couldn't download Tailscale: {e}"))?;
-        let name: String = format!("hive-{label}")
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let mut c = Command::new(&exe);
-        c.args(["dial", "--name", &name, "--to", server, "--listen", DOOR])
-            .arg("--state")
-            .arg(dir().join("tailscale"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
-        let mut child = c.spawn().map_err(|e| format!("Couldn't start Tailscale: {e}"))?;
-        let (tx, rx) = mpsc::channel::<serde_json::Value>();
-        let out = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
-            let _keep = child.stdin.take();
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str(&l) {
-                    tx.send(v).ok();
-                }
-            }
-            child.wait().ok();
-        });
-        let mut found = server.to_string();
-        loop {
-            let v = rx
-                .recv_timeout(Duration::from_secs(600))
-                .map_err(|_| "Tailscale sign-in didn't finish.".to_string())?;
-            if let Some(u) = v["login"].as_str() {
-                login(u)
-            }
-            if let Some(s) = v["server"].as_str() {
-                found = s.into()
-            }
-            if v["address"].is_string() {
-                return Ok((door, found));
-            }
-            if let Some(e) = v["error"].as_str() {
-                return Err(format!("Tailscale: {e}"));
+        let slot = DAEMON_PROXY.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap();
+        if let Some((ref id, _)) = *guard {
+            if id == endpoint_id {
+                return Ok(door);
             }
         }
+        *guard = None;
+        if door_open() {
+            return Ok(door);
+        }
+        let handle = hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), endpoint_id, DOOR)?;
+        *guard = Some((endpoint_id.into(), handle));
+        Ok(door)
     }
 
     pub fn fetch(asset: &str, name: &str) -> Result<PathBuf, String> {

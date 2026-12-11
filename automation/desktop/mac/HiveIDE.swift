@@ -163,6 +163,7 @@ final class IdeStore: ObservableObject {
     @Published var latestRowId = 0
     @Published var ownerSendRevision = 0
     @Published var reinstalling = false
+    @Published var pairTicket = ""
     @Published var composer = ""
     @Published var statusNote = ""
     @Published var gitBranch = ""
@@ -774,6 +775,20 @@ final class IdeStore: ObservableObject {
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
     func dropSelectedTask() { guard let tid = selectedChat, tid > 0 else { return }; Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() } }
+    func loadPairTicket(rotate: Bool = false) {
+        Task {
+            if let r = await api(rotate ? "POST" : "GET", "/api/pair/ticket", body: rotate ? [:] : nil) as? [String: Any],
+               let t = r["ticket"] as? String {
+                pairTicket = t
+                if rotate { flash("Generated a new pairing code.") }
+            }
+        }
+    }
+    func copyPairTicket() {
+        guard !pairTicket.isEmpty else { return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(pairTicket, forType: .string)
+        flash("Copied pairing link to clipboard.")
+    }
     func reinstallServer() {
         guard !reinstalling else { return }
         reinstalling = true; statusNote = "Testing & rebuilding Hive Server…"
@@ -2256,10 +2271,23 @@ struct DevicesPage: View {
     @ObservedObject var s: IdeStore
     private func icon(_ kind: String) -> String {
         let k = kind.lowercased()
-        return k.contains("phone") ? "iphone" : k.contains("browser") ? "globe" : k.contains("vm") || k.contains("server") ? "server.rack" : k.contains("win") ? "pc" : k.contains("wear") ? "applewatch" : "laptopcomputer"
+        return k.contains("phone") || k.contains("android") ? "iphone" : k.contains("browser") ? "globe" : k.contains("vm") || k.contains("server") ? "server.rack" : k.contains("win") ? "pc" : k.contains("wear") ? "applewatch" : "laptopcomputer"
     }
     var body: some View {
         PageColumn {
+            SectionLabel(text: "Connect another device").padding(.leading, -6)
+            Card {
+                HStack(spacing: 12) {
+                    Image(systemName: "link").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Peer-to-peer pairing link").font(inter(14, .medium))
+                        Text(s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
+                    Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
+                }.padding(.horizontal, 14).padding(.vertical, 12)
+            }.onAppear { if s.pairTicket.isEmpty { s.loadPairTicket(rotate: false) } }
             SectionLabel(text: "Hive Server").padding(.leading, -6)
             Card {
                 HStack(spacing: 12) {

@@ -26,6 +26,7 @@ button.go,a.go{display:inline-flex;align-items:center;min-height:42px;background
 button.go:hover,a.go:hover{background:var(--honey-hover)}
 button.plain{min-height:42px;background:var(--surface);color:var(--fg);border:1px solid var(--line-strong);border-radius:999px;padding:0 20px;font:inherit;font-weight:550;cursor:pointer}button.plain:hover{background:var(--surface-2)}
 .code{font-size:32px;font-weight:650;line-height:1.3;letter-spacing:.1em;font-variant-numeric:tabular-nums;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:16px 18px;margin:0 0 22px;text-align:center;-webkit-user-select:all;user-select:all}
+.ticket{font:12.5px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace;word-break:break-all;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:0 0 18px;color:var(--fg);-webkit-user-select:all;user-select:all}
 .paste{display:flex;gap:8px;margin-top:16px}.paste input{flex:1;min-width:0;height:42px;background:var(--bg);color:var(--fg);border:1px solid var(--line-strong);border-radius:12px;padding:0 14px;font:inherit;outline:0}.paste input::placeholder{color:var(--faint)}.paste input:focus{border-color:var(--honey);box-shadow:0 0 0 3px rgb(240 180 58 / .16)}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.err{color:var(--alert)}
 </style>
@@ -36,26 +37,48 @@ button.plain{min-height:42px;background:var(--surface);color:var(--fg);border:1p
 const token = location.hash.slice(1), logo = '<img class="logo" src="icon.png" alt="">';
 const api = (p, b) => fetch(p, { method: b ? 'POST' : 'GET', headers: { 'x-hive-setup': token, 'content-type': 'application/json' }, body: b ? JSON.stringify(b) : undefined }).then(r => r.json());
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-let shown = '', typing = false;
+let shown = '', typing = false, joining = false, lastTicket = '';
 
 function render(s) {
+  if (joining) return;
   const key = JSON.stringify(s); if (key === shown || typing) return; shown = key;
   const v = document.getElementById('view');
   if (s.step === 'checking') v.innerHTML = `${logo}<h1>Getting ready…</h1><div class="bar busy"><i></i></div>`;
   else if (s.step === 'choose') v.innerHTML = `${logo}<h1>Welcome to Hive</h1><p>Pick the AI your agents think with.</p><div class="choices">
     <button class="choice" onclick="choose('claude')"><div class="mark claude">C</div><div><b>Claude</b><span>${s.found?.claude ? 'Signed in' : 'Claude Pro or Max'}</span></div></button>
     <button class="choice" onclick="choose('codex')"><div class="mark codex">G</div><div><b>ChatGPT</b><span>${s.found?.codex ? 'Signed in' : 'ChatGPT Plus or Pro'}</span></div></button>
-  </div>${s.joinable ? '<p class="small" style="margin:22px 0 0">Already have a Hive Server? <a href="#" onclick="elsewhere();return false">Connect this computer to it instead</a>.</p>' : ''}`;
+  </div>${s.joinable ? '<p class="small" style="margin:22px 0 0">Already have a Hive Server? <a href="#" onclick="showJoin();return false">Connect this computer to it instead</a>.</p>' : ''}`;
   else if (s.step === 'download') { const mb = n => Math.round(n / 1048576), pct = s.total ? Math.min(100, 100 * s.done / s.total) : 0; v.innerHTML = `${logo}<h1>Downloading ${esc(s.label)}</h1><div class="bar${s.total ? '' : ' busy'}"><i style="width:${pct}%"></i></div><div class="small">${mb(s.done)}${s.total ? ` of ${mb(s.total)}` : ''} MB</div>`; }
   else if (s.step === 'signin' && s.engine === 'codex') v.innerHTML = s.code ? `${logo}<h1>Sign in to ChatGPT</h1><p>Enter this code on the sign-in page.</p><div class="code">${esc(s.code)}</div><div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Open the sign-in page</a></div>` : `${logo}<h1>Sign in to ChatGPT</h1><div class="bar busy"><i></i></div>`;
   else if (s.step === 'signin') v.innerHTML = `${logo}<h1>Sign in to Claude</h1><p>Allow access in your browser.</p>${s.url ? `<div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Open the sign-in page</a></div><div class="paste"><input id="code" placeholder="Code from the sign-in page" onfocus="typing=true" onblur="typing=false"><button class="plain" onclick="paste()">Continue</button></div>` : '<div class="bar busy"><i></i></div>'}`;
   else if (s.step === 'starting') v.innerHTML = `${logo}<h1>Starting Hive</h1><div class="bar busy"><i></i></div>`;
-  else if (s.step === 'tailscale') v.innerHTML = `${logo}<h1>Connect your devices</h1><p>Tailscale lets your phone, browser and other computers reach this Hive privately.</p><div class="row"><a class="go" href="${esc(s.url)}" target="_blank">Sign in to Tailscale</a></div>`;
-  else if (s.step === 'done') v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It starts automatically with your computer.${s.devices ? ` Devices find it at <b>${esc(s.devices.replace(/^https?:\/\//, ''))}</b>.` : ''}</p><div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a></div>`;
+  else if (s.step === 'done') {
+    lastTicket = s.devices || '';
+    v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It starts automatically with your computer. Connect your phone, browser, or another computer peer-to-peer with this pairing link:</p>${lastTicket ? `<div class="ticket">${esc(lastTicket)}</div>` : ''}<div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a>${lastTicket ? '<button class="plain" id="copy-ticket" onclick="copyTicket()">Copy pairing link</button>' : ''}</div>`;
+  }
   else if (s.step === 'error') v.innerHTML = `${logo}<h1>Something went wrong</h1><p class="err">${esc(s.message)}</p><div class="row"><button class="go" onclick="retry()">Try again</button></div>`;
 }
+function showJoin() {
+  joining = true;
+  document.getElementById('view').innerHTML = `${logo}<h1>Connect to your Hive Server</h1><p>Open <b>Devices</b> on your Hive Server and copy its pairing link (<code>hive://…</code>).</p><div class="paste"><input id="ticket" placeholder="hive://…" onkeydown="if(event.key==='Enter')submitJoin()"><button class="go" onclick="submitJoin()">Connect</button></div><p class="err small" id="join-err" style="margin:12px 0 0"></p><p class="small" style="margin:18px 0 0"><a href="#" onclick="backToChoose();return false">Back</a></p>`;
+  setTimeout(() => document.getElementById('ticket')?.focus(), 50);
+}
+function backToChoose() { joining = false; shown = ''; poll(); }
+function submitJoin() {
+  const t = (document.getElementById('ticket')?.value || '').trim();
+  if (!t || (!t.startsWith('hive://') && !t.startsWith('iroh://') && !t.startsWith('http://') && !t.startsWith('https://'))) {
+    document.getElementById('join-err').textContent = 'Paste the hive:// pairing link from your Hive Server.';
+    return;
+  }
+  api('/elsewhere', { ticket: t }).then(() => {
+    document.getElementById('view').innerHTML = `${logo}<h1>Connecting peer-to-peer…</h1><p>Hive is pairing with your server over an encrypted P2P link. You can close this tab.</p><div class="bar busy"><i></i></div>`;
+  });
+}
+function copyTicket() {
+  if (!lastTicket) return;
+  navigator.clipboard?.writeText(lastTicket).then(() => { const b = document.getElementById('copy-ticket'); if (b) { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy pairing link'; }, 2000); } });
+}
 const choose = engine => api('/engine', { engine }).then(poll);
-const elsewhere = () => api('/elsewhere', {}).then(() => { document.getElementById('view').innerHTML = `${logo}<h1>Connecting to your Hive Server</h1><p>Sign in to the same Tailscale account as your Hive Server.</p>`; });
 const paste = () => { const c = document.getElementById('code').value.trim(); if (c) { typing = false; api('/paste', { code: c }); } };
 const retry = () => { shown = ''; api('/retry', {}).then(poll); };
 const poll = () => api('/step').then(render).catch(() => {});

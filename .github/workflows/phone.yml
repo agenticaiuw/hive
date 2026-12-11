@@ -2,9 +2,9 @@
 name: phone
 on:
   push:
-    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/p2p.rs, cloud/p2p-wasm/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   pull_request:
-    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/p2p.rs, cloud/p2p-wasm/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
       udid: { description: "iPhone UDID (empty only rebuilds)", required: false }
@@ -29,22 +29,20 @@ jobs:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0 # HiveVersion is the last commit to phone/ios, and the build number counts commits
       - if: env.FAST_RESIGN != 'true'
-        uses: actions/setup-go@v5
-        with: { go-version: stable, cache: false }
-      - if: env.FAST_RESIGN != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,wasm32-unknown-unknown
+          components: llvm-tools
       - if: env.FAST_RESIGN == 'true'
         uses: dtolnay/rust-toolchain@stable
       - if: env.SIGN != 'true' && inputs.udid != ''
         run: echo "::error::Add the IOS_CERTIFICATE and IOS_CERTIFICATE_PASSWORD secrets, then run this on main again." && exit 1
-      # Cache libtailscale.xcframework (Go cross-compile for iOS + Simulator) keyed on its pinned commit rev.
+      # Cache libhive_p2p.xcframework (Rust Iroh staticlib for iOS + Simulator).
       - if: env.FAST_RESIGN != 'true'
         uses: actions/cache@v4
         with:
-          path: target/libtailscale.xcframework
-          key: libtailscale-${{ runner.os }}-${{ runner.arch }}-dacde75057ff350e146505829beff446e6823966
+          path: target/libhive_p2p.xcframework
+          key: libhive-p2p-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cloud/Cargo.toml', 'cloud/p2p.rs', 'automation/phone/ios/p2p/**') }}
       # Cache Rust builds (hive-provision + phone/ios/Launcher) and Xcode iphoneos DerivedData.
       - uses: actions/cache@v4
         with:
@@ -54,13 +52,14 @@ jobs:
             ~/.cargo/git/db
             target/provision
             target/phone-launcher
-          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'automation/phone/provision.rs', 'automation/phone/lib.rs', 'automation/phone/ios/launcher.rs', 'automation/phone/ios/Cargo.toml') }}
+            target/ios-p2p
+          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'automation/phone/provision.rs', 'automation/phone/lib.rs', 'automation/phone/ios/launcher.rs', 'automation/phone/ios/Cargo.toml', 'automation/phone/ios/p2p/**') }}
           restore-keys: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-
       - if: env.FAST_RESIGN != 'true'
         uses: actions/cache@v4
         with:
           path: target/HivePhone/derived
-          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/ui/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h') }}
+          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/ui/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h', 'automation/phone/ios/module.modulemap') }}
           restore-keys: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-
       # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'

@@ -11,10 +11,7 @@ import java.util.concurrent.Executors
 /** Where every device gets each new build: GitHub builds one for every push to main (cloud/lib.rs RELEASES). */
 const val RELEASES = "https://github.com/agenticaiuw/hive/releases/download/latest"
 
-/** The Hive Server's name on the owner's tailnet (cloud/tailnet/main.go), which the Tailscale app resolves by itself. */
-const val DEFAULT_SERVER = "http://hive"
-
-/** Where this phone's Hive is and its key: what `POST /api/pair/tailnet` gave it. */
+/** Where this phone's Hive is (`iroh://<endpoint_id>` or direct URL) and its bearer token from `POST /api/pair`. */
 data class Conf(val server: String, val token: String, val id: String)
 
 object Store {
@@ -33,7 +30,7 @@ object Store {
 
     fun forget(c: Context) { prefs(c).edit().remove("token").apply() }
 
-    fun server(c: Context): String = prefs(c).getString("server", null) ?: DEFAULT_SERVER
+    fun server(c: Context): String = prefs(c).getString("server", null) ?: ""
 
     /** This phone's node id (`android-<hex>`), made once so a renamed phone stays the same node (protocol stable_id). */
     fun id(c: Context): String {
@@ -61,7 +58,7 @@ object Net {
         onOpen?.invoke(c)
         try {
             c.requestMethod = method
-            c.connectTimeout = 15_000
+            c.connectTimeout = 20_000
             c.readTimeout = secs * 1000
             token?.let { c.setRequestProperty("Authorization", "Bearer $it") }
             if (body != null) {
@@ -78,11 +75,27 @@ object Net {
         }
     }
 
-    /** Join the owner's Hive once, from a phone signed in to the same Tailscale account as the server. */
-    fun pair(server: String, name: String): String {
-        val (status, v) = call(server, null, "POST", "/api/pair/tailnet", JSONObject().put("kind", "android").put("name", name), 20)
-        if (status == 200 && v.optString("token").isNotEmpty()) return v.getString("token")
-        if (status == 403) throw IllegalStateException("Your Hive Server didn't recognize this phone. Sign in to the Tailscale app here with the same account as your Hive Server.")
+    /** Pair this phone using a `hive://<id>#<code>` P2P ticket (or direct HTTP/HTTPS URL), returning `(canonicalServer, token)`. */
+    fun pair(ctx: Context, rawTicket: String, name: String): Pair<String, String> {
+        val raw = rawTicket.trim()
+        val ticket = P2p.parseTicket(raw)
+        val (canonical, base, code) = if (ticket != null) {
+            if (ticket.code.isEmpty()) {
+                throw IllegalArgumentException("Include the pairing code from Hive → Devices (hive://<id>#<code>).")
+            }
+            val proxy = P2p.ensureProxy(ctx, ticket.endpointId)
+            Triple("iroh://${ticket.endpointId}", proxy, ticket.code)
+        } else if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+            val base = raw.substringBefore('#').trimEnd('/')
+            val code = if (raw.contains('#')) raw.substringAfter('#').removePrefix("code=").trim() else ""
+            Triple(base, base, code)
+        } else {
+            throw IllegalArgumentException("Paste the hive:// pairing link from Hive → Devices.")
+        }
+        val payload = JSONObject().put("code", code).put("kind", "android").put("name", name)
+        val (status, v) = call(base, null, "POST", "/api/pair", payload, 25)
+        if (status == 200 && v.optString("token").isNotEmpty()) return canonical to v.getString("token")
+        if (status == 403) throw IllegalStateException(v.optString("error").ifEmpty { "Invalid or expired pairing code. Get a fresh link from Hive → Devices." })
         throw IllegalStateException(v.optString("error").ifEmpty { "Your Hive Server answered $status." })
     }
 }
@@ -122,32 +135,33 @@ class Node(private val ctx: Context, private val handle: (String, JSONObject) ->
             val c = Store.load(ctx)
             if (c == null) { status("Not connected to a Hive yet."); nap(5_000); continue }
             try {
+                val base = P2p.resolve(ctx, c.server)
                 if (System.currentTimeMillis() - lastHello > 60_000) {
-                    val (st, v) = Net.call(c.server, c.token, "POST", "/api/node/hello", hello(c), 20) { activeConn = it }
+                    val (st, v) = Net.call(base, c.token, "POST", "/api/node/hello", hello(c), 25) { activeConn = it }
                     when (st) {
-                        200 -> { lastHello = System.currentTimeMillis(); status("Connected to ${c.server}") }
+                        200 -> { lastHello = System.currentTimeMillis(); status("Connected to ${P2p.shortLabel(c.server)}") }
                         410 -> { follow(c, v.optString("moved_to")); continue }
                         401, 403 -> { status("Your Hive no longer knows this phone's key. Connect again in Hive."); Store.forget(ctx); continue }
                         else -> { status("Hive Server: ${v.optString("error").ifEmpty { "error $st" }}"); nap(10_000); continue }
                     }
                 }
-                val (st, job) = Net.call(c.server, c.token, "GET", "/api/node/next?id=${c.id}", null, 40) { activeConn = it }
+                val (st, job) = Net.call(base, c.token, "GET", "/api/node/next?id=${c.id}", null, 40) { activeConn = it }
                 when (st) {
-                    200 -> if (running) workers.execute { answer(c, job) }
+                    200 -> if (running) workers.execute { answer(c, base, job) }
                     204 -> {}
                     410 -> follow(c, job.optString("moved_to"))
                     else -> nap(5_000)
                 }
             } catch (e: Exception) {
                 if (!running) break
-                status("Can't reach ${c.server}. Is the Tailscale app on and signed in?")
+                status("Can't reach ${P2p.shortLabel(c.server)}. Reconnecting peer-to-peer…")
                 lastHello = 0
                 nap(10_000)
             }
         }
     }
 
-    private fun answer(c: Conf, job: JSONObject) {
+    private fun answer(c: Conf, base: String, job: JSONObject) {
         val result = try {
             handle(job.optString("tool"), job.optJSONObject("args") ?: JSONObject())
         } catch (e: Exception) {
@@ -155,16 +169,16 @@ class Node(private val ctx: Context, private val handle: (String, JSONObject) ->
         }
         val body = JSONObject().put("id", job.opt("id")).put("result", result)
         repeat(3) {
-            if (runCatching { Net.call(c.server, c.token, "POST", "/api/node/result", body, 120).first < 500 }.getOrDefault(false)) return
+            if (runCatching { Net.call(base, c.token, "POST", "/api/node/result", body, 120).first < 500 }.getOrDefault(false)) return
             nap(2_000)
         }
     }
 
-    /** The owner moved their Hive Server (README "Move your Hive Server"): use the new one, or find it by name again. */
+    /** The owner moved their Hive Server (README "Move your Hive Server"): follow the new P2P or HTTP address. */
     private fun follow(c: Conf, movedTo: String) {
-        val next = movedTo.trim().trimEnd('/').takeIf { it.startsWith("http") } ?: DEFAULT_SERVER
+        val next = movedTo.trim().trimEnd('/').takeIf { P2p.isP2p(it) || it.startsWith("http") } ?: return
         Store.save(ctx, next, c.token)
-        status("Your Hive Server moved; connecting to $next")
+        status("Your Hive Server moved; connecting to ${P2p.shortLabel(next)}")
     }
 
     private fun nap(ms: Long) = runCatching { Thread.sleep(ms) }

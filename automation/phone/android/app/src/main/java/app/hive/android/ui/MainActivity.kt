@@ -1,6 +1,7 @@
 package app.hive.android.ui
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -30,13 +31,14 @@ import android.widget.TextView
 import app.hive.android.Control
 import app.hive.android.Net
 import app.hive.android.Node
+import app.hive.android.P2p
 import app.hive.android.Phone
 import app.hive.android.Store
 import app.hive.android.Update
 
 /**
- * One app, as the owner asked of the iPhone's: setup until the phone is one of Hive's devices, then the dashboard (the
- * same page the Hive Server shows at `/`), with a line on top that says whether agents can use the phone.
+ * One app, as on iOS: 3-step setup (paste Hive pairing link, turn on phone control, allow background), then the
+ * dashboard (served over embedded Iroh P2P), with a top strip showing live phone-control status.
  */
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -48,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var update: Button
     private var latest: String? = null
+    @Volatile private var activeBase: String = ""
 
     // Hive's dark-only Ink/Honey design tokens.
     private val bg = Color.parseColor("#14110F")
@@ -78,7 +81,7 @@ class MainActivity : Activity() {
                 // The dashboard stays here; a link to anywhere else opens in the phone's browser.
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                     val host = r.url.host ?: return false
-                    if (host == Uri.parse(Store.server(this@MainActivity)).host) return false
+                    if (host == "127.0.0.1" || host == Uri.parse(activeBase).host) return false
                     startActivity(Intent(Intent.ACTION_VIEW, r.url)); return true
                 }
             }
@@ -111,16 +114,13 @@ class MainActivity : Activity() {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(24), dp(40), dp(24), dp(40))
         addView(text("Hive", 30f, fg, bold = true))
-        addView(text("Your Hive's agents can use this phone the way you do, and you can ask Hive anything from here.", 15f, dim), gap(4))
+        addView(text("Your Hive's agents can use this phone the way you do, and you can ask Hive anything from here — peer-to-peer, with no extra accounts or VPN apps.", 15f, dim), gap(4))
         steps = text("", 15f, fg).also { addView(it, gap(24)) }
 
-        addView(text("1  Tailscale", 17f, fg, bold = true), gap(24))
-        addView(text("Install the Tailscale app, turn it on, and sign in with the same account as your Hive Server. It's how this phone reaches your Hive, privately.", 14f, dim), gap(4))
-        addView(button("Open Tailscale") { tailscale() }, gap(8))
-
-        addView(text("2  Connect", 17f, fg, bold = true), gap(24))
-        addView(text("Your Hive Server's address. Leave it as it is unless your dashboard shows another one.", 14f, dim), gap(4))
+        addView(text("1  Connect", 17f, fg, bold = true), gap(24))
+        addView(text("Open Devices on your Hive Server, copy its pairing link (hive://…), and paste it here.", 14f, dim), gap(4))
         server = EditText(this@MainActivity).apply {
+            hint = "hive://…"
             setText(Store.server(this@MainActivity)); setTextColor(fg); setHintTextColor(dim); setSingleLine()
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -129,11 +129,11 @@ class MainActivity : Activity() {
         addView(server, gap(6))
         addView(button("Connect", primary = true) { connect() }, gap(8))
 
-        addView(text("3  Phone control", 17f, fg, bold = true), gap(24))
+        addView(text("2  Phone control", 17f, fg, bold = true), gap(24))
         addView(text("In the list that opens, tap Hive (it may be under Downloaded apps) and turn it on. Turn it off there whenever you like.", 14f, dim), gap(4))
         addView(button("Turn on phone control") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, gap(8))
 
-        addView(text("4  Keep it running", 17f, fg, bold = true), gap(24))
+        addView(text("3  Keep it running", 17f, fg, bold = true), gap(24))
         addView(text("So Android doesn't pause Hive while the screen is off.", 14f, dim), gap(4))
         addView(button("Allow in the background") { battery() }, gap(8))
 
@@ -144,22 +144,30 @@ class MainActivity : Activity() {
     }
 
     private fun connect() {
-        val raw = server.text.toString().trim().trimEnd('/')
-        val url = if (raw.startsWith("http")) raw else "http://$raw"
-        Node.status("Connecting to $url…")
+        val raw = server.text.toString().trim()
+        if (raw.isEmpty()) {
+            Node.status("Paste the hive:// pairing link from Hive → Devices.")
+            refresh()
+            return
+        }
+        Node.status("Connecting peer-to-peer…")
+        refresh()
         Thread {
-            val r = runCatching { Net.pair(url, Phone.name()) }
+            val r = runCatching { Net.pair(this, raw, Phone.name()) }
             ui.post {
-                r.onSuccess { token -> Store.save(this, url, token); Node.status("Connected to $url"); refresh(); dashboard.loadUrl("about:blank") }
-                r.onFailure { e -> Node.status(if (e is java.io.IOException) "Can't reach $url. Is Tailscale on and signed in to the same account as your Hive Server?" else e.message ?: "$e") }
-                refresh()
+                r.onSuccess { (canonical, token) ->
+                    Store.save(this, canonical, token)
+                    server.setText(canonical)
+                    Node.status("Connected to ${P2p.shortLabel(canonical)}")
+                    dashboard.loadUrl("about:blank")
+                    refresh()
+                }
+                r.onFailure { e ->
+                    Node.status(e.message ?: "Couldn't reach your Hive Server. Check the pairing link and try again.")
+                    refresh()
+                }
             }
         }.start()
-    }
-
-    private fun tailscale() {
-        val open = packageManager.getLaunchIntentForPackage(TAILSCALE)
-        startActivity(open ?: Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$TAILSCALE")))
     }
 
     private fun battery() {
@@ -179,26 +187,43 @@ class MainActivity : Activity() {
         Thread { runCatching { Update.install(this) }.onFailure { Node.status("The update didn't download: ${it.message}") } }.start()
     }
 
-    /** The dashboard, or setup. The dashboard is signed in with this phone's own key, which the server takes as a cookie. */
+    /** The dashboard, or setup. Resolves `iroh://` to the in-app loopback proxy and signs in with the phone's token. */
     private fun show(dash: Boolean) {
         val conf = Store.load(this)
         if (dash && conf != null) {
-            CookieManager.getInstance().apply {
-                setCookie(conf.server, "hive=${conf.token}; Path=/")
-                flush()
-            }
-            if (dashboard.url.let { it == null || it == "about:blank" || !it.startsWith(conf.server) }) dashboard.loadUrl(conf.server + "/")
             setup.visibility = View.GONE
-        } else setup.visibility = View.VISIBLE
+            Thread {
+                val base = runCatching { P2p.resolve(this, conf.server) }.getOrNull() ?: return@Thread
+                activeBase = base
+                ui.post {
+                    CookieManager.getInstance().apply {
+                        setCookie(base, "hive=${conf.token}; Path=/")
+                        flush()
+                    }
+                    if (dashboard.url.let { it == null || it == "about:blank" || !it.startsWith(base) }) {
+                        dashboard.loadUrl("$base/#key=${Uri.encode(conf.token)}")
+                    }
+                }
+            }.start()
+        } else {
+            setup.visibility = View.VISIBLE
+            prefillClipboardTicket()
+        }
         refresh()
+    }
+
+    private fun prefillClipboardTicket() {
+        if (server.text.toString().isNotBlank() && Store.load(this) != null) return
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: return
+        if (P2p.parseTicket(clip)?.code?.isNotEmpty() == true) server.setText(clip)
     }
 
     private fun refresh() {
         val paired = Store.load(this) != null
         val control = Control.on != null
         val tick = { ok: Boolean -> if (ok) "✓" else "○" }
-        steps.text = "${tick(packageManager.getLaunchIntentForPackage(TAILSCALE) != null)}  Tailscale installed\n" +
-            "${tick(paired)}  Connected to your Hive\n${tick(control)}  Phone control on\n${tick(ignoringBattery())}  Runs in the background"
+        steps.text = "${tick(paired)}  Connected to your Hive\n${tick(control)}  Phone control on\n${tick(ignoringBattery())}  Runs in the background"
         status.text = Node.status
         strip.text = when {
             !control -> "Phone control is off · tap to set up"
@@ -236,6 +261,4 @@ class MainActivity : Activity() {
         background = pill(if (primary) honey else surface, if (primary) honey else line, 999)
         setOnClickListener { go() }
     }
-
-    companion object { const val TAILSCALE = "com.tailscale.ipn" }
 }

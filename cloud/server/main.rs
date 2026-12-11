@@ -58,12 +58,14 @@ fn main() {
             return println!("Restored Hive backup. Restart Hive Server if running.");
         }
         Some("ui") => {
-            if hive_server::setup::window(&state, &INSTALL, &|u| {
+            if let hive_server::setup::Closed::Elsewhere(ticket) = hive_server::setup::window(&state, &INSTALL, &|u| {
                 use std::io::Write;
                 println!("{u}");
                 std::io::stdout().flush().ok();
-            }) == hive_server::setup::Closed::Elsewhere
-            {
+            }) {
+                use std::io::Write;
+                println!("TICKET {ticket}");
+                std::io::stdout().flush().ok();
                 std::process::exit(3);
             }
             return;
@@ -77,8 +79,8 @@ fn main() {
             say("Hive Server is setting up this computer as your server…\n");
             match hive_server::setup::run(&state, &hive_server::setup::Terminal::new(), &INSTALL) {
                 Ok(link) => say(&format!(
-                    "\nHive Server is running.\nDashboard: {link}\nTailnet: {}",
-                    hive_server::tailnet::address(&state).unwrap_or_default()
+                    "\nHive Server is running.\nDashboard: {link}\nP2P ID: {}",
+                    hive_server::p2p::address(&state).unwrap_or_default()
                 )),
                 Err(e) => die(if cfg!(target_os = "linux") && e.starts_with("Couldn't make") {
                     format!("\n{e}. Run as root: sudo ./hive-server")
@@ -96,8 +98,8 @@ fn main() {
         &say,
     ) {
         Ok(hive) => {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            eprintln!("Hive is at {}", hive_server::tailnet::address(&state).unwrap_or_default());
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eprintln!("Hive P2P is at {}", hive_server::p2p::address(&state).unwrap_or_default());
             hive.join().ok();
         }
         Err(e) => eprintln!("{e}"),

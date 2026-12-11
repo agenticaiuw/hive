@@ -1,4 +1,4 @@
-//! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Tailscale transport.
+//! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Iroh P2P transport.
 mod api;
 mod db;
 mod hive;
@@ -80,7 +80,7 @@ pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()
     );
     let h = hive.clone();
     let handler: Arc<dyn Fn(http::Req) -> http::Res + Send + Sync> = Arc::new(move |req| api::handle(&h, req));
-    tailnet::start(c.state.clone(), c.addr.clone());
+    p2p::start(c.state.clone(), handler.clone());
     let addr = c.addr;
     std::thread::spawn(move || http::serve(&addr, handler).expect("listen"));
     if c.state.join("phone-token").exists() {
@@ -249,83 +249,172 @@ mod http {
         }
         Ok(())
     }
+
+    fn read_preamble(stream: &mut impl Read) -> Option<String> {
+        let mut out = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        while out.len() < 256 {
+            if stream.read_exact(&mut byte).is_err() {
+                return None;
+            }
+            if byte[0] == b'\n' {
+                return String::from_utf8(out).ok();
+            }
+            out.push(byte[0]);
+        }
+        None
+    }
+
+    pub fn serve_bridge(
+        listener: TcpListener,
+        secret: String,
+        handler: Arc<dyn Fn(Req) -> Res + Send + Sync>,
+    ) {
+        let secret = Arc::new(secret);
+        for stream in listener.incoming().flatten() {
+            let (handler, secret) = (handler.clone(), secret.clone());
+            stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let Some(line) = read_preamble(&mut stream) else { return };
+                let mut parts = line.trim().split_whitespace();
+                let (Some("IROH"), Some(got_secret), Some(remote_id), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return;
+                };
+                if got_secret != secret.as_str() {
+                    return;
+                }
+                let peer = format!("iroh:{remote_id}");
+                let mut res = match parse(&mut stream, 512 << 20) {
+                    Some(mut req) => {
+                        req.peer = peer;
+                        handler(req)
+                    }
+                    None => Res::err(400, "bad request"),
+                };
+                if write(&mut stream, &res).is_ok() {
+                    if let Some(up) = res.upgrade.take() {
+                        up(stream);
+                    }
+                }
+            });
+        }
+    }
 }
 
-pub mod tailnet {
+pub mod p2p {
     use serde_json::{json, Value};
-    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    const TICKET_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+    static SERVER: OnceLock<Mutex<Option<hive_protocol::p2p::ServerHandle>>> = OnceLock::new();
 
     pub fn status(state: &Path) -> Value {
-        std::fs::read(state.join("tailnet.json"))
+        std::fs::read(state.join("p2p.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(json!({}))
     }
+
+    pub fn endpoint_id(state: &Path) -> Option<String> {
+        status(state)["id"].as_str().map(String::from)
+    }
+
     pub fn address(state: &Path) -> Option<String> {
         status(state)["address"].as_str().map(String::from)
     }
+
     pub fn why(state: &Path) -> Option<String> {
-        status(state)["error"].as_str().map(|e| format!("Tailscale couldn't start: {e}"))
-    }
-    pub fn get(state: &Path, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
-        crate::setup::fetch(
-            &state.join("bin"),
-            "hive-tailnet",
-            &format!("{}/{}", hive_protocol::RELEASES, hive_protocol::tailnet_asset()),
-            None,
-            progress,
-        )
-    }
-    fn note(state: &Path, v: &Value) {
-        crate::private(&state.join("tailnet.json"), v.to_string());
+        status(state)["error"].as_str().map(|e| format!("Hive P2P couldn't start: {e}"))
     }
 
-    pub fn start(state: PathBuf, addr: String) {
-        std::thread::spawn(move || loop {
-            let (exe, stamp) =
-                (crate::setup::exe(&state.join("bin"), "hive-tailnet"), state.join("bin/hive-tailnet.version"));
-            if std::fs::read_to_string(&stamp).unwrap_or_default() != hive_protocol::VERSION {
-                std::fs::remove_file(&exe).ok();
-                if get(&state, &|_, _| {}).is_ok() {
-                    std::fs::write(&stamp, hive_protocol::VERSION).ok();
+    fn note(state: &Path, v: &Value) {
+        crate::private(&state.join("p2p.json"), v.to_string());
+    }
+
+    /// Returns an active owner-issued pairing ticket (`hive://<endpoint_id>#<code>`), creating or rotating if needed.
+    pub fn pair_ticket(state: &Path, rotate: bool) -> Result<Value, String> {
+        let id = endpoint_id(state)
+            .ok_or_else(|| "Hive P2P endpoint isn't ready yet; try again in a moment.".to_string())?;
+        let path = state.join("pair-code.json");
+        let now = crate::db::now();
+        let existing = if rotate {
+            None
+        } else {
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["expires"].as_i64().unwrap_or(0) > now + 60_000 && v["code"].as_str().is_some_and(|c| c.len() >= 12))
+        };
+        let entry = existing.unwrap_or_else(|| {
+            let v = json!({ "code": crate::api::random(10), "at": now, "expires": now + TICKET_TTL_MS });
+            crate::private(&path, v.to_string());
+            v
+        });
+        let code = entry["code"].as_str().unwrap_or_default();
+        Ok(json!({
+            "ticket": hive_protocol::p2p::format_ticket(&id, code),
+            "id": id,
+            "code": code,
+            "expires": entry["expires"],
+        }))
+    }
+
+    /// Verifies a remote device's pairing code in constant time against `<state>/pair-code.json`.
+    pub fn verify_pair_code(state: &Path, candidate: &str) -> bool {
+        let candidate = candidate.trim();
+        if candidate.len() < 12 {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(state.join("pair-code.json")) else { return false };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return false };
+        if v["expires"].as_i64().unwrap_or(0) < crate::db::now() {
+            return false;
+        }
+        let Some(expected) = v["code"].as_str() else { return false };
+        if expected.len() != candidate.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in expected.bytes().zip(candidate.bytes()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    pub fn start(state: PathBuf, handler: Arc<dyn Fn(crate::http::Req) -> crate::http::Res + Send + Sync>) {
+        std::thread::spawn(move || {
+            let listener = match TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => l,
+                Err(e) => {
+                    note(&state, &json!({ "error": e.to_string() }));
+                    return;
                 }
-            }
-            if !exe.exists() {
-                if let Err(e) = get(&state, &|_, _| {}) {
-                    note(&state, &json!({ "error": e }));
+            };
+            let bridge_addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    note(&state, &json!({ "error": e.to_string() }));
+                    return;
                 }
-            }
-            let mut c = Command::new(&exe);
-            c.args(["serve", "--name", "hive", "--to", &addr])
-                .arg("--state")
-                .arg(state.join("tailscale"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                c.creation_flags(0x0800_0000);
-            }
-            match c.spawn() {
-                Ok(mut child) => {
-                    let _keep = child.stdin.take();
-                    for l in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-                        if let Ok(v) = serde_json::from_str::<Value>(&l) {
-                            if let Some(u) = v["login"].as_str() {
-                                eprintln!("Sign in to Tailscale to reach this Hive Server: {u}");
-                            }
-                            note(&state, &v);
-                        }
-                    }
-                    child.wait().ok();
+            };
+            let secret = crate::api::random(24);
+            let s = secret.clone();
+            std::thread::spawn(move || crate::http::serve_bridge(listener, s, handler));
+            match hive_protocol::p2p::start_server(state.join("p2p.key"), bridge_addr, secret) {
+                Ok(handle) => {
+                    let id = handle.endpoint_id.clone();
+                    note(&state, &json!({ "id": id, "address": format!("iroh://{id}") }));
+                    let _ = pair_ticket(&state, false);
+                    *SERVER.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handle);
                 }
-                Err(e) => note(&state, &json!({ "error": e.to_string() })),
+                Err(e) => note(&state, &json!({ "error": e })),
             }
-            std::thread::sleep(Duration::from_secs(5));
         });
     }
 }

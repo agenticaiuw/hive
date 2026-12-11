@@ -596,26 +596,22 @@ pub mod setup {
             }
             sign_in_codex(state, ui)?;
         }
-        crate::tailnet::get(state, &download_step(ui, "Tailscale"))?;
         ui.show(json!({ "step": "starting" }));
         install(state)?;
         let mut failing = 0;
-        for _ in 0..3600 {
-            let v = crate::tailnet::status(state);
+        for _ in 0..120 {
+            let v = crate::p2p::status(state);
             if v["address"].is_string() {
                 return Ok(dashboard());
             }
-            match crate::tailnet::why(state) {
-                Some(e) if failing > 60 => return Err(e),
+            match crate::p2p::why(state) {
+                Some(e) if failing > 20 => return Err(e),
                 Some(_) => failing += 1,
                 None => failing = 0,
             }
-            if let Some(u) = v["login"].as_str() {
-                ui.show(json!({ "step": "tailscale", "url": u }));
-            }
             std::thread::sleep(Duration::from_millis(500));
         }
-        Err("Tailscale sign-in didn't finish. Open Hive Server again to carry on.".into())
+        Ok(dashboard())
     }
 
     fn download_step<'a>(ui: &'a dyn Ui, label: &str) -> impl Fn(u64, Option<u64>) + 'a {
@@ -897,7 +893,6 @@ pub mod setup {
                     format!("Sign in to Claude: {}", v["url"].as_str().unwrap_or(""))
                 }
                 ("starting", _) => "Signed in. Starting Hive Server…".into(),
-                ("tailscale", _) => format!("Sign in to Tailscale: {}", v["url"].as_str().unwrap_or("")),
                 _ => return,
             };
             if *last != line {
@@ -969,7 +964,7 @@ pub mod setup {
     #[derive(Debug, PartialEq)]
     pub enum Closed {
         Done,
-        Elsewhere,
+        Elsewhere(String),
     }
 
     pub fn window(
@@ -990,7 +985,7 @@ pub mod setup {
             move || {
                 let done = if ready(&state) { Ok(dashboard()) } else { run(&state, &*ui, install) };
                 ui.show(match done {
-                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::tailnet::address(&state), "app": joinable() }),
+                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::p2p::pair_ticket(&state, false).ok().and_then(|v| v["ticket"].as_str().map(String::from)).or_else(|| crate::p2p::address(&state)), "app": joinable() }),
                     Err(e) => json!({ "step": "error", "message": e }),
                 });
             }
@@ -1043,7 +1038,8 @@ pub mod setup {
                         Res::json(&json!({ "ok": true }))
                     }
                     ("POST", "/elsewhere") if joinable() && ui.step.lock().unwrap()["step"] == "choose" => {
-                        quit_tx.send(Closed::Elsewhere).ok();
+                        let ticket = req.json()["ticket"].as_str().unwrap_or("").trim().to_string();
+                        quit_tx.send(Closed::Elsewhere(ticket)).ok();
                         Res::json(&json!({ "ok": true }))
                     }
                     _ => Res::err(404, "not here"),
@@ -1053,7 +1049,7 @@ pub mod setup {
         std::thread::spawn(move || crate::http::serve(&format!("127.0.0.1:{port}"), handler).ok());
         opened(&format!("http://127.0.0.1:{port}/#{}", ui.token));
         while let Ok(why) = quit_rx.recv() {
-            if why == Closed::Elsewhere {
+            if matches!(why, Closed::Elsewhere(_)) {
                 return why;
             }
             let closed = Instant::now();
@@ -1070,7 +1066,7 @@ pub mod setup {
         engine_bin(state, &e).exists()
             && (if e == "claude" { claude_signed_in(state) } else { codex_signed_in(state) })
             && state.join("engine").exists()
-            && crate::tailnet::address(state).is_some()
+            && crate::p2p::address(state).is_some()
     }
 
     pub fn dashboard() -> String {

@@ -1,5 +1,6 @@
 [workspace]
 members = ["cloud", "cloud/server", "automation/desktop", "automation/phone", "automation/phone/ios"]
+exclude = ["cloud/p2p-wasm", "automation/phone/ios/p2p"]
 resolver = "2"
 
 [workspace.package]

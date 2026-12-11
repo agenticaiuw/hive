@@ -98,4 +98,15 @@ class ToolsTest {
         assertFalse(Update.newer("abcdef123456", "dev"))
         assertFalse(Update.newer("", "123456abcdef"))
     }
+
+    @Test fun parses_iroh_pairing_tickets_and_labels() {
+        val id = "a".repeat(64)
+        assertEquals(P2p.Ticket(id, "secret123456"), P2p.parseTicket("hive://$id#secret123456"))
+        assertEquals(P2p.Ticket(id, "abc"), P2p.parseTicket("hive://$id?code=abc"))
+        assertEquals(P2p.Ticket(id, ""), P2p.parseTicket("iroh://${id.uppercase()}"))
+        assertEquals(P2p.Ticket(id, ""), P2p.parseTicket(id))
+        assertEquals(null, P2p.parseTicket("http://127.0.0.1:8790"))
+        assertEquals(null, P2p.parseTicket("hive://short#code"))
+        assertEquals("iroh:aaaaaaaa…", P2p.shortLabel("iroh://$id"))
+    }
 }

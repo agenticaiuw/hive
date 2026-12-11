@@ -1,5 +1,5 @@
-// Toolbar popup: ask Hive about the current page, manage site rules, reconnect via Tailscale, and open the dashboard.
-import { api, conf, joinLocal, tailnet } from './hive.js';
+// Toolbar popup: ask Hive about the current page, manage site rules, pair peer-to-peer via Iroh, and open the dashboard.
+import { api, conf, isP2p, joinLocal, p2p, serverLabel } from './hive.js';
 import { attachments, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
 
@@ -23,10 +23,12 @@ async function dashboardTab(root) {
 }
 async function openDashboard(c, task = 0) {
   const hash = task ? `#task=${task}` : '';
-  const root = new URL('/', c.server).href;
-  if (await healthy(root)) { const tab = await dashboardTab(root); return tab ? chrome.tabs.update(tab.id, { active: true, url: root + hash }) : chrome.tabs.create({ url: root + hash }); }
+  if (!isP2p(c.server)) {
+    const root = new URL('/', c.server).href;
+    if (await healthy(root)) { const tab = await dashboardTab(root); return tab ? chrome.tabs.update(tab.id, { active: true, url: root + hash }) : chrome.tabs.create({ url: root + hash }); }
+  }
   if (await healthy(desktop)) {
-    const existing = await dashboardTab(desktop), tab = existing || await chrome.tabs.create({ url: desktop, active: false });
+    const existing = await dashboardTab(desktop), tab = existing || await chrome.tabs.create({ url: desktop + `#key=${encodeURIComponent(c.token)}`, active: false });
     let keep = false;
     try {
       for (let i = 0; i < 30 && (await chrome.tabs.get(tab.id)).status !== 'complete'; i++) await new Promise(res => setTimeout(res, 100));
@@ -34,7 +36,7 @@ async function openDashboard(c, task = 0) {
       if (check?.result) { await chrome.tabs.update(tab.id, { active: true, url: desktop + hash }); keep = true; return; }
     } finally { if (!existing && !keep) await chrome.tabs.remove(tab.id).catch(() => {}); }
   }
-  throw new Error('To open this dashboard, connect this computer to the same Tailscale network or open its paired Hive desktop app.');
+  throw new Error('Open your paired Hive desktop app or your Hive Server dashboard to view the full web UI.');
 }
 
 async function show() {
@@ -106,44 +108,45 @@ async function work(c) {
   $('workBox').hidden = !tasks.length;
 }
 
-let signIn = false, session = 'checking', probing = false;
+let session = 'checking', probing = false;
 async function checkSession() {
   if (probing) return; probing = true; let timer;
   try {
     const c = await conf(); if (!c) return;
-    const req = tailnet.fetch(`${c.server}/api/me`, { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
+    const req = p2p.fetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
     const res = await Promise.race([req, new Promise(r => { timer = setTimeout(() => r(null), 7000); })]);
     session = res?.status === 200 && JSON.parse(res.body).ok === true ? 'connected' : 'offline';
   } catch { session = 'offline'; }
-  finally { clearTimeout(timer); probing = false; await tailscale(); }
+  finally { clearTimeout(timer); probing = false; await renderPair(); }
 }
-async function tailscale() {
-  const { hive, tailnet: t, joining, pairNote, serverChoices = [] } = await chrome.storage.local.get(['hive', 'tailnet', 'joining', 'pairNote', 'serverChoices']);
-  const url = t?.state !== 'Running' && t?.url, connected = hive && session === 'connected';
-  const login = $('loginLink'); login.hidden = !joining || !url || connected; if (!login.hidden) login.href = url;
-  $('discover').hidden = !hive || session !== 'offline' || !pairNote;
-  $('join').textContent = joining ? 'Retry connection' : t?.state === 'Running' && hive ? 'Reconnect to Hive' : 'Sign in with Tailscale';
-  $('join').hidden = !!hive && (connected || session === 'checking');
-  const host = hive ? new URL(hive.server).hostname : '';
-  $('logo').hidden = !!hive; $('server').textContent = !hive ? 'Connect this browser to your Hive' : connected || session === 'checking' ? '' : `Can’t reach ${host}`;
-  $('footer').hidden = !hive; $('host').textContent = connected ? host : '';
-  if (hive) $('dashboard').href = new URL('/', hive.server).href;
-  if (signIn && url) { signIn = false; chrome.tabs.create({ url }).catch(() => { $('pairNote').textContent = 'Continue sign-in using the link below.'; }); }
-  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting through Tailscale…' : '');
-  $('serverChoices').replaceChildren(...(connected ? [] : serverChoices).map(srv => Object.assign(document.createElement('button'), { textContent: new URL(srv).hostname, onclick: () => join(srv) })));
-}
-chrome.storage.onChanged.addListener((ch) => { if (ch.hive) location.reload(); else if (ch.tailnet || ch.joining || ch.pairNote || ch.serverChoices) tailscale(); });
-tailscale();
 
-async function join(server) {
-  signIn = true; $('pairNote').textContent = 'Connecting through Tailscale…';
-  if (server === undefined) { const saved = (await conf())?.server; server = saved && /^http:\/\/[^/]+\.ts\.net$/i.test(saved) ? saved : true; }
-  await chrome.storage.local.set({ joining: server, pairNote: '', serverChoices: [] });
-  chrome.runtime.sendMessage({ hiveJoin: true }).catch(() => {});
-  await tailscale();
+async function renderPair() {
+  const { hive, joining, pairNote } = await chrome.storage.local.get(['hive', 'joining', 'pairNote']);
+  const connected = hive && session === 'connected';
+  const showForm = !hive || session === 'offline';
+  $('ticketForm').hidden = !showForm;
+  $('join').disabled = !!joining;
+  $('join').textContent = joining ? 'Connecting…' : 'Connect';
+  const host = hive ? serverLabel(hive.server) : '';
+  $('logo').hidden = !!hive;
+  $('server').textContent = !hive ? 'Connect this browser to your Hive' : connected || session === 'checking' ? '' : `Can’t reach ${host}`;
+  $('footer').hidden = !hive;
+  $('host').textContent = connected ? host : '';
+  if (hive) $('dashboard').href = isP2p(hive.server) ? desktop : new URL('/', hive.server).href;
+  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting peer-to-peer…' : !hive ? 'Open Hive → Devices on your Hive Server and copy its pairing link.' : '');
 }
-$('join').onclick = () => join();
-$('discover').onclick = () => join(true);
+chrome.storage.onChanged.addListener((ch) => { if (ch.hive) location.reload(); else if (ch.p2p || ch.joining || ch.pairNote) renderPair(); });
+renderPair();
+
+$('ticketForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const ticket = $('ticket').value.trim();
+  if (!ticket) { $('pairNote').textContent = 'Paste a hive:// pairing link from Hive → Devices.'; return; }
+  $('pairNote').textContent = 'Connecting peer-to-peer…';
+  await chrome.storage.local.set({ joining: ticket, pairNote: '' });
+  chrome.runtime.sendMessage({ hiveJoin: true }).catch(() => {});
+  await renderPair();
+};
 $('dashboard').onclick = async (e) => {
   e.preventDefault(); if ($('dashboard').ariaBusy === 'true') return;
   $('dashboard').ariaBusy = 'true'; $('dashboardNote').textContent = 'Opening dashboard…';

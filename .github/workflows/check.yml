@@ -10,9 +10,17 @@ jobs:
       - run: cargo test --workspace
       - run: node --test .github/privacy.test.mjs
       - run: node --test automation/browser/browser.test.cjs
-      - uses: actions/setup-go@v7
-        with: { go-version-file: cloud/tailnet/go.mod, cache-dependency-path: cloud/tailnet/go.sum }
-      - run: cd cloud/tailnet && go vet ./... && go test ./... && go build -o /dev/null . && GOOS=js GOARCH=wasm go vet . && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .
+      - run: rustup target add wasm32-unknown-unknown && rustup component add llvm-tools
+      - run: cloud/p2p-wasm/build.sh
+      - run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import initWasm, { init } from "./automation/browser/p2p/hive_p2p.js";
+            await initWasm({ module_or_path: readFileSync("./automation/browser/p2p/hive_p2p_bg.wasm") });
+            const key = await init("");
+            if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid p2p key: " + key);
+            process.exit(0);
+          '
   windows:
     runs-on: windows-latest
     steps:

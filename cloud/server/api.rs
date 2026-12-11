@@ -39,9 +39,12 @@ fn valid(hive: &Hive, t: &str) -> bool {
 fn authed(hive: &Hive, req: &Req) -> bool {
     valid(hive, &token(req))
 }
-fn phones(hive: &Hive, req: &Req) -> bool {
+fn phone_token_matches(hive: &Hive, candidate: &str) -> bool {
     let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default();
-    !k.is_empty() && token(req) == k
+    !k.is_empty() && !candidate.is_empty() && candidate == k
+}
+fn phones(hive: &Hive, req: &Req) -> bool {
+    phone_token_matches(hive, &token(req))
 }
 fn new_token(hive: &Hive, node: &str) -> String {
     let t = random(24);
@@ -50,35 +53,21 @@ fn new_token(hive: &Hive, node: &str) -> String {
 }
 
 fn owners(hive: &Hive, req: &Req) -> bool {
+    if !req.peer.starts_with("127.0.0.1") || req.headers.contains_key("x-forwarded-for") {
+        return false;
+    }
     let host = req.headers.get("host").map(String::as_str).unwrap_or("");
     let (name, port) = match host.strip_prefix('[') {
         Some(v6) => v6.split_once(']').map(|(n, p)| (n, p.trim_start_matches(':'))).unwrap_or((v6, "")),
         None => host.split_once(':').unwrap_or((host, "")),
     };
-    let name = name.to_ascii_lowercase();
-    if !req.peer.starts_with("127.0.0.1") {
-        return false;
-    }
-    if req.headers.contains_key("x-forwarded-for") {
-        let ours = crate::tailnet::address(&hive.state).is_some_and(|a| {
-            let fqdn = a.trim_start_matches("http://").trim_end_matches('/');
-            fqdn.eq_ignore_ascii_case(&name)
-                || (fqdn.ends_with(".ts.net")
-                    && fqdn.split('.').next().is_some_and(|short| !short.is_empty() && short.eq_ignore_ascii_case(&name)))
-        })
-            || name
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
-            || name.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
-        ours && (port.is_empty() || port == "80") && req.headers.get("x-hive-tailnet-owner").is_some_and(|v| v == "1")
-    } else {
-        ["127.0.0.1", "localhost", "::1"].contains(&name.as_str()) && hive.local.rsplit(':').next() == Some(port)
-    }
+    ["127.0.0.1", "localhost", "::1"].contains(&name.to_ascii_lowercase().as_str())
+        && hive.local.rsplit(':').next() == Some(port)
 }
 
 fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
-    let addr = crate::tailnet::address(&hive.state)
-        .ok_or_else(|| Res::err(409, "Hive Server has no address yet; try again in a minute."))?;
+    let id = crate::p2p::endpoint_id(&hive.state)
+        .ok_or_else(|| Res::err(409, "Hive Server P2P ID isn't ready yet; try again in a moment."))?;
     let f = hive.state.join("phone-token");
     let key = std::fs::read_to_string(&f).ok().filter(|k| k.len() >= 40).unwrap_or_else(|| {
         let k = random(32);
@@ -86,7 +75,7 @@ fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
         k
     });
     hive.start_phone();
-    Ok((format!("{}/phone/device", addr.replacen("http://", "ws://", 1)), key))
+    Ok((format!("iroh://{id}"), key))
 }
 
 fn ok_or(r: Result<Value, String>, code: u16) -> Res {
@@ -111,8 +100,15 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),
         ("GET", ["health"]) => return Res::json(&json!({"ok":true,"version":hive.version})),
         ("POST", ["api", "login"]) => {
-            if !owners(hive, &req) {
-                return Res::err(403, "Open your dashboard on your Tailscale account or Hive Server.");
+            let b = req.json();
+            let supplied = s(&b["token"]);
+            let ok = owners(hive, &req)
+                || authed(hive, &req)
+                || valid(hive, &supplied)
+                || phones(hive, &req)
+                || phone_token_matches(hive, &supplied);
+            if !ok {
+                return Res::err(403, "Open your dashboard on your Hive Server or pair with a Hive pairing link.");
             }
             return Res::json(&json!({"ok":true})).header(
                 "Set-Cookie",
@@ -153,15 +149,21 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             }
         }
         ("GET" | "DELETE", ["mcp", _]) => return Res::new(405, "application/json", "").header("Allow", "POST"),
-        ("POST", ["api", "pair", "tailnet"] | ["api", "phone", "tailnet"]) => {
-            if !owners(hive, &req) {
-                return Res::err(403, "Only your own Tailscale devices can join.");
-            }
-            if parts[1] == "phone" {
-                return phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t}))).unwrap_or_else(|e| e);
-            }
+        ("POST", ["api", "pair"] | ["api", "pair", "p2p"] | ["api", "pair", "tailnet"] | ["api", "pair", "phone"] | ["api", "phone", "tailnet"]) => {
             let b = req.json();
-            return Res::json(&json!({"token": new_token(hive, &format!("{}:{}", s(&b["kind"]), s(&b["name"])))}));
+            let allowed = owners(hive, &req) || crate::p2p::verify_pair_code(&hive.state, &s(&b["code"]));
+            if !allowed {
+                return Res::err(403, "Invalid or expired pairing code. Get a fresh link from Hive → Devices.");
+            }
+            if parts.contains(&"phone") {
+                return phone_pairing(hive)
+                    .map(|(u, t)| Res::json(&json!({"url":u,"token":t,"endpoint_id":crate::p2p::endpoint_id(&hive.state)})))
+                    .unwrap_or_else(|e| e);
+            }
+            return Res::json(&json!({
+                "token": new_token(hive, &format!("{}:{}", s(&b["kind"]), s(&b["name"]))),
+                "endpoint_id": crate::p2p::endpoint_id(&hive.state)
+            }));
         }
         ("GET", ["api", "server", "backup"]) => {
             if !(owners(hive, &req) || authed(hive, &req)) {
@@ -181,7 +183,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let (b, id) = (req.json(), |i: usize| parts.get(i).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0));
     match (m, parts.as_slice()) {
         ("GET", ["api", "me"]) => Res::json(&json!({"ok":true,"version":hive.version})),
-        ("GET", ["api", "server", "info"]) => Res::json(&json!({"address":crate::tailnet::address(&hive.state),"os":std::env::consts::OS,"engine":hive.engine_name(),"version":hive.version})),
+        ("GET", ["api", "pair", "ticket"]) => ok_or(crate::p2p::pair_ticket(&hive.state, false), 503),
+        ("POST", ["api", "pair", "ticket"]) => ok_or(crate::p2p::pair_ticket(&hive.state, true), 503),
+        ("GET", ["api", "server", "info"]) => Res::json(&json!({"address":crate::p2p::address(&hive.state),"endpoint_id":crate::p2p::endpoint_id(&hive.state),"os":std::env::consts::OS,"engine":hive.engine_name(),"version":hive.version})),
         ("POST", ["api", "server", "restore"]) => ok_or(crate::migrate::restore(&hive.state, &req.body).map(|()| json!({"ok":true})), 400),
         ("POST", ["api", "requests"]) => {
             let text = s(&b["text"]); if text.trim().is_empty() { return Res::err(400, "Say what you want."); }
@@ -268,7 +272,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
         ("POST", ["api", "files"]) => {
-            // JSON/base64 also works over the browser extension's string-only tailnet transport.
+            // JSON/base64 also works over the browser extension's string-only P2P transport.
             let data = if req.headers.get("content-type").is_some_and(|v| v.starts_with("application/json")) {
                 match hive_protocol::b64::decode(&s(&b["data"])) { Some(d) => d, None => return Res::err(400, "Invalid attachment data") }
             } else { req.body.clone() };
@@ -526,41 +530,42 @@ mod tests {
     #[test]
     fn only_the_owners_own_devices_and_this_computer_sign_in() {
         let (hive, state) = test_hive("owners", true);
-        std::fs::write(state.join("tailnet.json"), r#"{"address":"http://hive.tail1234.ts.net"}"#).unwrap();
-        let via = |h: &'static str| [("host", h), ("x-forwarded-for", "100.64.0.2"), ("x-hive-tailnet-owner", "1")];
+        let eid = "a".repeat(64);
+        std::fs::write(state.join("p2p.json"), json!({"id": eid, "address": format!("iroh://{eid}")}).to_string()).unwrap();
+        let ticket = crate::p2p::pair_ticket(&state, true).unwrap();
+        let code = ticket["code"].as_str().unwrap().to_string();
         let body = br#"{"kind":"mac","name":"Mac"}"#;
-        for path in ["/api/login", "/api/pair/tailnet"] {
-            for ok in [
-                via("hive.tail1234.ts.net"),
-                via("HIVE.tail1234.ts.net:80"),
-                via("hive"),
-                via("HIVE:80"),
-                via("100.101.1.2"),
-                via("[fd7a:115c:a1e0::1]"),
-            ] {
-                assert_eq!(handle(&hive, req("POST", path, &[], &ok, body, "127.0.0.1")).status, 200);
-            }
+        let with_code = json!({"kind":"android","name":"Pixel","code":code}).to_string().into_bytes();
+        let bad_code = br#"{"kind":"android","name":"Pixel","code":"wrongcode123456"}"#;
+        for path in ["/api/login", "/api/pair"] {
             for here in ["127.0.0.1:8790", "localhost:8790", "[::1]:8790"] {
                 assert_eq!(handle(&hive, req("POST", path, &[], &[("host", here)], body, "127.0.0.1")).status, 200);
             }
             for bad in [
-                req(
-                    "POST",
-                    path,
-                    &[],
-                    &[("host", "hive.tail1234.ts.net"), ("x-forwarded-for", "100.64.0.3")],
-                    body,
-                    "127.0.0.1",
-                ),
-                req("POST", path, &[], &via("evil.example"), body, "127.0.0.1"),
-                req("POST", path, &[], &via("hive.other.ts.net"), body, "127.0.0.1"),
+                req("POST", path, &[], &[("host", "127.0.0.1:8790"), ("x-forwarded-for", "100.64.0.3")], body, "127.0.0.1"),
+                req("POST", path, &[], &[("host", "evil.example")], body, "127.0.0.1"),
                 req("POST", path, &[], &[("host", "127.0.0.1:9999")], body, "127.0.0.1"),
-                req("POST", path, &[], &[("x-hive-tailnet-owner", "1")], body, "192.0.2.1"),
+                req("POST", path, &[], &[("host", "127.0.0.1:8790")], body, "iroh:bbbb"),
+                req("POST", path, &[], &[("host", "hive")], bad_code, "iroh:bbbb"),
             ] {
                 assert_eq!(handle(&hive, bad).status, 403);
             }
         }
-        let login = handle(&hive, req("POST", "/api/login", &[], &via("hive.tail1234.ts.net"), body, "127.0.0.1"));
+        // Remote Iroh peer with valid owner pairing code succeeds and gets a valid bearer token.
+        let paired = handle(&hive, req("POST", "/api/pair", &[], &[("host", "hive")], &with_code, "iroh:bbbb"));
+        assert_eq!(paired.status, 200);
+        let pv: Value = serde_json::from_slice(&paired.body).unwrap();
+        let remote_tok = pv["token"].as_str().unwrap();
+        assert!(valid(&hive, remote_tok));
+        // Remote Iroh peer can exchange its paired token for a dashboard cookie via /api/login.
+        let remote_login = handle(
+            &hive,
+            req("POST", "/api/login", &[], &[("host", "127.0.0.1:8791")], json!({"token":remote_tok}).to_string().as_bytes(), "iroh:bbbb"),
+        );
+        assert_eq!(remote_login.status, 200);
+        assert!(remote_login.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.starts_with("hive=")));
+        // Local login sets valid cookie.
+        let login = handle(&hive, req("POST", "/api/login", &[], &[("host", "127.0.0.1:8790")], body, "127.0.0.1"));
         let t = login
             .headers
             .iter()
@@ -634,7 +639,8 @@ mod tests {
         assert!(
             bak.status == 200 && bak.ctype == "application/vnd.sqlite3" && bak.body.starts_with(b"SQLite format 3\0")
         );
-        *hive.moved_to.lock().unwrap() = Some("http://hive-1.tail1234.ts.net".into());
+        let moved_id = format!("iroh://{}", "b".repeat(64));
+        *hive.moved_to.lock().unwrap() = Some(moved_id.clone());
         let moved = handle(
             &hive,
             req(
@@ -648,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             (moved.status, serde_json::from_slice::<Value>(&moved.body).unwrap()["moved_to"].clone()),
-            (410, json!("http://hive-1.tail1234.ts.net"))
+            (410, json!(moved_id))
         );
         std::fs::remove_dir_all(state).ok();
     }

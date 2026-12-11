@@ -1,8 +1,7 @@
-// HiveApp framework: Dashboard UI, WebSocket Link, Tailnet Pairing, and embedded libtailscale node.
+// HiveApp framework: Dashboard UI, WebSocket Link, P2P Pairing, and embedded Iroh QUIC proxy.
 import CoreText
 import Foundation
-import Network
-import Tailscale
+import HiveP2p
 import UIKit
 import WebKit
 
@@ -44,7 +43,7 @@ import WebKit
     }
 
     private let status = UILabel(), control = UILabel(), card = UIView(), actions = UIStackView()
-    private let signIn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system)
+    private let connectBtn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system)
     private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
     private var shown: URL?, page = "nothing yet"
 
@@ -77,8 +76,8 @@ import WebKit
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark; view.backgroundColor = Dashboard.bg
         status.numberOfLines = 0; status.font = Dashboard.font(13)
-        Dashboard.pill(signIn, "Sign in with Tailscale", primary: true)
-        signIn.addAction(UIAction { _ in if let u = Tailnet.shared.loginURL { UIApplication.shared.open(u) } }, for: .touchUpInside)
+        Dashboard.pill(connectBtn, "Connect to Hive", primary: true)
+        connectBtn.addAction(UIAction { [weak self] _ in self?.promptConnect() }, for: .touchUpInside)
         var r = UIButton.Configuration.plain()
         r.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
         r.baseForegroundColor = Dashboard.muted; r.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 0)
@@ -86,9 +85,9 @@ import WebKit
         reload.addAction(UIAction { [weak self] _ in Dashboard.taps += 1; guard let self else { return }; self.shown = nil; Link.shared.retryNow(); self.refresh() }, for: .touchUpInside)
         Dashboard.pill(install, "Update Hive", primary: false)
         install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
-        for b in [install, signIn, reload] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        for b in [install, connectBtn, reload] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
         let top = UIStackView(arrangedSubviews: [status, reload]); top.alignment = .center; top.spacing = 8
-        for v in [signIn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
+        for v in [connectBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
         control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; control.translatesAutoresizingMaskIntoConstraints = false
         card.backgroundColor = Dashboard.surface; card.layer.cornerRadius = 16; card.layer.borderWidth = 1; card.layer.borderColor = Dashboard.line.cgColor; card.addSubview(control)
         NSLayoutConstraint.activate([control.topAnchor.constraint(equalTo: card.topAnchor, constant: 12), control.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
@@ -100,8 +99,25 @@ import WebKit
         NSLayoutConstraint.activate([bar.topAnchor.constraint(equalTo: g.topAnchor), bar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
             bar.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16), web.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4),
             web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor), web.bottomAnchor.constraint(equalTo: g.bottomAnchor)])
-        NotificationCenter.default.addObserver(forName: Tailnet.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
+        NotificationCenter.default.addObserver(forName: P2p.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         refresh()
+    }
+
+    private func promptConnect() {
+        guard presentedViewController == nil else { return }
+        let a = UIAlertController(title: "Connect to Hive", message: "Open Hive → Devices on your Hive Server and copy its pairing link (hive://…).", preferredStyle: .alert)
+        a.addTextField { tf in
+            tf.placeholder = "hive://…"
+            tf.autocorrectionType = .no; tf.autocapitalizationType = .none; tf.keyboardType = .URL
+            if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               Pairing.parseTicket(clip)?.code.isEmpty == false { tf.text = clip }
+        }
+        a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        a.addAction(UIAlertAction(title: "Connect", style: .default) { _ in
+            let raw = a.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !raw.isEmpty { Link.shared.pair(ticket: raw) }
+        })
+        present(a, animated: true)
     }
 
     private func updateHive() {
@@ -122,14 +138,13 @@ import WebKit
 
     private func refresh() {
         let link = Link.shared
-        status.text = link.connected ? link.pairing?.host : link.summary; status.textColor = link.connected ? Dashboard.faint : Dashboard.muted
-        signIn.isHidden = Tailnet.shared.loginURL == nil || Tailnet.shared.running
-        install.isHidden = link.update == nil; actions.isHidden = signIn.isHidden && install.isHidden
+        status.text = link.connected ? link.pairing?.label : link.summary; status.textColor = link.connected ? Dashboard.faint : Dashboard.muted
+        connectBtn.isHidden = link.pairing != nil && !link.refused
+        install.isHidden = link.update == nil; actions.isHidden = connectBtn.isHidden && install.isHidden
         control.text = link.control; card.isHidden = link.calls != nil || link.control.isEmpty
-        guard let p = Link.shared.pairing, Tailnet.shared.running, shown != p.dashboard else { return }
-        web.configuration.websiteDataStore.proxyConfigurations = Tailnet.shared.proxy.map { [$0] } ?? []
-        shown = p.dashboard; page = "loading \(p.host)"; reload.configuration?.showsActivityIndicator = true
-        web.load(URLRequest(url: p.dashboard, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
+        guard let p = link.pairing, let dash = link.dashboardURL, shown != dash else { return }
+        shown = dash; page = "loading \(p.label)"; reload.configuration?.showsActivityIndicator = true
+        web.load(URLRequest(url: dash, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { reload.configuration?.showsActivityIndicator = false; page = "loaded \(webView.url?.host ?? "the probe's page")" }
@@ -152,18 +167,20 @@ import WebKit
     static let protocolVersion = 1
     var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { changed() } }
     @objc public var control = "" { didSet { changed() } }
-    private(set) var pairing: Pairing?, connected = false, refused = false, update: URL?
-    private var session: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0
-    private let auto = TailnetPairing()
+    private(set) var pairing: Pairing?, connected = false, refused = false, update: URL?, pairNote = ""
+    private var session: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false
+    private(set) var activeBase: URL?
     static var version: String { (Bundle.main.object(forInfoDictionaryKey: "HiveVersion") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "dev" }
+
+    var dashboardURL: URL? {
+        guard let p = pairing, let base = activeBase else { return nil }
+        let encoded = p.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? p.token
+        return URL(string: "\(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/#key=\(encoded)")
+    }
 
     @objc public func start() {
         pairing = Pairing.load()
-        NotificationCenter.default.addObserver(forName: Tailnet.changed, object: nil, queue: .main) { [weak self] _ in
-            if let self, self.socket == nil, !self.failing, self.pairing != nil, Tailnet.shared.running { self.connect() }
-        }
         connect()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.lookForPairing() }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let ws = self?.socket else { return }
             ws.sendPing { err in DispatchQueue.main.async { guard let self else { return }; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
@@ -171,40 +188,80 @@ import WebKit
     }
 
     func retryNow() {
-        Tailnet.shared.start(); Tailnet.shared.pollNow()
-        if pairing == nil || failing { lookForPairing(force: true) } else if socket == nil { connect() }
+        if socket == nil, pairing != nil { connect() }
     }
 
-    private func lookForPairing(force: Bool = false) {
-        if let saved = Pairing.load(), saved != pairing { adopt(saved); return }
-        guard pairing == nil || failing else { return }
-        if pairing == nil { Tailnet.shared.start() }
-        let prev = pairing
-        auto.look(savedHost: prev?.host, force: force) { [weak self] found in
-            guard let self, self.pairing == prev, Pairing.load() == prev, (prev == nil || self.failing), found != prev else { return }
-            found.save(); self.adopt(found)
+    func pair(ticket raw: String) {
+        guard !busy else { return }
+        guard let t = Pairing.parseTicket(raw), !t.code.isEmpty else {
+            pairNote = "Paste a valid hive://<id>#<code> link from Hive → Devices."
+            changed(); return
+        }
+        busy = true; pairNote = "Connecting peer-to-peer…"; changed()
+        DispatchQueue.global().async { [weak self] in
+            guard let base = P2p.shared.start(endpointId: t.endpointId) else {
+                DispatchQueue.main.async {
+                    self?.busy = false
+                    self?.pairNote = "P2P failed: \(P2p.shared.lastError)"
+                    self?.changed()
+                }
+                return
+            }
+            var r = URLRequest(url: base.appendingPathComponent("api/pair/phone"))
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try? JSONSerialization.data(withJSONObject: ["code": t.code, "kind": "phone", "name": UIDevice.current.name])
+            let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 20
+            URLSession(configuration: cfg).dataTask(with: r) { data, res, err in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.busy = false
+                    if let err { self.pairNote = "Couldn't reach Hive Server: \(err.localizedDescription)"; self.changed(); return }
+                    let st = (res as? HTTPURLResponse)?.statusCode ?? 0
+                    let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                    guard st == 200, let tok = obj["token"] as? String, tok.count >= 40 else {
+                        self.pairNote = (obj["error"] as? String) ?? "Hive Server refused pairing (HTTP \(st))."
+                        self.changed(); return
+                    }
+                    let found = Pairing(endpointId: t.endpointId, token: tok)
+                    found.save(); self.pairNote = ""; self.adopt(found)
+                }
+            }.resume()
         }
     }
 
     private func adopt(_ found: Pairing) {
-        pairing = found; update = nil; refused = false; failing = false; retry = 0; connected = false
+        pairing = found; update = nil; refused = false; failing = false; retry = 0; connected = false; activeBase = nil
         let old = socket; socket = nil; old?.cancel(with: .goingAway, reason: nil); session?.invalidateAndCancel(); session = nil
         changed(); connect()
     }
 
     private func connect() {
         guard socket == nil, let p = pairing else { return }
-        if !Tailnet.shared.running { Tailnet.shared.start(); return }
-        if session == nil {
-            let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30
-            if let proxy = Tailnet.shared.proxy { cfg.proxyConfigurations = [proxy] }
-            session = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
+        DispatchQueue.global().async { [weak self] in
+            guard let base = P2p.shared.start(endpointId: p.endpointId) else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pairNote = "P2P failed: \(P2p.shared.lastError)"; self.changed()
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self, self.socket == nil, self.pairing == p else { return }
+                self.activeBase = base; self.changed()
+                if self.session == nil {
+                    let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30
+                    self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
+                }
+                var comps = URLComponents(url: base.appendingPathComponent("phone/device"), resolvingAgainstBaseURL: false)!
+                comps.scheme = "ws"
+                var r = URLRequest(url: comps.url!)
+                r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("phone:iphone", forHTTPHeaderField: "X-Hive-Node")
+                r.setValue(Link.version, forHTTPHeaderField: "X-Hive-Version"); r.setValue(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, forHTTPHeaderField: "X-Hive-Build")
+                r.setValue("\(Link.protocolVersion)", forHTTPHeaderField: "X-Hive-Protocol")
+                let ws = self.session!.webSocketTask(with: r); ws.maximumMessageSize = 2 << 20; self.socket = ws; ws.resume(); self.receive(ws)
+            }
         }
-        var r = URLRequest(url: p.url)
-        r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("phone:iphone", forHTTPHeaderField: "X-Hive-Node")
-        r.setValue(Link.version, forHTTPHeaderField: "X-Hive-Version"); r.setValue(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, forHTTPHeaderField: "X-Hive-Build")
-        r.setValue("\(Link.protocolVersion)", forHTTPHeaderField: "X-Hive-Protocol")
-        let ws = session!.webSocketTask(with: r); ws.maximumMessageSize = 2 << 20; socket = ws; ws.resume(); receive(ws)
     }
 
     public func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol p: String?) {
@@ -215,22 +272,21 @@ import WebKit
     @objc public func saveDeveloperIdentity(_ device: String) { UserDefaults.standard.set(device, forKey: "HiveIdentityToSend"); sendDeveloperIdentity() }
 
     private func sendDeveloperIdentity() {
-        guard connected, let dev = UserDefaults.standard.string(forKey: "HiveIdentityToSend"), let p = pairing, let session,
+        guard connected, let dev = UserDefaults.standard.string(forKey: "HiveIdentityToSend"), let p = pairing, let base = activeBase, let session,
               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
               let id = try? Data(contentsOf: docs.appendingPathComponent("developer-pairing.plist")) else { return }
-        var r = URLRequest(url: p.dashboard.appendingPathComponent("phone/bootstrap/\(dev)"))
+        var r = URLRequest(url: base.appendingPathComponent("phone/bootstrap/\(dev)"))
         r.httpMethod = "POST"; r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("application/x-plist", forHTTPHeaderField: "Content-Type"); r.httpBody = id
         session.dataTask(with: r) { _, res, _ in if let c = (res as? HTTPURLResponse)?.statusCode, c == 200 || c == 409 { UserDefaults.standard.removeObject(forKey: "HiveIdentityToSend") } }.resume()
     }
 
-    private func changed() { NotificationCenter.default.post(name: Tailnet.changed, object: nil) }
+    private func changed() { NotificationCenter.default.post(name: P2p.changed, object: nil) }
 
     var summary: String {
-        let t = Tailnet.shared
-        guard let p = pairing else { return !t.running ? "Use the same Tailscale account as your Hive Server." : (auto.note.isEmpty ? "Looking for your Hive Server…" : auto.note) }
-        if !t.running { return t.loginURL != nil ? "Sign in with Tailscale to reach your Hive Server." : t.state.hasPrefix("Tailscale didn't") ? t.state : "Starting Tailscale…" }
-        if refused { return "\(p.host) turned this phone down. Hive is asking again." }
-        return connected ? "Connected to \(p.host)." : "Connecting to \(p.host)…"
+        if !pairNote.isEmpty { return pairNote }
+        guard let p = pairing else { return "Tap Connect to Hive and paste your pairing link from Devices." }
+        if refused { return "\(p.label) turned this phone down. Tap Connect to Hive with a fresh link." }
+        return connected ? "Connected to \(p.label)." : "Connecting peer-to-peer to \(p.label)…"
     }
 
     private func reconnect(_ ws: URLSessionWebSocketTask) {
@@ -289,160 +345,71 @@ import WebKit
     }
 }
 
+struct Ticket: Equatable { let endpointId: String; let code: String }
+
 struct Pairing: Equatable {
     static var saved: URL { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/phone-relay.json") }
-    let url: URL; let token: String
-    var host: String { url.host ?? "" }
-    var tailnet: Bool {
-        let h = host.lowercased(), p = h.split(separator: ".").compactMap { Int($0) }
-        return h.hasSuffix(".ts.net") || (p.count == 4 && p[0] == 100 && (64..<128).contains(p[1]))
+    let endpointId: String; let token: String
+    var label: String { "iroh:\(endpointId.prefix(8))…" }
+
+    static func isHex64(_ s: String) -> Bool {
+        s.count == 64 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
     }
-    var dashboard: URL {
-        var c = URLComponents(url: url, resolvingAgainstBaseURL: false)!; c.scheme = "http"; c.path = String(c.path.dropLast("phone/device".count)); c.query = nil; return c.url!
+
+    static func parseTicket(_ raw: String) -> Ticket? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rest: String
+        if s.lowercased().hasPrefix("hive://") { rest = String(s.dropFirst(7)) }
+        else if s.lowercased().hasPrefix("iroh://") { rest = String(s.dropFirst(7)) }
+        else { rest = s }
+        let host: String; let code: String
+        if let i = rest.firstIndex(of: "#") {
+            host = String(rest[..<i]); code = String(rest[rest.index(after: i)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let i = rest.firstIndex(of: "?") {
+            host = String(rest[..<i])
+            let qs = String(rest[rest.index(after: i)...])
+            code = qs.split(separator: "&").first(where: { $0.hasPrefix("code=") }).map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        } else {
+            host = rest; code = ""
+        }
+        let id = host.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard isHex64(id) else { return nil }
+        return Ticket(endpointId: id, code: code)
     }
+
     static func checked(_ json: Any?) -> Pairing? {
-        guard let d = json as? [String: Any], let ep = d["url"] as? String, let tok = d["token"] as? String, (40...512).contains(tok.count),
-              let u = URL(string: ep), u.scheme == "ws", !(u.host ?? "").isEmpty, u.path.hasSuffix("/device") else { return nil }
-        let p = Pairing(url: u, token: tok); return p.tailnet ? p : nil
+        guard let d = json as? [String: Any], let tok = d["token"] as? String, (40...512).contains(tok.count) else { return nil }
+        let rawId = (d["endpoint_id"] as? String) ?? (d["url"] as? String) ?? ""
+        guard let t = parseTicket(rawId) else { return nil }
+        return Pairing(endpointId: t.endpointId, token: tok)
     }
+
     static func load() -> Pairing? { (try? Data(contentsOf: saved)).flatMap { checked(try? JSONSerialization.jsonObject(with: $0)) } }
-    func save() { try? (try? JSONSerialization.data(withJSONObject: ["url": url.absoluteString, "token": token]))?.write(to: Pairing.saved, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+    func save() { try? (try? JSONSerialization.data(withJSONObject: ["endpoint_id": endpointId, "token": token]))?.write(to: Pairing.saved, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
 }
 
-final class TailnetPairing {
-    private var busy = false, last = Date.distantPast
-    private(set) var note = ""
-    private func setNote(_ n: String) { guard note != n else { return }; note = n; NotificationCenter.default.post(name: Tailnet.changed, object: nil) }
-
-    func look(savedHost: String?, force: Bool = false, _ found: @escaping (Pairing) -> Void) {
-        guard !busy, Tailnet.shared.running, let proxy = Tailnet.shared.proxy, force || last.timeIntervalSinceNow < -10 else { return }
-        let st = Tailnet.shared.status, targets = Tailnet.hiveTargets(in: st, savedHost: savedHost)
-        guard !targets.isEmpty else {
-            if let first = Tailnet.offlineHives(in: st).first { setNote("Your Hive Server (\(first)) is offline. Start it, then reload.") }
-            else if st["Peer"] != nil { setNote("No Hive Server is on this Tailscale account yet. Start one with the same account, then reload.") }
-            return
-        }
-        busy = true; last = Date()
-        let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 8; cfg.proxyConfigurations = [proxy]
-        let session = URLSession(configuration: cfg)
-        Task {
-            enum Outcome { case paired(Pairing), failed(String) }
-            var pairing: Pairing?, failure: String?
-            await withTaskGroup(of: Outcome.self) { group in
-                for hostList in targets {
-                    group.addTask {
-                        var err = "no response"
-                        for host in hostList {
-                            guard let base = URL(string: "http://\(host)") else { continue }
-                            do {
-                                let (h, _) = try await session.data(from: base.appendingPathComponent("health"))
-                                guard (try? JSONSerialization.jsonObject(with: h) as? [String: Any])?["ok"] as? Bool == true else { err = "\(host) is not a Hive Server"; continue }
-                            } catch { err = "\(host): \(error.localizedDescription)"; continue }
-                            var r = URLRequest(url: base.appendingPathComponent("api/phone/tailnet")); r.httpMethod = "POST"
-                            do {
-                                let (b, res) = try await session.data(for: r), code = (res as? HTTPURLResponse)?.statusCode ?? 0
-                                guard code == 200 else { let m = (try? JSONSerialization.jsonObject(with: b) as? [String: Any])?["error"] as? String; err = "\(host) refused pairing (HTTP \(code)\(m.map { ": \($0)" } ?? ""))"; continue }
-                                let cand = Pairing.checked(try? JSONSerialization.jsonObject(with: b))
-                                if let savedHost, cand?.host.caseInsensitiveCompare(savedHost) != .orderedSame { err = "\(host) returned a different server address"; continue }
-                                if let cand { return .paired(cand) }
-                                err = "\(host) returned an invalid pairing"
-                            } catch { err = "\(host): \(error.localizedDescription)" }
-                        }
-                        return .failed(err)
-                    }
-                }
-                for await o in group { switch o { case .paired(let p): if pairing == nil { pairing = p; group.cancelAll() }; case .failed(let e): if failure == nil { failure = e } } }
-            }
-            session.invalidateAndCancel()
-            let (res, det) = (pairing, failure)
-            await MainActor.run {
-                self.busy = false
-                if let res { self.setNote(""); found(res) }
-                else if let det { self.setNote("Couldn’t connect to your Hive Server (\(det)). Reload to try again.") }
-            }
-        }
-    }
-}
-
-final class Tailnet {
-    static let shared = Tailnet()
+final class P2p {
+    static let shared = P2p()
     static let changed = Notification.Name("hive.changed")
-    var hostname = "hive-phone"
-    private(set) var state = "", loginURL: URL?, proxy: ProxyConfiguration?, status: [String: Any] = [:]
-    private var sd: Int32 = -1, polling = false
-    var running: Bool { proxy != nil }
+    private let lock = NSLock()
+    private(set) var activeId = "", port = 0, lastError = ""
+    var running: Bool { port > 0 }
 
-    func start() {
-        guard sd < 0 else { return }
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("tailscale")
+    func start(endpointId: String) -> URL? {
+        let id = endpointId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock(); defer { lock.unlock() }
+        if id == activeId, port > 0 { return URL(string: "http://127.0.0.1:\(port)") }
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("p2p")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let s = tailscale_new(); tailscale_set_dir(s, dir.path); tailscale_set_hostname(s, hostname); tailscale_set_logfd(s, -1)
-        guard tailscale_start(s) == 0 else { update("Tailscale didn't start: \(Tailnet.error(s))", nil, nil); return }
-        sd = s
-        DispatchQueue.global().async { _ = tailscale_up(s) }
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
-        poll()
-    }
-
-    func pollNow() { poll() }
-
-    private func poll() {
-        guard sd >= 0, !polling else { return }
-        polling = true; let (s, needProxy) = (sd, proxy == nil)
-        DispatchQueue.global().async {
-            var out: UnsafeMutablePointer<CChar>?, st: [String: Any] = [:]
-            if tailscale_status_json(s, &out) == 0, let out { st = (try? JSONSerialization.jsonObject(with: Data(bytes: out, count: strlen(out)))) as? [String: Any] ?? [:]; free(out) }
-            let state = st["BackendState"] as? String ?? ""
-            let login = (st["AuthURL"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
-            let proxy = state == "Running" && needProxy ? Tailnet.loopback(s) : nil
-            DispatchQueue.main.async { self.polling = false; self.status = st; self.update(state, state == "Running" ? nil : login, proxy) }
+        var err = [CChar](repeating: 0, count: 256)
+        let p = Int(hive_p2p_start(dir.path, id, &err, err.count))
+        if p > 0 {
+            activeId = id; port = p; lastError = ""
+            DispatchQueue.main.async { NotificationCenter.default.post(name: P2p.changed, object: nil) }
+            return URL(string: "http://127.0.0.1:\(p)")
         }
+        lastError = String(cString: err)
+        DispatchQueue.main.async { NotificationCenter.default.post(name: P2p.changed, object: nil) }
+        return nil
     }
-
-    private func update(_ state: String, _ login: URL?, _ proxy: ProxyConfiguration?) {
-        let before = (self.state, loginURL, running)
-        self.state = state; loginURL = login; if let proxy { self.proxy = proxy }
-        if before != (self.state, loginURL, running) { NotificationCenter.default.post(name: Tailnet.changed, object: nil) }
-    }
-
-    private static func isHive(_ n: String) -> Bool { n.hasPrefix("hive") && !n.hasPrefix("hive-app") && !n.hasPrefix("hive-phone") && !n.hasPrefix("hive-browser") }
-    private static func rank(_ n: String) -> (Int, String) {
-        if n == "hive" { return (0, n) }
-        if n.hasPrefix("hive-"), !n.dropFirst(5).isEmpty, n.dropFirst(5).allSatisfy(\.isNumber) { return (1, n) }
-        if n == "hive-server" || n.hasPrefix("hive-server-") { return (2, n) }
-        return (3, n)
-    }
-    private static func hosts(_ p: [String: Any], magicDNS: Bool) -> [String] {
-        var o: [String] = []
-        if magicDNS, var d = p["DNSName"] as? String { if d.hasSuffix(".") { d.removeLast() }; if !d.isEmpty { o.append(d) } }
-        for ip in p["TailscaleIPs"] as? [String] ?? [] where !ip.isEmpty && !ip.contains(":") && !o.contains(ip) { o.append(ip) }
-        return o
-    }
-    static func hives(in st: [String: Any], savedHost: String? = nil) -> [String] { hiveTargets(in: st, savedHost: savedHost).compactMap(\.first) }
-    static func hiveTargets(in st: [String: Any], savedHost: String? = nil) -> [[String]] {
-        if let savedHost { return [[savedHost]] }
-        let mdns = (st["CurrentTailnet"] as? [String: Any])?["MagicDNSEnabled"] as? Bool ?? true
-        return (st["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }.compactMap { p -> ((Int, String), [String])? in
-            let n = (p["HostName"] as? String ?? "").lowercased()
-            guard p["Online"] as? Bool == true, isHive(n) else { return nil }
-            let hs = hosts(p, magicDNS: mdns); return hs.isEmpty ? nil : (rank(n), hs)
-        }.sorted { $0.0 < $1.0 }.map(\.1)
-    }
-    static func offlineHives(in st: [String: Any]) -> [String] {
-        (st["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }.compactMap { p -> ((Int, String), String)? in
-            let raw = p["HostName"] as? String ?? "", n = raw.lowercased()
-            guard p["Online"] as? Bool != true, isHive(n) else { return nil }
-            return (rank(n), raw)
-        }.sorted { $0.0 < $1.0 }.map(\.1)
-    }
-    private static func loopback(_ s: Int32) -> ProxyConfiguration? {
-        var addr = [CChar](repeating: 0, count: 64), cred = [CChar](repeating: 0, count: 33), api = [CChar](repeating: 0, count: 33)
-        guard tailscale_loopback(s, &addr, addr.count, &cred, &api) == 0 else { return nil }
-        let a = String(cString: addr)
-        guard let c = a.lastIndex(of: ":"), let port = UInt16(a[a.index(after: c)...]), let p = NWEndpoint.Port(rawValue: port) else { return nil }
-        let host = String(a[..<c]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        let proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: NWEndpoint.Host(host), port: p))
-        proxy.applyCredential(username: "tsnet", password: String(cString: cred)); return proxy
-    }
-    private static func error(_ s: Int32) -> String { var b = [CChar](repeating: 0, count: 256); return tailscale_errmsg(s, &b, b.count) == 0 ? String(cString: b) : "unknown error" }
 }

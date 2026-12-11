@@ -6,15 +6,15 @@
 :root{color-scheme:dark;--bg:#14110f;--surface:#1c1916;--surface-2:#25211d;--fg:#f6f1e6;--muted:#b5ada2;--faint:#8a8277;--honey:#f0b43a;--honey-hover:#f6c358;--ink:#1d1404;--link:#e8c58c;--alert:#f08a6c;--line:#2d2924;--line-strong:#48413a;--good:#8fc79a}
 *{box-sizing:border-box;scrollbar-width:none}::-webkit-scrollbar{display:none}[hidden]{display:none!important}
 body{width:360px;margin:0;padding:14px;background:var(--bg);color:var(--fg);font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-button,textarea{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{color:var(--link);text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent);text-underline-offset:3px}a:hover{text-decoration-color:currentColor}
+button,textarea,input{font:inherit;color:inherit}button{cursor:pointer}p{margin:0}a{color:var(--link);text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent);text-underline-offset:3px}a:hover{text-decoration-color:currentColor}
 :focus-visible{outline:2px solid var(--honey);outline-offset:2px;border-radius:6px}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);font-size:13.5px;font-weight:550;text-decoration:none;color:var(--fg)}
 .btn:hover{background:var(--surface-2)}
 .btn.primary{min-height:38px;padding:0 18px;border-color:var(--honey);background:var(--honey);color:var(--ink);font-weight:650}.btn.primary:hover{background:var(--honey-hover)}
 #pair{display:grid;justify-items:start;gap:10px}#pair:not(:has(> :not([hidden]):not(:empty))){display:none}
 #pair img{width:48px;height:48px;border-radius:12px}#server{font-size:17px;font-weight:650;letter-spacing:-.015em}#server:empty,#pairNote:empty,#reply:empty,#rulesNote:empty,#dashboardNote:empty{display:none}
-#pairNote,#rulesNote,#dashboardNote{font-size:13px;color:var(--muted)}#serverChoices{display:flex;flex-wrap:wrap;gap:6px}#serverChoices:empty{display:none}
-#serverChoices button{min-height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);font-size:13.5px;font-weight:550}
+#pairNote,#rulesNote,#dashboardNote{font-size:13px;color:var(--muted)}
+#ticketForm{display:flex;width:100%;gap:8px}#ticket{flex:1;min-width:0;height:38px;padding:0 12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--surface);outline:0}#ticket:focus{border-color:var(--honey)}#ticket::placeholder{color:var(--faint)}
 #main{display:grid;gap:12px}#pair:not([hidden])+#main:not([hidden]){margin-top:12px}
 .box{display:flex;align-items:flex-end;gap:8px;padding:8px 8px 8px 14px;border-radius:20px;background:var(--surface);border:1px solid var(--line-strong);cursor:text}
 .box textarea{flex:1;min-width:0;height:52px;padding:0;margin:4px 0;border:0;outline:0;resize:none;background:none;font-size:15px;line-height:22px}.box textarea::placeholder{color:var(--faint)}
@@ -30,7 +30,12 @@ footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px;fo
 #host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#dashboardNote{flex-basis:100%}
 .attachment{display:inline-flex;align-items:center;gap:5px;margin:3px;padding:5px;border:1px solid var(--line);border-radius:8px;font-size:12px;overflow-wrap:anywhere}.attachment img{width:40px;height:40px;object-fit:cover}.attachment button{background:none;border:0}.row[role=button]{cursor:pointer}
 </style>
-<div id="pair"><img id="logo" src="icon.png" alt="" hidden><p id="server"></p><button id="join" class="btn primary" hidden>Sign in with Tailscale</button><p id="pairNote" role="status"></p><a id="loginLink" target="_blank" rel="noopener" hidden>Continue Tailscale sign-in</a><button id="discover" class="btn" hidden>Find another Hive server</button><div id="serverChoices"></div></div>
+<div id="pair">
+  <img id="logo" src="icon.png" alt="" hidden>
+  <p id="server"></p>
+  <form id="ticketForm" hidden><input id="ticket" placeholder="Paste hive://… pairing link" autocomplete="off"><button id="join" class="btn primary" type="submit">Connect</button></form>
+  <p id="pairNote" role="status"></p>
+</div>
 <div id="main" hidden>
   <div id="attachments"></div><input id="files" type="file" multiple hidden><form id="ask" class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="text" placeholder="Ask Orchestrator about this page…" aria-label="Message" autofocus></textarea><button id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></form>
   <p id="reply" role="status"></p>

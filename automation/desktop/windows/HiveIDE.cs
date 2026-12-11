@@ -112,6 +112,7 @@ public sealed class MainWindow : Window {
     private long _now;
     private string? _selectedChange, _selectedFile;
     private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _reinstalling;
+    private string _pairTicket = "";
     private readonly List<JsonNode> _rawRows = [];
     private Process? _daemon;
     private System.Windows.Forms.NotifyIcon? _tray;
@@ -389,7 +390,7 @@ public sealed class MainWindow : Window {
                 _sideSig = sideSig; RenderSidebar(); RenderHeader(); RenderNeeds();
                 if (_page == "chat" && Waiting != _wasWaiting) RenderChat(false);
             }
-            var pageSig = $"{_page}|{_rulesTab}|{_reinstalling}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_reinstalling}|{_pairTicket}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}"), "knowledge" => _facts.Select(x => x.Key + x.Value),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"), _ => Enumerable.Empty<string>()
             });
@@ -517,6 +518,14 @@ public sealed class MainWindow : Window {
             _chatScroll.UpdateLayout();
             _chatScroll.ScrollToVerticalOffset(offset + _chatScroll.ExtentHeight - height);
             _loadingOlder = false;
+        }
+    }
+
+    private async Task LoadPairTicketAsync(bool rotate) {
+        var res = await ApiAsync(rotate ? "POST" : "GET", "/api/pair/ticket", rotate ? new { } : null);
+        if (res != null) {
+            var t = Str(res, "ticket");
+            if (t.Length > 0) { _pairTicket = t; if (rotate) SetStatus("Generated a new pairing code."); RenderPage(); }
         }
     }
 
@@ -962,6 +971,15 @@ public sealed class MainWindow : Window {
                 _pageStack.Children.Add(CardBox(rows));
             }
         } else if (_page == "devices") {
+            if (_pairTicket.Length == 0) _ = LoadPairTicketAsync(false);
+            _pageStack.Children.Add(Section("Connect another device"));
+            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } }, primary: true);
+            copyBtn.IsEnabled = _pairTicket.Length > 0;
+            var newBtn = Pill("New code", () => LoadPairTicketAsync(true)); newBtn.Margin = new(8, 0, 0, 0);
+            var pairBtns = Row(0, 0, 0, 0); pairBtns.Children.Add(copyBtn); pairBtns.Children.Add(newBtn);
+            var pairText = new StackPanel { Margin = new(0, 10, 12, 10) };
+            AddChildren(pairText, Lbl("Peer-to-peer pairing link", Fg, 14, true), Lbl(_pairTicket.Length > 0 ? _pairTicket : "Starting P2P endpoint…", Faint, 11.5, m: new(0, 2, 0, 0)));
+            _pageStack.Children.Add(CardBox(new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(pairBtns, Dock.Right), pairText } }));
             _pageStack.Children.Add(Section("Hive Server"));
             var reinstallBtn = Pill(_reinstalling ? "Reinstalling…" : "Reinstall", ReinstallServerAsync);
             reinstallBtn.IsEnabled = !_reinstalling;
