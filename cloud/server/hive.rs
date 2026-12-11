@@ -245,7 +245,7 @@ pub(crate) const PHONE_ID: &str = "phone-iphone";
 const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
 const RECHECK: &str = "Before stopping for the owner: is this truly only theirs (a decision, one-way door, or biometric)? If you need another device node, call request_help(kind=\"capability\", ...). Otherwise keep going; if truly theirs, end the same way again.";
 const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP server. End every turn by calling `end_turn` (or outputting the end JSON) with done=true+outcome or done=false+why+need.";
-const VM_NOTES: &str = "- VM shell (Ubuntu, root). Screen Xvfb :99 (`DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99`; `vm-chrome`, `vm-shot`, xdotool). Tier 0 vault: `hive-cred list`, `type_password`. Shared files: /var/lib/hive/files.";
+const VM_NOTES: &str = "- VM shell (Ubuntu, root). Screen Xvfb :99 (`DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99`; `vm-chrome`, `vm-shot`, xdotool). Credential vault: `hive-cred list`, `type_password`. Shared files: /var/lib/hive/files.";
 
 pub(crate) fn node_online(n: &Value) -> bool {
     n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_phone::connected())
@@ -965,7 +965,7 @@ impl Hive {
             }
             let hint = crate::memory::format_playbooks_hint(&pbs);
             if !hint.is_empty() {
-                t += &format!("\nVerified site playbook(s) (Tier 2):\n{hint}\n");
+                t += &format!("\nVerified site playbook(s):\n{hint}\n");
             }
         }
         t += "\nWhere you work:\n";
@@ -1747,6 +1747,7 @@ impl Hive {
             ))
             .unwrap_or_default()),
             "memory" => ops::memory(self, a).map(|v| v.to_string()),
+            "objects" => self.run_objects_tool(a),
             "manage_worker" => {
                 let (act, tid) = (s(&a["action"]), a["task"].as_i64().unwrap_or(0));
                 match act.trim() {
@@ -2064,6 +2065,7 @@ impl Hive {
                 .unwrap()))
             }
             "memory" => return ops::memory(self, a).map(|v| json!(v.to_string())),
+            "objects" => return self.run_objects_tool(a).map(|v| json!(v)),
             "type_password" => {
                 let kind = match s(&a["kind"]).trim().to_ascii_lowercase().as_str() {
                     "" | "login" => "login",
@@ -2251,6 +2253,33 @@ impl Hive {
             r = json!({ "text": format!("{}Saved at {}", r["text"].as_str().map(|t| format!("{t}\n")).unwrap_or_default(), path.display()) });
         }
         Ok(r)
+    }
+
+    fn run_objects_tool(&self, a: &Value) -> Result<String, String> {
+        match s(&a["action"]).trim() {
+            "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(
+                self,
+                &s(&a["kind"]),
+                &s(&a["scope"]),
+                &s(&a["status"]),
+                &s(&a["query"]),
+                a["limit"].as_i64().unwrap_or(50),
+            ))
+            .unwrap_or_default()),
+            "put" => ops::put_object(self, a).map(|v| v.to_string()),
+            "update" => ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a).map(|v| v.to_string()),
+            "delete" => ops::delete_object(self, a["id"].as_i64().ok_or("give object id")?)
+                .map(|()| "Deleted object.".into()),
+            "feedback" => ops::report_feedback(
+                self,
+                &s(&a["category"]),
+                &s(&a["title"]),
+                &s(&a["detail"]),
+                &s(&a["component"]),
+            )
+            .map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
+            other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
+        }
     }
 
     fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
@@ -2891,7 +2920,7 @@ pub mod planner {
             }
             let ledger = self.db.all("select key, value from memory where tier='profile' and key like 'ledger:%' order by updated desc limit 6", &[]);
             if !ledger.is_empty() {
-                t += "\nActive ledger (Tier 1 memory `ledger:*`):\n";
+                t += "\nActive ledger (`ledger:*`):\n";
                 for l in ledger {
                     t += &format!("- {}: {}\n", s(&l["key"]), short(&s(&l["value"]), 300));
                 }

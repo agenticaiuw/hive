@@ -126,7 +126,7 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rules-pill.on { color:var(--fg); background:var(--surface-3); border-color:var(--line-strong); font-weight:600; }
 .rules-pill b { font-size:11px; padding:0 6px; border-radius:999px; background:var(--surface-2); color:var(--faint); }
 .rules-pill.on b { background:var(--honey); color:var(--ink); }
-.rules-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:12px; margin-bottom:6px; }
+.rules-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap:12px; margin-bottom:6px; }
 .rule-card { display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:14px; background:var(--surface); border:1px solid var(--line); }
 .rule-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
@@ -134,7 +134,6 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rule-card:hover .x { opacity:1; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide, #bar.wide { max-width:1180px; }
-#new { width:auto; margin:0 12px 6px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
 .end { margin-left:auto; }
 #panes { margin:0; padding:3px; gap:2px; border-radius:999px; background:var(--surface); border:1px solid var(--line); } #panes .tab { height:26px; }
@@ -145,7 +144,20 @@ button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > spa
 .check span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; cursor:pointer; } .check span.open { display:block; } .check :checked ~ span { color:var(--faint); text-decoration:line-through; }
 .acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; } .acts .btn, .label .btn { border-color:var(--line-strong); text-decoration:none; }
 .changes { margin:0; padding:12px 18px 12px 36px; font-size:14px; color:var(--muted); overflow-wrap:anywhere; }
-.start { width:min(100%,520px); } .start p { margin:12px 0 18px; }
+.board-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(270px, 100%), 1fr)); gap:12px; margin-bottom:8px; }
+.obj-card { display:flex; flex-direction:column; gap:8px; padding:14px 16px; border-radius:16px; background:var(--surface); border:1px solid var(--line); text-align:left; transition:border-color .12s, background-color .12s; }
+.obj-card:hover { background:var(--surface-2); border-color:var(--line-strong); }
+.obj-card.warn { background:var(--alert-surface); border-color:var(--alert-border); }
+.obj-card-top { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--faint); white-space:nowrap; overflow:hidden; }
+.obj-card-foot { font:11.5px/1.3 var(--mono); color:var(--faint); margin-top:auto; }
+.obj-card h3, .rule-card h3 { margin:0; font-size:14.5px; font-weight:600; line-height:1.35; color:var(--fg); display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.obj-card p { margin:0; font-size:13px; line-height:1.45; color:var(--muted); display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); margin-bottom:14px; }
+.obj-hero-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:12.5px; color:var(--faint); }
+.obj-hero p { margin:0; font-size:14.5px; line-height:1.55; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; }
+.obj-kv { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:6px; font-size:12.5px; color:var(--muted); }
+.obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
+.sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
 #scrim { display:none; }
 @media (hover:none) { .x { opacity:1; } .find kbd { display:none; } }
@@ -162,14 +174,13 @@ button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > spa
 </head>
 <body>
 <aside>
-  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Orchestrator</span></button>
-  <button class="item" id="new"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg><span>New session</span></button>
-  <label class="find"><input id="find" type="search" placeholder="Search" aria-label="Search tasks" autocomplete="off"><kbd>⌘K</kbd></label>
+  <button class="item brand" id="home"><img src="icon.png" alt=""><span>Hive</span></button>
+  <label class="find"><input id="find" type="search" placeholder="Search" aria-label="Search objectives" autocomplete="off"><kbd>⌘K</kbd></label>
   <nav id="threads"></nav>
   <div class="foot">
     <button class="item" data-view="tasks"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2.6"/><path d="m5.6 8.1 1.7 1.7 3.2-3.5"/></svg><span>Tasks</span><b class="count" id="todo" hidden></b></button>
     <button class="item" data-view="rules"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01"/></svg><span>Rules</span></button>
-    <button class="item" data-view="knowledge"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 3.6C6.6 2.7 4.7 2.4 2.5 2.6v9.6c2.2-.2 4.1.1 5.5 1 1.4-.9 3.3-1.2 5.5-1V2.6c-2.2-.2-4.1.1-5.5 1zM8 3.6v9.6"/></svg><span>Knowledge Base</span></button>
+    <button class="item" data-view="knowledge"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 3.6C6.6 2.7 4.7 2.4 2.5 2.6v9.6c2.2-.2 4.1.1 5.5 1 1.4-.9 3.3-1.2 5.5-1V2.6c-2.2-.2-4.1.1-5.5 1zM8 3.6v9.6"/></svg><span>Data</span></button>
     <button class="item" data-view="apps"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="2.5" width="4.4" height="4.4" rx="1.2"/><rect x="9.1" y="2.5" width="4.4" height="4.4" rx="1.2"/><rect x="2.5" y="9.1" width="4.4" height="4.4" rx="1.2"/><rect x="9.1" y="9.1" width="4.4" height="4.4" rx="1.2"/></svg><span>Apps</span></button>
     <button class="item" data-view="devices"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.6" y="3" width="9" height="7" rx="1.4"/><path d="M1 12.6h8.4"/><rect x="11.4" y="6" width="3.4" height="7" rx="1"/></svg><span>Devices</span></button>
     <button class="item" data-view="screen" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.6"/><path d="M5.5 13.6h5"/></svg><span>Screen</span></button>
@@ -179,15 +190,15 @@ button.row, .row:has(> .check) { flex-wrap:wrap; row-gap:4px; } button.row > spa
 <main>
   <header class="top">
     <button id="menu" aria-label="Menu"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6.5h14M3 13.5h14"/></svg></button>
-    <h1 id="title">Orchestrator</h1><div class="tabs" id="panes" role="group" aria-label="Task view" hidden><button class="tab" data-pane="dashboard">Dashboard</button><button class="tab" data-pane="chat">Chat</button></div><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
+    <h1 id="title">Hive</h1><div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Dashboard</button><button class="tab" data-pane="chat">Activity</button></div><span id="status" class="pill"></span><button id="drop" class="btn" hidden>Drop</button>
   </header>
   <div id="bar" aria-live="polite"></div>
   <div id="scroll"><div class="col" id="view"></div></div>
-  <iframe id="dash" sandbox="allow-scripts" title="Task dashboard" hidden></iframe>
+  <iframe id="dash" sandbox="allow-scripts" title="Objective dashboard" hidden></iframe>
   <form id="ask">
     <div id="inbox"></div>
     <div id="need" hidden></div>
-    <div id="attachments"></div><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for this session (optional)" autocomplete="off" spellcheck="false" hidden onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask Orchestrator…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
+    <div id="attachments"></div><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" hidden onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask or delegate anything…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
     <div id="note" role="status"></div>
   </form>
 </main>
@@ -200,8 +211,8 @@ const STEPS = new Set(['tool-item', 'tool', 'gate', 'command']);
 const PENDING = ['open', 'queued', 'idle'];
 const ACTIVE = ['working', 'open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
-const TITLES = { new: 'New session', tasks: 'Tasks', rules: 'Rules', knowledge: 'Knowledge Base', apps: 'Apps', devices: 'Devices', screen: 'Screen' };
-const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor']];
+const TITLES = { tasks: 'Tasks', rules: 'Rules', knowledge: 'Data', apps: 'Apps', devices: 'Devices', screen: 'Screen' };
+const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
 // Where a task came from. Workers are named after their task title, so only non-worker agents match by session name (claude:…, codex-mcp:…).
 const sourceLabel = t => {
   const n = String(t?.agent_name || '').toLowerCase(), hit = t?.agent_role !== 'worker' && SOURCES.find(([p]) => n.startsWith(p));
@@ -217,22 +228,21 @@ async function api(path, body, method) {
   return j;
 }
 
-// view: chat (chat 0 is Hive itself, otherwise a task id), new (a direct session), tasks, rules, knowledge, apps, devices or screen.
-let state = { tasks: [], nodes: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', taskProject = null, showDone = false, build = null, dashAt = 0, dashHtml = '';
-let offline = '', barSig = '', byId = new Map(), addons = null, addonQ = '', addonAt = 0, addonTimer = 0;
-const opened = new Set(), panes = {}, expanded = new Set(), addonMsg = {};
+// view: chat (chat 0 is Home Objective Board / Activity, otherwise an objective id), tasks, rules, knowledge (Data), apps, devices or screen.
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, shown = 30, sideSig = '', viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', taskProject = null, showDone = false, build = null, dashAt = 0, dashHtml = '';
+let offline = '', barSig = '', byId = new Map();
+const opened = new Set(), panes = { 0: 'dashboard' }, expanded = new Set();
 const task = () => state.tasks.find(t => t.id === chat);
-// A task with its own live dashboard shows either it or the chat; the first open of such a task starts on the dashboard.
-const pane = () => view === 'chat' && task()?.has_view ? panes[chat] || 'chat' : 'chat';
+// Home defaults to the Live Objective Board; every objective opens on its persistent Dashboard by default (HTML view if published, otherwise structured status + live checklist).
+const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
 const badge = t => { const s = sourceLabel(t); return s === 'Orchestrator' ? '' : `<i class="badge">${esc(s)}</i>`; };
 
 function go(v, id = 0) {
   view = v; chat = id; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
-  if (task()?.has_view) panes[id] ??= 'dashboard';
-  if (v === 'new') $('#s-folder').value = '';
+  if (v === 'chat') panes[id] ??= 'dashboard';
   document.body.classList.remove('menu'); $('#view').innerHTML = ''; note('');
-  renderSide(); renderTop(); refresh(true);
-  if ((v === 'chat' || v === 'new') && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
+  renderSide(); renderTop(); renderBar(); refresh(true);
+  if (v === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
 }
 
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
@@ -259,7 +269,7 @@ function renderSide() {
   else html = (needs.length + aps.length ? `<div class="label">Needs you<span class="count">${needs.length + aps.length}</span></div>${aps.map(apr).join('')}${needs.map(ask).join('')}` : '')
     + (sessions.length ? `<div class="label">Sessions</div>${sessions.slice(0, shown).map(g => row(g.t, g.n)).join('')}` : '')
     + (sessions.length > shown ? `<button class="item" onclick="showMore()"><span>Show more</span></button>` : '');
-  $('#home').classList.toggle('on', view === 'chat' && !chat); $('#new').classList.toggle('on', view === 'new'); $('#menu').classList.toggle('alert', needs.length + aps.length > 0);
+  $('#home').classList.toggle('on', view === 'chat' && !chat); $('#menu').classList.toggle('alert', needs.length + aps.length > 0);
   const todo = (state.instructions || []).filter(i => i.status === 'open').length + needs.length; $('#todo').textContent = todo; $('#todo').hidden = !todo;
   document.querySelectorAll('.foot .item').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   if (html === sideSig) return;
@@ -267,25 +277,30 @@ function renderSide() {
 }
 
 function renderTop() {
-  const t = view === 'chat' && chat ? task() : null;
-  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Task #${chat}` : 'Orchestrator') : TITLES[view];
+  const t = view === 'chat' && chat ? task() : null, isHome = view === 'chat' && !chat, p = pane();
+  $('#title').textContent = view === 'chat' ? (chat ? t?.title || `Objective #${chat}` : 'Hive') : TITLES[view];
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !(t.status === 'needs' || ACTIVE.includes(t.status));
   $('#need').hidden = !t?.need || t.status !== 'needs'; $('#need').textContent = t?.need || '';
-  // On Hive's own chat, whatever is waiting on you sits right above the box: one tap to answer it.
-  const waiting = view === 'chat' && !chat ? state.tasks.filter(x => x.status === 'needs') : [];
-  $('#inbox').innerHTML = waiting.slice(0, 2).map(x => `<button type="button" class="ask" onclick="go('chat',${x.id})"><b>${esc(x.title)}</b><span>${esc(x.need || 'Needs you')}</span></button>`).join('')
-    + (waiting.length > 2 ? `<button type="button" class="btn" onclick="document.body.classList.add('menu')">${waiting.length - 2} more need you</button>` : '');
-  $('#ask').hidden = view !== 'chat' && view !== 'new'; $('#s-folder').hidden = view !== 'new'; $('#prompt').placeholder = view === 'new' ? 'What should this session do?' : chat ? 'Reply…' : 'Ask Orchestrator…';
-  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules');
-  const p = pane(); $('#panes').hidden = !t?.has_view; $('#scroll').hidden = p === 'dashboard'; $('#dash').hidden = p !== 'dashboard';
+  $('#inbox').innerHTML = '';
+  $('#ask').hidden = view !== 'chat'; $('#s-folder').hidden = !isHome;
+  $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
+  if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
+  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || (isHome && p === 'dashboard'));
+  const showIframe = view === 'chat' && !!t?.has_view && p === 'dashboard';
+  $('#panes').hidden = view !== 'chat';
+  const [b0, b1] = document.querySelectorAll('#panes .tab');
+  if (b0 && b1) { b0.textContent = isHome ? 'Board' : 'Dashboard'; b1.textContent = 'Activity'; }
+  $('#scroll').hidden = showIframe; $('#dash').hidden = !showIframe;
   document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === p); b.setAttribute('aria-pressed', b.dataset.pane === p); });
 }
 
-// Above every view: why Hive can't be reached, then each approval an agent is blocked on (one-way doors, Touch ID / CAPTCHA rescues).
+// Above every view: why Hive can't be reached, then pending approvals (skipped on Home Board where Needs Your Tap already shows them as cards).
 function renderBar() {
+  const onBoard = view === 'chat' && !chat && pane() === 'dashboard';
+  const aps = onBoard ? [] : (state.approvals || []);
   const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '')
-    + (state.approvals || []).map(a => {
+    + aps.map(a => {
       const url = a.tool === 'human_rescue' && /^https?:\/\//i.test(a.target_url || '') && a.target_url, t = state.tasks.find(x => x.id === a.task_id);
       return `<div class="banner" data-id="${esc(a.id)}"><span>${esc(a.summary)}<small>${[a.tool === 'human_rescue' ? 'Rescue' : 'One-way door', a.target_app, t?.title].filter(Boolean).map(esc).join(' · ')}</small></span>`
         + (url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a><button class="btn primary" onclick="decide(this,true)">Done</button>` : '<button class="btn primary" onclick="decide(this,true)">Approve once</button>')
@@ -486,9 +501,9 @@ function ruleListHtml(list, scope, query) {
     if (groups[a].length !== groups[b].length) return groups[b].length - groups[a].length;
     return scopeName(a).localeCompare(scopeName(b));
   });
-  if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser extension site tweaks yet.')}</div>`;
+  if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser Meta-extensions yet.')}</div>`;
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
-    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small>${String(r.check_cmd || '').trim() ? `<i class="badge" title="${esc(r.check_cmd)}">Executable</i>` : ''}<button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
+    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small>${String(r.check_cmd || '').trim() ? `<i class="badge" title="${esc(r.check_cmd)}">Executable</i>` : ''}${String(r.when_json || '').trim() ? `<i class="badge" title="${esc(r.when_json)}">Triggered</i>` : ''}<button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
     + '</div>').join('');
 }
 function renderExtra() {
@@ -505,19 +520,42 @@ function renderExtra() {
     });
     if (rulesScope !== null && !(rulesScope in counts)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
-    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Site tweaks${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div>`;
+    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div>`;
     const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${counts[s]}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml(list, rulesScope, rulesQuery)}</div>`;
   } else {
+    const facts = (extra.profile || []).filter(m => !String(m.key).startsWith('ledger:') && m.key !== 'chat.selection');
+    const contacts = extra.contacts || [], playbooks = extra.playbooks || [], objs = state.objects || [], kinds = state.object_kinds || [];
+    const pills = [
+      ['all', 'All', facts.length + contacts.length + playbooks.length + objs.length],
+      facts.length ? ['facts', 'Facts', facts.length] : null,
+      contacts.length ? ['contacts', 'Contacts', contacts.length] : null,
+      playbooks.length ? ['playbooks', 'Playbooks', playbooks.length] : null,
+      ...kinds.map(k => [`obj:${k.kind}`, k.kind.replace(/[_-]/g, ' '), k.count]),
+    ].filter(Boolean);
+    if (dataTab !== 'all' && !pills.some(p => p[0] === dataTab)) dataTab = 'all';
+    const nav = pills.length > 1 ? `<div class="rules-pills">${pills.map(([k, lbl, n]) => `<button class="rules-pill${dataTab === k ? ' on' : ''}" onclick="setDataTab(${JSON.stringify(k).replace(/"/g, '&quot;')})">${esc(lbl)}<b>${n}</b></button>`).join('')}</div>` : '';
     const section = (name, list, cells) => list?.length ? `<div class="label">${name}</div><div class="card">` + list.map(m => { const [k, v] = cells(m); return `<div class="row"><b>${esc(k)}</b><span>${esc(v)}</span></div>`; }).join('') + '</div>' : '';
-    html = section('About you', extra.profile?.filter(m => !String(m.key).startsWith('ledger:')), m => [m.key.replace(/_/g, ' '), m.value])
-      + section('People', extra.contacts, m => [m.name, [m.relation, m.email, m.phone, m.org, m.notes].filter(Boolean).join(' · ')])
-      + section('How-tos', extra.playbooks, m => [m.title || m.host, m.steps]) || '<div class="empty"><img src="icon.png" alt=""></div>';
+    const objSection = (kind, list) => !list.length ? '' : `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div><div class="rules-grid">`
+      + list.map(o => {
+        const kv = o.data && typeof o.data === 'object' ? Object.entries(o.data).slice(0, 6).map(([k, v]) => `<span><b>${esc(k)}</b>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('') : '';
+        return `<div class="rule-card"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}<i class="pill">${esc(o.status || 'open')}</i><button class="x end" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${kv ? `<div class="obj-kv">${kv}</div>` : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a></div>` : ''}</div>`;
+      }).join('') + '</div>';
+    let body = '';
+    if (dataTab === 'all' || dataTab === 'facts') body += section('Facts', facts, m => [m.key.replace(/_/g, ' '), m.value]);
+    if (dataTab === 'all' || dataTab === 'contacts') body += section('Contacts', contacts, m => [m.name, [m.relation, m.email, m.phone, m.org, m.notes].filter(Boolean).join(' · ')]);
+    if (dataTab === 'all' || dataTab === 'playbooks') body += section('Playbooks', playbooks, m => [m.title || m.host, m.steps]);
+    for (const k of kinds) {
+      if (dataTab === 'all' || dataTab === `obj:${k.kind}`) body += objSection(k.kind, objs.filter(o => o.kind === k.kind));
+    }
+    html = nav + (body || '<div class="empty"><img src="icon.png" alt=""></div>');
   }
   const typing = $('#view').contains(document.activeElement) && (document.activeElement.id === 'rule-find' || document.activeElement.value);
   if (html !== viewSig && !typing) $('#view').innerHTML = viewSig = html;
 }
+function setDataTab(t) { dataTab = t; viewSig = null; if (extra) renderExtra(); }
+async function delObj(btn, id) { if (!sure(btn)) return; await api(`/api/objects/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
 function setRulesTab(tab) { rulesTab = tab; rulesScope = null; viewSig = null; if (extra) renderExtra(); }
 function setRulesScope(scope) { rulesScope = rulesScope === scope ? null : scope; viewSig = null; if (extra) renderExtra(); }
 function setRulesQuery(q) {
@@ -535,11 +573,48 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
-// New session: one agent starts on the prompt right away, in no folder unless + Folder in the composer picks one (its project follows).
-function renderNew() {
-  if (viewSig !== null) return;
-  $('#s-folders').innerHTML = [...new Set((state.projects || []).map(p => p.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
-  $('#view').innerHTML = viewSig = '<div class="empty"><div class="start"><img src="icon.png" alt=""><p>One agent starts on your prompt right away, without the Orchestrator.</p></div></div>';
+// Post-chat Live Objective Board (Home): Needs Your Tap, Working, and Ready — zero "Orchestrator vs. New session" choice.
+function renderBoard() {
+  const now = state.now || Date.now(), aps = state.approvals || [], covered = new Set(aps.map(a => a.task_id));
+  const needs = state.tasks.filter(t => t.status === 'needs' && !covered.has(t.id));
+  const working = state.tasks.filter(t => ACTIVE.includes(t.status));
+  const ready = state.tasks.filter(t => t.status === 'done').slice(0, 12);
+  const receipt = t => t.tool_calls > 0 ? `${plural(t.tool_calls, 'tool')}${t.tool_errors ? ` · ${plural(t.tool_errors, 'err')}` : ''}` : '';
+  const objCard = (t, warn = false) => {
+    const detail = warn ? (t.need || 'Needs your confirmation') : (t.progress || t.last_log || t.quote || '');
+    const meta = [badge(t), t.project ? `<i class="badge">${esc(t.project)}</i>` : '', `<span class="end">${ago(now, t.updated || t.at || now)}</span>`].filter(Boolean).join('');
+    return `<button class="obj-card${warn ? ' warn' : ''}" onclick="go('chat',${t.id})"><div class="obj-card-top">${t.status === 'working' ? '<i class="spin"></i>' : ''}${meta}</div><h3>${esc(t.title)}</h3>${detail ? `<p>${esc(detail)}</p>` : ''}${receipt(t) ? `<div class="obj-card-foot">${esc(receipt(t))}</div>` : ''}</button>`;
+  };
+  let html = '';
+  if (needs.length || aps.length) {
+    html += `<div class="label">Needs Your Tap<span class="count">${needs.length + aps.length}</span></div><div class="board-grid">`
+      + aps.map(a => {
+        const url = a.tool === 'human_rescue' && /^https?:\/\//i.test(a.target_url || '') && a.target_url;
+        return `<div class="obj-card warn" data-id="${esc(a.id)}"><div class="obj-card-top"><i class="pill needs">${a.tool === 'human_rescue' ? 'Rescue' : 'One-way door'}</i>${a.target_app ? `<i class="badge">${esc(a.target_app)}</i>` : ''}</div><h3>${esc(a.summary)}</h3><div class="acts">${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Jump to tab</a><button class="btn primary" onclick="decide(this,true)">Done</button>` : '<button class="btn primary" onclick="decide(this,true)">Approve once</button>'}<button class="btn" onclick="decide(this,false)">Deny</button></div></div>`;
+      }).join('')
+      + needs.map(t => objCard(t, true)).join('') + '</div>';
+  }
+  if (working.length) html += `<div class="label">Working<span class="count">${working.length}</span></div><div class="board-grid">${working.map(t => objCard(t)).join('')}</div>`;
+  if (ready.length) html += `<div class="label">Ready</div><div class="card">${ready.map(t => `<button class="row" onclick="go('chat',${t.id})"><span>${esc(t.title)}${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${t.has_view ? '<i class="badge">Dashboard</i>' : ''}<small>${ago(now, t.updated || t.at || now)}</small></button>`).join('')}</div>`;
+  if (!html) html = `<div class="empty"><div><img src="icon.png" alt=""><div style="margin-top:12px;font-size:14px;color:var(--muted)">Ask or delegate anything below — attach a folder to code directly.</div></div></div>`;
+  paint(html);
+}
+
+// Persistent per-objective status dashboard (when no custom view_html iframe was published yet): checklist never vanishes on follow-ups.
+function renderObjectiveDash() {
+  const t = task(), now = state.now || Date.now();
+  if (!t) return paint('<div class="empty">Loading objective…</div>');
+  const ins = (state.instructions || []).filter(i => (!t.project && i.status === 'open') || (t.project && i.project === t.project)).slice(0, 20);
+  const receipt = t.tool_calls > 0 ? `${plural(t.tool_calls, 'tool call')} · ${plural(t.tool_errors || 0, 'error')}` : '';
+  const item = i => `<div class="row"><label class="check"><input type="checkbox"${i.status === 'done' ? ' checked' : ''} onchange="setInstruction(${i.id},this.checked)"><small>#I${i.id}</small><span${expanded.has(i.id) ? ' class="open"' : ''} onclick="event.preventDefault();expand(this,${i.id})">${esc(i.text)}</span></label>${i.harness ? `<i class="badge">${esc(i.harness)}</i>` : ''}</div>`;
+  const html = `<div class="obj-hero"><div class="obj-hero-meta"><i class="pill ${t.status}">${esc(STATUS[t.status] || t.status)}</i>${badge(t)}${t.project ? `<i class="badge">${esc(t.project)}</i>` : ''}${receipt ? `<span>${esc(receipt)}</span>` : ''}<span class="end">Updated ${ago(now, t.updated || t.at || now)}</span></div>`
+    + (t.quote ? `<p>${esc(t.quote)}</p>` : '')
+    + (t.progress ? `<p style="margin-top:10px;color:var(--honey)">${esc(t.progress)}</p>` : '')
+    + (t.outcome ? `<p style="margin-top:10px;color:var(--good)">${md(t.outcome)}</p>` : '')
+    + (t.last_log && !t.outcome ? `<p style="margin-top:10px;font-size:13px;color:var(--muted)">${esc(t.last_log)}</p>` : '')
+    + `<div class="acts" style="margin-top:14px"><button class="btn" onclick="setPane('chat')">Open Activity log</button></div></div>`
+    + (ins.length ? `<div class="label">Logged instructions<span class="count">${ins.filter(i => i.status === 'open').length}</span></div><div class="card">${ins.map(item).join('')}</div>` : '');
+  paint(html);
 }
 // Tasks: logged instructions to check off, then every task by where it stands, for all projects or one.
 // A project gets its own pill once it's registered with a folder or holds 3+ items; everything else is Personal.
@@ -565,29 +640,14 @@ function renderTasks() {
     + group('Needs you', tasks.filter(t => t.status === 'needs'), true) + group('Working', tasks.filter(t => t.status === 'working'))
     + group('Pending', tasks.filter(t => PENDING.includes(t.status))) + group('Done', tasks.filter(t => t.status === 'done').slice(0, 20)));
 }
-// Apps: mini-apps and games your agents published, to open, share, export, or bring in from a file.
+// Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
 function renderApps() {
   const apps = state.apps || [];
   const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}`
     + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a><button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Export</a></div></div>`;
-  paint(`<div class="label">${apps.length ? 'Your apps' : 'No apps yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
-    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '<div class="card"><div class="row"><span>Ask any Hive agent to build an interactive app or a game for your next event, like “make a trivia game for Friday’s club night”. It shows up here to open on any of your devices, share, or export.</span></div></div>')
-    + `<div class="label">Add-on marketplace<label class="rules-find end"><input id="addon-find" value="${esc(addonQ)}" placeholder="Search add-ons" aria-label="Search add-ons" autocomplete="off" oninput="searchAddons(this.value)"></label></div><div class="card" id="addon-list">${addonList()}</div>`);
-}
-// Add-ons from the marketplace (local ones like parakeet-voice included), installed in one click; results swap in without touching the search box.
-const addonList = () => !addons ? '<div class="row"><span>Loading add-ons…</span></div>'
-  : (addons.addons || []).map(a => `<div class="row"><span>${esc(a.title || a.slug)}<small${addonMsg[a.slug] ? ' class="warn"' : ''}>${esc(addonMsg[a.slug] || a.description || a.slug)}</small></span>${(state.apps || []).some(x => x.slug === a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}</div>`).join('')
-    || `<div class="row"><span>${esc(addons.error || 'No add-ons match.')}</span></div>`;
-async function findAddons() {
-  const n = ++addonAt, r = await api(`/api/addons/marketplace?q=${encodeURIComponent(addonQ.trim())}`).catch(e => ({ error: e.message }));
-  if (n !== addonAt) return;
-  addons = r; const el = $('#addon-list'); if (el) el.innerHTML = addonList();
-}
-const searchAddons = q => { addonQ = q; clearTimeout(addonTimer); addonTimer = setTimeout(findAddons, 300); };
-async function installAddon(btn) {
-  const slug = btn.dataset.slug; btn.disabled = true; btn.textContent = 'Installing…';
-  try { await api('/api/addons/install', { slug }); delete addonMsg[slug]; await tick(); } catch (e) { addonMsg[slug] = e.message; }
-  const el = $('#addon-list'); if (el) el.innerHTML = addonList();
+  paint(`<div class="label">${apps.length ? 'Installed apps & add-ons' : 'No apps or add-ons yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
+    + `<p class="sub-note">Agents automatically discover and install add-ons when a request needs them.</p>`
+    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '<div class="card"><div class="row"><span>Ask any Hive agent to build an interactive app or game, or request a capability like local voice STT — installed apps and add-ons appear here across all your devices.</span></div></div>'));
 }
 // A task's own live dashboard: refetch only after the task changed, and reload the frame only when its HTML did.
 async function loadDash() {
@@ -600,14 +660,19 @@ async function loadDash() {
   if (!first && html !== dashHtml) $('#dash').src = `${url}?v=${dashAt}`;
   dashHtml = html;
 }
-function setPane(p) { panes[chat] = p; viewSig = null; renderTop(); refresh(true); }
+function setPane(p) { panes[chat] = p; viewSig = null; renderTop(); renderBar(); refresh(true); }
 
 async function refresh(stick) {
   const g = gen;
-  if (view === 'chat') return pane() === 'dashboard' ? loadDash() : loadChat(stick);
-  if (view === 'new') return renderNew();
+  if (view === 'chat') {
+    if (pane() === 'dashboard') {
+      if (!chat) return renderBoard();
+      return task()?.has_view ? loadDash() : renderObjectiveDash();
+    }
+    return loadChat(stick);
+  }
   if (view === 'tasks') return renderTasks();
-  if (view === 'apps') { if (!addonAt) findAddons(); return renderApps(); }
+  if (view === 'apps') return renderApps();
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
   try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
@@ -660,16 +725,15 @@ $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coa
 $('#ask').onsubmit = e => {
   e.preventDefault();
   const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat;
-  // From New session: start a direct session (in the + Folder folder, if one was added), then open its chat.
-  const session = view === 'new' && { project: '', folder: $('#s-folder').value.trim() };
+  const folder = !target ? $('#s-folder').value.trim() : '';
   if (!draft.trim() && !batch.length) return;
   box.value = ''; files.clear(batch); grow(); note(batch.length ? 'Uploading attachments…' : '');
   sendQueue = sendQueue.then(async () => {
     try {
       const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
-      if (session) { const s = await api('/api/sessions', { prompt: text, ...session }); state.tasks.unshift(s); return go('chat', s.id); }
+      if (!target && folder) { $('#s-folder').value = ''; const s = await api('/api/sessions', { prompt: text, project: '', folder }); state.tasks.unshift(s); return go('chat', s.id); }
       await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard' }));
-      note(''); await loadChat(true);
+      note(''); await tick(); if (pane() === 'chat') await loadChat(true);
     } catch (err) {
       box.value = box.value ? `${draft}\n${box.value}` : draft;
       if (batch.length) files.restore(batch);
@@ -677,12 +741,11 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, setRulesScope, setRulesQuery, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { showMore: () => { shown += 80; renderSide(); }, go, addRule, delRule, opened, renderSide, loadOlder, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
   setTaskProject: p => { taskProject = p || null; renderTasks(); }, toggleDone: () => { showDone = !showDone; renderTasks(); }, addInstruction, setInstruction, dropInstruction, delApp, importApp, copyLink,
-  decide, retry, expand, searchAddons, installAddon });
+  decide, retry, expand });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
-$('#new').onclick = () => go('new');
 document.querySelectorAll('#panes .tab').forEach(b => b.onclick = () => setPane(b.dataset.pane));
 $('#menu').onclick = () => document.body.classList.add('menu');
 $('#scrim').onclick = () => document.body.classList.remove('menu');

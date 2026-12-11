@@ -260,9 +260,11 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let planning_folders = hive.planning_folders();
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
-                "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select text from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' order by t.id desc", &[]),
+                "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select substr(text,1,240) from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (t.status!='done' or t.id in (select id from tasks where status='done' and coalesce(quote,'')!='Imported session' order by updated desc, id desc limit 40)) order by t.id desc", &[]),
                 "approvals": ops::list_approvals(hive, "pending"),
                 "instructions": hive.db.all("select * from instructions order by case when status='open' then 0 else 1 end, id desc limit 150", &[]),
+                "objects": ops::list_objects(hive, "", "", "", "", 60),
+                "object_kinds": ops::object_kinds_summary(hive),
                 "apps": ops::list_apps(hive),
                 "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
                 "nodes": hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]),
@@ -361,6 +363,21 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
+        ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
+        ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b), 400),
+        ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) {
+            Some(r) => Res::json(&r),
+            None => Res::err(404, "No such object."),
+        },
+        ("GET", ["api", "objects", _, "view"]) => match hive.db.get("select view_html from objects where id=?", args!(id(2))) {
+            Some(r) if !s(&r["view_html"]).trim().is_empty() => Res::new(200, "text/html; charset=utf-8", s(&r["view_html"]))
+                .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"),
+            _ => Res::err(404, "No HTML view for this object."),
+        },
+        ("PATCH" | "PUT", ["api", "objects", _]) => ok_or(ops::update_object(hive, id(2), &b), 400),
+        ("DELETE", ["api", "objects", _]) => ok_or(ops::delete_object(hive, id(2)).map(|()| json!({"ok":true})), 404),
+        ("GET", ["api", "feedback"]) => Res::json(&json!(ops::list_objects(hive, "feedback", "", req.q("status"), req.q("q"), 100))),
+        ("POST", ["api", "feedback"]) => ok_or(ops::report_feedback(hive, &s(&b["category"]), &s(&b["summary"]), &s(&b["detail"]), &s(&b["component"])), 400),
         ("GET", ["api", "accounts"]) => Res::json(&crate::setup::accounts_status(&hive.state)),
         ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
@@ -423,7 +440,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "node", "result"]) => { hive.db.run("update calls set status='done', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0))); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "inbox"]) => {
-            let aid = hive.db.get("select id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1) order by id desc limit 1", args!(req.q("session"))).and_then(|r| r["id"].as_i64()).unwrap_or(0);
+            let aid = hive.db.get("select id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(req.q("session"))).and_then(|r| r["id"].as_i64()).unwrap_or(0);
             if aid > 0 { hive.external_check_in(aid); }
             let rows = hive.db.all("select id,to_agent as agent_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
             hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
@@ -947,6 +964,28 @@ mod tests {
         assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &bad_addon, "127.0.0.1")).status, 400);
         let inst_err = hive.tool_inner("ui", &json!({"action":"install_addon","slug":"parakeet-voice"}), 2, 0).unwrap_err();
         assert!(inst_err.contains("Blocked one-way door"), "install_addon must require owner approval, got: {inst_err}");
+        // Generalized structured objects (custom kinds, FTS5 search, HTML view, secret rejection) + privacy-scrubbed feedback + /api/state historical done-task cap.
+        let o1 = handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"job_application","scope":"project:career","title":"Anthropic SWE","data":{"company":"Anthropic","stage":"interview"},"view_html":"<h2>Anthropic SWE</h2>"}).to_string().into_bytes(), "127.0.0.1"));
+        assert_eq!(o1.status, 200);
+        let oid = serde_json::from_slice::<Value>(&o1.body).unwrap()["id"].as_i64().unwrap();
+        let osearch: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/objects", &[("kind", "job_application"), ("q", "Anthropic")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert_eq!(osearch["objects"].as_array().unwrap().len(), 1);
+        assert_eq!(osearch["objects"][0]["data"]["stage"], "interview");
+        let oview = handle(&hive, req("GET", &format!("/api/objects/{oid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(oview.status, 200);
+        assert!(String::from_utf8_lossy(&oview.body).contains("Anthropic SWE"));
+        assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"note","title":"secret","data":{"key":"sk-1234567890abcdefghij"}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
+        let fb = handle(&hive, req("POST", "/api/feedback", &[], &[("authorization", &auth)], &json!({"category":"bug","component":"hooks","summary":"Failed in /Users/you/repo for dev@example.com with sk-1234567890abcdefghij"}).to_string().into_bytes(), "127.0.0.1"));
+        assert_eq!(fb.status, 200);
+        let fbt = serde_json::from_slice::<Value>(&fb.body).unwrap()["title"].as_str().unwrap().to_string();
+        assert!(!fbt.contains("/Users/you") && !fbt.contains("dev@example.com") && !fbt.contains("sk-1234") && fbt.contains("~/repo") && fbt.contains("[redacted-email]"));
+        for i in 0..55 {
+            hive.db.run("insert into tasks(request_id,title,quote,status,at,updated) values(0,?,?, 'done', ?, ?)", args!(format!("Old {i}"), "q", i, i));
+        }
+        let st_cap: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        let done_n = st_cap["tasks"].as_array().unwrap().iter().filter(|t| t["status"] == "done").count();
+        assert_eq!(done_n, 40, "/api/state must cap historical done tasks to 40");
+        assert!(st_cap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "job_application"));
         std::fs::remove_dir_all(state).ok();
     }
 }
@@ -958,8 +997,17 @@ pub mod tools {
     fn memory_tool() -> Value {
         tool(
             "memory",
-            "3-tier memory (profile, contacts, playbooks) with FTS5 search; never store secrets.",
+            "Structured facts, contacts, and verified site playbooks with FTS5 search; never store secrets.",
             json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook|''"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"ok":{"type":"boolean"}}),
+            &["action"],
+        )
+    }
+
+    fn objects_tool() -> Value {
+        tool(
+            "objects",
+            "Generalized structured JSON object engine (FTS5 search, scoping, triggers, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.",
+            json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}),
             &["action"],
         )
     }
@@ -983,6 +1031,7 @@ pub mod tools {
             ),
             history_tool(),
             memory_tool(),
+            objects_tool(),
             tool(
                 "manage_worker",
                 "Supervise workers live: check_in, message, grant nodes, start queued, or drop.",
@@ -1045,6 +1094,7 @@ pub mod tools {
             ),
             history_tool(),
             memory_tool(),
+            objects_tool(),
             tool(
                 "rule",
                 "Save a deterministic scoped owner rule (optional `when` JSON condition: event/path_glob/keywords, and optional executable `check_cmd` verified by Stop hooks).",
@@ -1065,13 +1115,13 @@ pub mod tools {
             ),
         ];
         if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
-            t.push(tool("type_password", "Blind-type Tier 0 login or confirmed card (confirmed=true).", json!({"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON"),"kind":s("login|card"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &["site", "username", "tool", "args"]));
+            t.push(tool("type_password", "Blind-type vault login or confirmed card (confirmed=true).", json!({"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON"),"kind":s("login|card"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &["site", "username", "tool", "args"]));
         }
         if has("browser") {
             t.push(tool("browser_devices", "List browser devices.", json!({}), &[]));
             t.push(tool(
                 "page_code",
-                "Attach CSS/JS to a site rule.",
+                "Attach Meta-extension CSS/JS to a site rule.",
                 json!({"rule":n("rule id"),"css":s("CSS"),"js":s("JS")}),
                 &["rule", "css", "js"],
             ));

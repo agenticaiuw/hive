@@ -1,4 +1,4 @@
-//! Hive's one database: requests, projects, tasks, agents, messages, rules, 3-tier FTS5 memory, nodes, calls, files, log.
+//! Hive's one database: requests, projects, tasks, agents, messages, rules, generalized structured objects, FTS5 memory, nodes, calls, files, log.
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Map, Value};
@@ -20,6 +20,8 @@ create table if not exists calls(id integer primary key, node text, tool text, a
 create table if not exists tokens(hash text primary key, node text, node_id text default '', at integer);
 create table if not exists memory(id integer primary key, tier text not null, key text default '', title text default '', value text default '', meta text default '{}', uses integer default 0, fails integer default 0, verified_at integer default 0, updated integer default 0);
 create virtual table if not exists memory_fts using fts5(tier, ref_id unindexed, key_or_host, body, tokenize='porter unicode61');
+create table if not exists objects(id integer primary key, kind text not null, scope text not null default '', status text not null default 'open', title text not null default '', when_json text not null default '', check_cmd text not null default '', data_json text not null default '{}', view_html text not null default '', created integer not null, updated integer not null);
+create virtual table if not exists objects_fts using fts5(kind, ref_id unindexed, scope, title, body, tokenize='porter unicode61');
 create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
@@ -33,6 +35,7 @@ create index if not exists instructions_scope on instructions(status, folder, pr
 create index if not exists approvals_status on approvals(status, at);
 create index if not exists calls_agent_status on calls(agent_id, status);
 create index if not exists calls_node_status on calls(node, status, id);
+create index if not exists objects_kind_scope on objects(kind, scope, status, updated desc);
 ";
 
 pub fn now() -> i64 {
@@ -369,7 +372,7 @@ pub mod memory {
             return Err("Give both key and value.".into());
         }
         if looks_like_secret(k, v) {
-            return Err("Refused to store a secret or card in plain memory; use Tier 0 (hive-cred).".into());
+            return Err("Refused to store a secret or card in plain memory; use the encrypted credential vault (hive-cred).".into());
         }
         if let Some(id) =
             db.get("select id from memory where tier='profile' and key=?", args!(k)).and_then(|r| r["id"].as_i64())
@@ -934,7 +937,7 @@ pub mod ops {
         let eff_proj = resolve_project(hive, folder, project);
         let mut rows: Vec<Value> = hive
             .db
-            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd from rules where active=1 order by id", &[])
+            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json from rules where active=1 order by id", &[])
             .into_iter()
             .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
             .collect();
@@ -1155,7 +1158,7 @@ pub mod ops {
             .ok_or("give the id of an active site rule (R12 is 12)")?;
         hive.db.run("update rules set code=? where id=?", args!(json!({"css":css,"js":js}).to_string(), rule));
         hive.bump();
-        Ok("Saved: browsers apply it on that site's next page load.".into())
+        Ok("Saved Meta-extension: browsers apply it on that site's next page load.".into())
     }
 
     pub fn memory(hive: &Hive, a: &Value) -> Result<Value, String> {
@@ -1676,6 +1679,209 @@ pub mod ops {
             bundle["sha256"] = json!(expected_hash);
         }
         import_addon(hive, &bundle)
+    }
+
+    fn clean_kind(raw: &str) -> Result<String, String> {
+        let k: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':') { c } else { '-' })
+            .collect();
+        let k = k.trim_matches('-').to_string();
+        if k.is_empty() || k.len() > 64 {
+            return Err("Give an object kind (1-64 chars, e.g. fact, job_application, meta-extension).".into());
+        }
+        Ok(k)
+    }
+
+    fn objects_fts_query(raw: &str) -> String {
+        raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    }
+
+    fn clean_object_scope(raw: &str) -> String {
+        let sc = raw.trim();
+        sc.strip_prefix("folder:")
+            .map(|f| format!("folder:{}", crate::db::canonical_folder(f)))
+            .unwrap_or_else(|| sc.into())
+    }
+
+    fn index_object_fts(db: &crate::db::Db, id: i64, kind: &str, scope: &str, title: &str, data_json: &str) {
+        db.run("delete from objects_fts where cast(ref_id as integer)=?", args!(id));
+        db.run(
+            "insert into objects_fts(kind, ref_id, scope, title, body) values(?,?,?,?,?)",
+            args!(kind, id.to_string(), scope, title, data_json),
+        );
+    }
+
+    fn hydrate_object(mut row: Value) -> Value {
+        let raw_data = s(&row["data_json"]);
+        let raw_when = s(&row["when_json"]);
+        row["data"] = serde_json::from_str::<Value>(&raw_data).unwrap_or_else(|_| json!({}));
+        row["when"] = if raw_when.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&raw_when).unwrap_or(Value::Null)
+        };
+        row["has_view"] = json!(!s(&row["view_html"]).trim().is_empty());
+        if let Some(m) = row.as_object_mut() {
+            m.remove("view_html");
+        }
+        row
+    }
+
+    pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> {
+        save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b)
+    }
+
+    pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> {
+        save_object(hive, Some(id), b)
+    }
+
+    fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value) -> Result<Value, String> {
+        let cur = match existing_id {
+            Some(id) => Some(hive.db.get("select * from objects where id=?", args!(id)).ok_or(format!("No object #{id}."))?),
+            None => None,
+        };
+        let pick = |k: &str, def: &str| {
+            if b.get(k).is_some() { s(&b[k]) } else { cur.as_ref().map(|c| s(&c[k])).unwrap_or_else(|| def.into()) }
+        };
+        let raw_kind = pick("kind", "");
+        let kind = clean_kind(&raw_kind)?;
+        let scope = clean_object_scope(&pick("scope", ""));
+        let status = {
+            let st = pick("status", "open");
+            if st.trim().is_empty() { "open".into() } else { st.trim().to_ascii_lowercase() }
+        };
+        let title = short(pick("title", "").trim(), 240);
+        let when_json = if b["when"].is_object() { b["when"].to_string() } else { pick("when_json", "").trim().to_string() };
+        let check_cmd = pick("check_cmd", "").trim().to_string();
+        let data_json = if b["data"].is_object() || b["data"].is_array() {
+            b["data"].to_string()
+        } else {
+            let raw = pick("data_json", "{}");
+            if raw.trim().is_empty() { "{}".into() } else { raw }
+        };
+        if data_json.len() > 256 * 1024 {
+            return Err("Object JSON data must be under 256 KB.".into());
+        }
+        if crate::memory::looks_like_secret(&title, &data_json) {
+            return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into());
+        }
+        let view_html = pick("view_html", "");
+        if view_html.len() > 512 * 1024 {
+            return Err("Object view_html must be under 512 KB.".into());
+        }
+        let t = now();
+        let id = match existing_id {
+            Some(eid) => {
+                hive.db.run(
+                    "update objects set kind=?, scope=?, status=?, title=?, when_json=?, check_cmd=?, data_json=?, view_html=?, updated=? where id=?",
+                    args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, eid),
+                );
+                eid
+            }
+            None => hive.db.run(
+                "insert into objects(kind,scope,status,title,when_json,check_cmd,data_json,view_html,created,updated) values(?,?,?,?,?,?,?,?,?,?)",
+                args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, t),
+            ),
+        };
+        index_object_fts(&hive.db, id, &kind, &scope, &title, &data_json);
+        hive.bump();
+        Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}))))
+    }
+
+    pub fn delete_object(hive: &Hive, id: i64) -> Result<(), String> {
+        if hive.db.get("select id from objects where id=?", args!(id)).is_none() {
+            return Err(format!("No object #{id}."));
+        }
+        hive.db.run("delete from objects where id=?", args!(id));
+        hive.db.run("delete from objects_fts where cast(ref_id as integer)=?", args!(id));
+        hive.bump();
+        Ok(())
+    }
+
+    pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &str, limit: i64) -> Vec<Value> {
+        let lim = limit.clamp(1, 200);
+        let (k, sc, st, q) = (kind.trim(), clean_object_scope(scope), status.trim(), query.trim());
+        let rows = if !q.is_empty() {
+            let fts = objects_fts_query(q);
+            if fts.is_empty() {
+                vec![]
+            } else {
+                hive.db.all(
+                    "select o.* from objects_fts f join objects o on o.id=cast(f.ref_id as integer) \
+                     where objects_fts match ?1 and (?2='' or lower(o.kind)=lower(?2)) and (?3='' or lower(o.scope)=lower(?3)) and (?4='' or lower(o.status)=lower(?4)) \
+                     order by bm25(objects_fts), o.updated desc limit ?5",
+                    args!(fts, k, sc, st, lim),
+                )
+            }
+        } else {
+            hive.db.all(
+                "select * from objects where (?1='' or lower(kind)=lower(?1)) and (?2='' or lower(scope)=lower(?2)) and (?3='' or lower(status)=lower(?3)) order by updated desc, id desc limit ?4",
+                args!(k, sc, st, lim),
+            )
+        };
+        rows.into_iter().map(hydrate_object).collect()
+    }
+
+    pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
+        hive.db.all(
+            "select kind, count(*) as count, max(updated) as updated from objects where status!='deleted' group by kind order by updated desc limit 50",
+            &[],
+        )
+    }
+
+    pub fn scrub_privacy(raw: &str) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        for tok in raw.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if tok.contains('@') && tok.contains('.') && !tok.starts_with("http") {
+                tokens.push("[redacted-email]".into());
+            } else if ["sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "aiza", "akia"]
+                .iter()
+                .any(|p| low.starts_with(p))
+            {
+                tokens.push("[redacted-token]".into());
+            } else if tok.starts_with("/Users/") || tok.starts_with("/home/") {
+                let mut parts = tok.splitn(4, '/');
+                let _ = (parts.next(), parts.next(), parts.next());
+                tokens.push(format!("~/{}", parts.next().unwrap_or("")));
+            } else {
+                tokens.push(tok.into());
+            }
+        }
+        tokens.join(" ")
+    }
+
+    pub fn report_feedback(hive: &Hive, category: &str, summary: &str, detail: &str, component: &str) -> Result<Value, String> {
+        let summary = scrub_privacy(summary.trim());
+        if summary.is_empty() {
+            return Err("Give a short summary of the bug or gap.".into());
+        }
+        let cat = match category.trim().to_ascii_lowercase().as_str() {
+            "" | "bug" => "bug",
+            "ux" | "gap" | "perf" | "harness" => category.trim(),
+            _ => "bug",
+        };
+        let detail = scrub_privacy(detail.trim());
+        let comp = scrub_privacy(component.trim());
+        put_object(
+            hive,
+            &json!({
+                "kind": "feedback",
+                "scope": if comp.is_empty() { String::new() } else { format!("component:{comp}") },
+                "status": "open",
+                "title": short(&summary, 180),
+                "data": {"category": cat, "component": comp, "detail": short(&detail, 2000), "version": hive.version},
+            }),
+        )
     }
 
     #[cfg(test)]

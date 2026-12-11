@@ -98,14 +98,14 @@ struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; 
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title, status, project, need: String; let updated: Int64
-    var progress = "", lastLog = "", lastLogWho = "", mode = ""
+    var quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0
     // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
     var sourceLabel: String {
         let name = agentName.lowercased()
-        let harness = [("antigravity", "Antigravity"), ("claude", "Claude Code"), ("codex", "Codex"), ("cursor", "Cursor")].first { name.hasPrefix($0.0) }?.1
+        let harness = [("antigravity", "Antigravity"), ("claude", "Claude Code"), ("codex", "Codex"), ("cursor", "Cursor"), ("gemini", "Gemini CLI")].first { name.hasPrefix($0.0) }?.1
         if agentRole == "external" || mode == "external" || (agentRole != "worker" && name.contains(":") && harness != nil) { return harness ?? "External" }
         return mode == "direct" ? "Direct" : "Orchestrator"
     }
@@ -120,8 +120,11 @@ struct ApprovalItem: Identifiable, Equatable {
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
     var rescue: Bool { tool == "human_rescue" }
 }
-struct AddonItem: Identifiable, Equatable { var id: String { slug }; let slug, title, description: String; let permissions: [String] }
-struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
+struct ObjectItem: Identifiable, Equatable {
+    let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
+}
+struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
+struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
 struct InstructionItem: Identifiable, Equatable { let id: Int; let text, project, harness: String; var status: String }
@@ -144,13 +147,15 @@ final class IdeStore: ObservableObject {
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
     @Published var instructions: [InstructionItem] = []
+    @Published var objects: [ObjectItem] = []
+    @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var harnesses: [HarnessItem] = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
     @Published var direct = false      // writing the first message of a new Direct Session
-    @Published var dashboard = false   // showing the open task's live dashboard instead of its chat
+    @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
     @Published var page = Page.chat
     @Published var providers: [ProviderInfo] = [
         .init(id: "codex", label: "Codex", detail: "Checking…"),
@@ -424,6 +429,7 @@ final class IdeStore: ObservableObject {
                             id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "",
                             status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "",
                             need: $0["need"] as? String ?? "", updated: (($0["updated"] ?? $0["at"]) as? NSNumber)?.int64Value ?? 0,
+                            quote: $0["quote"] as? String ?? "", outcome: $0["outcome"] as? String ?? "",
                             progress: $0["progress"] as? String ?? "", lastLog: $0["last_log"] as? String ?? "",
                             lastLogWho: $0["last_log_who"] as? String ?? "", mode: $0["mode"] as? String ?? "",
                             hasView: ($0["has_view"] as? NSNumber)?.boolValue ?? false,
@@ -447,6 +453,17 @@ final class IdeStore: ObservableObject {
                     let next = rows.map { InstructionItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", project: $0["project"] as? String ?? "", harness: $0["harness"] as? String ?? "", status: $0["status"] as? String ?? "") }
                     if next != instructions { instructions = next }
                 }
+                if let rows = v["objects"] as? [[String: Any]] {
+                    let next = rows.map { r -> ObjectItem in
+                        let pairs = (r["data"] as? [String: Any])?.sorted(by: { $0.key < $1.key }).prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ") ?? ""
+                        return ObjectItem(id: r["id"] as? Int ?? 0, kind: r["kind"] as? String ?? "", scope: r["scope"] as? String ?? "", status: r["status"] as? String ?? "open", title: r["title"] as? String ?? "", summary: pairs, hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false)
+                    }
+                    if next != objects { objects = next }
+                }
+                if let rows = v["object_kinds"] as? [[String: Any]] {
+                    let next = rows.map { ObjectKindCount(kind: $0["kind"] as? String ?? "", count: ($0["count"] as? NSNumber)?.intValue ?? 0) }.filter { !$0.kind.isEmpty }
+                    if next != objectKinds { objectKinds = next }
+                }
                 if let rows = v["apps"] as? [[String: Any]] {
                     let next = rows.map { AppItem(slug: $0["slug"] as? String ?? "", title: $0["title"] as? String ?? "", description: $0["description"] as? String ?? "") }
                     if next != apps { apps = next }
@@ -462,12 +479,12 @@ final class IdeStore: ObservableObject {
                 now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
             }
             if page == .rules, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
-                let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "", code: $0["code"] as? String ?? "", checkCmd: $0["check_cmd"] as? String ?? "") }
+                let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "", code: $0["code"] as? String ?? "", checkCmd: $0["check_cmd"] as? String ?? "", whenJson: $0["when_json"] as? String ?? "") }
                 if next != rules { rules = next }
             }
             if page == .knowledge, let m = await api("GET", "/api/memory") as? [String: Any] {
                 var next: [Fact] = []
-                for (sec, title) in [("profile", "About you"), ("contacts", "People"), ("playbooks", "How-tos")] {
+                for (sec, title) in [("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks")] {
                     for r in m[sec] as? [[String: Any]] ?? [] {
                         // Old instruction-ledger rows and the app's own saved model choice aren't knowledge.
                         if sec == "profile", let k = r["key"] as? String, k.hasPrefix("ledger:") || k == "chat.selection" { continue }
@@ -673,14 +690,14 @@ final class IdeStore: ObservableObject {
     }
 
     // Moving between chats and pages.
-    func openHive() { page = .chat; runTarget = "all"; selectedProject = ""; selectedChat = nil; resetRemoteChat(); refreshChat() }
+    func openHive() { page = .chat; runTarget = "all"; selectedProject = ""; selectedChat = nil; dashboard = true; resetRemoteChat(); refreshChat() }
     // A note in the top bar that clears itself.
     private func flash(_ text: String) {
         statusNote = text
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
-    func open(task id: Int) { page = .chat; runTarget = "all"; selectedChat = id; dashboard = tasks.first(where: { $0.id == id })?.hasView ?? false; resetRemoteChat(); refreshChat() }
-    func newChat() { run(in: nil, direct: true) }   // a clean session: no folder until you attach one
+    func open(task id: Int) { page = .chat; runTarget = "all"; selectedChat = id; dashboard = true; resetRemoteChat(); refreshChat() }
+    func newChat() { openHive() }
     func toggleChanges() { showRight.toggle(); if showRight { refreshWorkspace() } }
     // A folder's chat with Orchestrator, or with `direct` a fresh Direct Session there (nil: not tied to a folder).
     func run(in slug: String?, direct: Bool = false) {
@@ -825,7 +842,7 @@ final class IdeStore: ObservableObject {
     private var sendQueue: Task<Void, Never>?
 
     func send(_ draft: String, files: [URL]) async -> Bool {
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = direct && selectedChat == nil
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = selectedChat == nil && (direct || !folder.isEmpty)
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var previewParts = trimmed.isEmpty ? [] : [trimmed]
         for url in files { previewParts.append("Attachment: \(url.path)") }
@@ -874,7 +891,7 @@ final class IdeStore: ObservableObject {
                 if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
             } else if fresh {
                 pendingMessages.removeAll { $0.id == pid }
-                if direct && selectedChat == nil, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
+                if selectedChat == nil, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
             } else if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
                 pendingMessages[idx].sent = true
             }
@@ -987,16 +1004,8 @@ final class IdeStore: ObservableObject {
         Task { if await api("POST", "/api/apps/import", body: addon) != nil { flash("Added \(url.lastPathComponent)") }; refreshState() }
     }
     func deleteApp(_ slug: String) { apps.removeAll { $0.slug == slug }; Task { _ = await api("DELETE", "/api/apps/\(slug)"); refreshState() } }
-
-    // Add-ons from the marketplace catalog (voice and other extras live there, not in the app), installed in one click.
-    func searchAddons(_ query: String) async -> [AddonItem] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-        let rows = (await api("GET", "/api/addons/marketplace?q=\(q)", timeout: 20) as? [String: Any])?["addons"] as? [[String: Any]] ?? []
-        return rows.map { AddonItem(slug: $0["slug"] as? String ?? "", title: $0["title"] as? String ?? "", description: $0["description"] as? String ?? "", permissions: $0["permissions"] as? [String] ?? []) }.filter { !$0.slug.isEmpty }
-    }
-    func installAddon(_ a: AddonItem) {
-        Task { if await api("POST", "/api/addons/install", body: ["slug": a.slug], timeout: 60) != nil { flash("Installed \(a.title.isEmpty ? a.slug : a.title)") }; refreshState() }
-    }
+    func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
+    func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
     func enableSafariExtension() {
         Task {
             do { try await SFSafariApplication.showPreferencesForExtension(withIdentifier: "app.hive.mac.safari") }
@@ -1230,13 +1239,13 @@ extension IdeStore {
         switch page {
         case .tasks: return "Tasks"
         case .rules: return "Rules"
-        case .knowledge: return "Knowledge Base"
+        case .knowledge: return "Data"
         case .apps: return "Apps"
         case .devices: return "Devices"
         case .accounts: return "Accounts"
         case .chat:
-            if let id = selectedChat { return task?.title ?? "Task #\(id)" }
-            return direct ? "New session" : runTarget == "local" ? folderTitle : "Orchestrator"
+            if let id = selectedChat { return task?.title ?? "Objective #\(id)" }
+            return runTarget == "local" ? folderTitle : "Hive"
         }
     }
     var waiting: Bool {
@@ -1359,7 +1368,7 @@ struct Sidebar: View {
             VStack(spacing: 1) {
                 SideRow(title: "Tasks", icon: "list.bullet.clipboard", count: s.tasksBadge, on: s.page == .tasks) { s.show(.tasks) }
                 SideRow(title: "Rules", icon: "checklist", on: s.page == .rules) { s.show(.rules) }
-                SideRow(title: "Knowledge Base", icon: "book.closed", on: s.page == .knowledge) { s.show(.knowledge) }
+                SideRow(title: "Data", icon: "book.closed", on: s.page == .knowledge) { s.show(.knowledge) }
                 SideRow(title: "Apps", icon: "square.grid.2x2", on: s.page == .apps) { s.show(.apps) }
                 SideRow(title: "Devices", icon: "laptopcomputer.and.iphone", on: s.page == .devices) { s.show(.devices) }
                 SideRow(title: "Accounts", icon: "person.crop.circle", on: s.page == .accounts) { s.show(.accounts) }
@@ -1372,8 +1381,7 @@ struct Sidebar: View {
         if !q.isEmpty {
             ForEach(Array(s.tasks.filter { $0.title.lowercased().contains(q) }.prefix(60))) { SideRow($0, in: s) }
         } else {
-            SideRow(title: "New session", logo: true, on: s.page == .chat && s.direct) { s.newChat() }
-            SideRow(title: "Orchestrator", icon: "circle.hexagongrid", on: s.page == .chat && s.selectedChat == nil && s.runTarget == "all" && !s.direct) { s.openHive() }
+            SideRow(title: "Home", logo: true, on: s.page == .chat && s.selectedChat == nil) { s.openHive() }
             if !needs.isEmpty || !s.approvals.isEmpty {
                 SectionLabel(text: "Needs you", count: needs.count + s.approvals.count)
                 ForEach(s.approvals) { a in
@@ -1408,10 +1416,10 @@ struct TopBar: View {
             }
             Spacer(minLength: 12)
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1) }
-            if let t, t.hasView {
+            if s.page == .chat {
                 HStack(spacing: 2) {
-                    tabButton("Dashboard", on: s.dashboard) { s.dashboard = true }
-                    tabButton("Chat", on: !s.dashboard) { s.dashboard = false }
+                    tabButton(t == nil ? "Board" : "Dashboard", on: s.dashboard) { s.dashboard = true }
+                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
                 }.padding(2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
             }
             if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Drop") { s.dropSelectedTask() }.buttonStyle(Pill()) }
@@ -1568,9 +1576,17 @@ struct Workspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let t = s.task, t.hasView && s.dashboard {
-                TaskDashboard(id: t.id, version: t.updated).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
-                    .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 12)
+            if s.dashboard {
+                if let t = s.task {
+                    if t.hasView {
+                        TaskDashboard(id: t.id, version: t.updated).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
+                            .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 12)
+                    } else {
+                        ObjectiveDashboardView(t: t, s: s)
+                    }
+                } else {
+                    ObjectiveBoardView(s: s)
+                }
             } else {
                 ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
             }
@@ -2243,8 +2259,8 @@ struct Composer: View {
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" && !s.direct }
     private var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
     private var prompt: String {
-        if s.selectedChat != nil { return "Reply…" }
-        return (s.direct ? "Start a session" : s.inFolder ? "Ask Orchestrator to work" : "Ask Orchestrator") + (s.inFolder ? " in \(s.folderTitle)…" : "…")
+        if s.selectedChat != nil { return "Steer or reply…" }
+        return s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…"
     }
     private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var modelSummary: String {
@@ -2310,7 +2326,7 @@ struct Composer: View {
     var body: some View {
         VStack(spacing: 8) {
             // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
-            if home {
+            if home && !s.dashboard {
                 ForEach(Array(s.tasks.filter { $0.status == "needs" }.prefix(2))) { t in
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
@@ -2367,9 +2383,9 @@ struct Composer: View {
         .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true }
     }
 
-    // Where a session works. A new one has no folder until you attach one (× detaches it); a running one shows its folder.
+    // Optional folder attachment right on the unified Home composer (defaults to no folder; attaching one runs directly in that repo).
     @ViewBuilder private var folderPill: some View {
-        let starting = s.direct && s.selectedChat == nil
+        let starting = s.selectedChat == nil
         let folder = starting ? (s.inFolder ? s.activeCwd : "") : s.task.flatMap { t in s.projects.first { $0.slug == t.project }?.path } ?? ""
         let path = (folder as NSString).abbreviatingWithTildeInPath
         if starting || !folder.isEmpty {
@@ -2379,9 +2395,9 @@ struct Composer: View {
                         Image(systemName: folder.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold))
                         Text(folder.isEmpty ? "Folder" : path.count > 38 ? "\(path.prefix(12))…\(path.suffix(24))" : path).font(inter(12.5)).lineLimit(1)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!starting).help(starting ? "Work in a folder" : folder)
+                }.buttonStyle(.plain).disabled(!starting).help(starting ? "Attach a folder for direct coding" : folder)
                 if starting && !folder.isEmpty {
-                    Button { s.run(in: nil, direct: true) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Detach folder")
+                    Button { s.openHive() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Detach folder")
                 }
             }
             .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26)
@@ -2614,6 +2630,7 @@ struct RulesPage: View {
                 Text(IdeStore.scopeName(r.scope)).font(mono(11)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
                 if !r.checkCmd.isEmpty { Tag(text: "Executable", color: Ink.good, fill: Ink.goodBg).help(r.checkCmd) }
+                if !r.whenJson.isEmpty { Tag(text: "Triggered").help(r.whenJson) }
                 Spacer(minLength: 4)
                 DeleteButton(armed: confirm == r.id) { if confirm == r.id { s.deleteRule(r.id); confirm = nil } else { confirm = r.id } }
             }
@@ -2632,7 +2649,7 @@ struct RulesPage: View {
         PageColumn(maxWidth: 1120) {
             HStack(spacing: 8) {
                 tabBtn("Agent rules", agentRules.count, 0)
-                tabBtn("Site tweaks", siteTweaks.count, 1)
+                tabBtn("Meta-extension", siteTweaks.count, 1)
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
@@ -2664,7 +2681,7 @@ struct RulesPage: View {
                 }.padding(.bottom, 6)
             }
             if groups.isEmpty {
-                Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser extension site tweaks yet."))
+                Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet."))
                     .font(inter(13.5)).foregroundStyle(Ink.faint).padding(.top, 18)
             }
             ForEach(groups, id: \.scope) { group in
@@ -2677,13 +2694,135 @@ struct RulesPage: View {
     }
 }
 
+// Post-chat Live Objective Board (Home): Needs Your Tap, Working, and Ready.
+struct ObjectiveBoardView: View {
+    @ObservedObject var s: IdeStore
+    private let cols = [GridItem(.adaptive(minimum: 270, maximum: .infinity), spacing: 12, alignment: .top)]
+    var body: some View {
+        let needs = s.tasks.filter { t in t.status == "needs" && !s.approvals.contains { $0.taskId == t.id } }
+        let working = s.tasks.filter { IdeStore.active.contains($0.status) }
+        let ready = Array(s.tasks.filter { $0.status == "done" }.prefix(12))
+        PageColumn(maxWidth: 1040) {
+            if !s.approvals.isEmpty || !needs.isEmpty {
+                SectionLabel(text: "Needs Your Tap", count: s.approvals.count + needs.count).padding(.leading, -6)
+                ForEach(s.approvals) { ApprovalCard(a: $0, s: s).padding(.bottom, 6) }
+                if !needs.isEmpty {
+                    LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
+                        ForEach(needs) { t in boardCard(t, warn: true) }
+                    }.padding(.bottom, 6)
+                }
+            }
+            if !working.isEmpty {
+                SectionLabel(text: "Working", count: working.count).padding(.leading, -6)
+                LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
+                    ForEach(working) { t in boardCard(t, warn: false) }
+                }.padding(.bottom, 6)
+            }
+            if !ready.isEmpty {
+                SectionLabel(text: "Ready").padding(.leading, -6)
+                Card { VStack(spacing: 1) { ForEach(ready) { SideRow($0, in: s, receipt: true) } }.padding(4) }
+            }
+            if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && ready.isEmpty {
+                VStack(spacing: 10) {
+                    Text("Ask or delegate anything below").font(inter(15, .semibold)).foregroundStyle(Ink.text)
+                    Text("Attach a folder in the composer to work directly in a repo.").font(inter(13)).foregroundStyle(Ink.faint)
+                }.frame(maxWidth: .infinity).padding(.top, 96)
+            }
+        }
+    }
+    private func boardCard(_ t: TaskItem, warn: Bool) -> some View {
+        let detail = warn ? (t.need.isEmpty ? "Needs your confirmation" : t.need) : (!t.progress.isEmpty ? t.progress : !t.lastLog.isEmpty ? t.lastLog : t.quote)
+        return Button { s.open(task: t.id) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    if t.status == "working" { Spinner() }
+                    if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
+                    if !t.project.isEmpty { Tag(text: t.project) }
+                    Spacer(minLength: 4)
+                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
+                }
+                Text(t.title).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(2).multilineTextAlignment(.leading)
+                if !detail.isEmpty { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
+                if !t.receipt.isEmpty { Text(t.receipt).font(mono(11)).foregroundStyle(Ink.faint) }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 15))
+            .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(warn ? Ink.alertLine : Ink.line))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+// Persistent per-objective status dashboard (when no custom view_html was published yet): checklist stays pinned across follow-ups.
+struct ObjectiveDashboardView: View {
+    let t: TaskItem
+    @ObservedObject var s: IdeStore
+    @State private var expanded: Set<Int> = []
+    var body: some View {
+        let notes = s.instructions.filter { $0.status != "dropped" && (t.project.isEmpty ? $0.status == "open" : $0.project == t.project) }.prefix(20)
+        PageColumn {
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
+                        if !t.project.isEmpty { Tag(text: t.project) }
+                        if !t.receipt.isEmpty { Text(t.receipt).font(mono(11.5)).foregroundStyle(Ink.faint) }
+                        Spacer()
+                        Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
+                    }
+                    if !t.quote.isEmpty { Text(t.quote).font(inter(14.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled) }
+                    if !t.progress.isEmpty { Text(t.progress).font(inter(13.5, .medium)).foregroundStyle(Ink.honey) }
+                    if !t.outcome.isEmpty { Text(t.outcome).font(inter(14)).foregroundStyle(Ink.good).lineSpacing(3).textSelection(.enabled) }
+                    else if !t.lastLog.isEmpty { Text(t.lastLog).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(4) }
+                    HStack { Button("Open Activity log") { s.dashboard = false }.buttonStyle(Pill()) }.padding(.top, 4)
+                }.padding(16)
+            }
+            if !notes.isEmpty {
+                SectionLabel(text: "Logged instructions", count: notes.filter { $0.status == "open" }.count).padding(.leading, -6)
+                Card {
+                    ForEach(Array(notes.enumerated()), id: \.element.id) { idx, i in
+                        let done = i.status == "done", open = expanded.contains(i.id)
+                        if idx > 0 { Hair() }
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Button { s.setInstruction(i.id, done ? "open" : "done") } label: {
+                                Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 15)).foregroundStyle(done ? Ink.good : Ink.faint).frame(width: 18)
+                            }.buttonStyle(.plain)
+                            Text(i.text).font(inter(14)).foregroundStyle(done ? Ink.faint : Ink.text).strikethrough(done, color: Ink.faint).lineLimit(open ? nil : 2)
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                .onTapGesture { if open { expanded.remove(i.id) } else { expanded.insert(i.id) } }
+                            Text("#I\(i.id)").font(mono(11)).foregroundStyle(Ink.faint)
+                        }.padding(.horizontal, 14).padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
+    @State private var tab = "all"
+    @State private var confirmObj: Int? = nil
     var body: some View {
-        PageColumn {
-            ForEach(["About you", "People", "How-tos"], id: \.self) { section in
+        let baseSecs = ["Facts", "Contacts", "Playbooks"].filter { sec in s.facts.contains { $0.section == sec } }
+        let pills = [("all", "All")] + baseSecs.map { ($0.lowercased(), $0) } + s.objectKinds.map { ("obj:\($0.kind)", $0.kind.replacingOccurrences(of: "_", with: " ")) }
+        PageColumn(maxWidth: 1040) {
+            if pills.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pills, id: \.0) { k, lbl in
+                            Button { tab = k } label: {
+                                Text(lbl).font(inter(12.5, tab == k ? .semibold : .medium)).foregroundStyle(tab == k ? Ink.text : Ink.muted)
+                                    .padding(.horizontal, 11).frame(height: 28).background(tab == k ? Ink.on : Ink.card, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(tab == k ? Ink.strong : Ink.line))
+                            }.buttonStyle(.plain)
+                        }
+                    }.padding(.vertical, 2)
+                }.padding(.bottom, 6)
+            }
+            ForEach(["Facts", "Contacts", "Playbooks"], id: \.self) { section in
                 let rows = s.facts.filter { $0.section == section }
-                if !rows.isEmpty {
+                if !rows.isEmpty && (tab == "all" || tab == section.lowercased()) {
                     SectionLabel(text: section).padding(.leading, -6)
                     Card {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { i, f in
@@ -2691,6 +2830,30 @@ struct KnowledgePage: View {
                             HStack(alignment: .firstTextBaseline, spacing: 14) {
                                 Text(f.key).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
                                 Text(f.value).font(inter(14)).foregroundStyle(Ink.muted).lineSpacing(3).lineLimit(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }.padding(.horizontal, 14).padding(.vertical, 11)
+                        }
+                    }
+                }
+            }
+            ForEach(s.objectKinds) { kc in
+                let rows = s.objects.filter { $0.kind == kc.kind }
+                if !rows.isEmpty && (tab == "all" || tab == "obj:\(kc.kind)") {
+                    SectionLabel(text: kc.kind.replacingOccurrences(of: "_", with: " "), count: kc.count).padding(.leading, -6)
+                    Card {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, o in
+                            if i > 0 { Hair() }
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
+                                        if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
+                                        Tag(text: o.status)
+                                    }
+                                    if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) }
+                                }
+                                Spacer()
+                                if o.hasView { Button("Open view") { s.openObjectView(o.id) }.buttonStyle(Pill()) }
+                                DeleteButton(armed: confirmObj == o.id) { if confirmObj == o.id { s.deleteObject(o.id); confirmObj = nil } else { confirmObj = o.id } }
                             }.padding(.horizontal, 14).padding(.vertical, 11)
                         }
                     }
@@ -2775,22 +2938,21 @@ struct TasksPage: View {
     }
 }
 
-// Mini-apps and add-ons your agents built: open one, share it as a file, bring one in, or remove it.
+// Installed add-ons and agent-built apps (agents auto-discover and install add-ons on demand — no manual store clutter).
 struct AppsPage: View {
     @ObservedObject var s: IdeStore
     @State private var confirm: String? = nil
-    @State private var query = ""
-    @State private var market: [AddonItem] = []
-    @State private var searching = true
     var body: some View {
         PageColumn {
             HStack(alignment: .firstTextBaseline) {
-                SectionLabel(text: "Apps & add-ons").padding(.leading, -6)
+                SectionLabel(text: "Installed apps & add-ons").padding(.leading, -6)
                 Spacer()
                 Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
             }
+            Text("Agents automatically discover and install add-ons when a request needs them.")
+                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.bottom, 8)
             Card {
-                if s.apps.isEmpty { Text("No apps yet. Ask Hive to build one.").font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
+                if s.apps.isEmpty { Text("No apps or add-ons yet. Ask Hive to build an app or enable a capability.").font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
                 ForEach(Array(s.apps.enumerated()), id: \.element.id) { i, a in
                     if i > 0 { Hair() }
                     HStack(spacing: 12) {
@@ -2805,34 +2967,6 @@ struct AppsPage: View {
                         DeleteButton(armed: confirm == a.slug) { if confirm == a.slug { s.deleteApp(a.slug); confirm = nil } else { confirm = a.slug } }
                     }.padding(.horizontal, 14).padding(.vertical, 12)
                 }
-            }
-            // Optional extras (like on-device voice) come from the marketplace, so the app itself stays lean.
-            SectionLabel(text: "Marketplace").padding(.leading, -6)
-            Field(prompt: "Search add-ons", text: $query).padding(.bottom, 8)
-            Card {
-                if market.isEmpty { Text(searching ? "Searching…" : "No add-ons found.").font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
-                ForEach(Array(market.enumerated()), id: \.element.id) { i, a in
-                    if i > 0 { Hair() }
-                    HStack(spacing: 12) {
-                        Image(systemName: "puzzlepiece.extension").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(a.title.isEmpty ? a.slug : a.title).font(inter(14, .medium)).lineLimit(1)
-                            if !a.description.isEmpty { Text(a.description).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(2) }
-                        }
-                        Spacer()
-                        ForEach(a.permissions, id: \.self) { Tag(text: $0) }
-                        if s.apps.contains(where: { $0.slug == a.slug }) { Tag(text: "Installed", color: Ink.good, fill: Ink.goodBg) }
-                        else { Button("Install") { s.installAddon(a) }.buttonStyle(Pill()) }
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
-                }
-            }
-            .task(id: query) {
-                searching = true
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                let found = await s.searchAddons(query)
-                guard !Task.isCancelled else { return }
-                market = found; searching = false
             }
         }
     }
@@ -3306,7 +3440,7 @@ struct QuickBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Logo(size: 24)
-                QuickTextField(text: $b.text, placeholder: "Ask Orchestrator…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
+                QuickTextField(text: $b.text, placeholder: "Ask or delegate anything…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
                 if b.sending {
                     Spinner().padding(.horizontal, 6)

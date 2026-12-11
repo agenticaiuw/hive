@@ -1,4 +1,4 @@
-//! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor), deterministic instruction ledger hooks, and stdio MCP.
+//! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic instruction ledger hooks, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project};
 
 pub fn urlencode(v: &str) -> String {
@@ -74,7 +74,21 @@ pub mod connect {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 
-    const CLAUDE_EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact", "Stop"];
+    const CLAUDE_EVENTS: &[(&str, &str, bool)] = &[
+        ("SessionStart", "SessionStart", false),
+        ("UserPromptSubmit", "UserPromptSubmit", false),
+        ("PreToolUse", "PreToolUse", true),
+        ("PostToolUse", "PostToolUse", false),
+        ("PreCompact", "PreCompact", false),
+        ("Stop", "Stop", false),
+    ];
+    const GEMINI_EVENTS: &[(&str, &str, bool)] = &[
+        ("SessionStart", "SessionStart", false),
+        ("BeforeAgent", "UserPromptSubmit", false),
+        ("BeforeTool", "PreToolUse", true),
+        ("PreCompress", "PreCompact", false),
+        ("AfterAgent", "Stop", false),
+    ];
     const AGY_EVENTS: &[(&str, u64)] = &[("SessionStart", 15), ("PreInvocation", 30), ("Stop", 15)];
 
     fn home() -> Result<PathBuf, String> {
@@ -92,7 +106,7 @@ pub mod connect {
     pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in(&h)).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| "[]".into()) }
     fn auto_in(home: &Path, bin: &str) {
         for h in detect_in(home) {
-            if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || (matches!(h["id"].as_str(), Some("antigravity" | "claude" | "cursor")) && !h["hooks"].as_bool().unwrap_or(false))) {
+            if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) {
                 if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); }
             }
         }
@@ -100,6 +114,25 @@ pub mod connect {
 
     fn read_json(p: &Path) -> Value { std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) }
     fn has_mcp(p: &Path) -> bool { read_json(p)["mcpServers"]["hive"].is_object() }
+    fn has_nested_hook(doc: &Value, ev: &str) -> bool {
+        doc["hooks"][ev].as_array().into_iter().flatten().any(|e| {
+            e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))
+        })
+    }
+    fn wire_nested_hooks(doc: &mut Value, events: &[(&str, &str, bool)], bin: &str, harness: &str) {
+        if !doc["hooks"].is_object() { doc["hooks"] = json!({}); }
+        for (ev, mapped, with_matcher) in events {
+            if !doc["hooks"][*ev].is_array() { doc["hooks"][*ev] = json!([]); }
+            let arr = doc["hooks"][*ev].as_array_mut().unwrap();
+            let has = arr.iter().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook"))));
+            if !has {
+                let cmd = format!("\"{bin}\" hook {harness} {mapped}");
+                let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": if *mapped == "UserPromptSubmit" { 30 } else { 15 } }] });
+                if *with_matcher { entry["matcher"] = json!("*"); }
+                arr.push(entry);
+            }
+        }
+    }
 
     fn edit_json(p: &Path, init: Value, f: impl FnOnce(&mut Value)) -> Result<(), String> {
         let mut doc = if p.exists() {
@@ -113,14 +146,18 @@ pub mod connect {
     }
 
     pub fn detect_in(home: &Path) -> Vec<Value> {
-        let (agy, claude, cursor) = (read_json(&home.join(".gemini/config/hooks.json")), read_json(&home.join(".claude/settings.json")), read_json(&home.join(".cursor/hooks.json")));
+        let agy = read_json(&home.join(".gemini/config/hooks.json"));
+        let claude = read_json(&home.join(".claude/settings.json"));
+        let codex_h = read_json(&home.join(".codex/hooks.json"));
+        let cursor = read_json(&home.join(".cursor/hooks.json"));
+        let gemini = read_json(&home.join(".gemini/settings.json"));
         let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default();
         vec![
             json!({"id":"antigravity","name":"Antigravity","installed":home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists(),"mcp":has_mcp(&home.join(".gemini/config/mcp_config.json"))||has_mcp(&home.join(".gemini/antigravity/mcp_config.json")),"hooks":agy["hive"]["PreInvocation"].is_array()&&agy["hive"]["Stop"].is_array()}),
-            json!({"id":"claude","name":"Claude Code","installed":home.join(".claude").exists()||home.join(".claude.json").exists(),"mcp":has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")),"hooks":claude["hooks"]["UserPromptSubmit"].is_array()&&claude["hooks"]["Stop"].is_array()}),
-            json!({"id":"codex","name":"Codex","installed":home.join(".codex").exists(),"mcp":codex.contains("[mcp_servers.hive]"),"hooks":false}),
-            json!({"id":"cursor","name":"Cursor","installed":home.join(".cursor").exists(),"mcp":has_mcp(&home.join(".cursor/mcp.json")),"hooks":cursor["hooks"]["beforeSubmitPrompt"].is_array()}),
-            json!({"id":"gemini","name":"Gemini CLI","installed":home.join(".gemini/settings.json").exists(),"mcp":has_mcp(&home.join(".gemini/settings.json")),"hooks":false}),
+            json!({"id":"claude","name":"Claude Code","installed":home.join(".claude").exists()||home.join(".claude.json").exists(),"mcp":has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")),"hooks":has_nested_hook(&claude,"UserPromptSubmit")&&has_nested_hook(&claude,"Stop")}),
+            json!({"id":"codex","name":"Codex","installed":home.join(".codex").exists(),"mcp":codex.contains("[mcp_servers.hive]"),"hooks":has_nested_hook(&codex_h,"UserPromptSubmit")&&has_nested_hook(&codex_h,"Stop")}),
+            json!({"id":"cursor","name":"Cursor","installed":home.join(".cursor").exists(),"mcp":has_mcp(&home.join(".cursor/mcp.json")),"hooks":cursor["hooks"]["beforeSubmitPrompt"].is_array()&&cursor["hooks"]["stop"].is_array()}),
+            json!({"id":"gemini","name":"Gemini CLI","installed":home.join(".gemini/settings.json").exists(),"mcp":has_mcp(&home.join(".gemini/settings.json")),"hooks":has_nested_hook(&gemini,"BeforeAgent")&&has_nested_hook(&gemini,"AfterAgent")}),
         ]
     }
 
@@ -135,24 +172,32 @@ pub mod connect {
         for name in targets {
             match name {
                 "claude" => {
-                    wire_mcp(&home.join(".claude/settings.json"), bin, true)?;
-                    wire_mcp(&home.join(".claude.json"), bin, false)?;
+                    wire_mcp(&home.join(".claude/settings.json"), bin, Some(("claude", CLAUDE_EVENTS)))?;
+                    wire_mcp(&home.join(".claude.json"), bin, None)?;
                     lines.push("Claude Code: wired MCP + hooks".into());
                 }
-                "codex" => { wire_codex(&home.join(".codex/config.toml"), bin)?; lines.push("Codex: wired [mcp_servers.hive]".into()); }
-                "gemini" => { wire_mcp(&home.join(".gemini/settings.json"), bin, false)?; lines.push("Gemini CLI: wired MCP".into()); }
+                "codex" => {
+                    wire_codex(&home.join(".codex/config.toml"), bin)?;
+                    edit_json(&home.join(".codex/hooks.json"), json!({}), |doc| wire_nested_hooks(doc, CLAUDE_EVENTS, bin, "codex"))?;
+                    lines.push("Codex: wired MCP + hooks".into());
+                }
+                "gemini" => {
+                    wire_mcp(&home.join(".gemini/settings.json"), bin, Some(("gemini", GEMINI_EVENTS)))?;
+                    lines.push("Gemini CLI: wired MCP + hooks".into());
+                }
                 "antigravity" => {
-                    wire_mcp(&home.join(".gemini/config/mcp_config.json"), bin, false)?;
-                    wire_mcp(&home.join(".gemini/antigravity/mcp_config.json"), bin, false)?;
+                    wire_mcp(&home.join(".gemini/config/mcp_config.json"), bin, None)?;
+                    wire_mcp(&home.join(".gemini/antigravity/mcp_config.json"), bin, None)?;
                     edit_json(&home.join(".gemini/config/hooks.json"), json!({}), |doc| {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
+                        h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":15}]}]));
                         doc["hive"] = Value::Object(h);
                     })?;
-                    lines.push("Antigravity: wired MCP + hooks (SessionStart, PreInvocation, Stop)".into());
+                    lines.push("Antigravity: wired MCP + hooks (SessionStart, PreInvocation, PreToolUse, Stop)".into());
                 }
                 "cursor" => {
-                    wire_mcp(&home.join(".cursor/mcp.json"), bin, false)?;
+                    wire_mcp(&home.join(".cursor/mcp.json"), bin, None)?;
                     edit_json(&home.join(".cursor/hooks.json"), json!({"version":1}), |doc| {
                         if !doc["hooks"].is_object() { doc["hooks"] = json!({}); }
                         for (ev, name) in [("beforeSubmitPrompt", "UserPromptSubmit"), ("stop", "Stop")] {
@@ -168,7 +213,7 @@ pub mod connect {
                 "t3" => {
                     let mut n = 0;
                     for e in std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten() {
-                        if e.path().is_dir() { wire_mcp(&e.path().join("config/mcp_config.json"), bin, false)?; n += 1; }
+                        if e.path().is_dir() { wire_mcp(&e.path().join("config/mcp_config.json"), bin, None)?; n += 1; }
                     }
                     lines.push(format!("T3 Code: wired {n} provider(s)"));
                 }
@@ -178,19 +223,12 @@ pub mod connect {
         Ok(lines.join("\n"))
     }
 
-    fn wire_mcp(p: &Path, bin: &str, claude_hooks: bool) -> Result<(), String> {
+    fn wire_mcp(p: &Path, bin: &str, hooks: Option<(&str, &[(&str, &str, bool)])>) -> Result<(), String> {
         edit_json(p, json!({}), |doc| {
             if !doc["mcpServers"].is_object() { doc["mcpServers"] = json!({}); }
             doc["mcpServers"]["hive"] = json!({ "command": bin, "args": ["mcp"] });
-            if claude_hooks {
-                if !doc["hooks"].is_object() { doc["hooks"] = json!({}); }
-                let cmd = format!("\"{bin}\" hook");
-                for ev in CLAUDE_EVENTS {
-                    if !doc["hooks"][*ev].is_array() { doc["hooks"][*ev] = json!([]); }
-                    let arr = doc["hooks"][*ev].as_array_mut().unwrap();
-                    let has = arr.iter().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook"))));
-                    if !has { arr.push(json!({ "hooks": [{ "type": "command", "command": cmd }] })); }
-                }
+            if let Some((harness, events)) = hooks {
+                wire_nested_hooks(doc, events, bin, harness);
             }
         })
     }
@@ -223,6 +261,7 @@ pub mod connect {
             std::fs::remove_dir_all(&dir).ok();
             std::fs::create_dir_all(dir.join(".codex")).unwrap();
             std::fs::write(dir.join(".codex/config.toml"), "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n").unwrap();
+            std::fs::write(dir.join(".codex/hooks.json"), r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"other.py"}]}]}}"#).unwrap();
             std::fs::create_dir_all(dir.join(".claude")).unwrap();
             std::fs::write(dir.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
             std::fs::create_dir_all(dir.join(".gemini/config")).unwrap();
@@ -235,12 +274,19 @@ pub mod connect {
             connect_in(&dir, bin, "all").unwrap();
             let claude = read_json(&dir.join(".claude/settings.json"));
             assert_eq!((&claude["theme"], &claude["mcpServers"]["hive"]["args"]), (&json!("dark"), &json!(["mcp"])));
-            for ev in CLAUDE_EVENTS { assert_eq!(claude["hooks"][*ev].as_array().unwrap().len(), 1); }
+            for (ev, _, _) in CLAUDE_EVENTS { assert_eq!(claude["hooks"][*ev].as_array().unwrap().len(), 1); }
+            let codex_h = read_json(&dir.join(".codex/hooks.json"));
+            assert_eq!(codex_h["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 2);
+            assert!(has_nested_hook(&codex_h, "Stop") && has_nested_hook(&codex_h, "PreToolUse"));
+            let gemini = read_json(&dir.join(".gemini/settings.json"));
+            assert!(has_nested_hook(&gemini, "BeforeAgent") && has_nested_hook(&gemini, "BeforeTool") && has_nested_hook(&gemini, "AfterAgent"));
             let agy = read_json(&dir.join(".gemini/config/hooks.json"));
             assert!(agy["other"].is_object() && agy["hive"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook antigravity PreInvocation"));
             let det = detect_in(&dir);
-            let a = det.iter().find(|d| d["id"] == "antigravity").unwrap();
-            assert_eq!((&a["installed"], &a["mcp"], &a["hooks"]), (&json!(true), &json!(true), &json!(true)));
+            for id in ["antigravity", "claude", "codex", "cursor", "gemini"] {
+                let d = det.iter().find(|x| x["id"] == id).unwrap();
+                assert_eq!((&d["installed"], &d["mcp"], &d["hooks"]), (&json!(true), &json!(true), &json!(true)), "harness {id} not fully wired: {d}");
+            }
             let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
             assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1);
             for p in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json", ".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
@@ -295,7 +341,49 @@ pub mod hook {
             if let Ok(nb) = serde_json::to_vec(&list) { let tmp = path.with_extension("tmp"); if std::fs::write(&tmp, nb).is_ok() { std::fs::rename(&tmp, path).ok(); } }
         }
     }
-    fn when_matches(r: &Value, event: &str, folder: &str, prompt_low: &str) -> bool {
+    fn norm_event(raw: &str) -> &str {
+        match raw.trim() {
+            "BeforeAgent" | "beforeSubmitPrompt" | "UserPromptSubmit" => "UserPromptSubmit",
+            "BeforeTool" | "preToolUse" | "PreToolUse" => "PreToolUse",
+            "PreCompress" | "PreCompact" => "PreCompact",
+            "AfterAgent" | "stop" | "Stop" => "Stop",
+            other => other,
+        }
+    }
+    fn prompt_repeated(path: &Path, session: &str, hash: u64) -> bool {
+        let prefix = format!("last_prompt:{session}=");
+        let entry = format!("{prefix}{hash:016x}");
+        let mut list: Vec<String> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        if list.iter().any(|k| k == &entry) { return true; }
+        list.retain(|k| !k.starts_with(&prefix));
+        list.push(entry);
+        if list.len() > 128 { list.drain(0..list.len() - 128); }
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).ok(); }
+        if let Ok(b) = serde_json::to_vec(&list) { let tmp = path.with_extension("tmp"); if std::fs::write(&tmp, b).is_ok() { std::fs::rename(&tmp, path).ok(); } }
+        false
+    }
+    fn glob_matches(glob: &str, path: &str) -> bool {
+        let g = glob.trim();
+        if g.is_empty() || g == "*" || g == "**" { return true; }
+        let p = path.trim();
+        if p.is_empty() { return false; }
+        if let Some(ext) = g.strip_prefix("**/*.") { return p.ends_with(&format!(".{ext}")); }
+        if let Some(ext) = g.strip_prefix("*.") { return p.ends_with(&format!(".{ext}")); }
+        let needle = g.trim_end_matches("/**").trim_end_matches("/*").trim_end_matches('*');
+        !needle.is_empty() && (p.starts_with(needle) || p.contains(&format!("/{needle}")) || p == needle)
+    }
+    fn touched_path(e: &Value, folder: &str) -> String {
+        let raw = ["tool_input", "toolCall"]
+            .iter()
+            .filter_map(|root| {
+                let obj = if *root == "toolCall" { &e["toolCall"]["args"] } else { &e[*root] };
+                ["file_path", "path", "Path", "TargetFile", "target_file", "AbsolutePath"].iter().find_map(|k| obj[*k].as_str())
+            })
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("");
+        if raw.is_empty() { String::new() } else if raw.starts_with('/') || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
+    }
+    fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str) -> bool {
         let raw = r["when_json"].as_str().unwrap_or("").trim();
         let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
         let Some(obj) = w.as_object() else { return true };
@@ -303,8 +391,7 @@ pub mod hook {
             if !ev.split('|').any(|e| e.trim().eq_ignore_ascii_case(event)) { return false; }
         }
         if let Some(glob) = obj.get("path_glob").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
-            let needle = glob.trim_end_matches("/**").trim_end_matches("/*").trim_end_matches('*');
-            if !needle.is_empty() && !folder.starts_with(needle) { return false; }
+            if !glob_matches(glob, target_path) { return false; }
         }
         if let Some(kws) = obj.get("keywords").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             if !prompt_low.is_empty() && !kws.iter().filter_map(Value::as_str).any(|k| !k.is_empty() && prompt_low.contains(&k.to_lowercase())) {
@@ -402,7 +489,33 @@ pub mod hook {
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         let (agy, session, folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
-        let event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
+        let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
+        let event = norm_event(raw_event);
+        let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
+
+        if event == "PreToolUse" {
+            if agy { return None; }
+            let target = touched_path(e, &folder);
+            if target.is_empty() { return None; }
+            let raw_rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None).unwrap_or(Value::Null);
+            let mut hits = Vec::new();
+            for r in raw_rs.as_array().into_iter().flatten() {
+                if !r["code"].is_null() && !r["code"].as_str().unwrap_or("").is_empty() { continue; }
+                let raw_w = r["when_json"].as_str().unwrap_or("").trim();
+                let w = if !raw_w.is_empty() { serde_json::from_str::<Value>(raw_w).unwrap_or(Value::Null) } else { r["when"].clone() };
+                let Some(obj) = w.as_object() else { continue };
+                let has_glob = obj.get("path_glob").and_then(Value::as_str).is_some_and(|g| !g.is_empty() && g != "*");
+                let has_tool_ev = obj.get("event").and_then(Value::as_str).is_some_and(|ev| ev.split('|').any(|x| matches!(x.trim().to_ascii_lowercase().as_str(), "pre_tool" | "before_edit")));
+                if !(has_glob || has_tool_ev) { continue; }
+                if has_glob && !glob_matches(obj["path_glob"].as_str().unwrap_or(""), &target) { continue; }
+                let rid = r["id"].as_i64().unwrap_or(0);
+                if seen_file.is_some_and(|p| !session.is_empty() && already_seen(p, &format!("toolrule:{session}:{rid}"))) { continue; }
+                hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
+                if hits.len() >= 4 { break; }
+            }
+            if hits.is_empty() { return None; }
+            return emit(false, out_event, &format!("Path-matched Hive rule(s) for `{target}`:\n{}", hits.join("\n")));
+        }
 
         if event == "Stop" {
             let reason = e["terminationReason"].as_str().unwrap_or("");
@@ -463,13 +576,13 @@ pub mod hook {
             ledger::sync(&folder, &project, &rs, &ins, &tasks);
             if let Ok(m) = hive("GET", "/api/memory?tier=profile", None) {
                 let keys: Vec<&str> = m["profile"].as_array().into_iter().flatten().filter_map(|r| r["key"].as_str()).take(25).collect();
-                if !keys.is_empty() { out += &format!("Hive Tier 1 profile keys via `memory`: {}.\n", keys.join(", ")); }
+                if !keys.is_empty() { out += &format!("Hive profile keys via `memory`: {}.\n", keys.join(", ")); }
             }
-            return emit(agy, event, &out);
+            return emit(agy, out_event, &out);
         }
         if event == "PreCompact" {
             if let Some(p) = seen_file { if !session.is_empty() { clear_seen(p, &format!("rules:{session}")); } }
-            return emit(agy, event, "Before compaction: save confirmed rules (`add_rule`), memory (`memory`, never secrets), and check `.hive/ledger.md` so no open instructions are lost.");
+            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`), structured data (`objects`/`memory`, never secrets), and check `.hive/ledger.md` so no open instructions are lost.");
         }
 
         let inv = e["invocationNum"].as_i64().unwrap_or(0);
@@ -479,7 +592,7 @@ pub mod hook {
         }
         let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || prompt.len() > 2500;
         let from_owner = !prompt.is_empty() && !is_subagent && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>"].iter().any(|t| prompt.starts_with(t));
-        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen_file.is_some_and(|p| already_seen(p, &format!("{session}:{:016x}", fnv1a(prompt)))) {
+        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen_file.is_some_and(|p| prompt_repeated(p, session, fnv1a(prompt))) {
             let rec = hive("POST", "/api/instructions", Some(&json!({"text":prompt,"folder":folder,"project":project,"session":session,"harness":harness})));
             let (raw_rs, rs, ins, msgs, tasks) = fetch_scope(hive, &folder, &project, session);
             let need_full = seen_file.is_none_or(|p| session.is_empty() || !already_seen(p, &format!("rules:{session}")));
@@ -500,14 +613,14 @@ pub mod hook {
                 let tl: Vec<String> = tasks.iter().map(|t| format!("- #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""))).collect();
                 out += &format!("Your Hive tasks:\n{}\nCall end_task when one ends.\n", tl.join("\n"));
             }
-            return emit(agy, event, &out);
+            return emit(agy, out_event, &out);
         }
         if !session.is_empty() && inv == 0 {
             if let Ok(r) = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None) {
                 for m in r["messages"].as_array().into_iter().flatten() { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             }
         }
-        emit(agy, event, &out)
+        emit(agy, out_event, &out)
     }
 
     #[cfg(test)]
@@ -622,11 +735,21 @@ pub mod hook {
             let t2 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"check omni codecs"}), "", "", &hive, Some(&seen)).unwrap();
             let c2 = t2["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
             assert!(c2.contains("R2 Never use fallback") && !c2.contains("R1 Answer first"));
-            // PreCompact clears session marker -> Turn 3 automatically re-injects full compact kernel!
+            // Turn 3 automatically re-injects full compact kernel!
             assert!(handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"s-b","cwd":"/repo"}), "", "", &hive, Some(&seen)).is_some());
             let t3 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"status update"}), "", "", &hive, Some(&seen)).unwrap();
             let c3 = t3["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
             assert!(c3.contains("R1 Answer first") && !c3.contains("R4 Only inside"));
+            // Repeated short prompts on non-consecutive turns still record (last_prompt dedup, not permanent set).
+            assert!(handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"continue"}), "", "", &hive, Some(&seen)).is_some());
+            assert!(handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"next step"}), "", "", &hive, Some(&seen)).is_some());
+            assert!(handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"continue"}), "", "", &hive, Some(&seen)).is_some());
+            // Gemini CLI BeforeAgent / BeforeTool path_glob / PreCompress / AfterAgent parity.
+            let g1 = handle_with_seen(&json!({"hook_event_name":"BeforeAgent","session_id":"g-1","cwd":"/repo","prompt":"hello"}), "gemini", "UserPromptSubmit", &hive, Some(&seen)).unwrap();
+            assert!(g1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("#I9"));
+            let gtool = handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).unwrap();
+            assert!(gtool["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R4 Only inside"));
+            assert!(handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).is_none());
             std::fs::remove_file(&seen).ok();
         }
     }
@@ -638,7 +761,7 @@ pub mod mcp {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};
 
-    const INSTRUCTIONS: &str = "Use Hive MCP tools: instructions(list|add|done|drop) to track and check off every owner instruction until zero open items remain, add_task/end_task for tracked work, add_rule/get_rules for scoped rules, memory for profile/contacts/playbooks (never secrets), sessions(list|message) for A2A coordination, hand_off for orchestrator/other devices, task_status for replies, reinstall to test/build/restart Hive Server.";
+    const INSTRUCTIONS: &str = "Use Hive MCP tools: instructions(list|add|done|drop) to track and check off every owner instruction until zero open items remain, objects(list|search|put|update|delete|feedback) for structured JSON collections and core bug/gap feedback, add_task/end_task for tracked work, add_rule/get_rules for scoped rules, memory for facts/contacts/playbooks (never secrets), sessions(list|message) for A2A coordination, hand_off for orchestrator/other devices, task_status for replies, reinstall to test/build/restart Hive Server.";
 
     pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -672,7 +795,8 @@ pub mod mcp {
             tool("task_status", "Inspect a task, request reply, or all open tasks.", json!({"task":n("Task id"),"request":n("Request id")}), &[]),
             tool("add_rule", "Save a deterministic standing rule (scope: project:/folder:/node:/site:/app: or \"\"; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
             tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
-            tool("memory", "Read/write shared 3-tier memory (profile/contacts/playbooks, never secrets).", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
+            tool("memory", "Read/write structured facts, contacts, and verified site playbooks (never secrets).", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
+            tool("objects", "Generalized structured JSON object store (built-in or custom kinds with FTS5 search, scoping, optional HTML views) and privacy-scrubbed core feedback (action='feedback').", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("Id"),"kind":s("Kind slug"),"scope":s("Scope"),"status":s("Status"),"title":s("Title"),"query":s("Query"),"data":{"type":"object"},"when":{"type":"object"},"check_cmd":s("Command"),"view_html":s("HTML view"),"category":s("bug|ux|gap|perf|harness"),"component":s("Component"),"detail":s("Details")}), &["action"]),
             tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
         ]
     }
@@ -789,6 +913,14 @@ pub mod mcp {
                 Ok(if r.is_empty() { "The owner has no rules for here.".into() } else { format!("The owner's rules here (follow every one):\n{r}") })
             }
             "memory" => Ok(serde_json::to_string(&hive("POST", "/api/memory", Some(a))?).unwrap_or_default()),
+            "objects" => match text("action").trim() {
+                "" | "list" | "search" => Ok(serde_json::to_string(&hive("GET", &format!("/api/objects?kind={}&scope={}&status={}&q={}", urlencode(&text("kind")), urlencode(&text("scope")), urlencode(&text("status")), urlencode(&text("query"))), None)?).unwrap_or_default()),
+                "put" => Ok(serde_json::to_string(&hive("POST", "/api/objects", Some(a))?).unwrap_or_default()),
+                "update" => Ok(serde_json::to_string(&hive("PATCH", &format!("/api/objects/{}", id("id")?), Some(a))?).unwrap_or_default()),
+                "delete" => { hive("DELETE", &format!("/api/objects/{}", id("id")?), None)?; Ok("Deleted object.".into()) }
+                "feedback" => Ok(format!("Logged feedback #{}.", hive("POST", "/api/feedback", Some(&json!({"category":text("category"),"summary":text("title"),"detail":text("detail"),"component":text("component")})))?["id"])),
+                other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
+            },
             "reinstall" => {
                 let r = hive("POST", "/api/reinstall", Some(&json!({"pull": a["pull"].as_bool().unwrap_or(true)})))?;
                 Ok(r["text"].as_str().or(r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
@@ -846,6 +978,9 @@ pub mod mcp {
                     p if p.starts_with("/api/rules?") => json!([{"id":3,"text":"Use tabs","code":null},{"id":4,"text":"x","code":"js"}]),
                     "/api/tasks/12/end" => json!({"ok":true}),
                     "/api/memory" => json!({"results":[{"tier":"profile","key":"school","value":"UW Madison"}]}),
+                    "/api/objects" => json!({"id":19,"kind":"flight_watch","title":"MSN-SFO"}),
+                    p if p.starts_with("/api/objects?") => json!({"objects":[{"id":19,"kind":"flight_watch","title":"MSN-SFO"}]}),
+                    "/api/feedback" => json!({"id":21}),
                     "/api/reinstall" => json!({"ok":true,"text":"Verified workspace tests and built at abc123."}),
                     _ => return Err("Hive refused".into()),
                 })
@@ -853,7 +988,7 @@ pub mod mcp {
             let mut me = None;
             let mut send = |m: Value| handle(&m, &mut me, "/work/my app", &hive).unwrap();
             assert!(send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}})).to_string().contains("instructions"));
-            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 10);
+            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 11);
             let mut tool = |n: &str, a: Value| {
                 let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}}));
                 (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
@@ -871,6 +1006,8 @@ pub mod mcp {
             assert!(tool("task_status", json!({"request":8})).1.contains("Booked"));
             assert!(tool("add_rule", json!({"scope":"","rule":"r","quote":"q"})).0);
             assert!(tool("memory", json!({"action":"search","query":"Madison"})).1.contains("UW Madison"));
+            assert!(tool("objects", json!({"action":"put","kind":"flight_watch","title":"MSN-SFO"})).1.contains("MSN-SFO"));
+            assert!(tool("objects", json!({"action":"feedback","title":"Hook gap","component":"hooks"})).1.contains("#21"));
             assert!(tool("reinstall", json!({})).1.contains("abc123"));
             let calls = calls.into_inner();
             assert!(calls[0].1["agent"].as_str().unwrap().starts_with("codex-mcp:"));

@@ -1,4 +1,4 @@
-//! VM helpers: screen capture, Tier 0 encrypted credentials, self-reinstall, first-run onboarding, and SQLite backup.
+//! VM helpers: screen capture, encrypted credentials vault, self-reinstall, first-run onboarding, and SQLite backup.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
