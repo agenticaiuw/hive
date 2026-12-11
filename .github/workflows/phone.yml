@@ -2,9 +2,9 @@
 name: phone
 on:
   push:
-    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/mobile/iphone/**, product-design/browser/**, product-design/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   pull_request:
-    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/mobile/iphone/**, product-design/browser/**, product-design/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/**, cloud/tailnet/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
       udid: { description: "iPhone UDID (empty only rebuilds)", required: false }
@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/HivePhone/derived
-          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'product-design/mobile/iphone/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h') }}
+          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/ui/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h') }}
           restore-keys: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-
       # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'

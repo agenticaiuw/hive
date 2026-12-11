@@ -24,9 +24,10 @@ fn main() {
             "--",
             ":/automation/desktop",
             ":/automation/browser",
-            ":/product-design/desktop",
-            ":/product-design/browser",
-            ":/protocol",
+            ":/product-design/web/chat.js",
+            ":/product-design/inter.woff2",
+            ":/cloud/lib.rs",
+            ":/cloud/Cargo.toml",
             ":/Cargo.lock"
         ])
     );

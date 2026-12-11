@@ -1,12 +1,10 @@
 # Hive — Agent Harness Instructions
 
-Hive is an open-source, self-evolving personal agent system organized by club team:
-- `cloud/` — Cloud Team (`server/` Rust crate `hive-server`, `tailnet/` Go module, `vm/` systemd & headless screen)
-- `automation/` — Automation Team (`desktop/` Rust crate `hive` + `hive mcp`/`hive hook`, `phone/` Rust crate `hive-phone` + iOS driver, `browser/` WebExtension worker/content scripts)
-- `product-design/` — Product Design Team (all user-facing UIs & assets: `web/` dashboard & onboarding, `desktop/mac/` native macOS SwiftUI + `desktop/windows/` native Windows WPF, `mobile/iphone/` iOS SwiftUI + `mobile/android/` reserved, `browser/` extension popup & icon)
-- `research/` — Research Team (`orchestrator.md`, `worker.md`)
-- `hardware/` — Hardware Team (wearable/pendant BLE interface; `/wearable/` stays local & gitignored)
-- `protocol/` — Shared wire protocol (`hive-protocol`)
+Hive is an open-source, self-evolving personal agent system with cohesive buildable folders and team review ownership in `.github/CODEOWNERS`:
+- `cloud/` — Cloud Team (`server/` Rust crate `hive-server`, `prompts/` `orchestrator.md` & `worker.md`, shared `hive-protocol` node library at `cloud/lib.rs`, `tailnet/` Go module, `vm/` optional self-host installer)
+- `automation/` — Automation Team (`desktop/` Rust crate `hive` + `hive mcp`/`hive hook` + `mac/` SwiftUI + `windows/` WPF, `phone/` Rust crate `hive-phone` + `ios/` driver & `ui/App.swift`, `browser/` complete WebExtension engine + `popup.html`/`popup.js`)
+- `product-design/` — Product Design Team (`web/` shared dashboard, setup & `chat.js`, plus brand/design assets `icon.png` & `inter.woff2`, plus UI review ownership over native UI views in `automation/` via `CODEOWNERS`)
+- Research Team — works across the codebase on experiment branches and benchmarks (`evals/` when added), merging improvements into `main` once validated.
 
 ## Architecture & Invariants
 - **Control vs. execution planes:** The orchestrator agent holds the big picture (projects, scoped rules, routing, owner communication) with read-only context; worker agents execute scoped tasks in isolation with strictly their task's granted device tools.

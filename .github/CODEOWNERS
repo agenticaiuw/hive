@@ -1,0 +1,15 @@
+# Team review ownership (keeps each native app in one buildable folder without splitting builds across roots).
+
+/cloud/                         @agenticaiuw/cloud
+/cloud/prompts/                 @agenticaiuw/cloud @agenticaiuw/research
+/cloud/server/ServerApp.swift   @agenticaiuw/cloud @agenticaiuw/product-design
+
+/automation/                    @agenticaiuw/automation
+/automation/desktop/mac/        @agenticaiuw/product-design @agenticaiuw/automation
+/automation/desktop/windows/    @agenticaiuw/product-design @agenticaiuw/automation
+/automation/browser/popup.html  @agenticaiuw/product-design @agenticaiuw/automation
+/automation/browser/popup.js    @agenticaiuw/product-design @agenticaiuw/automation
+/automation/browser/icon.png    @agenticaiuw/product-design
+/automation/phone/ios/ui/       @agenticaiuw/product-design @agenticaiuw/automation
+
+/product-design/                @agenticaiuw/product-design

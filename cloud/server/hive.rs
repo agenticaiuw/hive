@@ -2580,8 +2580,8 @@ pub mod runner {
 pub mod planner {
     use super::*;
 
-    pub const PLANNER: &str = include_str!("../../research/orchestrator.md");
-    pub const WORKER: &str = include_str!("../../research/worker.md");
+    pub const PLANNER: &str = include_str!("../prompts/orchestrator.md");
+    pub const WORKER: &str = include_str!("../prompts/worker.md");
     pub const PROMPTS: [(&str, &str); 2] = [("orchestrator", PLANNER), ("worker", WORKER)];
 
     impl Hive {

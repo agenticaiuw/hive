@@ -101,7 +101,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             return Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
         }
         ("GET", ["chat.js"]) => {
-            return Res::new(200, "text/javascript", include_str!("../../product-design/browser/chat.js"))
+            return Res::new(200, "text/javascript", include_str!("../../product-design/web/chat.js"))
         }
         ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),

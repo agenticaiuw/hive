@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const moduleSource = fs.readFileSync(path.join(__dirname, '../../product-design/browser/chat.js'), 'utf8');
+const moduleSource = fs.readFileSync(path.join(__dirname, '../../product-design/web/chat.js'), 'utf8');
 const load = () => import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
 
 test('Enter submits, Shift+Enter and IME Enter preserve multiline composition', async () => {

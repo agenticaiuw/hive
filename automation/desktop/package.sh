@@ -8,7 +8,7 @@ if [ "$1" = "windows" ]; then
   cp target/release/hive.exe "$out/hive-windows.exe"
   if command -v dotnet >/dev/null 2>&1; then
     stage=$(mktemp -d)
-    dotnet publish product-design/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage"
+    dotnet publish automation/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage"
     cp target/release/hive.exe "$stage/hive.exe"
     [ -f target/release/hive-server.exe ] && cp target/release/hive-server.exe "$stage/hive-server.exe"
     cp "$stage/HiveIDE.exe" "$out/HiveIDE-Windows.exe"
@@ -36,10 +36,10 @@ EOF
 }
 cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-server"
 if [ -n "$CI" ]; then
-  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 product-design/desktop/mac/HiveIDE.swift -o "$tmp/ide-$a"; done
+  for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 automation/desktop/mac/HiveIDE.swift -o "$tmp/ide-$a"; done
   lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" product-design/desktop/mac/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/mac/HiveIDE.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
 plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string>' >"$new/Contents/Info.plist"
 icon=product-design/icon.png
@@ -50,7 +50,7 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$tmp/Hive.iconset" -o "$new/Contents/Resources/Hive.icns"
 cp product-design/inter.woff2 "$new/Contents/Resources/"
-cp -R automation/browser/. product-design/browser/. product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/SPECS.md"
+cp -R automation/browser/. product-design/web/chat.js product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/SPECS.md"
 plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"
 echo 'import Foundation' >"$tmp/Safari.swift"
 for a in arm64 x86_64; do swiftc -O -parse-as-library -application-extension -module-name HiveSafari -target $a-apple-macos13 "$tmp/Safari.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$tmp/$a"; done

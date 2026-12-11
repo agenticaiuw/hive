@@ -81,26 +81,21 @@ The connector configures Claude Code, Codex, Gemini CLI and Antigravity. For T3 
 
 ## Where things are
 
-Folders are organized by **club team** so each team owns a clear, self-contained slice of Hive:
+Folders are organized around **buildable parts**, with team review ownership mapped in `.github/CODEOWNERS`:
 
 | Folder | What it is | Team |
 |---|---|---|
-| `cloud/server/` | The brain (`hive-server`): orchestrator, workers, SQLite DB, memory, HTTP API, setup, credentials | Cloud |
-| `cloud/tailnet/` | Built-in Tailscale (`hive-tailnet` Go binary + WASM build for browsers) | Cloud |
-| `cloud/vm/` | Self-contained VM installer, systemd service, and headless screen (`install.sh`) | Cloud |
-| `automation/desktop/` | Headless macOS/Windows device node (`hive`), Accessibility/input drivers, and `hive mcp` / `hive hook` | Automation |
-| `automation/browser/` | Browser WebExtension engine (Chrome/Edge/Brave/Safari): `browser_*` tools, content script, & tailnet WASM | Automation |
-| `automation/phone/` | iPhone node driver (`hive-phone`) + iOS XCUITest/tunnel engine (`ios/`) | Automation |
-| `product-design/` | All user-facing UIs & brand assets: `web/` (`index.html`, `setup.html`), `desktop/` (`mac/` SwiftUI, `windows/` WPF), `mobile/` (`iphone/` SwiftUI, `android/` reserved), and `browser/` (`popup.html`, `popup.js`, `icon.png`) | Product Design |
-| `research/` | Agent harness prompts (`orchestrator.md`, `worker.md`) | Research |
-| `hardware/` | Wearable/pendant BLE interface specification (local experiments live in gitignored `wearable/`) | Hardware |
-| `protocol/` | Shared wire protocol (`hive-protocol`) connecting the server and all device nodes | Shared |
+| `cloud/` | The brain (`server/` Rust `hive-server`, `prompts/` orchestrator & worker prompts, shared `hive-protocol` node library at `cloud/lib.rs`, `tailnet/` Go binary + WASM, `vm/` optional self-host installer) | Cloud |
+| `automation/desktop/` | Complete macOS/Windows desktop client: Rust node (`hive`), Accessibility/input drivers, `hive mcp` / `hive hook`, plus native `mac/` SwiftUI and `windows/` WPF UIs | Automation + Product Design (UI) |
+| `automation/browser/` | Complete Chrome/Edge/Brave/Safari WebExtension: `browser_*` tools, content script, tailnet WASM, and `popup.html`/`popup.js` UI | Automation + Product Design (UI) |
+| `automation/phone/` | Complete mobile clients: iPhone node driver (`hive-phone`) + `ios/` XCUITest/tunnel engine & `ui/App.swift` | Automation + Product Design (UI) |
+| `product-design/` | Shared web UI (`web/`: `index.html`, `setup.html`, `chat.js` — also rendered in mobile WebViews) & brand/design assets (`icon.png`, `inter.woff2`) | Product Design |
 
-A folder appears with its first code: a new device, like Hardware's wearable, is a new top-level folder that speaks `protocol/`, and the server doesn't change for it.
+Research works across the codebase on experiment branches and benchmarks (`evals/` when added), merging architectural improvements into `main` once validated. A folder appears with its first code.
 
 ## Working together
 
-- Change anything inside a part freely. Parts meet only at `protocol/`, so changes there follow its rules: add, never alter, in a pull request of its own.
+- Change anything inside a part freely. Parts meet at the 4-endpoint HTTP node contract (`cloud/lib.rs`), so changes there follow its rules: add, never alter, in a pull request of its own.
 - Keep pull requests small and merge them into `main` within a day or two; long-lived branches drift.
 - Tests sit next to the code they test: `#[cfg(test)]` in the same file, or a `tests/` folder inside the part.
 - `cargo build --release` builds everything and `cargo test` tests it. Every push and pull request runs both, plus a check that keeps personal details out of this public repo (`.github/`).
