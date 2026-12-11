@@ -1226,9 +1226,11 @@ pub mod apple {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn shell_is_rejected_until_native_control_is_released() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(revoke_file());
         *HANDED.lock().unwrap() =
             Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms() });
@@ -1239,6 +1241,7 @@ mod control_tests {
 
     #[test]
     fn owner_revoke_file_immediately_releases_native_control() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = revoke_file();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
