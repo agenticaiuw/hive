@@ -83,10 +83,9 @@ jobs:
             approved -t open --context context:primary-signature "$d" && xcrun stapler validate "$d"
           done
           rm -rf "$v" check.log
+      - run: cp product-design/web/chat.js product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md'
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: out }
-      - uses: actions/upload-artifact@v7
-        with: { name: browser-p2p, path: automation/browser/p2p }
   windows:
     if: github.repository == 'agenticaiuw/hive'
     runs-on: windows-latest
@@ -118,10 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        with: { pattern: "mac|windows|linux-*", path: out, merge-multiple: true }
-      - uses: actions/download-artifact@v8
-        with: { name: browser-p2p, path: automation/browser/p2p }
-      - run: cp product-design/web/chat.js product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md'
+        with: { path: out, merge-multiple: true }
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
