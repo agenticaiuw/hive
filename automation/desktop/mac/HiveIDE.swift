@@ -1306,7 +1306,7 @@ struct FilterField: View {
             Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
             TextField(prompt, text: $text).textFieldStyle(.plain).font(inter(13))
             if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(.plain)
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
             }
         }
         .padding(.horizontal, 11).frame(width: 220, height: 30)
@@ -1314,12 +1314,38 @@ struct FilterField: View {
     }
 }
 
+struct PointerCursor: NSViewRepresentable {
+    var enabled = true
+    final class CursorView: NSView {
+        var enabled = true { didSet { if oldValue != enabled { window?.invalidateCursorRects(for: self) } } }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeAlways, .inVisibleRect], owner: self))
+        }
+        override func cursorUpdate(with event: NSEvent) { (enabled ? NSCursor.pointingHand : NSCursor.arrow).set() }
+        override func resetCursorRects() { if enabled { addCursorRect(bounds, cursor: .pointingHand) } }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> CursorView { let v = CursorView(); v.enabled = enabled; return v }
+    func updateNSView(_ v: CursorView, context: Context) { v.enabled = enabled }
+}
+struct HandCursorModifier: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    func body(content: Content) -> some View { content.background(PointerCursor(enabled: isEnabled)) }
+}
+extension View { func handCursor() -> some View { modifier(HandCursorModifier()) } }
+
+struct HandPlain: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label.handCursor() }
+}
+
 struct Pill: ButtonStyle {
     var primary = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(inter(13, .semibold)).foregroundStyle(primary ? Ink.onHoney : Ink.text).padding(.horizontal, 14).frame(height: 30)
             .background(Capsule().fill(primary ? Ink.honey : Ink.card).padding(primary ? 0 : 1)).background(Ink.strong, in: Capsule())
-            .opacity(configuration.isPressed ? 0.75 : 1).contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.75 : 1).contentShape(Capsule()).handCursor()
     }
 }
 
@@ -1332,7 +1358,7 @@ struct IconButton: View {
         Button(action: tap) {
             Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(on ? Ink.honey : Ink.muted)
                 .frame(width: 30, height: 28).background(on || over ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { over = $0 }.help(help)
+        }.buttonStyle(HandPlain()).onHover { over = $0 }.help(help)
     }
 }
 
@@ -1360,7 +1386,7 @@ struct DeleteButton: View {
         Button(action: tap) {
             Text(armed ? "Delete" : "✕").font(inter(11.5, armed ? .semibold : .regular)).foregroundStyle(armed ? Ink.alert : Ink.faint)
                 .padding(.horizontal, 7).padding(.vertical, 2).background(armed ? Ink.alertBg : Color.clear, in: Capsule()).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(HandPlain())
     }
 }
 
@@ -1378,14 +1404,14 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
         .background(active ? Ink.on : Ink.card, in: Capsule())
         .overlay(Capsule().strokeBorder(active ? Ink.strong : Ink.line))
         .contentShape(Capsule())
-    }.buttonStyle(.plain)
+    }.buttonStyle(HandPlain())
 }
 
 func tabButton(_ title: String, on: Bool, tap: @escaping () -> Void) -> some View {
     Button(action: tap) {
         Text(title).font(inter(13, on ? .semibold : .regular)).foregroundStyle(on ? Ink.text : Ink.muted)
             .padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
-    }.buttonStyle(.plain)
+    }.buttonStyle(HandPlain())
 }
 
 struct Card<Content: View>: View {
@@ -1490,7 +1516,7 @@ struct WorkspaceSearch: View {
         Button { s.searching = false; action() } label: {
             HStack { Tag(text: label); Text(text).lineLimit(2).multilineTextAlignment(.leading); Spacer() }
                 .padding(8).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(HandPlain())
     }
     var body: some View {
         let sessions = s.sessions
@@ -1543,7 +1569,7 @@ struct TopBar: View {
         HStack(spacing: 6) {
             Logo(size: 20).padding(.trailing, 4)
             if chat && (s.selectedChat != nil || s.inFolder) {
-                Button("← Board") { s.openHive() }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+                Button("← Board") { s.openHive() }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
                 Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
@@ -1551,7 +1577,7 @@ struct TopBar: View {
                 Button { s.openHive() } label: {
                     HStack(spacing: 5) { Text("Board"); if count > 0 { Badge(count: count) } }
                         .font(inter(13, .semibold)).padding(.horizontal, 10).frame(height: 28).background(chat && s.dashboard ? Ink.on : Color.clear, in: Capsule())
-                }.buttonStyle(.plain)
+                }.buttonStyle(HandPlain())
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
                 tabButton("Data", on: s.page == .knowledge) { s.show(.knowledge) }
                 tabButton("Devices", on: s.page == .devices) { s.show(.devices) }
@@ -1582,7 +1608,7 @@ struct TopBar: View {
                 Button("Apps") { s.show(.apps) }
                 Button("Accounts") { s.show(.accounts) }
             } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
-            .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().help("More")
+            .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().handCursor().help("More")
             Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
                 .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
         }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
@@ -1616,8 +1642,8 @@ struct ConnectionBanner: View {
                     Text("macOS reset Hive’s Accessibility or Screen Recording access. Remove Hive with “–”, then add it back.").font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1)
                         .help("This often follows a macOS or Hive update. In Privacy & Security → Accessibility and Screen Recording, select Hive, click “–”, then “+” to add it again.")
                     Spacer(minLength: 8)
-                    Button { s.openPrivacySettings() } label: { Text("Open Privacy Settings").font(inter(12.5, .semibold)).foregroundStyle(Ink.link).underline(true, color: Ink.link.opacity(0.45)) }.buttonStyle(.plain)
-                    Button { s.dismissTcc() } label: { Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).contentShape(Rectangle()) }.buttonStyle(.plain).help("Dismiss")
+                    Button { s.openPrivacySettings() } label: { Text("Open Privacy Settings").font(inter(12.5, .semibold)).foregroundStyle(Ink.link).underline(true, color: Ink.link.opacity(0.45)) }.buttonStyle(HandPlain())
+                    Button { s.dismissTcc() } label: { Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Dismiss")
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
@@ -2098,7 +2124,7 @@ struct SelectableText: View {
                         .background(Ink.honey, in: Capsule())
                         .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HandPlain())
                 .help("Reply to selected text (⌘⇧R)")
                 .offset(x: x, y: y)
                 .zIndex(10)
@@ -2146,7 +2172,7 @@ struct MessageView: View, Equatable {
                 if e.task > 0 || ["done", "needs you", "hive", "orchestrator"].contains(e.who) {
                     VStack(alignment: .leading, spacing: 4) {   // sender lines sit in their own block, clear of the text below
                         if e.task > 0 {
-                            Button { openTask(e.task) } label: { Text(e.text.hasPrefix("New task #") ? "Open worker #\(e.task) · \(e.tag)" : e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(.plain)
+                            Button { openTask(e.task) } label: { Text(e.text.hasPrefix("New task #") ? "Open worker #\(e.task) · \(e.tag)" : e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(HandPlain())
                         } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
                         else if e.who == "needs you" { Text("Needs you").font(inter(13, .semibold)).foregroundStyle(Ink.alert) }
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
@@ -2182,7 +2208,7 @@ struct StepsView: View {
                         Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
                     }
                     .foregroundStyle(Ink.faint).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(HandPlain())
             } else {
                 Text(steps[0].text).font(mono()).foregroundStyle(Ink.faint).lineLimit(1)
             }
@@ -2202,7 +2228,7 @@ struct StepsView: View {
                                                 .rotationEffect(.degrees(openSteps.contains(index) ? 90 : 0))
                                             Text(step.text).font(mono(12)).multilineTextAlignment(.leading)
                                         }.foregroundStyle(Ink.muted).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(HandPlain())
                                 }
                             }
                             if !step.detail.isEmpty && (single || openSteps.contains(index)) {
@@ -2318,7 +2344,7 @@ struct ChatView: View {
                           .padding(10)
                           .background(Ink.card, in: Circle())
                   }
-                  .buttonStyle(.plain)
+                  .buttonStyle(HandPlain())
                   .help("Scroll to latest message")
                   .accessibilityLabel("Scroll to latest message")
                   .padding(.bottom, 8)
@@ -2535,7 +2561,7 @@ struct Composer: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                         .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine)).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(HandPlain())
                 }
             } else if let t = s.task, t.status == "needs", !t.need.isEmpty {
                 Text(t.need).font(inter(13.5)).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
@@ -2552,7 +2578,7 @@ struct Composer: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 Button { quotes.remove(at: i) } label: {
                                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.buttonStyle(.plain).help("Remove quote")
+                                }.buttonStyle(HandPlain()).help("Remove quote")
                             }
                             .padding(.horizontal, 10).padding(.vertical, 7)
                             .background(Ink.hover, in: RoundedRectangle(cornerRadius: 10))
@@ -2561,12 +2587,12 @@ struct Composer: View {
                 }
                 if !files.isEmpty {
                     ScrollView(.horizontal) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in
-                        HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
+                        HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(HandPlain()).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
                 ChatEditor(text: $s.input, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
-                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
+                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach pictures or files")
                     VoiceMic(target: .composer)
                     folderPill
                     modelMenu
@@ -2575,7 +2601,7 @@ struct Composer: View {
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(.plain).disabled(blank).help("Send")
+                    }.buttonStyle(HandPlain()).disabled(blank).help("Send")
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
@@ -2597,9 +2623,9 @@ struct Composer: View {
                         Image(systemName: folder.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold))
                         Text(folder.isEmpty ? "Folder" : path.count > 38 ? "\(path.prefix(12))…\(path.suffix(24))" : path).font(inter(12.5)).lineLimit(1)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!starting).help(starting ? "Attach a folder for direct coding" : folder)
+                }.buttonStyle(HandPlain()).disabled(!starting).help(starting ? "Attach a folder for direct coding" : folder)
                 if starting && !folder.isEmpty {
-                    Button { s.openHive() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Detach folder")
+                    Button { s.openHive() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
                 }
             }
             .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26)
@@ -2622,7 +2648,7 @@ struct Composer: View {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
                 if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)) }
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("AI and model")
+        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().help("AI and model")
     }
 
     private var effortMenu: some View {
@@ -2638,7 +2664,7 @@ struct Composer: View {
                 Image(systemName: "gauge.medium").font(.system(size: 12, weight: .medium))
                 Text(effortSummary).font(inter(12.5))
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Reasoning effort")
+        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().help("Reasoning effort")
     }
 }
 
@@ -2664,7 +2690,7 @@ struct FolderPane: View {
                 } label: {
                     HStack(spacing: 5) { Image(systemName: "arrow.triangle.branch").font(.system(size: 11.5, weight: .medium)); Text(s.gitBranch.isEmpty ? "Branch" : s.gitBranch).font(inter(12.5)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-                }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize()
             }.padding(.horizontal, 12).frame(height: 44)
             if s.rightTab == 0 { changes } else { files }
         }.background(Ink.side)
@@ -2826,7 +2852,7 @@ struct RulesPage: View {
             .foregroundStyle(tab == idx ? Ink.text : Ink.muted)
             .padding(.horizontal, 12).frame(height: 30)
             .background(tab == idx ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
-        }.buttonStyle(.plain)
+        }.buttonStyle(HandPlain())
     }
 
     private func ruleCard(_ r: RuleItem) -> some View {
@@ -2916,7 +2942,7 @@ struct ObjectiveBoardView: View {
                     if paused.count > 4 {
                         Spacer()
                         Button(expanded ? "Show less" : "Show all (\(paused.count))") { expanded.toggle() }
-                            .buttonStyle(.plain).font(inter(12, .semibold)).foregroundStyle(Ink.link).padding(.trailing, 10)
+                            .buttonStyle(HandPlain()).font(inter(12, .semibold)).foregroundStyle(Ink.link).padding(.trailing, 10)
                     }
                 }
                 compactCards(paused.prefix(expanded ? paused.count : 4), waiting: true)
@@ -2953,7 +2979,7 @@ struct ObjectiveBoardView: View {
                                 .frame(height: waiting ? 30 : 20).padding(.trailing, waiting ? 72 : 0)
                         }.padding(14)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help(t.title)
+                }.buttonStyle(HandPlain()).help(t.title)
                 .overlay(alignment: .bottomTrailing) {
                     if waiting {
                         Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)").padding(14)
@@ -2987,7 +3013,7 @@ struct ObjectiveBoardView: View {
             .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 15))
             .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(warn ? Ink.alertLine : Ink.line))
             .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(HandPlain())
     }
 }
 
@@ -3057,7 +3083,7 @@ struct ObjectiveDashboardView: View {
                                     Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
                                 }.padding(.vertical, 9).contentShape(Rectangle())
                             }
-                        }.buttonStyle(.plain).padding(.horizontal, 10)
+                        }.buttonStyle(HandPlain()).padding(.horizontal, 10)
                             .background(item.id == t.id ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 12)).padding(3)
                     }
                 }
@@ -3066,7 +3092,7 @@ struct ObjectiveDashboardView: View {
                 HStack {
                     SectionLabel(text: "Recent updates").padding(.leading, -6)
                     Spacer()
-                    Button("View full activity") { s.dashboard = false }.buttonStyle(.plain).foregroundStyle(Ink.link).font(inter(12.5))
+                    Button("View full activity") { s.dashboard = false }.buttonStyle(HandPlain()).foregroundStyle(Ink.link).font(inter(12.5))
                 }
                 Card {
                     ForEach(updates.filter { $0 != latest }, id: \.self) { update in
@@ -3096,7 +3122,7 @@ struct KnowledgePage: View {
                                 Text(lbl).font(inter(12.5, tab == k ? .semibold : .medium)).foregroundStyle(tab == k ? Ink.text : Ink.muted)
                                     .padding(.horizontal, 11).frame(height: 28).background(tab == k ? Ink.on : Ink.card, in: Capsule())
                                     .overlay(Capsule().strokeBorder(tab == k ? Ink.strong : Ink.line))
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(HandPlain())
                         }
                     }.padding(.vertical, 2)
                 }.padding(.bottom, 6)
@@ -3886,7 +3912,7 @@ private struct PointCard: View {
             if expanded {
                 HStack {
                     close; Spacer(); scope
-                    Button("↗ Open in Hive") { pointer.open() }.font(inter(12)).buttonStyle(.plain)
+                    Button("↗ Open in Hive") { pointer.open() }.font(inter(12)).buttonStyle(HandPlain())
                 }.overlay { HStack { Logo(size: 18); Text("Hive").font(inter(14, .bold)) } }.padding(10)
                 Hair()
                 ScrollViewReader { reader in
@@ -3919,7 +3945,7 @@ private struct PointCard: View {
                 Button(action: pointer.send) {
                     Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)).foregroundStyle(Ink.onHoney)
                         .frame(width: 30, height: 30).background(Ink.honey, in: Circle())
-                }.buttonStyle(.plain).disabled(pointer.sending)
+                }.buttonStyle(HandPlain()).disabled(pointer.sending)
                 if !expanded { close }
             }.padding(.horizontal, 12).frame(height: 52)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4243,7 +4269,7 @@ private struct VoiceStatus: View {
                         .frame(width: 20, height: 22).contentShape(Rectangle())
                 }.help(voice.phase == .installing ? "Hide" : "Cancel")
             }
-            .buttonStyle(.plain).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+            .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
             .padding(.horizontal, pill ? 10 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
             .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
             .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
@@ -4509,12 +4535,12 @@ struct QuickBarView: View {
                     Button { b.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 28, height: 28).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(.plain).disabled(blank)
+                    }.buttonStyle(HandPlain()).disabled(blank)
                 }
                 Button { b.hide() } label: {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
                         .frame(width: 24, height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(HandPlain())
             }.padding(.horizontal, 16).padding(.vertical, 16)
 
             VoiceStatus(target: .quickBar)
@@ -4556,7 +4582,7 @@ struct QuickBarView: View {
                                     Spacer()
                                     Tag(text: t.status)
                                 }.padding(.horizontal, 10).padding(.vertical, 7).background(Ink.hover, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(HandPlain())
                         }
                     }
                 }
@@ -4668,7 +4694,7 @@ final class MacControlIndicator {
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .background(Color.red.opacity(0.88), in: Capsule())
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(HandPlain())
                     }
                     Text(line.isEmpty ? "Working…" : line)
                         .font(.system(size: 12.5))
@@ -4788,10 +4814,10 @@ final class AppUpdateIndicator {
                 Button("Later") { [weak self] in
                     self?.dismissedVersion = version
                     self?.hide()
-                }.buttonStyle(.plain).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
+                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
                 Button("Update & Relaunch") { [weak self] in
                     self?.relaunch()
-                }.buttonStyle(.plain).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
+                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
                     .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())
             }.padding(.horizontal, 14)
                 .frame(width: 420, height: 56).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))

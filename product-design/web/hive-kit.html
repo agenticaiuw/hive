@@ -16,6 +16,7 @@
 :where(th) { font-size:12px; font-weight:600; color:var(--faint); white-space:nowrap; }
 :where(button,select,input,textarea) { font:inherit; color:inherit; }
 :where(button,select,.hive-pill) { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:32px; padding:0 14px; border-radius:999px; border:1px solid var(--line-strong); background:none; color:var(--muted); font-size:13.5px; font-weight:550; white-space:nowrap; cursor:pointer; transition:background-color .12s, color .12s, border-color .12s; }
+:where(a[href],summary,label:has(input)) { cursor:pointer; }
 :where(button,select,.hive-pill):hover { color:var(--fg); background:var(--surface-2); } :where(button):disabled { opacity:.45; cursor:default; }
 :where(button.primary) { border-color:transparent; background:var(--honey); color:var(--ink); font-weight:650; } :where(button.primary):hover { background:#f2c76c; color:var(--ink); }
 :where(button[aria-pressed="true"], .hive-pill[aria-pressed="true"]) { border-color:var(--honey); background:var(--honey-surface); color:var(--honey); }

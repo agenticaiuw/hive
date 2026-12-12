@@ -1721,8 +1721,6 @@ pub mod ops {
         Ok(json!({"app": saved, "rules_added": added_rules, "permissions": bundle["permissions"]}))
     }
 
-    const FALLBACK_MARKETPLACE_URL: &str = "https://raw.githubusercontent.com/agenticaiuw/hive/main/marketplace/index.json";
-
     pub fn marketplace_url() -> String {
         std::env::var("HIVE_MARKETPLACE_URL")
             .ok()
@@ -1730,28 +1728,17 @@ pub mod ops {
             .unwrap_or_else(|| "https://agenticaiuw.github.io/hive-addons/index.json".into())
     }
 
-    fn fetch_registry(url: &str) -> Vec<Value> {
-        ureq::get(url)
+    /// Search the community marketplace of interfaces and add-ons (see `rank_addons` for the order).
+    pub fn search_addons(query: &str) -> Value {
+        let url = marketplace_url();
+        let mut items: Vec<Value> = ureq::get(&url)
             .timeout(std::time::Duration::from_secs(5))
             .call()
             .ok()
             .and_then(|r| r.into_string().ok())
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .and_then(|v| v["addons"].as_array().cloned().or_else(|| v.as_array().cloned()))
-            .unwrap_or_default()
-    }
-
-    /// Search the community marketplace of interfaces and add-ons (see `rank_addons` for the order).
-    pub fn search_addons(query: &str) -> Value {
-        let mut url = marketplace_url();
-        let mut items = fetch_registry(&url);
-        if items.is_empty() && std::env::var("HIVE_MARKETPLACE_URL").ok().filter(|u| !u.trim().is_empty()).is_none() {
-            let fallback = fetch_registry(FALLBACK_MARKETPLACE_URL);
-            if !fallback.is_empty() {
-                url = FALLBACK_MARKETPLACE_URL.into();
-                items = fallback;
-            }
-        }
+            .unwrap_or_default();
         if items.is_empty() {
             items.push(json!({
                 "slug": "parakeet-voice",

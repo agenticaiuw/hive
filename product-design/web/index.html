@@ -19,6 +19,8 @@ html, body { height:100%; }
 body { margin:0; display:flex; overflow:hidden; background:var(--bg); color:var(--fg); font:15px/1.55 var(--sans); -webkit-font-smoothing:antialiased; -webkit-text-size-adjust:100%; }
 button, input, textarea { font:inherit; color:inherit; }
 button { background:none; border:0; padding:0; cursor:pointer; }
+a[href], button:not(:disabled), select:not(:disabled), summary, label:has(input), input:is([type=checkbox],[type=radio],[type=range]):not(:disabled) { cursor:pointer; }
+:is(button,select,input):disabled { cursor:default; }
 a { color:var(--link); text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent); text-underline-offset:3px; transition:text-decoration-color .12s; } a:hover { text-decoration-color:currentColor; }
 [hidden] { display:none !important; }
 ::selection { background:var(--honey); color:var(--ink); }

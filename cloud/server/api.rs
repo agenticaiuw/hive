@@ -1147,17 +1147,14 @@ mod tests {
         assert_eq!((&ranked[0]["kind"], &ranked[1]["kind"], &ranked[1]["tweakable"]), (&json!("interface"), &json!("addon"), &json!(true)));
         assert_eq!(s(&ops::rank_addons(vec![json!({"slug":"a","votes":1}), json!({"slug":"b","votes":7})], "")[0]["slug"]), "b");
 
-        // The repo's own marketplace/ folder (hosted on its own, never built into Hive): each entry installs with its
-        // hash checked, goes onto a task in one step with that task's state, and exports with its metadata.
-        let index: Value = serde_json::from_str(include_str!("../../marketplace/index.json")).unwrap();
-        let html = [include_str!("../../marketplace/interfaces/video-clip-studio.html"), include_str!("../../marketplace/interfaces/disk-space-cleaner.html"), include_str!("../../marketplace/interfaces/compare-decide.html")];
-        let found = ops::rank_addons(index["addons"].as_array().unwrap().clone(), "ffmpeg trim");
-        assert_eq!((found.len(), s(&found[0]["slug"]), &found[0]["oss_engines"]), (1, "video-clip-studio".into(), &json!(["ffmpeg"])));
-        for (entry, html) in index["addons"].as_array().unwrap().iter().zip(html) {
-            let mut app = entry.clone();
-            app["html"] = json!(html);
-            assert_eq!(s(&entry["url"]), format!("interfaces/{}.html", s(&entry["slug"])));
-            assert_eq!(call("POST", "/api/apps/import", &[], json!({"sha256":entry["sha256"],"app":app})).status, 200, "{} must match its index hash", s(&entry["slug"]));
+        // Interfaces install with SHA-256 hash verification, hydrate onto a task in one step with task state, and export with metadata.
+        for (slug, title, html, engines) in [
+            ("video-clip-studio", "Video Clip Studio", "<title>Video Clip Studio</title><main id=studio></main>", json!(["ffmpeg"])),
+            ("disk-space-cleaner", "Disk Space Cleaner", "<title>Disk Space Cleaner</title><main id=disk></main>", json!(["du"])),
+            ("compare-decide", "Compare & Decide", "<title>Compare & Decide</title><main id=cmp></main>", json!([])),
+        ] {
+            let app = json!({"slug":slug,"title":title,"description":"Test","kind":"interface","author":"Hive","tweakable":true,"oss_engines":engines,"html":html});
+            assert_eq!(call("POST", "/api/apps/import", &[], json!({"sha256":hash(html),"app":app})).status, 200);
         }
         let installed = json(&call("GET", "/api/apps", &[], Value::Null));
         assert!(installed.as_array().unwrap().iter().all(|a| a["kind"] == "interface" && a["tweakable"] == true && a["author"] == "Hive" && a.get("meta").is_none()));

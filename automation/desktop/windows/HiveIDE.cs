@@ -1275,7 +1275,7 @@ public sealed class MainWindow : Window {
         var detail = string.IsNullOrEmpty(a.Detail) ? (a.TargetUrl.Length > 0 ? a.TargetUrl : a.TargetApp) : a.Detail;
         if (detail.Length > 0) {
             var raw = ReadBox(Muted, 90); raw.Text = detail; raw.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            content.Children.Add(new Expander { Header = "Details", Foreground = Muted, Content = raw });
+            content.Children.Add(new Expander { Header = "Details", Foreground = Muted, Content = raw, Cursor = Cursors.Hand });
         }
         var input = Edit(13);
         async Task send(string action) {
@@ -1435,7 +1435,7 @@ public sealed class MainWindow : Window {
     private FrameworkElement Message(ChatEntry e) {
         if (e.Who is "session input" or "model input") {
             var input = ReadBox(Muted, double.NaN); input.Text = e.Text;
-            return new Expander { Header = e.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = input, Margin = new(0, 0, 0, 16) };
+            return new Expander { Header = e.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = input, Margin = new(0, 0, 0, 16), Cursor = Cursors.Hand };
         }
         if (_selectedChat == null && e.Task > 0 && e.Text.StartsWith("New task #"))
             return Pill($"Open worker #{e.Task} · {e.Tag}", () => OpenTaskAsync(e.Task));
