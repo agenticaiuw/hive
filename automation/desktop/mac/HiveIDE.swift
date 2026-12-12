@@ -4006,7 +4006,7 @@ final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
     enum Target { case quickBar, composer, superwhisper }
     enum Phase: Equatable {
-        case starting, listening(Date), transcribing, installing
+        case starting, listening(Date), transcribing, installing, micDenied
         case notice(String), done(String, String), manual(String)
     }
 
@@ -4073,9 +4073,16 @@ final class VoiceEngine: ObservableObject {
             return
         }
         route = selected
-        let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+        let allowed: Bool
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: allowed = true
+        case .notDetermined:
+            NSApp.activate(ignoringOtherApps: true)
+            allowed = await AVCaptureDevice.requestAccess(for: .audio)
+        default: allowed = false
+        }
         guard !Task.isCancelled else { return }
-        guard allowed else { phase = .notice("Allow mic in System Settings"); return }
+        guard allowed else { phase = .micDenied; return }
         let wav = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         let format = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000,
                       AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
@@ -4124,7 +4131,15 @@ final class VoiceEngine: ObservableObject {
 
     func openSettings() {
         guard IdeStore.shared.node != nil else { phase = .notice("Connect Hive Server"); return }
+        if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
         IdeStore.shared.openApp("parakeet-voice")
+    }
+
+    func openMicSettings() {
+        if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func installLocal() {
@@ -4248,6 +4263,10 @@ private struct VoiceStatus: View {
                 case .installing:
                     Spinner()
                     Text("Installing Parakeet (~640 MB)…")
+                case .micDenied:
+                    Text(pill ? "Allow mic" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
+                    Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
+                        .foregroundStyle(Ink.honey).fixedSize()
                 case .notice(let note):
                     Text(note).foregroundStyle(Ink.muted)
                     if !voice.localReady {
