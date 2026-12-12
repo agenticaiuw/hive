@@ -68,7 +68,8 @@ pub fn strip_effort_suffix(model: &str) -> &str {
         .unwrap_or(model)
 }
 
-const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1"];
+const CODEX_EXTRA_MODELS: &[&str] = &["gpt-6.3-astra"];
+const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1", "claude-fable-5-2"];
 const AGY_EXTRA_MODELS: &[&str] = &[
     "gemini-4-carbon-medium",
     "gemini-4-carbon-high",
@@ -120,6 +121,9 @@ fn static_raw_models(provider: &str) -> Vec<String> {
     match provider {
         "codex" => {
             for (_, m, _) in LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in CODEX_EXTRA_MODELS {
                 push_unique(&mut out, m);
             }
         }
@@ -796,7 +800,14 @@ impl Hive {
             _ => "worker",
         };
         let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider,mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov, mode));
-        if let Some(req) = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()) {
+        if let Some(req) = req_row
+            .map(|r| s(&r["agent"]))
+            .filter(|x| !x.is_empty())
+            .or_else(|| {
+                let a = s(&t["agent"]);
+                (!a.trim().is_empty()).then(|| a.trim().to_string())
+            })
+        {
             let aid = self.agent_for_session(&req, tid);
             self.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
             let quote = s(&t["quote"]);
@@ -805,6 +816,7 @@ impl Hive {
             }
         }
         self.log(0, tid, request, "hive", &format!("New task #{tid}: {}", s(&t["title"])));
+        self.bump();
         tid
     }
 
@@ -845,7 +857,6 @@ impl Hive {
             "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",
             args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx),
         );
-        let _ = ops::add_instruction(self, prompt.trim(), &folder, &proj, &format!("direct:{rid}"), "hive");
         let tid = self.add_task(
             rid,
             &json!({
@@ -928,14 +939,7 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        t += "\nUse `memory`, `history`, `handoff` (action='list'|'send'), `instructions`, `ui` (live HTML task dashboard / shareable apps), `request_help` on demand.\n";
-        let open_ins = ops::list_instructions(self, &folder, &proj, "", "open");
-        if !open_ins.is_empty() {
-            t += "\nOpen logged owner instructions (complete every item and check off with `instructions(action=\"done\", id=...)`):\n";
-            for ins in open_ins.iter().take(15) {
-                t += &format!("- [ ] #I{} {}\n", ins["id"], short(&s(&ins["text"]), 240));
-            }
-        }
+        t += "\nUse `memory`, `history`, `handoff` (action='list'|'send'), `ui` (live HTML task dashboard / shareable apps), `request_help` on demand.\n";
         t += "\nRules (most-specific first):\n";
         let rules = ops::format_rules_organized(&ops::rules_for(self, &nodes, &site, &app, &folder, &proj));
         if !rules.is_empty() {
@@ -1460,7 +1464,15 @@ impl Hive {
                 "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
                 args!(out, prog, now(), task),
             );
-            self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
+            if let Some(next_id) = self
+                .db
+                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
+                .and_then(|r| r["id"].as_i64())
+            {
+                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
+            } else {
+                self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
+            }
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
@@ -1482,7 +1494,15 @@ impl Hive {
                 "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
                 args!(why, need, prog, now(), task),
             );
-            self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+            if let Some(next_id) = self
+                .db
+                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
+                .and_then(|r| r["id"].as_i64())
+            {
+                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
+            } else {
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+            }
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
             if !self.local.is_empty() {
@@ -1811,7 +1831,6 @@ impl Hive {
                 ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
             }
             "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
-            "instructions" => self.run_instructions_tool(a, "", ""),
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
@@ -2031,17 +2050,6 @@ impl Hive {
             "ui" => {
                 let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
                 return self.run_ui_tool(a, target_tid).map(|m| json!(m));
-            }
-            "instructions" => {
-                let (proj, folder) = self
-                    .db
-                    .get("select t.project, r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task))
-                    .map(|r| {
-                        let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or(json!({}));
-                        (s(&r["project"]), s(&ctx["folder"]))
-                    })
-                    .unwrap_or_default();
-                return self.run_instructions_tool(a, &folder, &proj).map(|m| json!(m));
             }
             "request_help" => {
                 let node_or_target = if s(&a["kind"]).trim() == "rescue" {
@@ -2292,22 +2300,6 @@ impl Hive {
             "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             other => Err(format!("Unknown ui action '{other}' (use task_view|publish_app|list_apps|export_addon|search_addons|install_addon).")),
-        }
-    }
-
-    fn run_instructions_tool(&self, a: &Value, default_folder: &str, default_project: &str) -> Result<String, String> {
-        let folder = { let f = s(&a["folder"]); if f.trim().is_empty() { default_folder.to_string() } else { f } };
-        let project = { let p = s(&a["project"]); if p.trim().is_empty() { default_project.to_string() } else { p } };
-        let act = s(&a["action"]);
-        match act.trim() {
-            "" | "list" => Ok(serde_json::to_string(&ops::list_instructions(self, &folder, &project, "", "open")).unwrap_or_default()),
-            "add" => ops::add_instruction(self, &s(&a["text"]), &folder, &project, "", "hive").map(|v| format!("Logged instruction #I{}.", v["id"])),
-            "done" | "open" | "drop" | "dropped" => {
-                let st = if act.trim() == "drop" { "dropped" } else { act.trim() };
-                ops::update_instruction(self, a["id"].as_i64().ok_or("give instruction id")?, st, &s(&a["note"]))
-                    .map(|v| format!("Instruction #I{} marked {}.", v["id"], s(&v["status"])))
-            }
-            other => Err(format!("Unknown instructions action '{other}' (use list|add|done|drop).")),
         }
     }
 

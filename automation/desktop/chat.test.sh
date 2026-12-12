@@ -157,7 +157,7 @@ struct ChatTests {
         precondition(IdeStore.liveActivity(who: "", text: "", progress: "Inspecting preferences") == "Inspecting preferences", "Progress fallback must display when log is empty")
         let thinkingEntries = IdeStore.entries([["who": "thinking", "text": "Checking Outlook preferences"]], inTask: true)
         precondition(thinkingEntries.count == 1 && thinkingEntries[0].who == "thinking", "Thinking entries must stay visible in chat")
-        // ScreenPointerMath geometry, anchor flip/clamp, password role redaction, and strict session instruction isolation.
+        // ScreenPointerMath geometry, anchor flip/clamp, and password role redaction.
         let cgRect = CGRect(x: 200, y: 120, width: 320, height: 80)
         let nsRect = ScreenPointerMath.cgToAppKit(cgRect, primaryHeight: 900)
         precondition(nsRect == CGRect(x: 200, y: 700, width: 320, height: 80), "CG to AppKit rect conversion must invert Y cleanly")
@@ -170,13 +170,12 @@ struct ChatTests {
         precondition(flipped.minY >= 50 && flipped.minX >= 12, "Card must flip above target near bottom edge and clamp horizontally")
         precondition(ScreenPointerMath.isSensitiveRole(role: "AXSecureTextField", subrole: "") && !ScreenPointerMath.isSensitiveRole(role: "AXTextField", subrole: ""), "Password fields must be flagged sensitive")
         precondition(ScreenPointerMath.truncateContext(String(repeating: "a", count: 4000), maxChars: 100).count <= 100, "Context truncation must respect maxChars")
-        let sessTasks = [TaskItem(id: 10, title: "Hive work", status: "working", project: "", need: "", updated: 100, agentRole: "external", agentName: "antigravity:conv-hive", requestId: 55)]
-        let insOwn = InstructionItem(id: 1, text: "Build pointer", project: "hive", harness: "antigravity", status: "open", session: "conv-hive")
-        let insOther = InstructionItem(id: 2, text: "OmniCodec training", project: "omni_codec", harness: "antigravity", status: "open", session: "conv-omni")
-        let insGlobal = InstructionItem(id: 3, text: "Unscoped", project: "", harness: "web", status: "open", session: "")
-        precondition(IdeStore.sessionMatches(insOwn, for: sessTasks), "Own session instruction must match")
-        precondition(!IdeStore.sessionMatches(insOther, for: sessTasks), "Other conversation instruction must never leak across sessions")
-        precondition(!IdeStore.sessionMatches(insGlobal, for: sessTasks), "Empty-session instruction must never leak into unrelated empty-project task")
+        func externalTask(_ id: Int, _ agentName: String) -> TaskItem {
+            TaskItem(id: id, title: "Task #\(id)", status: "open", project: "", need: "", updated: 100, agentRole: "external", agentName: agentName)
+        }
+        let one = externalTask(10, "antigravity:conv-hive"), two = externalTask(11, "antigravity:conv-hive")
+        let other = externalTask(12, "antigravity:conv-omni")
+        precondition(one.groupKey == two.groupKey && one.groupKey != other.groupKey, "Only tasks from the same external session should share a group key")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, screen pointer, session isolation")
     }
 }

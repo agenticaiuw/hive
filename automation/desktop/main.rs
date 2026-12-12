@@ -191,6 +191,14 @@ fn main() {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
+        Some("addon") => match args.get(1).map(|s| s.as_str()) {
+            Some("install") => match harness::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
+                Ok(m) => println!("{m}"),
+                Err(e) => fail(e),
+            },
+            Some("status") => println!("{}", harness::addon::status_json(args.get(2).map(|s| s.as_str()).unwrap_or("parakeet-voice"))),
+            _ => fail("usage: hive addon <install|status> parakeet-voice".into()),
+        },
         Some("join") => match args.get(1) {
             Some(ticket) => match connect_p2p(ticket, None) {
                 Ok(c) => println!("Connected to Hive Server ({}).", c.server),

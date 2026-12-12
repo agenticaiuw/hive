@@ -1462,46 +1462,21 @@ pub mod ops {
             "insert into instructions(at,updated,project,folder,session,harness,text,status) values(?,?,?,?,?,?,?,'open')",
             args!(t, t, proj, canon, sess, harn, text),
         );
-        sync_external_session(hive, &harn, &sess, &proj, &text, true);
         hive.bump();
         Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": "open", "text": text})))
     }
 
-    fn sync_external_session(hive: &Hive, harness: &str, session: &str, project: &str, text: &str, open: bool) {
-        let h = harness.trim().to_ascii_lowercase();
-        if session.is_empty() || !matches!(h.as_str(), "antigravity" | "claude" | "codex" | "cursor" | "gemini") {
-            return;
+    pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
+        let raw = session.trim();
+        if raw.is_empty() {
+            return vec![];
         }
-        let agent_name = if session.contains(':') { session.to_string() } else { format!("{h}:{session}") };
-        let t = now();
-        if open {
-            let aid = match hive.db.get("select id from agents where role='external' and name=?", args!(agent_name.clone())) {
-                Some(a) => {
-                    let id = a["id"].as_i64().unwrap_or(0);
-                    hive.db.run("update agents set status='working', updated=? where id=?", args!(t, id));
-                    id
-                }
-                None => hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'working',?,?)", args!(agent_name.clone(), t, t)),
-            };
-            if let Some(existing) = hive.db.get("select id from tasks where agent_id=? and mode='external' order by id desc limit 1", args!(aid)) {
-                let tid = existing["id"].as_i64().unwrap_or(0);
-                hive.db.run("update tasks set status='working', progress=?, project=case when project='' then ? else project end, updated=? where id=?", args!(short(text, 140), project, t, tid));
-                hive.db.run("update agents set task_id=?, updated=? where id=?", args!(tid, t, aid));
-            } else {
-                let title = short(text.lines().next().unwrap_or(text).trim(), 72);
-                let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode,progress) values(0,?,?,?,'[]','normal','working',?,?,?,'external',?)", args!(project, title, text, aid, t, t, short(text, 140)));
-                hive.db.run("update agents set task_id=?, updated=? where id=?", args!(tid, t, aid));
-            }
-        } else {
-            let rem = hive.db.get("select count(*) as n from instructions where status='open' and session=?", args!(session)).and_then(|r| r["n"].as_i64()).unwrap_or(1);
-            if rem == 0 {
-                if let Some(a) = hive.db.get("select id from agents where role='external' and (name=? or name=?)", args!(agent_name, session)) {
-                    let aid = a["id"].as_i64().unwrap_or(0);
-                    hive.db.run("update agents set status='idle', updated=? where id=?", args!(t, aid));
-                    hive.db.run("update tasks set status='done', updated=? where agent_id=? and mode='external' and status in ('working','idle','open')", args!(t, aid));
-                }
-            }
-        }
+        let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
+        let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
+        let sql = format!(
+            "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)){filter} order by t.id desc limit 100"
+        );
+        hive.db.all(&sql, args!(raw, bare))
     }
 
     pub fn list_instructions(hive: &Hive, folder: &str, project: &str, session: &str, status: &str) -> Vec<Value> {
@@ -1542,14 +1517,13 @@ pub mod ops {
             "dropped" => "dropped",
             other => return Err(format!("invalid status '{other}' (use open|done|dropped)")),
         };
-        let Some(row) = hive.db.get("select id, session, harness, project, text from instructions where id=?", args!(id)) else {
+        if hive.db.get("select id from instructions where id=?", args!(id)).is_none() {
             return Err(format!("no instruction #I{id}"));
-        };
+        }
         hive.db.run(
             "update instructions set status=?, note=case when ?='' then note else ? end, updated=? where id=?",
             args!(st, note.trim(), note.trim(), now(), id),
         );
-        sync_external_session(hive, &s(&row["harness"]), &s(&row["session"]), &s(&row["project"]), &s(&row["text"]), st == "open");
         hive.bump();
         Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": st})))
     }
@@ -1672,9 +1646,10 @@ pub mod ops {
         if items.is_empty() {
             items.push(json!({
                 "slug": "parakeet-voice",
-                "title": "NVIDIA Parakeet Local Voice STT",
-                "description": "On-device NVIDIA Parakeet TDT speech-to-text add-on for fn bar push-to-talk (runs locally via ~/.config/hive/stt-cmd; zero core bloat).",
+                "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice STT)",
+                "description": "Best local on-device speech-to-text (~640 MB INT8 ONNX via sherpa-onnx, 25 languages, 50-150 ms CPU latency, native punctuation) for the fn floating bar — zero cloud calls, zero core bloat.",
                 "permissions": ["mic"],
+                "size_mb": 640,
                 "source": "builtin-catalog"
             }));
         }
@@ -1682,6 +1657,155 @@ pub mod ops {
             items.retain(|it| format!("{} {} {}", s(&it["slug"]), s(&it["title"]), s(&it["description"])).to_ascii_lowercase().contains(&q));
         }
         json!({"registry": url, "addons": items})
+    }
+
+    const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
+    const PARAKEET_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
+
+    fn parakeet_html() -> &'static str {
+        r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style>
+body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.55 Inter,system-ui,sans-serif;max-width:680px}
+h2{margin:0 0 6px;font-size:18px}p{color:#b5ada0;margin:0 0 16px}.card{background:#1c1916;border:1px solid #2d2924;border-radius:14px;padding:16px;margin-bottom:14px}
+label.opt{display:flex;gap:10px;align-items:flex-start;padding:10px;border-radius:10px;cursor:pointer}label.opt:hover{background:#25211d}
+label.opt b{display:block;color:#f6f1e6}label.opt small{color:#9a9285}input{accent-color:#f0b43a;margin-top:3px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+button{background:#f0b43a;color:#14110f;border:0;border-radius:999px;padding:8px 16px;font:600 13px Inter,system-ui,sans-serif;cursor:pointer}
+button.alt{background:#25211d;color:#f6f1e6;border:1px solid #3a342e}button:disabled{opacity:.5;cursor:default}
+.badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#25211d;color:#b5ada0}.ok{background:#193124;color:#57d18c}
+#msg{margin-top:10px;color:#f0b43a;font-size:13px;min-height:18px}
+</style><h2>Voice Dictation · NVIDIA Parakeet</h2>
+<p>Fast, private speech-to-text anywhere — inside Hive, in the <b>fn</b> floating bar, on your phone, or with <b>fn+Shift</b> in any Mac app. Changes save automatically across all your devices.</p>
+<div class=card><b>Where should voice run?</b>
+<label class=opt><input type=radio name=run_on value=auto><span><b>Automatic (Recommended)</b><small>Fast on this computer when installed, or on your Hive server from your phone and browser</small></span></label>
+<label class=opt><input type=radio name=run_on value=vm><span><b>Hive Server (Shared across Desktop &amp; Phone)</b><small>One setup serves your Mac, PC, browser, and phone with zero extra space on your devices</small></span></label>
+<label class=opt><input type=radio name=run_on value=local><span><b>This Computer Only</b><small>Runs completely offline right on your Mac or PC</small></span></label>
+<label class=opt><input type=radio name=run_on value=mobile><span><b>Phone First</b><small>Uses on-device voice on mobile when available, otherwise falls back to your Hive server</small></span></label></div>
+<div class=card><b>Dictate in any app (fn + Shift on Mac)</b>
+<label class=opt><input type=checkbox id=auto_paste><span><b>Paste automatically where your cursor is</b><small>Switch windows freely while speaking and while it finishes transcribing</small></span></label>
+<label class=opt><input type=checkbox id=copy_clipboard><span><b>Keep a copy on your clipboard</b><small>Lets you paste again anytime with ⌘V</small></span></label></div>
+<div class=card><div class=row><div><b>Shared Server Voice Model</b><div><small style=color:#9a9285>Powers dictation on your phone, browser, and any connected computer</small></div></div><span id=vm-badge class=badge>Checking…</span></div>
+<div class=row style=margin-top:12px><button id=install-vm>Turn on Server Voice</button></div><div id=msg></div></div>
+<script>
+const $=s=>document.querySelector(s),msg=t=>$('#msg').textContent=t;
+async function load(){const r=await fetch('/api/voice/status').then(x=>x.json());const st=r.settings||{};
+const rad=$(`input[name=run_on][value="${st.run_on||'auto'}"]`);if(rad)rad.checked=true;
+$('#auto_paste').checked=st.auto_paste!==false;$('#copy_clipboard').checked=st.copy_clipboard!==false;
+$('#vm-badge').textContent=r.vm_installed?'Ready':'Not set up yet';$('#vm-badge').className='badge'+(r.vm_installed?' ok':'');
+$('#install-vm').textContent=r.vm_installed?'Reinstall Server Voice':'Turn on Server Voice';}
+async function save(){const run_on=$('input[name=run_on]:checked')?.value||'auto';
+await fetch('/api/voice/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run_on,auto_paste:$('#auto_paste').checked,copy_clipboard:$('#copy_clipboard').checked,model:'parakeet-tdt-0.6b-v3-int8'})});msg('Saved across all your devices.');}
+document.querySelectorAll('input').forEach(el=>el.onchange=save);
+$('#install-vm').onclick=async e=>{e.target.disabled=true;msg('Setting up NVIDIA Parakeet voice on your Hive server (takes ~1 min once)…');
+try{const r=await fetch('/api/voice/install',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(async x=>({ok:x.ok,j:await x.json().catch(()=>({}))}));
+msg(r.ok?'Voice is ready on all your devices!':(r.j.error||'Setup failed.'));await load();}finally{e.target.disabled=false;}};
+load();
+</script>"#
+    }
+
+    pub fn voice_settings(hive: &Hive) -> Value {
+        let mut st = hive
+            .db
+            .get("select state_json from apps where slug='parakeet-voice'", &[])
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["state_json"])).ok())
+            .unwrap_or_else(|| json!({}));
+        if !st.is_object() { st = json!({}); }
+        let o = st.as_object_mut().unwrap();
+        o.entry("run_on").or_insert_with(|| json!("auto"));
+        o.entry("model").or_insert_with(|| json!(PARAKEET_DIR));
+        o.entry("auto_paste").or_insert_with(|| json!(true));
+        o.entry("copy_clipboard").or_insert_with(|| json!(true));
+        st
+    }
+
+    pub fn save_voice_settings(hive: &Hive, patch: &Value) -> Result<Value, String> {
+        if hive.db.get("select slug from apps where slug='parakeet-voice'", &[]).is_none() {
+            let _ = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html())?;
+        }
+        let mut cur = voice_settings(hive);
+        if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
+            if let Some(v) = src.get("run_on").and_then(Value::as_str).filter(|x| matches!(*x, "auto" | "local" | "vm" | "mobile")) {
+                dst.insert("run_on".into(), json!(v));
+            }
+            if let Some(v) = src.get("model").and_then(Value::as_str).filter(|x| !x.trim().is_empty()) {
+                dst.insert("model".into(), json!(v.trim()));
+            }
+            for k in ["auto_paste", "copy_clipboard"] {
+                if let Some(b) = src.get(k).and_then(Value::as_bool) { dst.insert(k.into(), json!(b)); }
+            }
+        }
+        let _ = update_app_state(hive, "parakeet-voice", &cur)?;
+        Ok(voice_status(hive))
+    }
+
+    fn vm_stt_cmd(hive: &Hive) -> Option<std::path::PathBuf> {
+        let in_state = hive.state.join("addons/parakeet-voice/stt-cmd");
+        if in_state.exists() { return Some(in_state); }
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
+        let in_home = home.join(".config/hive/stt-cmd");
+        in_home.exists().then_some(in_home)
+    }
+
+    pub fn voice_status(hive: &Hive) -> Value {
+        json!({
+            "slug": "parakeet-voice",
+            "model": PARAKEET_DIR,
+            "size_mb": 640,
+            "vm_installed": vm_stt_cmd(hive).is_some(),
+            "settings": voice_settings(hive),
+        })
+    }
+
+    pub fn install_vm_parakeet(hive: &Hive) -> Result<Value, String> {
+        let base = hive.state.join("addons/parakeet-voice");
+        let venv = base.join(".venv");
+        let py = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python3") };
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        if !py.exists() {
+            let ok = std::process::Command::new("uv").args(["venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success())
+                || std::process::Command::new("python3").args(["-m", "venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success());
+            if !ok { return Err("Need python3 or uv on Hive Server to install Parakeet.".into()); }
+        }
+        let pip_ok = std::process::Command::new("uv").args(["pip", "install", "--python", &py.to_string_lossy(), "sherpa-onnx"]).status().is_ok_and(|s| s.success())
+            || std::process::Command::new(&py).args(["-m", "pip", "install", "-q", "sherpa-onnx"]).status().is_ok_and(|s| s.success());
+        if !pip_ok { return Err("Failed installing sherpa-onnx on Hive Server.".into()); }
+        let model_dir = base.join(PARAKEET_DIR);
+        if !model_dir.join("encoder.int8.onnx").exists() {
+            let tar = base.join("parakeet.tar.bz2");
+            let dl = std::process::Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tar.to_string_lossy(), PARAKEET_URL]).status().map_err(|e| format!("curl: {e}"))?;
+            if !dl.success() { return Err("Failed downloading Parakeet TDT 0.6B v3 INT8 (~465 MB).".into()); }
+            let ex = std::process::Command::new("tar").args(["-xjf", &tar.to_string_lossy(), "-C", &base.to_string_lossy()]).status().map_err(|e| format!("tar: {e}"))?;
+            let _ = std::fs::remove_file(&tar);
+            if !ex.success() || !model_dir.join("encoder.int8.onnx").exists() { return Err("Failed extracting Parakeet archive on server.".into()); }
+        }
+        let cmd = base.join("stt-cmd");
+        let script = format!(
+            "#!/bin/sh\nexec \"{}\" - \"{}\" \"$1\" <<'PY'\nimport array, sys, wave, sherpa_onnx\nd, wav = sys.argv[1], sys.argv[2]\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\nwith wave.open(wav, \"rb\") as w:\n    sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\npcm = array.array(\"h\", raw)\ns = r.create_stream()\ns.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])\nr.decode_stream(s)\nprint(s.result.text.strip())\nPY\n",
+            py.display(), model_dir.display()
+        );
+        std::fs::write(&cmd, script).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+        let _ = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html());
+        Ok(json!({"ok": true, "message": "Installed NVIDIA Parakeet TDT 0.6B v3 INT8 on Hive Server VM.", "status": voice_status(hive)}))
+    }
+
+    pub fn transcribe_voice(hive: &Hive, wav: &[u8]) -> Result<Value, String> {
+        if wav.len() < 44 || wav.len() > 25 * 1024 * 1024 {
+            return Err("Send a 16 kHz WAV recording under 25 MB.".into());
+        }
+        let cmd = vm_stt_cmd(hive).ok_or("Voice isn't set up on your Hive server yet — tap Turn on Voice to set it up automatically.")?;
+        let tmp = std::env::temp_dir().join(format!("hive-voice-{}-{}.wav", std::process::id(), now()));
+        std::fs::write(&tmp, wav).map_err(|e| format!("write temp wav: {e}"))?;
+        let out = std::process::Command::new(&cmd).arg(&tmp).output();
+        let _ = std::fs::remove_file(&tmp);
+        let out = out.map_err(|e| format!("run stt-cmd: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Parakeet transcription failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(json!({"text": String::from_utf8_lossy(&out.stdout).trim(), "engine": PARAKEET_DIR}))
     }
 
     pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
@@ -1702,8 +1826,7 @@ pub mod ops {
             let dl = s(&found["url"]);
             if dl.is_empty() {
                 if s(&found["slug"]).eq_ignore_ascii_case("parakeet-voice") {
-                    let html = "<!doctype html><meta charset=utf-8><style>body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.6 Inter,system-ui,sans-serif}code{background:#25211d;padding:2px 6px;border-radius:6px;color:#f0b43a}pre{background:#1c1916;border:1px solid #2d2924;border-radius:12px;padding:12px;overflow:auto}</style><h2>NVIDIA Parakeet Local Voice STT</h2><p>Runs on-device with zero core app bloat. Point <code>~/.config/hive/stt-cmd</code> at your local Parakeet binary (reads audio path from <code>$1</code>, prints transcript to stdout):</p><pre>mkdir -p ~/.config/hive\nprintf '#!/bin/sh\\nparakeet-mlx \"$1\"\\n' &gt; ~/.config/hive/stt-cmd\nchmod +x ~/.config/hive/stt-cmd</pre><p>Once configured, press <b>fn</b> on Mac to speak directly to Hive locally.</p>";
-                    let saved = save_app(hive, "parakeet-voice", "NVIDIA Parakeet Local Voice STT", "On-device NVIDIA Parakeet TDT speech-to-text add-on (~/.config/hive/stt-cmd).", html)?;
+                    let saved = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html())?;
                     return Ok(json!({"app": saved, "rules_added": 0, "permissions": ["mic"]}));
                 }
                 return Err(format!("Add-on '{target}' is listed in the catalog without a hosted bundle URL yet."));

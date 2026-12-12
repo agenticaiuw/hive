@@ -46,7 +46,7 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; }
 #spot::backdrop { background:#080604ad; backdrop-filter:blur(5px); }
 #spot .row { align-items:center; } #find { flex:1; min-width:0; font-size:16px; border:0; background:none; }
 #results { max-height:52dvh; overflow:auto; border-top:1px solid var(--line); }
-#results span { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+#results span, .session input + button span > *, .obj strong, .obj small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 #choices { margin:0 0 8px; } #choices > :is(select,input) { min-width:0; height:32px; border-radius:16px; border:1px solid var(--line-strong); background:var(--surface); font:500 13px var(--sans); color:var(--muted); padding:0 9px; text-overflow:ellipsis; }
 #s-folder { width:88px; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex:1; } #model { max-width:36%; }
 .pill { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; background:var(--surface-2); color:var(--muted); }
@@ -86,11 +86,19 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 #ask { flex:none; width:100%; max-width:780px; margin:0 auto; padding:10px 24px max(18px,env(safe-area-inset-bottom)); }
 #need { display:block; width:100%; min-width:0; max-width:100%; margin:0 0 8px; padding:12px 16px; border-radius:16px; font-size:14.5px; text-align:left; background:var(--alert-surface); border:1px solid var(--alert-border); overflow:hidden; }
 #need { max-height:24vh; overflow-y:auto; overflow-wrap:anywhere; }
-.box { display:flex; align-items:flex-end; gap:10px; padding:10px 10px 10px 20px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
+.box { display:flex; align-items:flex-end; gap:6px; padding:10px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
 .box textarea { flex:1; min-width:0; height:28px; max-height:200px; padding:2px 0; margin:4px 0; border:0; resize:none; background:none; font-size:16px; line-height:24px; }
+#attach, #mic { flex:none; width:36px; height:36px; padding:0; }
+#attach { font-size:20px; }
+#mic[aria-pressed=true] { background:var(--alert-surface); }
+#mic[aria-pressed=true] svg, #mic:disabled svg { display:none; }
+#mic[aria-pressed=true]::after { content:""; width:13px; height:13px; border-radius:3px; background:#ff605e; animation:pulse 1.4s ease-in-out infinite; }
+#mic:disabled { cursor:progress; }
+#mic:disabled::after { content:""; width:14px; height:14px; border:2px solid var(--line-strong); border-top-color:var(--muted); border-radius:50%; animation:spin .9s linear infinite; }
+@media (prefers-reduced-motion:reduce) { #mic[aria-pressed=true]::after, #mic:disabled::after { animation:none; } }
 #send { flex:none; width:36px; height:36px; border-radius:50%; background:var(--honey); color:var(--ink); display:grid; place-items:center; transition:background-color .12s, color .12s; }
 #send:hover { background:var(--honey-hover); } #send svg { width:17px; height:17px; } #send:disabled { background:var(--surface-3); color:var(--faint); cursor:default; }
-#note { padding:8px 18px 0; font-size:13px; color:var(--alert); } #note:empty { display:none; }
+#note { padding:8px 18px 0; font-size:13px; color:var(--alert); overflow-wrap:anywhere; } #note:empty { display:none; }
 #bar { flex:none; width:100%; max-width:780px; max-height:40vh; overflow-y:auto; margin:0 auto; padding:0 24px; } #bar:empty { display:none; }
 .banner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 8px; padding:10px 10px 10px 16px; border-radius:16px; font-size:14px; background:var(--honey-surface); border:1px solid color-mix(in srgb,var(--honey) 30%,transparent); }
 .banner > span { flex:1 1 240px; min-width:0; overflow-wrap:anywhere; } .banner small { display:block; font-size:12.5px; color:var(--muted); } .banner .btn { min-height:32px; padding:0 14px; }
@@ -115,7 +123,7 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rules-pill.on { color:var(--fg); background:var(--surface-3); border-color:var(--line-strong); font-weight:600; }
 .rules-pill b { font-size:11px; padding:0 6px; border-radius:999px; background:var(--surface-2); color:var(--faint); }
 .rules-pill.on b { background:var(--honey); color:var(--ink); }
-.rules-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap:12px; margin-bottom:6px; }
+.rules-grid, .cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(var(--card-min, 280px), 100%), 1fr)); gap:12px; margin-bottom:6px; }
 .rule-card { display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:14px; background:var(--surface); border:1px solid var(--line); }
 .rule-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
@@ -128,18 +136,26 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 #panes { margin:0; padding:3px; gap:2px; border-radius:999px; background:var(--surface); border:1px solid var(--line); } #panes .tab { height:26px; }
 #dash { flex:1; min-height:0; margin:0 24px 16px; border:1px solid var(--line); border-radius:16px; background:var(--surface); }
 button.row { width:100%; text-align:left; transition:background-color .12s; } button.row:hover { background:var(--surface-2); } .row span small { display:block; } a.btn { text-decoration:none; border-color:var(--line-strong); }
-.row:has(> .check) { flex-wrap:wrap; row-gap:4px; }
-.check { flex:1 1 280px; display:flex; align-items:baseline; gap:10px; min-width:0; cursor:pointer; } .check input { flex:none; margin:0; accent-color:var(--honey); } .check small { font-family:var(--mono); }
-.check span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; cursor:pointer; } .check span.open { display:block; } .check :checked ~ span { color:var(--faint); text-decoration:line-through; }
+.obj-hero p, .sub-note, .empty, .banner small, #need, .session input + button span, .obj > button { text-wrap:balance; }
+.obj-hero pre { white-space:pre-wrap; }
+.session input { flex:none; width:20px; height:20px; margin:0; accent-color:var(--honey); cursor:pointer; }
+.session input + button span > * { white-space:normal; }
 .acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; } .acts .btn, .label .btn { border-color:var(--line-strong); text-decoration:none; }
 .changes { margin:0; padding:12px 18px 12px 36px; font-size:14px; color:var(--muted); overflow-wrap:anywhere; }
 .session { align-items:center; gap:10px; padding:0 16px; }
-.session:hover { background:var(--surface-2); } .session button:first-child { display:flex; align-items:center; flex:1; min-width:0; gap:10px; padding:13px 0; text-align:left; }
+.session:hover { background:var(--surface-2); } .session button:first-of-type { display:flex; align-items:center; flex:1; min-width:0; gap:10px; padding:13px 0; text-align:left; }
 .session strong, .session small { display:block; font-weight:550; } .session small { font-weight:400; margin-top:2px; }
-.session time { white-space:nowrap; font-size:12px; color:var(--faint); } .session .btn { border-color:var(--line-strong); }
-.session.needs strong { color:var(--honey); } .session.done button { padding:9px 0; font-size:14px; }
+.cards { --card-min:272px; }
+.obj { position:relative; display:flex; flex-direction:column; gap:10px; padding:12px 14px; }
+.obj:hover { border-color:var(--line-strong); }
+.obj > button { text-align:left; overflow-wrap:anywhere; font:550 14px/1.4 var(--sans); }
+.obj > button::after { content:""; position:absolute; inset:0; }
+.obj strong { font-weight:inherit; } .obj.needs strong { color:var(--honey); } .obj .spin { display:inline-block; margin-right:6px; }
+.obj small { margin-top:4px; font:400 13px/1.4 var(--sans); color:var(--muted); }
+.obj .acts { align-items:center; font-size:12px; color:var(--muted); }
+.obj .btn { position:relative; padding:0 10px; font-size:13px; }
 .rule-card h3 { margin:0; font-size:14.5px; overflow-wrap:anywhere; } .badge { max-width:100%; }
-.obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); margin-bottom:14px; }
+.obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); }
 .obj-hero-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:12.5px; color:var(--faint); }
 .obj-hero p { margin:0; font-size:14.5px; line-height:1.55; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; }
 .obj-kv { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:6px; font-size:12.5px; color:var(--muted); }
@@ -149,7 +165,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 @media (hover:none) { .x { opacity:1; } }
 @media (max-width:850px) {
   .top { padding:calc(8px + env(safe-area-inset-top)) 12px 8px; flex-wrap:wrap; }
-  .top .tab { padding:0 9px; font-size:13px; } #actions span, #actions kbd, .session .badge { display:none; }
+  .top .tab { padding:0 9px; font-size:13px; } #actions span, #actions kbd { display:none; }
   .col, #ask, #bar, #switcher { padding-left:12px; padding-right:12px; } #dash { margin:0 12px 12px; }
   .row b { width:100px; } .row:has(>svg) { flex-wrap:wrap; gap:8px; } .row:has(>svg) span { flex-basis:75%; }
 }
@@ -160,14 +176,15 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   #choices { flex-wrap:wrap; } #choices select { flex:1; } #choices > :is(select,input) { padding:0 5px; font-size:12px; }
   #s-folder:is(:focus,:not(:placeholder-shown)) { flex-basis:100%; font-size:16px; } #model { max-width:32%; }
   .label { flex-wrap:wrap; } .rules-pill, .obj-kv span, .label { max-width:100%; overflow-wrap:anywhere; height:auto; min-height:28px; }
-  .session { gap:6px; padding:0 10px; } .session .btn { padding:0 10px; }
+  #spot > .row { gap:4px; padding:10px 12px; } #spot .tab { padding:0 6px; } #find::placeholder { font-size:13px; }
+  .session { gap:8px; padding:0 10px; }
 }
 .attachment{max-width:calc(100% - 8px);display:inline-flex;align-items:center;gap:6px;padding:6px 10px;margin:4px;border:1px solid var(--line-strong);border-radius:12px;font-size:13px;overflow-wrap:anywhere}.attachment img{width:44px;height:44px;object-fit:cover;border-radius:6px}.attachment button{padding:4px}.worker-link{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;border:1px solid var(--line-strong);border-radius:12px;color:var(--link)}.input-record{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:16px}.input-record summary{cursor:pointer;color:var(--muted)}
 </style>
 </head>
 <body>
 <dialog id="spot" aria-label="Search Hive">
-  <div class="row"><input id="find" type="search" placeholder="Search Hive…" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
+  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and data" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
 </dialog>
 <main inert>
@@ -190,12 +207,21 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <div id="need" hidden></div>
     <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist>
       <select id="provider" aria-label="Provider"><option value="">Provider</option></select><select id="effort" aria-label="Effort"><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select><select id="model" aria-label="Model"><option value="">Model</option></select>
-    </div><input id="files" type="file" multiple hidden><div class="box"><button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button><textarea id="prompt" rows="1" placeholder="Ask or delegate anything…" aria-label="Message"></textarea><button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button></div>
+    </div><input id="files" type="file" multiple hidden>
+    <div class="box">
+      <button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button>
+      <button id="mic" type="button" class="btn" aria-label="Dictate" title="Dictate" aria-pressed="false">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
+      </button>
+      <textarea id="prompt" rows="1" placeholder="Ask or delegate anything…" aria-label="Message"></textarea>
+      <button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
+    </div>
     <div id="note" role="status"></div>
   </form>
 </main>
-<script type="module">
-import { attachments, sendsOnEnter } from './chat.js';
+<script>
+'use strict';
+import('./chat.js').then(({ attachments, sendsOnEnter }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor']);
@@ -217,15 +243,16 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, showAll = false, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', taskProject = null, showDone = false, build = null, dashAt = 0, dashHtml = '';
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, showAll = false, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, dashHtml = '';
 let offline = '', barSig = '', byId = new Map();
-const opened = new Set(), panes = { 0: 'dashboard' }, expanded = new Set();
-const task = () => byId.get(chat);
+const opened = new Set(), panes = { 0: 'dashboard' };
+const task = () => byId.get(chat), openChat = id => go('chat', id);
 function indexTasks() { byId = new Map(state.tasks.map(t => [t.id,t])); sessions = groupSessions(state.tasks); }
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
 const badge = t => { const s = sourceLabel(t); return s === 'Orchestrator' ? '' : `<i class="badge">${esc(s)}</i>`; };
 
 async function go(v, id = 0, mode = 'dashboard') {
+  cancelDictation();
   view = v; chat = id; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
   if (!id) panes[0] = mode;
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); await refresh(true);
@@ -254,7 +281,7 @@ function renderTop() {
   document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', !chat && b.dataset.view === view && (view !== 'chat' || p === 'dashboard')));
   $('#nav').hidden = !!chat; $('#objective').hidden = $('#panes').hidden = !chat;
   $('#title').textContent = t?.title || `Objective #${chat}`;
-  const strip = $('#switcher'), pills = ts.length > 1 ? ts.map(x => `<button class="tab${chat === x.id ? ' on' : ''}" title="${esc(x.title)}" onclick="go('chat',${x.id})">#${x.id} ${esc(x.title)}</button>`).join('') : '';
+  const strip = $('#switcher'), pills = ts.length > 1 && (p === 'chat' || t.has_view) ? ts.map(x => `<button class="tab${chat === x.id ? ' on' : ''}" title="${esc(x.title)}" onclick="go('chat',${x.id})">#${x.id} ${esc(x.title)}</button>`).join('') : '';
   strip.hidden = !pills;
   if (strip.dataset.key !== pills) { strip.innerHTML = strip.dataset.key = pills; strip.querySelector('.on')?.scrollIntoView({block:'nearest',inline:'nearest'}); }
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
@@ -513,7 +540,7 @@ function setRulesQuery(q) { rulesQuery = q; $('#rules-list').innerHTML = ruleLis
 // Repaint the open view only when it changed and nobody is typing in it; the box that had focus keeps it.
 function paint(html) {
   const el = document.activeElement, inside = $('#view').contains(el) && el.id;
-  if (html === viewSig || (inside && el.value && el.type !== 'checkbox')) return;
+  if (html === viewSig || (inside && el.value)) return;
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
@@ -526,59 +553,48 @@ function renderBoard() {
     else if (waiting(t)) paused.push(ts);
     else if (t.status === 'done' && done.length < 12) done.push(ts);
   }
-  const row = ts => {
+  const card = ts => {
     const [t] = ts, detail = t.status === 'needs' ? t.need : t.status === 'done' ? t.outcome : t.progress || t.last_log || t.quote;
-    const sub = [waiting(t) && STATUS[t.status], t.project, detail?.slice(0,140)].filter(Boolean).join(' · ');
+    const sub = [t.project, detail?.slice(0,140)].filter(Boolean).join(' · ');
+    const receipt = t.tool_calls > 0 ? `${plural(t.tool_calls,'tool')} · ${plural(t.tool_errors || 0,'error')}` : '';
+    const meta = ts.length > 1 ? plural(ts.length,'task') : waiting(t) ? STATUS[t.status] : receipt;
     const time = recent(t) ? `<time>${ago(state.now || Date.now(),recent(t))}</time>` : '';
-    return `<div class="row session ${t.status}"><button onclick="go('chat',${t.id})">${t.status === 'working' ? '<i class="spin"></i>' : ''}<span><strong>${esc(t.title)}</strong>${sub ? `<small>${esc(sub)}</small>` : ''}</span>${badge(t)}${ts.length > 1 ? `<i class="pill">${ts.length} tasks</i>` : ''}${time}</button>`
-      + (waiting(t) ? `<button class="btn" title="Close ${plural(ts.filter(waiting).length,'waiting task')}" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
+    return `<div class="card obj ${t.status}"><button onclick="openChat(${t.id})"><strong>${t.status === 'working' ? '<i class="spin"></i>' : ''}${esc(t.title)}</strong>${sub ? `<small>${esc(sub)}</small>` : ''}</button>`
+      + `<div class="acts"><i class="badge">${sourceLabel(t)}</i><span>${[time,esc(meta)].filter(Boolean).join(' · ')}</span>`
+      + (waiting(t) ? `<button class="btn end" title="Close ${plural(ts.filter(waiting).length,'waiting task')}" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div></div>';
   };
-  const section = (label, list, cards = [], more = false) => {
-    const n = list.length + cards.length;
-    return !n ? '' : `<div class="label">${label}<span class="${label === 'Needs You' ? 'count' : 'pill'}">${n}</span>${more ? `<button class="tab end" onclick="toggleWaiting()">${showAll ? 'Show less' : 'Show all ' + n}</button>` : ''}</div>`
-      + approvals(cards) + (list.length ? `<div class="card">${(more && !showAll ? list.slice(0,4) : list).map(row).join('')}</div>` : '');
+  const section = (label, list, requests = [], more = false) => {
+    const n = list.length + requests.length;
+    return !n ? '' : `<div class="label">${label}<span class="${label === 'Needs You' ? 'count' : 'pill'}">${n}</span>${more ? `<button class="tab end" aria-expanded="${showAll}" onclick="toggleWaiting()">${showAll ? 'Show fewer' : 'Show all'}</button>` : ''}</div>`
+      + approvals(requests) + (list.length ? `<div class="cards">${(more && !showAll ? list.slice(0,4) : list).map(card).join('')}</div>` : '');
   };
   paint(section('Needs You',needs,aps) + section('Active Now',active) + section('Paused / Waiting',paused,[],paused.length > 4) + section('Completed',done)
     || '<div class="empty"><div><img src="icon.png" alt=""><div>Ask or delegate anything below.</div></div></div>');
 }
-async function closeSession(btn,id) {
-  btn.disabled = true;
-  try { for (const t of siblings(byId.get(id)).filter(waiting)) await api(`/api/tasks/${t.id}/end`, {done:true, outcome:'Closed from Board'}); }
+const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
+const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
+async function endTasks(btn, tasks, outcome) {
+  btn.disabled = true; note('');
+  try { for (const t of tasks) await api(`/api/tasks/${t.id}/end`, {done:true, outcome}); }
   catch (e) { note(e.message); }
-  finally { btn.disabled = false; tick(); }
+  finally { await tick(); btn.disabled = false; if (btn.type === 'checkbox') btn.checked = btn.defaultChecked; }
 }
-// Persistent per-objective status dashboard (when no custom view_html iframe was published yet): checklist never vanishes on follow-ups.
 function renderObjectiveDash() {
   const t = task(), now = state.now || Date.now();
   if (!t) return paint('<div class="empty">Loading objective…</div>');
-  const ids = new Set();
-  for (const x of siblings(t)) {
-    if (x.agent_name) { ids.add(x.agent_name); ids.add(x.agent_name.slice(x.agent_name.indexOf(':') + 1)); }
-    if (x.request_id > 0) { ids.add(`direct:${x.request_id}`); ids.add(`req:${x.request_id}`); }
-  }
-  const ins = (state.instructions || []).filter(i => i.session && ids.has(i.session));
+  const ts = siblings(t), row = x => {
+    const detail = x.outcome || x.progress;
+    return `<div class="row session"><input type="checkbox" aria-label="Mark task #${x.id} done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id})"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><small>#${x.id}</small><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
+  };
   const receipt = t.tool_calls > 0 ? `${plural(t.tool_calls, 'tool call')} · ${plural(t.tool_errors || 0, 'error')}` : '';
   const html = `<div class="obj-hero"><div class="obj-hero-meta"><i class="pill ${t.status}">${esc(STATUS[t.status] || t.status)}</i>${badge(t)}${t.project ? `<i class="badge">${esc(t.project)}</i>` : ''}${receipt ? `<span>${esc(receipt)}</span>` : ''}<span class="end">Updated ${ago(now, t.updated || t.at || now)}</span></div>`
     + (t.quote ? `<p>${esc(t.quote)}</p>` : '')
     + (t.progress ? `<p style="margin-top:10px;color:var(--honey)">${esc(t.progress)}</p>` : '')
     + (t.outcome ? `<p style="margin-top:10px;color:var(--good)">${md(t.outcome)}</p>` : '')
     + (t.last_log && !t.outcome ? `<p style="margin-top:10px;font-size:13px;color:var(--muted)">${esc(t.last_log)}</p>` : '')
-    + `<div class="acts" style="margin-top:14px"><button class="btn" onclick="setPane('chat')">Open Activity log</button></div></div>`
-    + (ins.length ? `<div class="label">Logged instructions<span class="count">${ins.filter(i => i.status === 'open').length}</span></div><div class="card">${ins.map(i => instruction(i)).join('')}</div>` : '');
+    + `<div class="acts" style="margin-top:14px"><button class="btn" onclick="setPane('chat')">Open Activity log</button>${['done','dropped'].includes(t.status) ? '' : `<button class="btn" onclick="markDone(this,${t.id})">Mark done</button>`}</div></div>`
+    + (ts.length > 1 ? `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>` : '');
   paint(html);
-}
-function instruction(i, manage = false) {
-  return `<div class="row" id="ins-${i.id}"><label class="check"><input type="checkbox"${i.status === 'done' ? ' checked' : ''} onchange="setInstruction(${i.id},this.checked)"><small>#I${i.id}</small><span${expanded.has(i.id) ? ' class="open"' : ''} onclick="event.preventDefault();expand(this,${i.id})">${esc(i.text)}</span></label>${i.harness ? `<i class="badge">${esc(i.harness)}</i>` : ''}${manage ? `<small>${esc(i.project)}</small><button class="x" onclick="dropInstruction(this,${i.id})" aria-label="Drop instruction">✕</button>` : ''}</div>`;
-}
-function renderTasks() {
-  const ins = state.instructions || [], open = ins.filter(i => i.status === 'open'), project = i => i.project || 'Personal';
-  const projects = [...new Set(open.map(project).concat(taskProject || []))], mine = i => !taskProject || project(i) === taskProject;
-  const done = ins.filter(i => i.status === 'done' && mine(i)), list = open.filter(mine).concat(showDone ? done : []);
-  const pill = (p, n) => `<button class="rules-pill${p === taskProject ? ' on' : ''}"${p ? ` data-p="${esc(p)}"` : ''} onclick="setTaskProject(this.dataset.p)">${p ? esc(p) : 'All'}<b>${n}</b></button>`;
-  paint((projects.length > 1 || taskProject ? `<div class="rules-pills">${pill(null, open.length)}${projects.map(p => pill(p, open.filter(i => project(i) === p).length)).join('')}</div>` : '')
-    + `<div class="label">Logged instructions${done.length ? `<button class="tab end${showDone ? ' on' : ''}" aria-pressed="${showDone}" onclick="toggleDone()">Completed<b>${done.length}</b></button>` : ''}</div>`
-    + `<div class="add"><input id="instruction" placeholder="+ Add instruction" aria-label="Add instruction" onkeydown="if(event.key==='Enter')addInstruction()"><button class="btn primary" onclick="addInstruction()">Add</button></div>`
-    + `<div class="card">${list.map(i => instruction(i,true)).join('')}</div>`);
 }
 // Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
 function renderApps() {
@@ -612,7 +628,6 @@ async function refresh(stick) {
     return loadChat(stick);
   }
   if (view === 'accounts') return accounts();
-  if (view === 'tasks') return renderTasks();
   if (view === 'apps') return renderApps();
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
@@ -626,24 +641,15 @@ async function addRule() {
   catch (e) { alert(e.message); }
 }
 // Removing asks once: the first tap turns ✕ into the word, a second tap within 3 seconds confirms.
-const sure = (btn, word = 'Delete') => {
+const sure = btn => {
   if (btn.classList.contains('sure')) return true;
-  btn.classList.add('sure'); btn.textContent = word; setTimeout(() => { btn.classList.remove('sure'); btn.textContent = '✕'; }, 3000);
+  btn.classList.add('sure'); btn.textContent = 'Delete'; setTimeout(() => { btn.classList.remove('sure'); btn.textContent = '✕'; }, 3000);
   return false;
 };
 async function delRule(btn, id) {
   if (!sure(btn)) return;
   await api(`/api/rules/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh();
 }
-async function addInstruction() {
-  const box = $('#instruction'), text = box.value.trim(); if (!text) return box.focus();
-  try { await api('/api/instructions', { text, project: taskProject === 'Personal' ? '' : taskProject || '', harness: 'web' }); box.value = ''; await tick(); $('#instruction')?.focus(); }
-  catch (e) { alert(e.message); }
-}
-// Long instructions stay at two lines; a tap on the text opens it (and keeps it open across refreshes) without checking it off.
-function expand(el, id) { if (!expanded.delete(id)) expanded.add(id); el.classList.toggle('open', expanded.has(id)); }
-async function setInstruction(id, done) { await api(`/api/instructions/${id}`, { status: done ? 'done' : 'open' }, 'PATCH').catch(e => alert(e.message)); tick(); }
-async function dropInstruction(btn, id) { if (sure(btn, 'Drop')) { await api(`/api/instructions/${id}`, { status: 'dropped' }, 'PATCH').catch(e => alert(e.message)); tick(); } }
 async function delApp(btn, slug) { if (sure(btn)) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); } }
 async function importApp(input) {
   const file = input.files[0]; input.value = ''; if (!file) return;
@@ -679,6 +685,86 @@ const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHei
 let sendQueue = Promise.resolve();
 const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
 $('#attach').onclick = () => $('#files').click();
+
+// Average across block boundaries, then pack mono PCM16 in a little-endian WAV.
+function voiceWav(blocks, rate) {
+  if (!blocks.length) throw new Error('No audio captured. Try recording again.');
+  const size = blocks[0].length, step = rate / 16000, count = Math.floor(blocks.length * size / step);
+  const wav = new Uint8Array(44 + count * 2), header = new DataView(wav.buffer);
+  const tag = (offset, text) => wav.set(new TextEncoder().encode(text), offset);
+  tag(0, 'RIFF'); header.setUint32(4, wav.length - 8, true); tag(8, 'WAVEfmt ');
+  header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+  header.setUint32(24, 16000, true); header.setUint32(28, 32000, true);
+  header.setUint16(32, 2, true); header.setUint16(34, 16, true); tag(36, 'data'); header.setUint32(40, count * 2, true);
+  for (let i = 0, j = 0; i < count; i++) {
+    const start = j, end = Math.round((i + 1) * step);
+    let sum = 0;
+    for (; j < end; j++) sum += blocks[Math.floor(j / size)][j % size];
+    header.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, Math.round(sum * 32768 / (end - start)))), true);
+  }
+  let data = '';
+  // Multiples of three keep base64 padding on the final chunk only.
+  for (let i = 0; i < wav.length; i += 12288) data += btoa(String.fromCharCode(...wav.subarray(i, i + 12288)));
+  return data;
+}
+const mic = $('#mic');
+let stopMic, dictation = 0;
+function cancelDictation() { dictation++; stopMic?.(false); }
+addEventListener('pagehide', cancelDictation);
+function micState(label, busy = false) {
+  mic.title = mic.ariaLabel = label;
+  mic.disabled = busy;
+  mic.setAttribute('aria-pressed', String(!!stopMic));
+}
+async function recordVoice(id) {
+  const ctx = new AudioContext(), blocks = [];
+  let stream, processor;
+  try {
+    await ctx.resume();
+    stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    if (id !== dictation) return;
+    processor = ctx.createScriptProcessor(2048, 1, 1);
+    processor.onaudioprocess = e => blocks.push(e.inputBuffer.getChannelData(0).slice());
+    ctx.createMediaStreamSource(stream).connect(processor).connect(ctx.destination);
+    const stopped = new Promise(resolve => { stopMic = resolve; });
+    stream.getAudioTracks()[0].onended = () => stopMic?.(true);
+    micState('Stop dictation');
+    if (!await stopped) return;
+  } finally {
+    stopMic = null;
+    stream?.getTracks().forEach(track => track.stop());
+    processor?.disconnect();
+    ctx.close().catch(() => {});
+  }
+  micState('Transcribing…', true);
+  return voiceWav(blocks, ctx.sampleRate);
+}
+mic.onclick = async () => {
+  if (stopMic) return stopMic(true);
+  if (!navigator.mediaDevices?.getUserMedia) return note('Microphone access requires HTTPS or localhost.');
+  const id = ++dictation;
+  note(''); micState('Starting microphone…', true);
+  try {
+    const data = await recordVoice(id);
+    if (!data) return;
+    const { text } = await api('/api/voice/transcribe', { data });
+    if (id !== dictation) return;
+    const prompt = $('#prompt'), transcript = text.trim();
+    if (transcript) prompt.value += (/\S$/.test(prompt.value) ? ' ' : '') + transcript;
+    grow(); prompt.focus(); note('');
+  } catch (e) {
+    if (id !== dictation) return;
+    if (/Turn on Voice/i.test(e.message || '')) {
+      $('#note').innerHTML = `${esc(e.message)} <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Turn on Voice</button>`;
+    } else note(e.name === 'NotAllowedError' ? 'Allow microphone access in your browser to dictate.' : e.message);
+  } finally { micState('Dictate'); }
+};
+async function enableVoice(btn) {
+  btn.disabled = true; note('Setting up NVIDIA Parakeet voice on your Hive server (takes ~1 min once)…');
+  try { await api('/api/voice/install', {}); note('Voice is ready — tap the mic to speak.'); }
+  catch (e) { note(e.message); }
+}
+
 $('#prompt').oninput = grow;
 $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = e => {
@@ -702,8 +788,7 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { toggleWaiting: () => { showAll = !showAll; renderBoard(); }, closeSession, accounts, go, addRule, delRule, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
-  setTaskProject: p => { taskProject = p || null; renderTasks(); }, toggleDone: () => { showDone = !showDone; renderTasks(); }, addInstruction, setInstruction, dropInstruction, delApp, importApp, copyLink,
-  decide, retry, expand });
+  openChat, markDone, enableVoice, delApp, importApp, copyLink, decide, retry });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
 $('#home').onclick = () => go('chat');
 document.querySelectorAll('#panes .tab').forEach(b => b.onclick = () => setPane(b.dataset.pane));
@@ -719,11 +804,9 @@ $('#search').onclick = async () => {
     results.innerHTML = matches.map(h => `<button class="row"><span>${esc(h.label)}</span><small>${h.type}</small></button>`).join('') || '<div class="row">No matches</div>';
     results.querySelectorAll('button').forEach((b,i) => b.onclick = () => { spot.close(); matches[i].open(); });
   }
-  add('View','Logged instructions',() => go('tasks'));
   add('View','Activity',() => go('chat',0,'chat'));
   if (screenAvailable) add('View','Screen',() => go('screen'));
   for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
-  for (const i of state.instructions || []) if (i.status !== 'dropped') add('Instruction',`I${i.id} ${i.text}`,() => { taskProject = null; showDone = i.status === 'done'; return jump('tasks','ins-'+i.id); },i.session);
   const data = (tab,id,label,detail) => add('Data',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
   for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();
@@ -747,6 +830,11 @@ async function tick() {
   try { state = await api('/api/state?view=dashboard'); offline = ''; indexTasks(); renderTop(); } catch (e) { offline = e.message || String(e); }
   renderBar(); refresh();
 }
+function linkedTask() {
+  if (location.hash !== '#tasks') return Number(location.hash.match(/^#task=(\d+)$/)?.[1]);
+  history.replaceState(null, '', location.pathname + location.search);
+  return 0;
+}
 async function start() {
   const keyMatch = location.hash.match(/key=([^&]+)/) || [null, new URLSearchParams(location.search).get('key')];
   const suppliedKey = keyMatch[1] ? decodeURIComponent(keyMatch[1]) : '';
@@ -754,14 +842,15 @@ async function start() {
   try { await api('/api/me'); }
   catch { try { await api('/api/login', suppliedKey ? { token: suppliedKey } : {}); } catch (e) { $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return setTimeout(start, 5000); } }
   $('main').inert = false;
-  const linkedTask = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (linkedTask) chat = linkedTask;
+  chat = linkedTask() || 0;
   renderTop(); await tick(); setInterval(tick, 4000);
   if (!matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
   api('/api/models').catch(() => ({})).then(m => { catalog = m; accounts(); });
   fetch('/api/vm/screen').then(r => { screenAvailable = r.ok; }).catch(() => {});
 }
-addEventListener('hashchange', () => { const id = Number(location.hash.match(/^#task=(\d+)$/)?.[1]); if (id) go('chat', id); });
+addEventListener('hashchange', () => { const id = linkedTask(); if (Number.isFinite(id)) openChat(id); });
 start();
+});
 </script>
 </body>
 </html>

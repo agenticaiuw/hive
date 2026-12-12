@@ -230,7 +230,6 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":rules}));
             }
             let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node.clone(), text, c.clone()));
-            let _ = ops::add_instruction(hive, &text, &s(&c["folder"]), &s(&c["project"]), &format!("req:{rid}"), &node);
             hive.log(0, 0, rid, &format!("owner via {node}"), &text); hive.bump();
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
             hive.wait_until(430_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
@@ -264,7 +263,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
                 "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select substr(text,1,240) from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (t.status!='done' or t.id in (select id from tasks where status='done' and coalesce(quote,'')!='Imported session' order by updated desc, id desc limit 40)) order by t.id desc", &[]),
                 "approvals": ops::list_approvals(hive, "pending"),
-                "instructions": hive.db.all("select * from instructions order by case when status='open' then 0 else 1 end, id desc limit 150", &[]),
+                "instructions": [],
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
                 "object_kinds": ops::object_kinds_summary(hive),
                 "apps": ops::list_apps(hive),
@@ -287,15 +286,52 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"ok":true,"enabled":true,"task":tid}))
         }
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")), 400),
-        ("GET", ["api", "tasks"]) => Res::json(&json!(hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") })))),
+        ("GET", ["api", "tasks"]) => Res::json(&json!(if !req.q("session").is_empty() {
+            ops::session_tasks(hive, req.q("session"), req.q("open") == "1")
+        } else {
+            hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") }))
+        })),
         ("GET", ["api", "tasks", _]) => {
             let task = hive.db.get("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(id(2)));
             let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
             Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, id(2)),"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
         }
-        ("POST", ["api", "tasks"]) => Res::json(&json!({"id": hive.add_task(b["request"].as_i64().unwrap_or(0), &b)})),
+        ("POST", ["api", "tasks"]) => {
+            let req_id = b["request"].as_i64().unwrap_or(0);
+            if let Some(items) = b["tasks"].as_array() {
+                let mut ids = Vec::new();
+                let mut created = Vec::new();
+                for item in items {
+                    let title = s(&item["title"]).trim().to_string();
+                    if title.is_empty() { continue; }
+                    let mut m = item.clone();
+                    for k in ["project", "mode", "nodes", "level", "provider", "agent"] {
+                        if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); }
+                    }
+                    if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
+                    let tid = hive.add_task(req_id, &m);
+                    ids.push(tid);
+                    created.push(json!({"id": tid, "title": title}));
+                }
+                if ids.is_empty() { return Res::err(400, "Give at least one task with a title."); }
+                Res::json(&json!({"id": ids[0], "ids": ids, "tasks": created}))
+            } else {
+                Res::json(&json!({"id": hive.add_task(req_id, &b)}))
+            }
+        }
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
         ("POST", ["api", "tasks", _, "message"]) => ok_or(hive.message_task(id(2), 0, &s(&b["text"]), "owner").map(|()| json!({"ok":true})), 409),
+        ("POST", ["api", "tasks", _, "progress"]) => {
+            let tid = id(2);
+            let Some(row) = hive.db.get("select agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+            let aid = row["agent_id"].as_i64().unwrap_or(0);
+            let (who, txt, prog) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]));
+            if !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
+            let p = if !prog.trim().is_empty() { prog } else { hive_protocol::short(&txt, 240) };
+            if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(p, now(), tid)); }
+            hive.bump();
+            Res::json(&json!({"ok":true}))
+        }
         ("POST", ["api", "tasks", _, "end"]) => ok_or(hive.end_task(id(2), &b).map(|()| json!({"ok":true})), 400),
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
@@ -313,6 +349,15 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "instructions", _]) => { hive.db.run("delete from instructions where id=?", args!(id(2))); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "addons", "marketplace"]) => Res::json(&ops::search_addons(req.q("q"))),
         ("POST", ["api", "addons", "install"]) => ok_or(ops::install_addon(hive, &s(&b["slug"])), 400),
+        ("GET", ["api", "voice", "status"]) => Res::json(&ops::voice_status(hive)),
+        ("POST", ["api", "voice", "settings"]) => ok_or(ops::save_voice_settings(hive, &b), 400),
+        ("POST", ["api", "voice", "install"]) => ok_or(ops::install_vm_parakeet(hive), 500),
+        ("POST", ["api", "voice", "transcribe"]) => {
+            let data = if req.headers.get("content-type").is_some_and(|v| v.starts_with("application/json")) {
+                match hive_protocol::b64::decode(&s(&b["data"])) { Some(d) => d, None => return Res::err(400, "Invalid audio data") }
+            } else { req.body.clone() };
+            ok_or(ops::transcribe_voice(hive, &data), 503)
+        }
         ("GET", ["api", "apps"]) => Res::json(&json!(ops::list_apps(hive))),
         ("POST", ["api", "apps"]) => ok_or(ops::save_app(hive, &s(&b["slug"]), &s(&b["title"]), &s(&b["description"]), &s(&b["html"])), 400),
         ("POST", ["api", "apps", "import"]) => ok_or(ops::import_addon(hive, &b), 400),
@@ -995,20 +1040,28 @@ mod tests {
         let pres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &pointed.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
         let prules = pres["rules"].as_array().unwrap();
         assert!(prules.iter().any(|r| r["scope"] == "app:Calendar") && prules.iter().any(|r| r["scope"] == "site:docs.google.com"), "pointed request must match app: and site: rules from context.url, got: {prules:?}");
-        // Instructions are strictly scoped per session (never leak session B into session A in the same project/folder),
-        // and external harness prompts auto-maintain one single live session card that settles to done once all instructions finish.
-        let i1 = ops::add_instruction(&hive, "Session A work", "/tmp/proj", "proj", "sess-a", "antigravity").unwrap();
-        let i2 = ops::add_instruction(&hive, "Session A follow-up", "/tmp/proj", "proj", "sess-a", "antigravity").unwrap();
-        let _ = ops::add_instruction(&hive, "Session B work", "/tmp/proj", "proj", "sess-b", "antigravity").unwrap();
-        let sa = ops::list_instructions(&hive, "/tmp/proj", "proj", "sess-a", "open");
-        assert_eq!(sa.len(), 2);
-        assert!(sa.iter().all(|r| r["session"] == "sess-a"));
-        let ext_a = hive.db.all("select t.status from tasks t join agents a on a.id=t.agent_id where a.name='antigravity:sess-a'", &[]);
-        assert_eq!(ext_a.len(), 1, "multiple prompts in one conversation must reuse one single session card");
-        assert_eq!(ext_a[0]["status"], "working");
-        let _ = ops::update_instruction(&hive, i1["id"].as_i64().unwrap(), "done", "");
-        let _ = ops::update_instruction(&hive, i2["id"].as_i64().unwrap(), "done", "");
-        assert_eq!(hive.db.get("select t.status from tasks t join agents a on a.id=t.agent_id where a.name='antigravity:sess-a'", &[]).unwrap()["status"], "done");
+        // Unified Tasks: legacy POST /api/instructions never spawns raw-prompt cards; active agent batch POST /api/tasks creates multiple session-isolated tasks that track cleanly until all finish.
+        let _ = ops::add_instruction(&hive, "Raw prompt should not create task", "/tmp/proj", "proj", "sess-raw", "antigravity").unwrap();
+        assert!(ops::session_tasks(&hive, "sess-raw", false).is_empty(), "POST /api/instructions must never auto-create raw-prompt task cards");
+        let batch = json!({"agent":"antigravity:sess-a","project":"proj","mode":"external","nodes":["mac"],"tasks":[{"title":"Unify tasks and instructions","quote":"wtf is instruction and task"},{"title":"Support multi-task prompts","quote":"instruct many tasks in one prompt"}]});
+        let bres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/tasks", &[], &[("authorization", &auth)], &batch.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+        let bids: Vec<i64> = bres["ids"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
+        assert_eq!(bids.len(), 2);
+        let _ = handle(&hive, req("POST", "/api/tasks", &[], &[("authorization", &auth)], &json!({"agent":"antigravity:sess-b","project":"proj","mode":"external","title":"Session B task","quote":"b"}).to_string().into_bytes(), "127.0.0.1"));
+        let open_a: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert_eq!(open_a.len(), 2, "sess-a must see its 2 tasks and zero from sess-b");
+        hive.end_task(bids[0], &json!({"done": true, "outcome": "Unified"})).unwrap();
+        let open_a_mid: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert_eq!(open_a_mid.len(), 1);
+        assert_eq!(hive.db.get("select status from agents where name='antigravity:sess-a'", &[]).unwrap()["status"], "working", "agent must stay working while sibling tasks remain open");
+        hive.end_task(bids[1], &json!({"done": true, "outcome": "Batched"})).unwrap();
+        let open_a_end: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert!(open_a_end.is_empty());
+        assert_eq!(hive.db.get("select status from agents where name='antigravity:sess-a'", &[]).unwrap()["status"], "done");
+        // Parakeet voice add-on settings persist across devices (local/vm/auto/mobile) and transcribe returns 503 cleanly when uninstalled.
+        let vs: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/voice/settings", &[], &[("authorization", &auth)], br#"{"run_on":"vm","auto_paste":true,"copy_clipboard":true}"#, "127.0.0.1")).body).unwrap();
+        assert_eq!(vs["settings"]["run_on"], "vm");
+        assert_eq!(handle(&hive, req("POST", "/api/voice/transcribe", &[], &[("authorization", &auth)], &[0u8; 64], "127.0.0.1")).status, 503);
         std::fs::remove_dir_all(state).ok();
     }
 }
@@ -1085,12 +1138,6 @@ pub mod tools {
                 json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id for task_view"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
                 &["action"],
             ),
-            tool(
-                "instructions",
-                "Track and check off logged owner instructions until all are done.",
-                json!({"action":s("list|add|done|drop"),"id":n("instruction id"),"text":s("instruction"),"folder":s("folder"),"project":s("project"),"note":s("note")}),
-                &["action"],
-            ),
         ]
     }
 
@@ -1128,12 +1175,6 @@ pub mod tools {
                 "ui",
                 "Publish a live HTML dashboard (`task_view`), shareable P2P app (`publish_app`), or search/install local add-ons (`search_addons`/`install_addon`).",
                 json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
-                &["action"],
-            ),
-            tool(
-                "instructions",
-                "List or check off logged owner instructions for this project until all are done.",
-                json!({"action":s("list|add|done|drop"),"id":n("instruction id"),"text":s("instruction"),"note":s("note")}),
                 &["action"],
             ),
         ];

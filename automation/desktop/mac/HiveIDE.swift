@@ -1,6 +1,6 @@
 import AppKit
 import ApplicationServices
-import Carbon
+import AVFoundation
 import ScreenCaptureKit
 import EventKit
 import Foundation
@@ -103,7 +103,6 @@ struct TaskItem: Identifiable, Equatable {
     var quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
-    var requestId = 0
     var toolCalls = 0, toolErrors = 0
     // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
     var sourceLabel: String {
@@ -131,7 +130,6 @@ struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let k
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
-struct InstructionItem: Identifiable, Equatable { let id: Int; let text, project, harness: String; var status: String; var session = "" }
 struct AppItem: Identifiable, Equatable { var id: String { slug }; let slug, title, description: String }
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
 enum Page { case chat, rules, knowledge, apps, devices, accounts }
@@ -151,7 +149,6 @@ final class IdeStore: ObservableObject {
     @Published var planningFolders: Set<String> = []
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
-    @Published var instructions: [InstructionItem] = []
     @Published var objects: [ObjectItem] = []
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
@@ -171,6 +168,8 @@ final class IdeStore: ObservableObject {
         .init(id: "antigravity", label: "Antigravity", detail: "Checking…"),
     ]
     @Published var authCodes: [String: String] = [:]
+    @Published var input = ""
+    private var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
     @Published var runTarget = "all"
@@ -246,7 +245,7 @@ final class IdeStore: ObservableObject {
     private var lastFailure = ""
     private var appBuild = 0
     private var privacyPane = "Privacy_Accessibility"
-    private var loginPath: String
+    fileprivate private(set) var loginPath: String
     private var pollingState = false
     private var pollingProviders = false
     private var pollingChat: Int?? = nil
@@ -363,10 +362,15 @@ final class IdeStore: ObservableObject {
         return (srv.hasPrefix("http://127.0.0.1:8790") ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok)
     }
 
-    func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Data? {
-        guard let n = node, let url = URL(string: n.base + path) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return nil }
+    private func request(_ method: String, _ path: String, timeout: TimeInterval) -> URLRequest? {
+        guard let n = node, let url = URL(string: n.base + path) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method; req.setValue("Bearer \(n.token)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Data? {
+        guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return nil }
         if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
         let data: Data, resp: URLResponse
         do { (data, resp) = try await URLSession.shared.data(for: req) } catch { lastFailure = error.localizedDescription; return nil }
@@ -444,7 +448,6 @@ final class IdeStore: ObservableObject {
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
                             agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                            requestId: r["request_id"] as? Int ?? 0,
                             toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0
                         )
                     }
@@ -458,10 +461,6 @@ final class IdeStore: ObservableObject {
                                      summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"))
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
-                }
-                if let rows = v["instructions"] as? [[String: Any]] {
-                    let next = rows.map { r in InstructionItem(id: r["id"] as? Int ?? 0, text: r["text"] as? String ?? "", project: r["project"] as? String ?? "", harness: r["harness"] as? String ?? "", status: r["status"] as? String ?? "", session: r["session"] as? String ?? "") }
-                    if next != instructions { instructions = next }
                 }
                 if let rows = v["objects"] as? [[String: Any]] {
                     let next = rows.map { r -> ObjectItem in
@@ -496,7 +495,7 @@ final class IdeStore: ObservableObject {
                 var next: [Fact] = []
                 for (sec, title) in [("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks")] {
                     for r in m[sec] as? [[String: Any]] ?? [] {
-                        // Old instruction-ledger rows and the app's own saved model choice aren't knowledge.
+                        // Old ledger rows and the app's own saved model choice aren't knowledge.
                         if sec == "profile", let k = r["key"] as? String, k.hasPrefix("ledger:") || k == "chat.selection" { continue }
                         let text = { (k: String) -> String? in (r[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
                         let key: String = text("key")?.replacingOccurrences(of: "_", with: " ") ?? text("name") ?? text("title") ?? text("host") ?? ""
@@ -1043,17 +1042,6 @@ final class IdeStore: ObservableObject {
         Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
-    nonisolated static func sessionMatches(_ instruction: InstructionItem, for tasks: [TaskItem]) -> Bool {
-        var ids = Set<String>()
-        for t in tasks {
-            if !t.agentName.isEmpty {
-                ids.insert(t.agentName)
-                if let colon = t.agentName.firstIndex(of: ":") { ids.insert(String(t.agentName[t.agentName.index(after: colon)...])) }
-            }
-            if t.requestId > 0 { ids.insert("direct:\(t.requestId)"); ids.insert("req:\(t.requestId)") }
-        }
-        return !instruction.session.isEmpty && ids.contains(instruction.session)
-    }
     func settleTask(_ id: Int) {
         Task {
             _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "outcome": "Closed from Board"])
@@ -1112,12 +1100,6 @@ final class IdeStore: ObservableObject {
     }
     func loadChangelog() { Task { if let r = await api("GET", "/api/changelog") as? [String: Any] { showBuild("What’s in this build", r) } } }
     private func showBuild(_ note: String, _ r: [String: Any]) { buildNote = note; buildChanges = r["changes"] as? [String] ?? [] }
-
-    // Check off, reopen or drop a logged instruction; nil deletes it.
-    func setInstruction(_ id: Int, _ status: String?) {
-        if let i = instructions.firstIndex(where: { $0.id == id }) { instructions[i].status = status ?? "dropped" }
-        Task { _ = await api(status == nil ? "DELETE" : "PATCH", "/api/instructions/\(id)", body: status.map { ["status": $0] }); refreshState() }
-    }
 
     func openApp(_ slug: String) { if let n = node, let url = URL(string: "\(n.base)/app/\(slug)?key=\(n.token)") { NSWorkspace.shared.open(url) } }
     func exportApp(_ slug: String) {
@@ -1213,11 +1195,12 @@ final class IdeStore: ObservableObject {
         """
     }
 
-    nonisolated static func runSync(_ exe: String, _ args: [String], cwd: String, pathEnv: String) -> (Bool, String) {
-        let p = Process(), pipe = Pipe()
+    nonisolated static func runSync(_ exe: String, _ args: [String], cwd: String, pathEnv: String, mergeStderr: Bool = true, process p: Process = Process()) -> (Bool, String) {
+        let pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: exe); p.arguments = args; p.currentDirectoryURL = URL(fileURLWithPath: cwd)
         if !pathEnv.isEmpty { var e = ProcessInfo.processInfo.environment; e["PATH"] = pathEnv; p.environment = e }
-        p.standardInput = FileHandle.nullDevice; p.standardOutput = pipe; p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = pipe
+        if mergeStderr { p.standardError = pipe }
         do { try p.run() } catch { return (false, error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -1447,7 +1430,7 @@ struct WorkspaceSearch: View {
         VStack(spacing: 8) {
             HStack {
                 Image(systemName: "magnifyingglass")
-                TextField("Search sessions, tasks, instructions, rules and data", text: $query).textFieldStyle(.plain).focused($focused)
+                TextField("Search sessions, tasks, rules and data", text: $query).textFieldStyle(.plain).focused($focused)
                 IconButton(icon: "xmark", help: "Close") { s.searching = false }
             }.padding(.horizontal, 8)
             Hair()
@@ -1459,11 +1442,6 @@ struct WorkspaceSearch: View {
                     if !query.isEmpty {
                         ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
                             hit("#\(t.id)", t.title) { s.open(task: t.id) }
-                        }
-                        ForEach(s.instructions.filter { matches("#I\($0.id) \($0.text) \($0.session)") }) { i in
-                            if let group = sessions.first(where: { IdeStore.sessionMatches(i, for: $0.tasks) }) {
-                                hit("#I\(i.id)", i.text) { s.open(task: group.focus.id) }
-                            } else { Text("#I\(i.id)  \(i.text)").textSelection(.enabled).padding(8) }
                         }
                         ForEach(s.rules.filter { matches("R\($0.id) \($0.text) \($0.scope)") }) { r in
                             hit("R\(r.id)", r.text) { s.show(.rules, result: "r\(r.id)") }
@@ -1516,7 +1494,6 @@ struct TopBar: View {
             }
             Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
                 .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
-            Button { ScreenPointer.shared.toggle() } label: { Label("Point", systemImage: "scope") }.buttonStyle(Pill()).help("Point at Screen (⌥Space)")
             IconButton(icon: "square.grid.2x2", help: "Apps", on: s.page == .apps) { s.show(.apps) }
             IconButton(icon: "person.crop.circle", help: "Accounts", on: s.page == .accounts) { s.show(.accounts) }
         }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
@@ -2337,14 +2314,13 @@ struct ChatEditor: NSViewRepresentable {
 
 struct Composer: View {
     @ObservedObject var s: IdeStore
-    @State private var draft = ""
     @Binding var files: [URL]
     @Binding var quotes: [String]
     var focusToken = 0
     @FocusState private var focus: Bool
 
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" && !s.direct }
-    private var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
     private var prompt: String {
         if s.selectedChat != nil { return "Steer or reply…" }
         return s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…"
@@ -2392,14 +2368,14 @@ struct Composer: View {
     }
     private func send() {
         guard !blank else { return }
-        let text = draft, batch = files, sentQuotes = quotes
+        let text = s.input, batch = files, sentQuotes = quotes
         let composed = Self.formatMessage(draft: text, quotes: sentQuotes)
-        draft = ""
+        s.input = ""
         files.removeAll { batch.contains($0) }
         quotes.removeAll { sentQuotes.contains($0) }
         Task {
             if !(await s.send(composed, files: batch)) {
-                draft = Self.mergeRestoredDraft(text, current: draft)
+                s.input = Self.mergeRestoredDraft(text, current: s.input)
                 files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
                 quotes.insert(contentsOf: sentQuotes.filter { !quotes.contains($0) }, at: 0)
             }
@@ -2428,6 +2404,7 @@ struct Composer: View {
                 Text(t.need).font(inter(13.5)).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
             }
+            VoiceStatus(target: .composer)
             VStack(spacing: 4) {
                 if !quotes.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -2450,9 +2427,10 @@ struct Composer: View {
                         HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $draft, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if draft.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $s.input, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.plain).help("Attach pictures or files")
+                    VoiceMic(target: .composer)
                     folderPill
                     modelMenu
                     effortMenu
@@ -2501,7 +2479,7 @@ struct Composer: View {
                     Text(Self.modelOptionLabel(m, defaultModel: s.defaultModel)).tag(m)
                 }
             }.pickerStyle(.inline)
-            if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { draft += (draft.isEmpty ? "" : " ") + "@\(f) " } }
+            if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { s.input += (s.input.isEmpty ? "" : " ") + "@\(f) " } }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
@@ -2788,11 +2766,12 @@ struct RulesPage: View {
 struct ObjectiveBoardView: View {
     @ObservedObject var s: IdeStore
     @State private var expanded = false
+    private let columns = [GridItem(.adaptive(minimum: 310), spacing: 12, alignment: .top)]
     var body: some View {
         let sessions = s.sessions
         let needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
         let paused = sessions.filter { IdeStore.pending.contains($0.focus.status) }, done = sessions.filter { $0.focus.status == "done" }
-        PageColumn(maxWidth: 1040) {
+        PageColumn(maxWidth: 760) {
             if !s.approvals.isEmpty || !needs.isEmpty {
                 SectionLabel(text: "Needs You", count: s.approvals.count + needs.count)
                 ForEach(s.approvals) { ApprovalCard(a: $0, s: s).padding(.bottom, 6) }
@@ -2803,15 +2782,19 @@ struct ObjectiveBoardView: View {
                 cards(working, warn: false)
             }
             if !paused.isEmpty {
-                SectionLabel(text: "Paused / Waiting", count: paused.count)
-                rows(paused.prefix(expanded ? paused.count : 4), waiting: true)
-                if paused.count > 4 {
-                    Button(expanded ? "Show less" : "Show all \(paused.count)") { expanded.toggle() }.buttonStyle(Pill()).padding(.top, 8)
+                HStack(alignment: .firstTextBaseline) {
+                    SectionLabel(text: "Paused / Waiting", count: paused.count)
+                    if paused.count > 4 {
+                        Spacer()
+                        Button(expanded ? "Show less" : "Show all (\(paused.count))") { expanded.toggle() }
+                            .buttonStyle(.plain).font(inter(12, .semibold)).foregroundStyle(Ink.link).padding(.trailing, 10)
+                    }
                 }
+                compactCards(paused.prefix(expanded ? paused.count : 4), waiting: true)
             }
             if !done.isEmpty {
                 SectionLabel(text: "Completed")
-                rows(done.prefix(12), waiting: false)
+                compactCards(done.prefix(12), waiting: false)
             }
             if sessions.isEmpty && s.approvals.isEmpty {
                 Text("Ask or delegate anything below, or attach a folder to start coding.").foregroundStyle(Ink.muted)
@@ -2819,30 +2802,36 @@ struct ObjectiveBoardView: View {
             }
         }
     }
-    private func rows(_ groups: ArraySlice<BoardSession>, waiting: Bool) -> some View {
-        Card {
+    private func compactCards(_ groups: ArraySlice<BoardSession>, waiting: Bool) -> some View {
+        LazyVGrid(columns: columns, spacing: 12) {
             ForEach(groups) { group in
                 let t = group.focus
-                HStack {
-                    Button { s.open(task: t.id) } label: {
-                        HStack {
-                            Text(t.title).lineLimit(1)
-                            if group.tasks.count > 1 { Tag(text: "\(group.tasks.count) tasks") }
-                            Spacer()
-                            Text(waiting ? t.status.capitalized : t.receipt)
-                            Text(t.sourceLabel).foregroundStyle(Ink.muted)
-                            Text(IdeStore.ago(s.now, t.updated)).foregroundStyle(Ink.faint)
-                        }.font(inter(13)).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                Button { s.open(task: t.id) } label: {
+                    Card {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t.title).font(inter(14, .semibold)).foregroundStyle(Ink.text)
+                                .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
+                            HStack(spacing: 6) {
+                                Text(t.sourceLabel).foregroundStyle(Ink.muted)
+                                Text(IdeStore.ago(s.now, t.updated))
+                                if group.tasks.count > 1 { Tag(text: "\(group.tasks.count) tasks") }
+                                Spacer(minLength: 0)
+                                Text(waiting ? t.status.capitalized : t.receipt)
+                            }.font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1).minimumScaleFactor(0.9)
+                                .frame(height: waiting ? 30 : 20).padding(.trailing, waiting ? 72 : 0)
+                        }.padding(14)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help(t.title)
+                .overlay(alignment: .bottomTrailing) {
                     if waiting {
-                        Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)")
+                        Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)").padding(14)
                     }
-                }.padding(.horizontal, 14).padding(.vertical, 8)
+                }
             }
         }
     }
     private func cards(_ groups: [BoardSession], warn: Bool) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12, alignment: .top)], spacing: 12) {
+        LazyVGrid(columns: columns, spacing: 12) {
             ForEach(groups) { boardCard($0.tasks, focus: $0.focus, warn: warn) }
         }
     }
@@ -2870,28 +2859,11 @@ struct ObjectiveBoardView: View {
     }
 }
 
-// Persistent per-objective status dashboard (when no custom view_html was published yet): checklist stays pinned across follow-ups.
 struct ObjectiveDashboardView: View {
     let t: TaskItem
     @ObservedObject var s: IdeStore
-    @State private var expanded: Set<Int> = []
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
-        let notes = s.instructions.filter { i in i.status != "dropped" && IdeStore.sessionMatches(i, for: sessionTasks) }
-        if sessionTasks.count > 1 {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(sessionTasks) { item in
-                        filterPill("#\(item.id) · \(item.title.prefix(32))", active: item.id == t.id) { s.open(task: item.id) }
-                    }
-                }.padding(.horizontal, 22)
-            }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 8)
-        }
-        if t.hasView {
-            TaskDashboard(id: t.id, version: t.updated).padding(.horizontal, 22).padding(.bottom, 12)
-        } else { summary(notes) }
-    }
-    private func summary(_ notes: [InstructionItem]) -> some View {
         PageColumn {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -2902,28 +2874,46 @@ struct ObjectiveDashboardView: View {
                         Spacer()
                         Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
                     }
-                    if !t.quote.isEmpty { Text(t.quote).font(inter(14.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled) }
-                    if !t.progress.isEmpty { Text(t.progress).font(inter(13.5, .medium)).foregroundStyle(Ink.honey) }
-                    if !t.outcome.isEmpty { Text(t.outcome).font(inter(14)).foregroundStyle(Ink.good).lineSpacing(3).textSelection(.enabled) }
-                    else if !t.lastLog.isEmpty { Text(t.lastLog).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(4) }
-                    HStack { Button("Open Activity log") { s.dashboard = false }.buttonStyle(Pill()) }.padding(.top, 4)
+                    if t.hasView {
+                        TaskDashboard(id: t.id, version: t.updated)
+                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - (sessionTasks.count > 1 ? 280 : 140)) }
+                    } else {
+                        if !t.quote.isEmpty { Text(t.quote).font(inter(14.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled) }
+                        if !t.progress.isEmpty { Text(t.progress).font(inter(13.5, .medium)).foregroundStyle(Ink.honey) }
+                        if !t.outcome.isEmpty { Text(t.outcome).font(inter(14)).foregroundStyle(Ink.good).lineSpacing(3).textSelection(.enabled) }
+                        else if !t.lastLog.isEmpty { Text(t.lastLog).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(4) }
+                    }
+                    HStack {
+                        Button("Open Activity log") { s.dashboard = false }
+                        if t.status != "done" && t.status != "dropped" {
+                            Button("Mark done") { s.settleTask(t.id) }
+                        }
+                    }.buttonStyle(Pill()).padding(.top, 4)
                 }.padding(16)
             }
-            if !notes.isEmpty {
-                SectionLabel(text: "Logged instructions", count: notes.filter { $0.status == "open" }.count).padding(.leading, -6)
+            if sessionTasks.count > 1 {
+                SectionLabel(text: "Session tasks", count: sessionTasks.count).padding(.leading, -6)
                 Card {
-                    ForEach(Array(notes.enumerated()), id: \.element.id) { idx, i in
-                        let done = i.status == "done", open = expanded.contains(i.id)
-                        if idx > 0 { Hair() }
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Button { s.setInstruction(i.id, done ? "open" : "done") } label: {
-                                Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 15)).foregroundStyle(done ? Ink.good : Ink.faint).frame(width: 18)
-                            }.buttonStyle(.plain)
-                            Text(i.text).font(inter(14)).foregroundStyle(done ? Ink.faint : Ink.text).strikethrough(done, color: Ink.faint).lineLimit(open ? nil : 2)
-                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                .onTapGesture { if open { expanded.remove(i.id) } else { expanded.insert(i.id) } }
-                            Text("#I\(i.id)").font(mono(11)).foregroundStyle(Ink.faint)
-                        }.padding(.horizontal, 14).padding(.vertical, 10)
+                    ForEach(sessionTasks) { item in
+                        let done = item.status == "done"
+                        let detail = done && !item.outcome.isEmpty ? item.outcome : item.progress
+                        HStack(spacing: 8) {
+                            Button { s.settleTask(item.id) } label: {
+                                Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 16))
+                                    .foregroundStyle(done ? Ink.good : Ink.faint).frame(width: 24, height: 24).contentShape(Rectangle())
+                            }.disabled(done).accessibilityLabel(done ? "Completed" : "Mark task #\(item.id) done")
+                            Button { s.open(task: item.id) } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(item.title).font(inter(14, .medium)).foregroundStyle(done ? Ink.muted : Ink.text)
+                                        if !detail.isEmpty { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
+                                    }.lineLimit(1)
+                                    Spacer()
+                                    Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
+                                }.padding(.vertical, 9).contentShape(Rectangle())
+                            }
+                        }.buttonStyle(.plain).padding(.horizontal, 10)
+                            .background(item.id == t.id ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 12)).padding(3)
                     }
                 }
             }
@@ -3207,7 +3197,7 @@ struct AccountsPage: View {
             Card {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Automatically shares Hive’s rules & instructions with your local coding tools").font(inter(14)).fixedSize(horizontal: false, vertical: true)
+                        Text("Automatically shares Hive’s rules & tasks with your local coding tools").font(inter(14)).fixedSize(horizontal: false, vertical: true)
                         if !s.connectingHarnesses && !s.connectResult.isEmpty {
                             Text(s.connectResult).font(inter(12.5, .medium)).foregroundStyle(s.connectFailed ? Ink.alert : Ink.good)
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -3225,7 +3215,7 @@ struct AccountsPage: View {
             }.padding(.top, 12)
         }.onAppear { s.scanHarnesses() }   // Hive connects installed tools on startup; this shows whether they still are
     }
-    // Every coding tool installed on this Mac already gets Hive's rules and instructions.
+    // Every coding tool installed on this Mac already gets Hive's rules and tasks.
     private var synced: Bool { let local = s.harnesses.filter(\.installed); return !local.isEmpty && local.allSatisfy(\.mcp) }
 }
 
@@ -3459,7 +3449,7 @@ private actor ScreenProbe {
     @Published var locked = false
     private weak var field: NSTextField?
 
-    func toggle() { if panels.isEmpty { pick() } else { close() } }
+    var active: Bool { !panels.isEmpty }
     func close() {
         stopInput(); request?.cancel(); request = nil
         card?.orderOut(nil); card = nil
@@ -3533,7 +3523,7 @@ private actor ScreenProbe {
         let point = event.location
         switch event.type {
         case .keyDown:
-            guard event.getIntegerValueField(.keyboardEventKeycode) == kVK_Escape else { return false }
+            guard event.getIntegerValueField(.keyboardEventKeycode) == 53 else { return false }
             close()
         case .rightMouseDown: break
         case .rightMouseUp: close()
@@ -3714,9 +3704,361 @@ private struct PointCard: View {
     }
 }
 
+// MARK: - Parakeet dictation
+
+struct VoiceSettings {
+    enum Route { case local, vm }
+    let runOn: String
+    let autoPaste, copyClipboard: Bool
+    let vmInstalled: Bool?
+
+    init(_ status: [String: Any] = [:]) {
+        let settings = status["settings"] as? [String: Any] ?? status
+        runOn = settings["run_on"] as? String ?? "auto"
+        autoPaste = settings["auto_paste"] as? Bool ?? true
+        copyClipboard = settings["copy_clipboard"] as? Bool ?? true
+        vmInstalled = status["vm_installed"] as? Bool
+    }
+
+    func route(local: Bool, server: Bool) -> Route? {
+        if runOn != "vm", local { return .local }
+        if runOn != "local", server, vmInstalled != false { return .vm }
+        return nil
+    }
+}
+
+extension IdeStore {
+    func loadVoiceSettings() async -> VoiceSettings {
+        // A failed status probe shouldn't overwrite chat errors or prevent offline dictation.
+        if var req = request("GET", "/api/voice/status", timeout: 3) {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (data, response) = try? await URLSession.shared.data(for: req), !Task.isCancelled,
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return voiceSettings }
+            voiceSettings = VoiceSettings(status)
+        }
+        return voiceSettings
+    }
+
+    func transcribeVoice(_ wav: URL) async -> String? {
+        guard var req = request("POST", "/api/voice/transcribe", timeout: 120) else { return nil }
+        req.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        guard let (data, response) = try? await URLSession.shared.upload(for: req, fromFile: wav),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return result["text"] as? String
+    }
+}
+
+@MainActor
+final class VoiceEngine: ObservableObject {
+    static let shared = VoiceEngine()
+    enum Target { case quickBar, composer, superwhisper }
+    enum Phase: Equatable {
+        case starting, listening(Date), transcribing, installing
+        case notice(String), done(String, String), manual(String)
+    }
+
+    @Published private(set) var target: Target?
+    @Published private(set) var phase: Phase = .starting
+    private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
+    private var settings = VoiceSettings()
+    private var route: VoiceSettings.Route = .local
+    private var recorder: AVAudioRecorder?
+    private var work: Task<Void, Never>?
+    private var process: Process?
+    private var pill: VoicePillPanel?
+    private var installing = false
+    var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
+
+    private init() {}
+
+    func toggle(_ destination: Target) {
+        if target == destination {
+            switch phase {
+            case .listening:
+                recorder?.stop()
+                phase = .transcribing
+                work = Task { await transcribe(destination) }
+                return
+            case .starting, .transcribing, .installing: return
+            default: break
+            }
+        }
+        cancel()
+        target = destination
+        if destination == .superwhisper {
+            if pill == nil { pill = VoicePillPanel() }
+            pill?.show()
+        }
+        work = Task { await start() }
+    }
+
+    func cancel() {
+        work?.cancel()
+        work = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        recorder?.stop()
+        discardAudio()
+        target = nil
+        phase = .starting
+        pill?.orderOut(nil)
+    }
+
+    private func discardAudio() {
+        if let recorder { try? FileManager.default.removeItem(at: recorder.url) }
+        recorder = nil
+    }
+
+    private func start() async {
+        guard !Task.isCancelled else { return }
+        let store = IdeStore.shared
+        let status = await store.loadVoiceSettings()
+        guard !Task.isCancelled else { return }
+        settings = status
+        guard let selected = status.route(local: localReady, server: store.node != nil) else {
+            phase = installing ? .installing : .notice(status.runOn == "vm" ? "VM unavailable" : "Parakeet needed")
+            return
+        }
+        route = selected
+        let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+        guard !Task.isCancelled else { return }
+        guard allowed else { phase = .notice("Allow mic in System Settings"); return }
+        let wav = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        let format = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000,
+                      AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
+        guard let mic = try? AVAudioRecorder(url: wav, settings: format), mic.record() else {
+            try? FileManager.default.removeItem(at: wav)
+            phase = .notice("Couldn’t start mic")
+            return
+        }
+        recorder = mic
+        phase = .listening(Date())
+    }
+
+    private func transcribe(_ destination: Target) async {
+        guard !Task.isCancelled, let wav = recorder?.url else { return }
+        let output: String?
+        switch route {
+        case .local:
+            let command = Process()
+            process = command
+            let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
+                IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
+            }.value
+            output = ok ? text : nil
+        case .vm:
+            output = await IdeStore.shared.transcribeVoice(wav)
+        }
+        guard !Task.isCancelled else { return }
+        process = nil
+        discardAudio()
+        guard let words = output?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            phase = .notice("Transcription failed")
+            return
+        }
+        guard !words.isEmpty else { phase = .notice("No speech detected"); return }
+        switch destination {
+        case .composer: Self.append(words, to: &IdeStore.shared.input)
+        case .quickBar: Self.append(words, to: &QuickBar.shared.text)
+        case .superwhisper: deliver(words); return
+        }
+        target = nil
+    }
+
+    static func append(_ words: String, to text: inout String) {
+        text += (text.last?.isWhitespace == false ? " " : "") + words
+    }
+
+    func openSettings() {
+        guard IdeStore.shared.node != nil else { phase = .notice("Connect Hive Server"); return }
+        IdeStore.shared.openApp("parakeet-voice")
+    }
+
+    func installLocal() {
+        guard !installing else { return }
+        installing = true
+        phase = .installing
+        Task {
+            let ok = await Task.detached { [path = IdeStore.shared.loginPath] in
+                let bins = [IdeStore.hiveBin, "/Applications/Hive.app/Contents/MacOS/hive"]
+                let hive = bins.first(where: FileManager.default.isExecutableFile(atPath:)) ?? "hive"
+                return IdeStore.runSync("/usr/bin/env", [hive, "addon", "install", "parakeet-voice"], cwd: NSHomeDirectory(), pathEnv: path).0
+            }.value
+            installing = false
+            guard phase == .installing, target != nil else { return }
+            phase = .notice(ok && localReady ? (settings.runOn == "vm" ? "Ready · select Local" : "Parakeet ready") : "Install failed")
+        }
+    }
+
+    private func deliver(_ words: String) {
+        if settings.autoPaste, AXIsProcessTrusted(),
+           let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+           let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+            guard copy(words, temporary: !settings.copyClipboard) else { return }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            finish("Pasted", words)
+        } else if settings.copyClipboard {
+            copyManually(words)
+        } else {
+            phase = .manual(words)
+        }
+    }
+
+    func copyManually(_ words: String) {
+        if copy(words, temporary: false) { finish("Copied · ⌘V", words) }
+    }
+
+    private func copy(_ words: String, temporary: Bool) -> Bool {
+        let board = NSPasteboard.general
+        // Auto-paste needs a temporary clipboard even when keeping a copy is off.
+        let saved: [NSPasteboardItem] = temporary ? (board.pasteboardItems ?? []).map { item in
+            let snapshot = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { snapshot.setData(data, forType: type) }
+            }
+            return snapshot
+        } : []
+        board.clearContents()
+        let ok = board.setString(words, forType: .string)
+        if temporary {
+            let count = board.changeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                guard board.changeCount == count else { return }
+                board.clearContents()
+                if !saved.isEmpty { board.writeObjects(saved) }
+            }
+        }
+        if !ok { phase = .manual(words) }
+        return ok
+    }
+
+    private func finish(_ label: String, _ words: String) {
+        phase = .done(label, String(words.prefix(60)))
+        work = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            if !Task.isCancelled { cancel() }
+        }
+    }
+}
+
+private struct VoiceMic: View {
+    let target: VoiceEngine.Target
+    @ObservedObject private var voice = VoiceEngine.shared
+
+    var body: some View {
+        let active = voice.target == target
+        if active && (voice.phase == .transcribing || voice.phase == .starting) {
+            Spinner().frame(width: 30)
+        } else {
+            let listening = active && isListening
+            IconButton(icon: listening ? "stop.circle.fill" : "mic", help: listening ? "Stop dictation" : "Dictate", on: listening) {
+                voice.toggle(target)
+            }.disabled(active && voice.phase == .installing)
+        }
+    }
+
+    private var isListening: Bool {
+        if case .listening = voice.phase { return true }
+        return false
+    }
+}
+
+private struct VoiceStatus: View {
+    let target: VoiceEngine.Target
+    @ObservedObject private var voice = VoiceEngine.shared
+    private var pill: Bool { target == .superwhisper }
+
+    var body: some View {
+        if voice.target == target {
+            HStack(spacing: 8) {
+                switch voice.phase {
+                case .starting:
+                    Spinner()
+                    Text("Starting…")
+                case .listening(let start):
+                    Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
+                        .symbolEffect(.pulse, options: .repeating)
+                    TimelineView(.periodic(from: start, by: 1)) { tick in
+                        let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
+                        Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+                    }
+                    Text(pill ? "Listening · fn+Shift" : "Listening")
+                    if pill {
+                        Button("Stop") { voice.toggle(target) }.foregroundStyle(Ink.honey)
+                    }
+                case .transcribing:
+                    Spinner()
+                    Text("Transcribing…")
+                case .installing:
+                    Spinner()
+                    Text("Installing Parakeet (~640 MB)…")
+                case .notice(let note):
+                    Text(note).foregroundStyle(Ink.muted)
+                    if !voice.localReady {
+                        Button(pill ? "Install" : "Install Local (~640 MB)") { voice.installLocal() }
+                            .help("Install Local (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
+                    }
+                    Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
+                        .foregroundStyle(Ink.honey).fixedSize()
+                case .done(let label, let snippet):
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
+                    Text(label).fixedSize()
+                    Text(snippet).foregroundStyle(Ink.muted)
+                case .manual(let words):
+                    Text(words)
+                    Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
+                }
+                Button { voice.cancel() } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
+                        .frame(width: 20, height: 22).contentShape(Rectangle())
+                }.help(voice.phase == .installing ? "Hide" : "Cancel")
+            }
+            .buttonStyle(.plain).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+            .padding(.horizontal, pill ? 10 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
+            .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
+            .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
+        }
+    }
+}
+
+private final class VoicePillPanel: QuickBarPanel {
+    override var canBecomeKey: Bool { false }
+
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 274, height: 44),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = true
+        hidesOnDeactivate = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        contentView = NSHostingView(rootView: VoiceStatus(target: .superwhisper)
+            .frame(width: 274, height: 44)
+            .background(Ink.card, in: Capsule())
+            .overlay(Capsule().strokeBorder(Ink.strong))
+            .preferredColorScheme(.dark))
+    }
+
+    func show() {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let bounds = screen?.visibleFrame {
+            setFrameOrigin(NSPoint(x: bounds.midX - frame.width / 2, y: bounds.minY + 24))
+        }
+        orderFrontRegardless()
+    }
+}
+
 // MARK: - Floating Quick Bar (`fn` key)
 
-final class QuickBarPanel: NSPanel {
+class QuickBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -3802,19 +4144,13 @@ final class QuickBar: ObservableObject {
     private var panel: QuickBarPanel?
     private var host: NSHostingView<QuickBarView>?
     private var fnDown: Date?
+    private var fnShiftChord = false
     private var globalMon: Any?
     private var localMon: Any?
     private var axTimer: Timer?
-    private var pointKey: EventHotKeyRef?
 
     func start() {
         guard localMon == nil else { return }
-        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            Task { @MainActor in ScreenPointer.shared.toggle() }
-            return noErr
-        }, 1, &event, nil, nil)
-        RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), EventHotKeyID(signature: 0x48495645, id: 1), GetApplicationEventTarget(), 0, &pointKey)
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localMon = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
             let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
@@ -3844,17 +4180,26 @@ final class QuickBar: ObservableObject {
     }
 
     private func handle(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, local: Bool) -> Bool {
-        if type == .flagsChanged && (keyCode == 63 || keyCode == 179) {
-            let others = flags.intersection([.command, .option, .control, .shift])
-            if !others.isEmpty { fnDown = nil }
-            else if flags.contains(.function) { fnDown = Date() }
-            else if let t = fnDown {
+        let fn = keyCode == 63 || keyCode == 179
+        let shift = keyCode == 56 || keyCode == 60
+        if type == .flagsChanged, fn || shift, flags.intersection([.command, .option, .control]).isEmpty {
+            if flags.contains([.function, .shift]) {
+                fnShiftChord = true
                 fnDown = nil
-                if Date().timeIntervalSince(t) < 0.6 { toggle() }
+            } else if fnShiftChord {
+                // Fire on the first release, in either order. Always pass modifier events through.
+                fnShiftChord = false
+                VoiceEngine.shared.toggle(.superwhisper)
+            } else if fn && flags.contains(.function) {
+                fnDown = Date()
+            } else {
+                if fn, let start = fnDown, Date().timeIntervalSince(start) < 0.6 { toggle() }
+                fnDown = nil
             }
             return false
         }
         fnDown = nil
+        fnShiftChord = false
         if local && type == .keyDown && keyCode == 53 && panel?.isVisible == true && panel?.isKeyWindow == true {
             hide(); return true
         }
@@ -3884,6 +4229,7 @@ final class QuickBar: ObservableObject {
     }
 
     func toggle() {
+        if ScreenPointer.shared.active { ScreenPointer.shared.close(); return }
         if panel?.isVisible == true { hide(); return }
         if let app = NSWorkspace.shared.frontmostApplication?.localizedName, !app.isEmpty, app != "Hive" { frontApp = app }
         let p = ensurePanel()
@@ -3898,7 +4244,10 @@ final class QuickBar: ObservableObject {
         }
     }
 
-    func hide() { panel?.orderOut(nil) }
+    func hide() {
+        if VoiceEngine.shared.target == .quickBar { VoiceEngine.shared.cancel() }
+        panel?.orderOut(nil)
+    }
 
     func send() {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3926,7 +4275,8 @@ struct QuickBarView: View {
                 Logo(size: 24)
                 QuickTextField(text: $b.text, placeholder: "Ask or delegate anything…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
-                IconButton(icon: "scope", help: "Point at Screen (⌥Space)") { ScreenPointer.shared.toggle() }
+                IconButton(icon: "scope", help: "Point at Screen") { ScreenPointer.shared.pick() }
+                VoiceMic(target: .quickBar)
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
@@ -3942,6 +4292,7 @@ struct QuickBarView: View {
                 }.buttonStyle(.plain)
             }.padding(.horizontal, 16).padding(.vertical, 16)
 
+            VoiceStatus(target: .quickBar)
             if b.sending || !b.reply.isEmpty || !b.tasks.isEmpty {
                 Hair()
                 ViewThatFits(in: .vertical) {
@@ -4376,7 +4727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { daemon?.terminate() }
+    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.cancel(); daemon?.terminate() }
 }
 
 @main
@@ -4414,8 +4765,8 @@ struct HiveIDEApp: App {
                 }
             }
         MenuBarExtra {
-            Button("Point at Screen (⌥Space)") { ScreenPointer.shared.toggle() }
-            Button("Quick Bar (fn)") { QuickBar.shared.toggle() }
+            Button("Quick Bar & Point (fn)") { QuickBar.shared.toggle() }
+            Button("Dictate Everywhere (fn+Shift)") { VoiceEngine.shared.toggle(.superwhisper) }
             Button("Open Hive") { NSApp.activate(ignoringOtherApps: true) }
             Divider()
             Button("Quit Hive") { NSApp.terminate(nil) }
