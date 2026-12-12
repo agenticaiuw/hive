@@ -1320,25 +1320,19 @@ struct FilterField: View {
     }
 }
 
-struct PointerCursor: NSViewRepresentable {
-    var enabled = true
-    final class CursorView: NSView {
-        var enabled = true { didSet { if oldValue != enabled { window?.invalidateCursorRects(for: self) } } }
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            trackingAreas.forEach(removeTrackingArea)
-            addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeAlways, .inVisibleRect], owner: self))
-        }
-        override func cursorUpdate(with event: NSEvent) { (enabled ? NSCursor.pointingHand : NSCursor.arrow).set() }
-        override func resetCursorRects() { if enabled { addCursorRect(bounds, cursor: .pointingHand) } }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-    func makeNSView(context: Context) -> CursorView { let v = CursorView(); v.enabled = enabled; return v }
-    func updateNSView(_ v: CursorView, context: Context) { v.enabled = enabled }
-}
 struct HandCursorModifier: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
-    func body(content: Content) -> some View { content.background(PointerCursor(enabled: isEnabled)) }
+    @State private var pushed = false
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.pointerStyle(isEnabled ? .link : .default)
+        } else {
+            content.onHover { over in
+                if over && isEnabled && !pushed { NSCursor.pointingHand.push(); pushed = true }
+                else if (!over || !isEnabled) && pushed { NSCursor.pop(); pushed = false }
+            }.onDisappear { if pushed { NSCursor.pop(); pushed = false } }
+        }
+    }
 }
 extension View { func handCursor() -> some View { modifier(HandCursorModifier()) } }
 
@@ -2659,7 +2653,7 @@ struct Composer: View {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
                 if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)) }
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().help("AI and model")
+        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor().help("AI and model")
     }
 
     private var effortMenu: some View {
@@ -2675,7 +2669,7 @@ struct Composer: View {
                 Image(systemName: "gauge.medium").font(.system(size: 12, weight: .medium))
                 Text(effortSummary).font(inter(12.5))
             }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().help("Reasoning effort")
+        }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor().help("Reasoning effort")
     }
 }
 
@@ -2701,7 +2695,7 @@ struct FolderPane: View {
                 } label: {
                     HStack(spacing: 5) { Image(systemName: "arrow.triangle.branch").font(.system(size: 11.5, weight: .medium)); Text(s.gitBranch.isEmpty ? "Branch" : s.gitBranch).font(inter(12.5)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-                }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize()
+                }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
             }.padding(.horizontal, 12).frame(height: 44)
             if s.rightTab == 0 { changes } else { files }
         }.background(Ink.side)
@@ -2718,7 +2712,7 @@ struct FolderPane: View {
                         if s.selectedChange == path { IconButton(icon: "arrow.uturn.backward", help: "Discard this change") { s.runGit("revert", arg: path); s.selectedChange = nil } }
                     }
                     .padding(.horizontal, 10).frame(height: 32).background(s.selectedChange == path ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                    .onTapGesture { s.selectedChange = path; s.refreshWorkspace() }
+                    .onTapGesture { s.selectedChange = path; s.refreshWorkspace() }.handCursor()
                 }
             }.padding(.horizontal, 8)
         }.frame(maxHeight: 190)
@@ -2744,7 +2738,7 @@ struct FolderPane: View {
                 ForEach(s.files, id: \.self) { f in
                     Text(f).font(inter(13)).lineLimit(1).truncationMode(.head).frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 10).frame(height: 30).background(s.selectedFile == f ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                        .onTapGesture { s.openFile(f) }
+                        .onTapGesture { s.openFile(f) }.handCursor()
                 }
             }.padding(.horizontal, 8)
         }.frame(maxHeight: s.selectedFile == nil ? .infinity : 220)
