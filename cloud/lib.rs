@@ -67,8 +67,17 @@ pub fn call(c: &Conf, method: &str, path: &str, body: Option<&Value>, secs: u64)
     }
 }
 
+const HIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fad973"/><stop offset="100%" stop-color="#d4931d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#1b1713"/><polygon points="21,14 43,14 53,32 43,50 21,50 11,32" fill="url(#g)" stroke="url(#g)" stroke-width="4" stroke-linejoin="round"/><path d="M27 16h13" stroke="#fff7dc" stroke-width="2.2" stroke-linecap="round" opacity=".8"/></svg>"##;
+
+pub fn hive_icons() -> Value {
+    json!([
+        {"src": format!("data:image/svg+xml;base64,{}", b64::encode(HIVE_SVG)), "mimeType": "image/svg+xml", "sizes": ["any"]},
+        {"src": "https://raw.githubusercontent.com/agenticaiuw/hive/main/product-design/icon.png", "mimeType": "image/png", "sizes": ["180x180"]}
+    ])
+}
+
 pub fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
-    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+    json!({"name":name,"description":description,"icons":hive_icons(),"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
 }
 pub fn s(d: &str) -> Value {
     json!({ "type": "string", "description": d })
@@ -444,7 +453,7 @@ pub mod mcp {
                 return err(-32022, "Unsupported protocol version".into(), json!({"supported":VERSIONS,"requested":v}));
             }
         }
-        let info = json!({"name":"hive","version":crate::VERSION});
+        let info = json!({"name":"hive","version":crate::VERSION,"websiteUrl":"https://github.com/agenticaiuw/hive","icons":crate::hive_icons()});
         let mut caps = json!({"capabilities":{"tools":{}}});
         if !instructions.is_empty() {
             caps["instructions"] = json!(instructions);
@@ -491,6 +500,8 @@ pub mod mcp {
                 (&init["result"]["protocolVersion"], &init["result"]["instructions"]),
                 (&json!("2025-06-18"), &json!("use it well"))
             );
+            assert_eq!(init["result"]["serverInfo"]["icons"][0]["mimeType"], "image/svg+xml");
+            assert_eq!(crate::tool("add_task", "d", json!({}), &[])["icons"][1]["mimeType"], "image/png");
             assert_eq!(
                 a(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}})).unwrap()["result"]
                     ["protocolVersion"],

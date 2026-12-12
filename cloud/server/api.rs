@@ -1255,6 +1255,7 @@ mod tests {
         assert_eq!(oview.status, 200);
         assert!(String::from_utf8_lossy(&oview.body).contains("Anthropic SWE"));
         assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"note","title":"secret","data":{"key":"sk-1234567890abcdefghij"}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
+        assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"instruction_ledger","title":"Task #1","data":{}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
         let fb = handle(&hive, req("POST", "/api/feedback", &[], &[("authorization", &auth)], &json!({"category":"bug","component":"hooks","summary":"Failed in /Users/you/repo for dev@example.com with sk-1234567890abcdefghij"}).to_string().into_bytes(), "127.0.0.1"));
         assert_eq!(fb.status, 200);
         let fbt = serde_json::from_slice::<Value>(&fb.body).unwrap()["title"].as_str().unwrap().to_string();

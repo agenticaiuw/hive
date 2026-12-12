@@ -100,10 +100,16 @@ struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; 
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
-    var quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
+    var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0
+    var needsSummary: String {
+        let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = parts.first else { return "" }
+        if parts.count > 1 && !parts[1].localizedCaseInsensitiveContains(first.prefix(24)) { return "\(first) — \(parts[1])" }
+        return first
+    }
     // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
     var sourceLabel: String {
         let name = agentName.lowercased()
@@ -458,7 +464,7 @@ final class IdeStore: ObservableObject {
                             id: r["id"] as? Int ?? 0, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
                             need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
-                            quote: summary("quote"), outcome: summary("outcome"),
+                            why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
@@ -2557,14 +2563,19 @@ struct Composer: View {
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack { Tag(text: t.harness); Text(t.title).font(inter(13.5, .semibold)).lineLimit(1) }
-                            Text(t.need.isEmpty ? "Needs you" : t.need).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading)
+                            Text(t.needsSummary.isEmpty ? "Needs you" : t.needsSummary).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(3).multilineTextAlignment(.leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                         .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine)).contentShape(Rectangle())
                     }.buttonStyle(HandPlain())
                 }
-            } else if let t = s.task, t.status == "needs", !t.need.isEmpty {
-                Text(t.need).font(inter(13.5)).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
+            } else if let t = s.task, t.status == "needs", !t.needsSummary.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
+                    if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
+                        Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
+                    }
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
             }
             VoiceStatus(target: .composer)
@@ -2994,7 +3005,7 @@ struct ObjectiveBoardView: View {
         }
     }
     private func boardCard(_ g: [TaskItem], focus t: TaskItem, warn: Bool) -> some View {
-        let detail = (warn ? [t.need, t.progress, "Needs your confirmation"] : [t.progress, t.lastLog, t.quote]).first { !$0.isEmpty } ?? ""
+        let detail = (warn ? [t.needsSummary, t.progress, "Needs your confirmation"] : [t.progress, t.lastLog, t.quote]).first { !$0.isEmpty } ?? ""
         return Button { s.open(task: t.id) } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
@@ -3022,8 +3033,8 @@ struct ObjectiveDashboardView: View {
     @State private var loading = true
     @State private var showSpinner = false
     private var updates: [String] {
-        var seen = Set([t.quote, t.need, t.progress, t.outcome, ""]), result: [String] = []
-        for e in s.log.reversed() where ["progress", "agent", "done", "needs you"].contains(e.who) {
+        var seen = Set([t.quote, t.why, t.need, t.needsSummary, t.progress, t.outcome, ""]), result: [String] = []
+        for e in s.log.reversed() where ["progress", "agent", "done", "needs you", "hive"].contains(e.who) {
             let text = IdeStore.summary(e.text)
             if seen.insert(text).inserted { result.append(text) }
             if result.count == 5 { break }
@@ -3033,7 +3044,7 @@ struct ObjectiveDashboardView: View {
     @ObservedObject var s: IdeStore
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
-        let latest = [t.need, t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
+        let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
         PageColumn(maxWidth: t.hasView ? 1180 : 840) {
             Card {
                 VStack(alignment: .leading, spacing: 10) {

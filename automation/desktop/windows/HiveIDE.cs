@@ -34,7 +34,8 @@ sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", 
 sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
-    string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "") {
+    string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "") {
+    public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
     private static readonly string[][] Harnesses = [["antigravity", "Antigravity"], ["claude", "Claude Code"], ["codex", "Codex"], ["cursor", "Cursor"], ["gemini", "Gemini CLI"]];
     private string Harness => Harnesses.FirstOrDefault(h => AgentName.StartsWith(h[0], StringComparison.OrdinalIgnoreCase))?[1] ?? "";
@@ -669,7 +670,7 @@ public sealed class MainWindow : Window {
                     _tasks.Add(new((int)Num(n, "id"), Str(n, "title"), Str(n, "status"), Str(n, "project"), Summary(Str(n, "need")), at > 0 ? at : Num(n, "at"), Str(n, "mode"),
                         (int)Num(n, "agent_id"), Str(n, "agent_role"), Str(n, "agent_kind"), Str(n, "agent_name"), (int)Num(n, "tool_calls"), (int)Num(n, "tool_errors"),
                         Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
-                        Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log"))));
+                        Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why"))));
                 }
                 _approvals.Clear();
                 if (obj["approvals"] is JsonArray apr) foreach (var n in apr) if (Str(n, "status") == "pending")
@@ -1239,12 +1240,12 @@ public sealed class MainWindow : Window {
         if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
             foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) {
                 var s = new StackPanel(); AddChildren(s, Chip(nt.Badge, Fg, HoverBg), Lbl(nt.Title, Fg, 13.5, true));
-                s.Children.Add(new TextBlock { Text = nt.Need.Length == 0 ? "Needs you" : nt.Need, Foreground = Muted, FontSize = 13, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 38, Margin = new(0, 2, 0, 0) });
+                s.Children.Add(new TextBlock { Text = nt.NeedsSummary.Length == 0 ? "Needs you" : nt.NeedsSummary, Foreground = Muted, FontSize = 13, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 56, Margin = new(0, 2, 0, 0) });
                 var b = new Button { Content = s, Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Cursor = Cursors.Hand, Template = Tpl(16), HorizontalContentAlignment = HorizontalAlignment.Stretch };
                 b.Click += async (_, _) => await OpenTaskAsync(nt.Id); AutomationProperties.SetName(b, nt.Title); _needsStack.Children.Add(b);
             }
-        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs", Need.Length: > 0 } cur)
-            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = new TextBlock { Text = cur.Need, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 } });
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs" } cur && cur.NeedsSummary.Length > 0)
+            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 } });
     }
 
     // Above every page: Hive Server being unreachable (with two ways back), otherwise each approval an agent is waiting on.
@@ -1338,7 +1339,7 @@ public sealed class MainWindow : Window {
                 title.TextWrapping = TextWrapping.Wrap; title.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
                 title.LineHeight = 19; title.Height = 38;
                 item.Children.Add(title);
-                if (t.Status == "needs" && t.Need.Length > 0) item.Children.Add(Lbl(t.Need, Honey, 13, m: new(0, 4, 0, 0)));
+                if (t.Status == "needs" && t.NeedsSummary.Length > 0) item.Children.Add(Lbl(t.NeedsSummary, Honey, 13, m: new(0, 4, 0, 0)));
                 var footer = new DockPanel { Margin = new(0, 6, i == 2 ? 68 : 0, 0), Height = 30 };
                 if (t.Status == "working") AddDock(footer, Dock.Left, Spinner());
                 var trail = string.Join(" · ", new[] { Ago(_now, t.Updated), n == 1 ? "1 task" : $"{n} tasks", i == 2 ? t.Status : t.Receipt }.Where(x => x.Length > 0));
@@ -1382,7 +1383,7 @@ public sealed class MainWindow : Window {
             if (obj.Project.Length > 0) { var c = Chip(obj.Project, Muted, HoverBg); c.MaxWidth = 220; c.Margin = new(0, 0, 6, 0); meta.Children.Add(c); }
             if (obj.Receipt.Length > 0) meta.Children.Add(Lbl(obj.Receipt, Faint, 12, m: new(0, 2, 0, 0)));
             hero.Children.Add(meta);
-            var latest = new[] { obj.Need, obj.Outcome, obj.Progress, obj.LastLog }.FirstOrDefault(x => x.Length > 0);
+            var latest = new[] { obj.Status == "needs" ? obj.NeedsSummary : "", obj.Outcome, obj.Progress, obj.LastLog }.FirstOrDefault(x => x.Length > 0);
             hero.Children.Add(new TextBlock { Text = obj.Quote.Length > 0 ? obj.Quote : obj.Title, FontSize = 14.5, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 22, MaxHeight = 110 });
             if (latest != null) hero.Children.Add(new TextBlock { Text = latest, FontSize = 13.5, Foreground = Honey, TextWrapping = TextWrapping.Wrap, MaxHeight = 80, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 8, 0, 0) });
             if (obj.HasView) {

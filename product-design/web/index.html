@@ -323,7 +323,7 @@ function renderTop() {
   $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('chat'); };
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
-  $('#need').hidden = !t?.need || t.status !== 'needs'; $('#need').textContent = t?.need || '';
+  const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
   $('#ask').hidden = view !== 'chat'; $('#choices').hidden = !isHome;
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
@@ -335,6 +335,7 @@ function renderTop() {
 }
 
 const later = new Set();
+const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
 function approvals(list, board = false) {
   return list.map(a => {
     const t = byId.get(a.task_id), rescue = a.tool === 'human_rescue', url = rescue && /^https?:\/\//i.test(a.target_url || '') && a.target_url;
@@ -610,7 +611,7 @@ function renderBoard() {
     else if (t.status === 'done' && done.length < 12) done.push(ts);
   }
   const card = ts => {
-    const [t] = ts, detail = t.status === 'needs' ? t.need : t.status === 'done' ? t.outcome : t.progress || t.last_log || t.quote;
+    const [t] = ts, detail = t.status === 'needs' ? needsText(t) : t.status === 'done' ? t.outcome : t.progress || t.last_log || t.quote;
     const sub = detail?.slice(0,140);
     const receipt = t.tool_calls > 0 ? `${plural(t.tool_calls,'tool')} · ${plural(t.tool_errors || 0,'error')}` : '';
     const meta = ts.length > 1 ? plural(ts.length,'task') : waiting(t) ? STATUS[t.status] : receipt;
@@ -644,9 +645,9 @@ function renderObjectiveDash() {
   };
   const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`;
   if (t.has_view) return paint(checklist);
-  const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done'].includes(r.who))
+  const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done','hive'].includes(r.who))
     .map(r => clean(r.text)).filter(Boolean))];
-  const latest = t.need || t.outcome || t.progress || updates[0] || t.last_log;
+  const latest = (t.status === 'needs' ? needsText(t) : '') || t.outcome || t.progress || updates[0] || t.last_log;
   const recent = updates.filter(x => x !== latest && x !== t.quote).slice(0,5);
   paint(`<div class="obj-hero"><div class="obj-hero-meta">${badge(t)}<i class="pill ${t.status}">${esc(STATUS[t.status] || t.status)}</i><span class="end">Updated ${ago(now, t.updated || t.at || now)}</span></div>
     <p>${esc((t.quote || t.title).slice(0,480))}</p>${latest ? `<p class="latest">${esc(latest.slice(0,320))}</p>` : ''}</div>`

@@ -1271,12 +1271,25 @@ impl Hive {
             }
         }
         let stdout = child.stdout.take().unwrap();
+        let stderr_join = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                err.take(4096).read_to_end(&mut buf).ok();
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
         let slot = Arc::new(Mutex::new(Some(child)));
         self.running.lock().unwrap().insert(agent, slot.clone());
         let mut parser = runner::StreamParser::default();
         let mut err_msg: Option<String> = None;
+        let mut raw_out = String::new();
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with("Warning:") {
+                    raw_out = short(t, 400);
+                }
                 continue;
             };
             for ev in parser.parse(&v) {
@@ -1319,9 +1332,8 @@ impl Hive {
                 true
             }
         };
-        if let Some(mut c) = slot.lock().unwrap().take() {
-            c.wait().ok();
-        }
+        let exit_ok = slot.lock().unwrap().take().and_then(|mut c| c.wait().ok()).is_none_or(|st| st.success());
+        let stderr_tail = stderr_join.and_then(|h| h.join().ok()).unwrap_or_default();
         self.mcp.lock().unwrap().remove(&token);
         std::fs::remove_file(&schema_file).ok();
         if let Some(h) = &agy_home {
@@ -1330,10 +1342,21 @@ impl Hive {
         if !interrupted {
             self.release_all(agent);
         }
-        if let Some(e) = err_msg {
+        let turn_err = err_msg.or_else(|| {
+            (!interrupted && !exit_ok).then(|| {
+                if !stderr_tail.is_empty() {
+                    short(&stderr_tail, 600)
+                } else if !raw_out.is_empty() {
+                    raw_out
+                } else {
+                    "Agent process exited with a non-zero status".into()
+                }
+            })
+        });
+        if let Some(e) = &turn_err {
             self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
         }
-        self.after_turn(agent, tid, if interrupted { "interrupted" } else { "completed" });
+        self.after_turn(agent, tid, if interrupted { "interrupted" } else { "completed" }, turn_err.as_deref());
         Ok(())
     }
 
@@ -1440,7 +1463,18 @@ impl Hive {
         }
     }
 
-    fn after_turn(self: &Arc<Self>, agent: i64, task: i64, status: &str) {
+    fn needs_action_for(err: &str) -> &'static str {
+        let low = err.to_ascii_lowercase();
+        if ["limit", "quota", "429", "rate_limit", "overloaded", "billing"].iter().any(|k| low.contains(k)) {
+            "Wait for the usage limit reset, switch model/provider, or reply to retry."
+        } else if ["auth", "login", "sign in", "unauthorized", "401", "token", "expired", "api key"].iter().any(|k| low.contains(k)) {
+            "Sign in to this provider again in Devices, or switch provider and reply to retry."
+        } else {
+            "Review the error above and reply to retry, switch model/provider, or drop this task."
+        }
+    }
+
+    fn after_turn(self: &Arc<Self>, agent: i64, task: i64, status: &str, err: Option<&str>) {
         // The caller that interrupted this turn owns the replacement/drop state.
         // A superseded turn must not mark the new turn idle or consume its result.
         if status == "interrupted" {
@@ -1479,6 +1513,15 @@ impl Hive {
                 self.spawn_turn(agent, RECHECK.into());
             }
             (Some(e), None) if self.finish(agent, task, &e) => {}
+            _ if err.is_some_and(|e| !e.trim().is_empty()) => {
+                let why = short(err.unwrap().trim(), 600);
+                let need = Self::needs_action_for(&why);
+                self.db.run(
+                    "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+                    args!(why, need, format!("[needs] {}", short(&why, 220)), now(), task),
+                );
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+            }
             _ => {
                 let n = {
                     let mut m = self.nudges.lock().unwrap();
@@ -1497,22 +1540,20 @@ impl Hive {
                     let words = self
                         .db
                         .get(
-                            "select text from log where agent_id=? and who='agent' order by id desc limit 1",
+                            "select text from log where agent_id=? and who in ('agent','hive','progress','command') and trim(text)!='' order by id desc limit 1",
                             args!(agent),
                         )
                         .map(|r| s(&r["text"]))
                         .unwrap_or_default();
+                    let why = if words.trim().is_empty() {
+                        "Agent exited 3 times without producing output or calling end_turn.".into()
+                    } else {
+                        format!("Agent stopped 3 times without finishing: {}", short(words.trim(), 500))
+                    };
+                    let need = "Check provider sign-in/usage limits in Devices, or reply to retry, switch model, or drop.";
                     self.db.run(
-                        "update tasks set status='needs', why=?, need=?, updated=? where id=?",
-                        args!(
-                            format!(
-                                "The agent stopped three times without finishing. Last words: {}",
-                                short(&words, 1500)
-                            ),
-                            "Reply to the task with what to do.",
-                            now(),
-                            task
-                        ),
+                        "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+                        args!(why, need, format!("[needs] {}", short(&why, 220)), now(), task),
                     );
                     self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
                 }
@@ -3730,12 +3771,21 @@ mod tests {
         hive.db.run("insert into tasks(id,agent_id,status) values(1,1,'working')", &[]);
         let completion = json!({"done":true,"outcome":"Replacement completed"}).to_string();
         hive.last.lock().unwrap().insert(1, completion.clone());
-        hive.after_turn(1, 1, "interrupted");
+        hive.after_turn(1, 1, "interrupted", None);
         assert_eq!(hive.db.get("select status from agents where id=1", &[]).unwrap()["status"], "working");
         assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "working");
         assert_eq!(hive.last.lock().unwrap().get(&1), Some(&completion));
-        hive.after_turn(1, 1, "completed");
+        hive.after_turn(1, 1, "completed", None);
         assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "done");
+
+        // Hard provider errors (like 429 usage limits) surface immediately with actionable why + need.
+        hive.db.run("update tasks set status='working', why=null, need=null where id=1", &[]);
+        hive.db.run("update agents set status='working' where id=1", &[]);
+        hive.after_turn(1, 1, "completed", Some("You've hit your 5-hour limit · resets 6am (UTC)"));
+        let err_t = hive.db.get("select status, why, need from tasks where id=1", &[]).unwrap();
+        assert_eq!(err_t["status"], "needs");
+        assert!(s(&err_t["why"]).contains("5-hour limit"));
+        assert!(s(&err_t["need"]).contains("usage limit"));
     }
 
     #[test]

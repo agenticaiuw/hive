@@ -2043,6 +2043,9 @@ load();
         };
         let raw_kind = pick("kind", "");
         let kind = clean_kind(&raw_kind)?;
+        if matches!(kind.as_str(), "instruction_ledger" | "instruction_ledgers" | "instructions" | "task_ledger") {
+            return Err("Refused: track tasks with add_task/end_task, not Data objects.".into());
+        }
         let scope = clean_object_scope(&pick("scope", ""));
         let status = {
             let st = pick("status", "open");
