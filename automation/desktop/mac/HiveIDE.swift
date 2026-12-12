@@ -160,7 +160,7 @@ struct AppItem: Identifiable, Equatable {
     var tags: [String] { (kind == "interface" ? ["Interface"] : []) + engines }
 }
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
-enum Page { case chat, rules, knowledge, apps, devices, accounts }
+enum Page { case chat, agents, rules, knowledge, apps, devices, accounts }
 
 @MainActor
 final class IdeStore: ObservableObject {
@@ -1419,10 +1419,13 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
     }.buttonStyle(HandPlain())
 }
 
-func tabButton(_ title: String, on: Bool, tap: @escaping () -> Void) -> some View {
+// A top-bar tab; `count` is one quiet grey number (never an alert color) for what is waiting on you.
+func tabButton(_ title: String, on: Bool, count: Int = 0, tap: @escaping () -> Void) -> some View {
     Button(action: tap) {
-        Text(title).font(inter(13, on ? .semibold : .regular)).foregroundStyle(on ? Ink.text : Ink.muted)
-            .padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
+        HStack(spacing: 5) {
+            Text(title).font(inter(13, on ? .semibold : .regular)).foregroundStyle(on ? Ink.text : Ink.muted)
+            if count > 0 { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
+        }.padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
     }.buttonStyle(HandPlain())
 }
 
@@ -1545,6 +1548,7 @@ struct ContentView: View {
                     Workspace(s: s)
                     if s.inFolder && s.showRight { Rectangle().fill(Ink.line).frame(width: 1); FolderPane(s: s).frame(width: 370) }
                 }
+            case .agents: AgentsPage(s: s)
             case .rules: RulesPage(s: s).id(s.searchResult)
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
             case .apps: AppsPage(s: s)
@@ -1626,15 +1630,12 @@ struct TopBar: View {
         HStack(spacing: 6) {
             Logo(size: 20).padding(.trailing, 4)
             if chat && (s.selectedChat != nil || s.inFolder) {
-                Button("← Home") { s.openHive() }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
+                Button("← Agents") { s.show(.agents) }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
                 Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
-                let count = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
-                Button { s.openHive() } label: {
-                    HStack(spacing: 5) { Text("Home"); if count > 0 { Badge(count: count) } }
-                        .font(inter(13, .semibold)).padding(.horizontal, 10).frame(height: 28).background(chat && s.dashboard ? Ink.on : Color.clear, in: Capsule())
-                }.buttonStyle(HandPlain())
+                tabButton("Ideas", on: s.onHome) { s.openHive() }
+                tabButton("Agents", on: s.page == .agents, count: s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count) { s.show(.agents) }
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
                 tabButton("Data", on: s.page == .knowledge) { s.show(.knowledge) }
                 tabButton("Devices", on: s.page == .devices) { s.show(.devices) }
@@ -2981,51 +2982,12 @@ struct RulesPage: View {
     }
 }
 
-// Home: your Idea Space in the middle, agents quietly on the side, and everything finished folded into one Digest line.
+// Ideas: one calm centered column holding only your capture box and your notes. Agents live in their own tab.
 struct HomeView: View {
     @ObservedObject var s: IdeStore
-    @State private var digest = false
-    @State private var railOpen = false
     var body: some View {
-        let sessions = s.sessions
-        let needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
-        GeometryReader { g in
-            if g.size.width < 760 {
-                VStack(spacing: 0) {
-                    Button { railOpen.toggle() } label: {
-                        HStack(spacing: 6) {
-                            Text("Agents").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
-                            if !s.approvals.isEmpty || !needs.isEmpty { Badge(count: s.approvals.count + needs.count) }
-                            if !working.isEmpty { Tag(text: "\(working.count) active", color: Ink.honey, fill: Ink.honeyBg) }
-                            Spacer()
-                            Image(systemName: railOpen ? "chevron.up" : "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
-                        }.padding(.horizontal, 22).frame(height: 40).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain())
-                    if railOpen { ScrollView { rail(needs, working).padding(.horizontal, 18).padding(.bottom, 12) }.scrollIndicators(.never).frame(maxHeight: 340) }
-                    Hair()
-                    ideas(sessions)
-                }
-            } else {
-                HStack(spacing: 0) {
-                    ideas(sessions)
-                    Rectangle().fill(Ink.line).frame(width: 1)
-                    ScrollView { rail(needs, working).padding(16) }.scrollIndicators(.never).frame(width: 330)
-                }
-            }
-        }
-    }
-
-    private func save() {
-        let text = s.idea
-        s.idea = ""
-        Task { if !(await s.saveNote(text)) { s.idea = Composer.mergeRestoredDraft(text, current: s.idea) } }
-    }
-
-    private func ideas(_ sessions: [BoardSession]) -> some View {
-        let paused = sessions.filter { IdeStore.pending.contains($0.focus.status) }, done = sessions.filter { $0.focus.status == "done" }
-        let open = s.notes.filter { $0.status != "done" }, checked = s.notes.filter { $0.status == "done" }
-        let waiting = open.filter { $0.status == "open" }.count
-        return ScrollView {
+        let open = s.notes.filter { $0.status != "done" }, waiting = open.filter { $0.status == "open" }.count
+        ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top, spacing: 8) {
                     ChatEditor(text: $s.idea, focusToken: 1, fontSize: 19, submit: save, attach: { s.idea += (s.idea.isEmpty ? "" : " ") + $0.path }, attachmentError: {})
@@ -3048,7 +3010,43 @@ struct HomeView: View {
                 if open.isEmpty {
                     Text("Your ideas stay yours here. Hand one to an agent only when you want help.").font(inter(14)).foregroundStyle(Ink.faint).padding(.top, 12)
                 }
-                digestFooter(paused: paused, done: done, checked: checked)
+            }
+            .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
+        }.scrollIndicators(.never)
+    }
+
+    private func save() {
+        let text = s.idea
+        s.idea = ""
+        Task { if !(await s.saveNote(text)) { s.idea = Composer.mergeRestoredDraft(text, current: s.idea) } }
+    }
+}
+
+// Agents: + New Agent / + Folder, who needs you (why and what it needs), who is working, and finished work folded into one Digest line.
+struct AgentsPage: View {
+    @ObservedObject var s: IdeStore
+    @State private var digest = false
+    var body: some View {
+        let sessions = s.sessions, needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Ask Hive's Orchestrator to start something")
+                    Button("+ Folder") { s.addProjectFolder() }.buttonStyle(Pill()).help("Start a coding session in a folder")
+                }.padding(.horizontal, 4)
+                if !s.approvals.isEmpty || !needs.isEmpty {
+                    SectionLabel(text: "Needs You")
+                    ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
+                    ForEach(needs) { agentRow($0.focus) }
+                }
+                if !working.isEmpty {
+                    SectionLabel(text: "Active Now")
+                    ForEach(working) { agentRow($0.focus) }
+                }
+                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
+                    Text("No agents running. Hand any idea to one when you want help.").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
+                }
+                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" }, checked: s.notes.filter { $0.status == "done" })
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
@@ -3088,27 +3086,6 @@ struct HomeView: View {
             }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.title : t.outcome)
             if paused { Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)") }
         }.padding(.horizontal, 10)
-    }
-
-    private func rail(_ needs: [BoardSession], _ working: [BoardSession]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !s.approvals.isEmpty || !needs.isEmpty {
-                SectionLabel(text: "Needs You", count: s.approvals.count + needs.count)
-                ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
-                ForEach(needs) { agentRow($0.focus) }
-            }
-            if !working.isEmpty {
-                SectionLabel(text: "Active Now", count: working.count)
-                ForEach(working) { agentRow($0.focus) }
-            }
-            if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
-                Text("No agents running. Hand any idea to one when you want help.").font(inter(12.5)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 14)
-            }
-            HStack(spacing: 8) {
-                Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Ask Hive's Orchestrator to start something")
-                Button("+ Folder") { s.addProjectFolder() }.buttonStyle(Pill()).help("Start a coding session in a folder")
-            }.padding(.top, 12).padding(.horizontal, 4)
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // One live agent: harness, project and a single line of what it is doing; one that needs you says both why and what it needs.
@@ -5265,6 +5242,8 @@ struct HiveIDEApp: App {
                     Button("Open Folder…") { IdeStore.shared.addProjectFolder() }.keyboardShortcut("o")
                 }
                 CommandGroup(after: .toolbar) {
+                    Button("Ideas") { IdeStore.shared.openHive() }.keyboardShortcut("1")
+                    Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("2")
                     Button("Changes") { IdeStore.shared.toggleChanges() }.keyboardShortcut("d")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
                     Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")

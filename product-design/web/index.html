@@ -171,16 +171,13 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
-/* Home: the Idea Space in the middle, agents on a quiet side rail, and finished work folded into one Digest line. */
-#scroll.home { display:grid; grid-template-columns:minmax(24px,1fr) minmax(0,700px) 40px 300px minmax(24px,1fr); grid-template-rows:auto auto 1fr; align-content:start; }
-#scroll.home > #view { display:contents; }
-#idea, .stream, .digest { grid-column:2; min-width:0; align-self:start; }
-#idea { grid-row:1; display:flex; flex-wrap:wrap; align-items:flex-start; gap:6px; padding:36px 0 0; }
+/* Ideas: one calm centered column holding only your capture box and your notes. Agents live in their own tab. */
+#idea { display:flex; flex-wrap:wrap; align-items:flex-start; gap:6px; max-width:780px; margin:0 auto; padding:36px 24px 0; }
 #idea textarea { flex:1; min-width:0; height:40px; max-height:45vh; padding:4px 0; border:0; resize:none; background:none; font:400 22px/32px var(--sans); letter-spacing:-.01em; }
 #idea .mic { color:var(--faint); } #idea .mic:hover { color:var(--fg); }
 #idea-note { flex-basis:100%; min-height:30px; padding:2px 0 10px; font-size:12.5px; color:var(--faint); overflow-wrap:anywhere; }
 #idea-note:empty::before { content:"Enter saves it quietly to your Idea Space · Shift+Enter adds a line"; opacity:.7; }
-.stream { grid-row:2; } .stream > .label { padding:4px 2px 6px; }
+.stream > .label { padding:4px 2px 6px; }
 .note { padding:12px 2px 10px; border-top:1px solid var(--line); }
 .note p { margin:0; font-size:15px; white-space:pre-wrap; overflow-wrap:anywhere; }
 .note.handed p, .note.done p { color:var(--muted); } .note.done p { text-decoration:line-through 1px var(--faint); }
@@ -190,15 +187,12 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .note:hover .note-acts, .note:focus-within .note-acts { opacity:1; }
 .note-acts .btn { min-height:26px; padding:0 10px; font-size:12.5px; }
 .empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
-.rail { grid-column:4; grid-row:1 / span 3; align-self:start; position:sticky; top:0; padding:30px 0 24px; }
-.rail > summary { display:flex; align-items:center; gap:8px; padding:6px 4px; list-style:none; font-size:13px; font-weight:600; color:var(--muted); } .rail > summary::-webkit-details-marker { display:none; }
-.rail > summary > i.end { font-style:normal; color:var(--faint); transition:transform .15s; } .rail[open] > summary > i.end { transform:rotate(180deg); }
-.rail .label { padding:14px 4px 6px; } .rail .banner { padding:10px 12px; } .rail .acts { margin-top:12px; }
+#view > .acts { padding-top:18px; } #nav .count { background:var(--surface-3); color:var(--muted); }
 .agent { display:flex; flex-direction:column; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
 .agent:hover { background:var(--surface-2); border-color:var(--line-strong); } .agent.needs { background:var(--alert-surface); border-color:var(--alert-border); }
 .agent > span { display:flex; align-items:center; gap:6px; min-width:0; } .agent b { flex:1; min-width:0; font-size:13.5px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .agent time { font-size:11.5px; color:var(--faint); } .agent small { font-size:12.5px; line-height:1.45; color:var(--muted); } .agent small.need { color:var(--honey); } .agent.working small { -webkit-line-clamp:1; }
-.digest { grid-row:3; margin:24px 0 32px; border-top:1px solid var(--line); }
+.digest { margin:24px 0 32px; border-top:1px solid var(--line); }
 .digest > summary { display:flex; align-items:center; gap:8px; padding:12px 2px; list-style:none; font-size:13px; color:var(--faint); } .digest > summary::-webkit-details-marker { display:none; }
 .digest > summary:hover { color:var(--muted); } .digest > summary i { display:inline-block; font-style:normal; transition:transform .15s; } .digest[open] > summary i { transform:rotate(180deg); }
 .digest .label { padding:14px 2px 6px; } .digest .session .btn { flex:none; } .digest time { font-size:12px; color:var(--faint); }
@@ -209,9 +203,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .top .tab { padding:0 9px; font-size:13px; } #actions kbd { display:none; }
   .col, #ask, #bar { padding-left:12px; padding-right:12px; } #canvas { margin:12px; }
   .row b { width:100px; } .row:has(>svg) { flex-wrap:wrap; gap:8px; } .row:has(>svg) span { flex-basis:75%; }
-  #scroll.home { grid-template-columns:12px minmax(0,1fr) 12px; grid-template-rows:auto auto auto 1fr; }
-  .rail { grid-column:2; grid-row:1; position:static; padding:10px 0 0; border-bottom:1px solid var(--line); } .rail[open] { padding-bottom:12px; }
-  #idea { grid-row:2; padding-top:18px; } #idea textarea { height:36px; font-size:18px; line-height:28px; } .stream { grid-row:3; } .digest { grid-row:4; }
+  #idea { padding:18px 12px 0; } #idea textarea { height:36px; font-size:18px; line-height:28px; }
 }
 @media (max-width:620px) {
   #home { display:none; } #nav { flex:1; justify-content:space-between; }
@@ -235,8 +227,8 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 <main inert>
   <header class="top">
     <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
-    <nav id="nav"><button class="tab" data-view="chat">Home<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Data</button><button class="tab" data-view="devices">Devices</button></nav>
-    <div id="objective" hidden><button class="tab" data-view="chat">← Home</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
+    <nav id="nav"><button class="tab" data-view="chat">Ideas</button><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Data</button><button class="tab" data-view="devices">Devices</button></nav>
+    <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
     <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Activity</button></div>
     <nav class="end" id="actions">
       <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
@@ -300,7 +292,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, railOpen = null, digestOpen = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false;
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -356,10 +348,10 @@ function renderTop() {
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
   const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
-  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#idea').hidden = !onHome(); $('#scroll').classList.toggle('home', onHome());
+  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#idea').hidden = !onHome();
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
-  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || (isHome && p === 'dashboard'));
+  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules');
   const showIframe = view === 'chat' && !!t?.has_view && p === 'dashboard';
   $('#canvas').hidden = !showIframe;
   $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
@@ -383,14 +375,14 @@ function approvals(list, board = false) {
 }
 function renderBar() {
   const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '')
-    + (view === 'chat' && !chat && pane() === 'dashboard' ? '' : approvals(state.approvals || []));
+    + (onHome() || view === 'agents' ? '' : approvals(state.approvals || []));
   if (html !== barSig) $('#bar').innerHTML = barSig = html;
 }
 async function decide(btn, action) {
   const box = btn.closest('[data-id]'), id = box.dataset.id, field = box.querySelector('input'), comment = field?.value.trim() || '';
   if (action === 'later' || action === 'review') {
     if (action === 'later') later.add(id); else later.delete(id);
-    renderBar(); if (onHome()) renderHome();
+    renderBar(); if (view === 'agents') renderHome();
     return;
   }
   if (action === 'comment' && !comment) return field.focus();
@@ -633,7 +625,7 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
-// Home: an Idea Space that only ever saves your own notes (Hive objects of kind "note"); agents wait on the side and step in only when handed something.
+// Ideas: an Idea Space that only ever saves your own notes (Hive objects of kind "note"). Agents: its sibling tab, where agents wait until handed something.
 const noteText = o => String(o?.data?.text || o?.title || '');
 const noteById = id => (state.notes || []).find(o => o.id === id);
 function renderHome() {
@@ -656,21 +648,20 @@ function renderHome() {
   };
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(t.title)}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
-  const nNeeds = aps.length + needs.length, open = railOpen ?? matchMedia('(min-width:851px)').matches;
-  const rail = `<details class="rail"${open ? ' open' : ''}><summary onclick="railOpen=!this.parentNode.open">Agents${nNeeds ? `<span class="count">${nNeeds}</span>` : ''}${active.length ? `<i class="pill working">${active.length} active</i>` : ''}<i class="end">▾</i></summary>`
-    + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
-    + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
-    + (nNeeds || active.length ? '' : '<p class="sub-note">No agents running. Hand any idea to one when you want help.</p>')
-    + '<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="newAgent(true)">+ Folder</button></div></details>';
   const openIdeas = ideas.filter(o => o.status === 'open').length;
   const stream = `<section class="stream">${openIdeas >= 4 ? `<div class="label">${plural(openIdeas, 'open idea')}<button class="tab end" onclick="organize(this)">Organize</button></div>` : ''}`
     + (ideas.map(noteRow).join('') || '<p class="empty-note">Your ideas stay yours here. Hand one to an agent only when you want help.</p>') + '</section>';
+  if (view !== 'agents') return paint(stream);
+  const nNeeds = aps.length + needs.length;
   const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'idea')} done`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '')
     + (checked.length ? `<div class="label">Checked-off ideas</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
-  paint(rail + stream + digest);
+  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="newAgent(true)">+ Folder</button></div>'
+    + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
+    + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
+    + (nNeeds || active.length ? '' : '<p class="empty-note">No agents running. Hand any idea to one when you want help.</p>') + digest);
 }
 async function noteSet(btn, id, status) { btn.disabled = true; await api(`/api/objects/${id}`, { status }, 'PATCH').catch(e => note(e.message)); tick(); }
 // Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
@@ -696,7 +687,7 @@ async function organize(btn) {
   const open = (state.notes || []).filter(o => o.status === 'open');
   btn.disabled = true;
   await api('/api/requests', { text: `Organize my Idea Space: cluster these ${open.length} open notes (Hive objects of kind "note"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n${open.map(o => `- #${o.id} ${noteText(o)}`).join('\n')}`, node: 'dashboard' })
-    .then(() => note('Hive is organizing your ideas. Follow it under Active Now.'), e => note(e.message));
+    .then(() => note('Hive is organizing your ideas. Follow it under Agents.'), e => note(e.message));
   tick();
 }
 const newAgent = folder => go('chat', 0, 'chat').then(() => $(folder ? '#s-folder' : '#prompt').focus());
@@ -792,6 +783,7 @@ async function refresh(stick) {
     }
     return loadChat(stick);
   }
+  if (view === 'agents') return renderHome();
   if (view === 'accounts') return accounts();
   if (view === 'apps') return renderApps();
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); return renderDevices(); }
@@ -1008,7 +1000,12 @@ spot.onkeydown = e => {
     e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
   }
 };
-addEventListener('keydown', e => { if (!$('main').inert && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').click(); } });
+// ⌘K searches; ⌘1–⌘5 jump to Ideas, Agents, Rules, Data, Devices.
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase(), tab = document.querySelectorAll('#nav [data-view]')[k - 1];
+  if ($('main').inert || !(e.metaKey || e.ctrlKey) || (k !== 'k' && !tab)) return;
+  e.preventDefault(); tab ? go(tab.dataset.view) : $('#search').click();
+});
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('#search kbd').textContent = 'Ctrl K';
 
 async function tick() {
