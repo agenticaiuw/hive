@@ -133,6 +133,15 @@ struct ApprovalItem: Identifiable, Equatable {
 }
 struct ObjectItem: Identifiable, Equatable {
     let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
+    let text: String, taskId, requestId: Int, updated: Int64   // a note's own words and the agent it was handed to
+    init(_ r: [String: Any]) {
+        let data = r["data"] as? [String: Any] ?? [:], number = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }
+        id = number(r["id"]); kind = r["kind"] as? String ?? ""; scope = r["scope"] as? String ?? ""; status = r["status"] as? String ?? "open"
+        title = r["title"] as? String ?? ""; hasView = (r["has_view"] as? NSNumber)?.boolValue ?? false
+        summary = data.sorted { $0.key < $1.key }.prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ")
+        text = data["text"] as? String ?? title; taskId = number(data["task_id"]); requestId = number(data["request_id"])
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+    }
 }
 struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
@@ -169,6 +178,8 @@ final class IdeStore: ObservableObject {
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
     @Published var objects: [ObjectItem] = []
+    @Published var notes: [ObjectItem] = []     // Idea Space: the owner's own notes (objects of kind "note")
+    @Published var idea = ""
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
@@ -486,11 +497,12 @@ final class IdeStore: ObservableObject {
                     if next != approvals { approvals = next }
                 }
                 if let rows = v["objects"] as? [[String: Any]] {
-                    let next = rows.map { r -> ObjectItem in
-                        let pairs = (r["data"] as? [String: Any])?.sorted(by: { $0.key < $1.key }).prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ") ?? ""
-                        return ObjectItem(id: r["id"] as? Int ?? 0, kind: r["kind"] as? String ?? "", scope: r["scope"] as? String ?? "", status: r["status"] as? String ?? "open", title: r["title"] as? String ?? "", summary: pairs, hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false)
-                    }
+                    let next = rows.map(ObjectItem.init)
                     if next != objects { objects = next }
+                }
+                if let rows = v["notes"] as? [[String: Any]] {
+                    let next = rows.map(ObjectItem.init)
+                    if next != notes { notes = next }
                 }
                 if let rows = v["object_kinds"] as? [[String: Any]] {
                     let next = rows.map { ObjectKindCount(kind: $0["kind"] as? String ?? "", count: ($0["count"] as? NSNumber)?.intValue ?? 0) }.filter { !$0.kind.isEmpty }
@@ -1171,7 +1183,7 @@ final class IdeStore: ObservableObject {
         Task { _ = await api("POST", "/api/tasks/\(task)/\(type == "state" ? "state" : "action")", body: body) }
     }
     func deleteApp(_ slug: String) { apps.removeAll { $0.slug == slug }; Task { _ = await api("DELETE", "/api/apps/\(slug)"); refreshState() } }
-    func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
+    func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; notes.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
     func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
     func enableSafariExtension() {
         Task {
@@ -1473,6 +1485,51 @@ extension IdeStore {
     }
 }
 
+// Idea Space: saving a note only writes it into Hive's objects (kind "note"); an agent steps in only when a note is handed over.
+extension IdeStore {
+    var onHome: Bool { page == .chat && dashboard && selectedChat == nil && !inFolder }
+    func saveNote(_ draft: String) async -> Bool {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return true }
+        let title = String(text.prefix { $0 != "\n" }.prefix(240))
+        let saved = await api("POST", "/api/objects", body: ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]) != nil
+        refreshState(); return saved
+    }
+    func setNote(_ n: ObjectItem, status: String? = nil, data: [String: Any]? = nil) async {
+        var body: [String: Any] = [:]; body["status"] = status; body["data"] = data
+        _ = await api("PATCH", "/api/objects/\(n.id)", body: body); refreshState()
+    }
+    func handNote(_ n: ObjectItem) {
+        Task {
+            let project = n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : ""
+            guard let r = await api("POST", "/api/requests", body: ["text": n.text, "node": "mac", "context": ["project": project]]) as? [String: Any] else { return }
+            await setNote(n, status: "handed", data: ["text": n.text, "request_id": r["id"] ?? 0])
+        }
+    }
+    // A handed note opens its agent; until Hive has made the task, the Orchestrator's Activity shows it being picked up.
+    func openNote(_ n: ObjectItem) {
+        Task {
+            var tid = n.taskId
+            if tid == 0, n.requestId > 0, let r = await api("GET", "/api/requests/\(n.requestId)") as? [String: Any],
+               let id = ((r["tasks"] as? [[String: Any]])?.first?["id"] as? NSNumber)?.intValue {
+                tid = id
+                await setNote(n, data: ["text": n.text, "request_id": n.requestId, "task_id": id])
+            }
+            if tid > 0 { open(task: tid) } else { newAgent() }
+        }
+    }
+    func organizeNotes() {
+        let open = notes.filter { $0.status == "open" }
+        let list = open.map { "- #\($0.id) \($0.text)" }.joined(separator: "\n")
+        Task {
+            _ = await api("POST", "/api/requests", body: ["text": "Organize my Idea Space: cluster these \(open.count) open notes (Hive objects of kind \"note\"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n\(list)", "node": "mac"])
+            refreshState()
+        }
+    }
+    // + New Agent: the Orchestrator's own conversation, the one place on Home where you write to an agent.
+    func newAgent() { openHive(); dashboard = false }
+}
+
 // MARK: - Window
 
 struct ContentView: View {
@@ -1569,13 +1626,13 @@ struct TopBar: View {
         HStack(spacing: 6) {
             Logo(size: 20).padding(.trailing, 4)
             if chat && (s.selectedChat != nil || s.inFolder) {
-                Button("← Board") { s.openHive() }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
+                Button("← Home") { s.openHive() }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
                 Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
                 let count = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
                 Button { s.openHive() } label: {
-                    HStack(spacing: 5) { Text("Board"); if count > 0 { Badge(count: count) } }
+                    HStack(spacing: 5) { Text("Home"); if count > 0 { Badge(count: count) } }
                         .font(inter(13, .semibold)).padding(.horizontal, 10).frame(height: 28).background(chat && s.dashboard ? Ink.on : Color.clear, in: Capsule())
                 }.buttonStyle(HandPlain())
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
@@ -1764,12 +1821,12 @@ struct Workspace: View {
                 if let t = s.task {
                     ObjectiveDashboardView(t: t, s: s).id(t.id)
                 } else {
-                    ObjectiveBoardView(s: s)
+                    HomeView(s: s)
                 }
             } else {
                 ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
             }
-            Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken)
+            if !s.onHome { Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken) }
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
         }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
         .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
@@ -2437,13 +2494,14 @@ final class ChatTextView: NSTextView {
 struct ChatEditor: NSViewRepresentable {
     @Binding var text: String
     var focusToken = 0
+    var fontSize: CGFloat = 15
     let submit: () -> Void
     let attach: (URL) -> Void
     let attachmentError: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); let view = ChatTextView()
-        view.isRichText = false; view.drawsBackground = false; view.font = .systemFont(ofSize: 15); view.textColor = .labelColor
+        view.isRichText = false; view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = .labelColor
         view.registerForDraggedTypes([.fileURL, .png, .tiff] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
@@ -2923,101 +2981,198 @@ struct RulesPage: View {
     }
 }
 
-struct ObjectiveBoardView: View {
+// Home: your Idea Space in the middle, agents quietly on the side, and everything finished folded into one Digest line.
+struct HomeView: View {
     @ObservedObject var s: IdeStore
-    @State private var expanded = false
-    private let columns = [GridItem(.adaptive(minimum: 310), spacing: 12, alignment: .top)]
+    @State private var digest = false
+    @State private var railOpen = false
     var body: some View {
         let sessions = s.sessions
         let needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
+        GeometryReader { g in
+            if g.size.width < 760 {
+                VStack(spacing: 0) {
+                    Button { railOpen.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text("Agents").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
+                            if !s.approvals.isEmpty || !needs.isEmpty { Badge(count: s.approvals.count + needs.count) }
+                            if !working.isEmpty { Tag(text: "\(working.count) active", color: Ink.honey, fill: Ink.honeyBg) }
+                            Spacer()
+                            Image(systemName: railOpen ? "chevron.up" : "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
+                        }.padding(.horizontal, 22).frame(height: 40).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain())
+                    if railOpen { ScrollView { rail(needs, working).padding(.horizontal, 18).padding(.bottom, 12) }.scrollIndicators(.never).frame(maxHeight: 340) }
+                    Hair()
+                    ideas(sessions)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    ideas(sessions)
+                    Rectangle().fill(Ink.line).frame(width: 1)
+                    ScrollView { rail(needs, working).padding(16) }.scrollIndicators(.never).frame(width: 330)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let text = s.idea
+        s.idea = ""
+        Task { if !(await s.saveNote(text)) { s.idea = Composer.mergeRestoredDraft(text, current: s.idea) } }
+    }
+
+    private func ideas(_ sessions: [BoardSession]) -> some View {
         let paused = sessions.filter { IdeStore.pending.contains($0.focus.status) }, done = sessions.filter { $0.focus.status == "done" }
-        PageColumn(maxWidth: 760) {
+        let open = s.notes.filter { $0.status != "done" }, checked = s.notes.filter { $0.status == "done" }
+        let waiting = open.filter { $0.status == "open" }.count
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 8) {
+                    ChatEditor(text: $s.idea, focusToken: 1, fontSize: 19, submit: save, attach: { s.idea += (s.idea.isEmpty ? "" : " ") + $0.path }, attachmentError: {})
+                        .frame(height: 64)
+                        .overlay(alignment: .topLeading) {
+                            if s.idea.isEmpty { Text("Capture an idea, thought, or note…").font(.system(size: 19)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) }
+                        }
+                    VoiceMic(target: .idea)
+                }
+                VoiceStatus(target: .idea)
+                Text("Return saves it quietly to your Idea Space · Shift-Return adds a line").font(inter(12)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.vertical, 8)
+                if waiting >= 4 {
+                    HStack {
+                        Text("\(waiting) open ideas").font(inter(12, .semibold)).foregroundStyle(Ink.faint)
+                        Spacer()
+                        Button("Organize") { s.organizeNotes() }.buttonStyle(Pill()).help("Ask Hive to cluster your ideas into clean structured objects")
+                    }.padding(.vertical, 6)
+                }
+                ForEach(open) { NoteRow(n: $0, s: s) }
+                if open.isEmpty {
+                    Text("Your ideas stay yours here. Hand one to an agent only when you want help.").font(inter(14)).foregroundStyle(Ink.faint).padding(.top, 12)
+                }
+                digestFooter(paused: paused, done: done, checked: checked)
+            }
+            .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
+        }.scrollIndicators(.never)
+    }
+
+    @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession], checked: [ObjectItem]) -> some View {
+        let parts = [paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished",
+                     checked.isEmpty ? nil : "\(checked.count) idea\(checked.count == 1 ? "" : "s") done"].compactMap { $0 }
+        if !parts.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Hair()
+                Button { digest.toggle() } label: {
+                    HStack {
+                        Text(parts.joined(separator: " · ")).font(inter(12.5)).foregroundStyle(Ink.faint)
+                        Spacer()
+                        Text("Digest \(digest ? "▴" : "▾")").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                    }.padding(.vertical, 12).contentShape(Rectangle())
+                }.buttonStyle(HandPlain())
+                if digest {
+                    if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, paused: true) } }
+                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done.prefix(12)) { digestRow($0.focus, paused: false) } }
+                    if !checked.isEmpty { SectionLabel(text: "Checked-off ideas"); ForEach(checked.prefix(20)) { NoteRow(n: $0, s: s) } }
+                }
+            }.padding(.top, 28)
+        }
+    }
+
+    private func digestRow(_ t: TaskItem, paused: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button { s.open(task: t.id) } label: {
+                HStack(spacing: 8) {
+                    Text(t.title).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Tag(text: t.harness).fixedSize()
+                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
+                }.frame(minHeight: 34).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.title : t.outcome)
+            if paused { Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)") }
+        }.padding(.horizontal, 10)
+    }
+
+    private func rail(_ needs: [BoardSession], _ working: [BoardSession]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             if !s.approvals.isEmpty || !needs.isEmpty {
                 SectionLabel(text: "Needs You", count: s.approvals.count + needs.count)
-                ForEach(s.approvals) { ApprovalCard(a: $0, s: s).padding(.bottom, 6) }
-                cards(needs, warn: true)
+                ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
+                ForEach(needs) { agentRow($0.focus) }
             }
             if !working.isEmpty {
                 SectionLabel(text: "Active Now", count: working.count)
-                cards(working, warn: false)
+                ForEach(working) { agentRow($0.focus) }
             }
-            if !paused.isEmpty {
-                HStack(alignment: .firstTextBaseline) {
-                    SectionLabel(text: "Paused / Waiting", count: paused.count)
-                    if paused.count > 4 {
-                        Spacer()
-                        Button(expanded ? "Show less" : "Show all (\(paused.count))") { expanded.toggle() }
-                            .buttonStyle(HandPlain()).font(inter(12, .semibold)).foregroundStyle(Ink.link).padding(.trailing, 10)
-                    }
-                }
-                compactCards(paused.prefix(expanded ? paused.count : 4), waiting: true)
+            if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
+                Text("No agents running. Hand any idea to one when you want help.").font(inter(12.5)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 14)
             }
-            if !done.isEmpty {
-                SectionLabel(text: "Completed")
-                compactCards(done.prefix(12), waiting: false)
-            }
-            if sessions.isEmpty && s.approvals.isEmpty {
-                Text("Ask or delegate anything below, or attach a folder to start coding.").foregroundStyle(Ink.muted)
-                    .frame(maxWidth: .infinity).padding(.top, 96)
-            }
-        }
+            HStack(spacing: 8) {
+                Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Ask Hive's Orchestrator to start something")
+                Button("+ Folder") { s.addProjectFolder() }.buttonStyle(Pill()).help("Start a coding session in a folder")
+            }.padding(.top, 12).padding(.horizontal, 4)
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
-    private func compactCards(_ groups: ArraySlice<BoardSession>, waiting: Bool) -> some View {
-        LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(groups) { group in
-                let t = group.focus
-                Button { s.open(task: t.id) } label: {
-                    Card {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Tag(text: t.harness).fixedSize()
-                                if !t.project.isEmpty { Tag(text: t.project) }
-                            }
-                            Text(t.title).font(inter(14, .semibold)).foregroundStyle(Ink.text)
-                                .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
-                            HStack(spacing: 6) {
-                                Text(IdeStore.ago(s.now, t.updated))
-                                if group.tasks.count > 1 { Tag(text: "\(group.tasks.count) tasks") }
-                                Spacer(minLength: 0)
-                                Text(waiting ? t.status.capitalized : t.receipt)
-                            }.font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1).minimumScaleFactor(0.9)
-                                .frame(height: waiting ? 30 : 20).padding(.trailing, waiting ? 72 : 0)
-                        }.padding(14)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).help(t.title)
-                .overlay(alignment: .bottomTrailing) {
-                    if waiting {
-                        Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)").padding(14)
-                    }
-                }
-            }
-        }
-    }
-    private func cards(_ groups: [BoardSession], warn: Bool) -> some View {
-        LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(groups) { boardCard($0.tasks, focus: $0.focus, warn: warn) }
-        }
-    }
-    private func boardCard(_ g: [TaskItem], focus t: TaskItem, warn: Bool) -> some View {
-        let detail = (warn ? [t.needsSummary, t.progress, "Needs your confirmation"] : [t.progress, t.lastLog, t.quote]).first { !$0.isEmpty } ?? ""
+
+    // One live agent: harness, project and a single line of what it is doing; one that needs you says both why and what it needs.
+    private func agentRow(_ t: TaskItem) -> some View {
+        let warn = t.status == "needs", line = [t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
+        let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24)))
         return Button { s.open(task: t.id) } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if t.status == "working" { Spinner() }
-                    if g.count > 1 { Tag(text: "\(g.count) tasks") }
-                    Tag(text: t.harness).fixedSize()
-                    if !t.project.isEmpty { Tag(text: t.project) }
+                    Text(t.title).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
+                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint)
                 }
-                Text(t.title).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(2).multilineTextAlignment(.leading)
-                if !detail.isEmpty { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
-                if !t.receipt.isEmpty { Text(t.receipt).font(mono(11)).foregroundStyle(Ink.faint) }
+                if warn {
+                    if !t.why.isEmpty { Text(t.why).font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(3) }
+                    if showNeed { Text(t.need).font(inter(12.5)).foregroundStyle(Ink.honey).lineLimit(3) }
+                    if t.why.isEmpty && t.need.isEmpty { Text("Needs your confirmation").font(inter(12.5)).foregroundStyle(Ink.honey) }
+                } else if !line.isEmpty {
+                    Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                }
+                HStack(spacing: 6) { Tag(text: t.harness).fixedSize(); if !t.project.isEmpty { Tag(text: t.project) } }
             }
-            .padding(14).frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 15))
-            .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(warn ? Ink.alertLine : Ink.line))
-            .contentShape(Rectangle())
+            .multilineTextAlignment(.leading).padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(warn ? Ink.alertLine : Ink.line)).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).help(t.title)
+    }
+}
+
+// One informal note: its words, when, and three quiet actions on hover (Done, Hand to Agent, Remove).
+struct NoteRow: View {
+    let n: ObjectItem
+    @ObservedObject var s: IdeStore
+    @State private var over = false
+    @State private var armed = false
+    var body: some View {
+        let done = n.status == "done", handed = n.status == "handed"
+        VStack(alignment: .leading, spacing: 5) {
+            Text(n.text).font(inter(15)).foregroundStyle(done || handed ? Ink.muted : Ink.text).strikethrough(done, color: Ink.faint)
+                .lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                Text(IdeStore.ago(s.now, n.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
+                if !n.scope.isEmpty { Tag(text: n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : IdeStore.scopeName(n.scope)) }
+                if handed {
+                    Button { s.openNote(n) } label: { Text("Handed to Hive ›").font(inter(12, .medium)).foregroundStyle(Ink.link).contentShape(Rectangle()) }.buttonStyle(HandPlain())
+                }
+                Spacer(minLength: 8)
+                if over || armed {
+                    if done { action("Reopen") { Task { await s.setNote(n, status: "open") } } }
+                    else { action("✓ Done") { Task { await s.setNote(n, status: "done") } } }
+                    if !done && !handed { action("→ Hand to Agent") { s.handNote(n) } }
+                    DeleteButton(armed: armed) {
+                        if armed { s.deleteObject(n.id) } else { armed = true; Task { try? await Task.sleep(for: .seconds(3)); armed = false } }
+                    }.help("Remove note")
+                }
+            }.frame(height: 26)
+        }
+        .padding(.vertical, 11).padding(.horizontal, 4).contentShape(Rectangle()).onHover { over = $0 }
+        .overlay(alignment: .top) { Hair() }
+    }
+    private func action(_ title: String, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).padding(.horizontal, 9).frame(height: 24).background(Ink.hover, in: Capsule()).contentShape(Capsule())
         }.buttonStyle(HandPlain())
     }
 }
@@ -4009,7 +4164,7 @@ extension IdeStore {
 @MainActor
 final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
-    enum Target { case quickBar, composer, superwhisper }
+    enum Target { case quickBar, composer, idea, superwhisper }
     enum Phase: Equatable {
         case starting, listening(Date), transcribing, installing, micDenied
         case notice(String), done(String, String), manual(String)
@@ -4124,6 +4279,7 @@ final class VoiceEngine: ObservableObject {
         guard !words.isEmpty else { phase = .notice("No speech detected"); return }
         switch destination {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
+        case .idea: Self.append(words, to: &IdeStore.shared.idea)
         case .quickBar: Self.append(words, to: &QuickBar.shared.text)
         case .superwhisper: deliver(words); return
         }
@@ -4534,6 +4690,14 @@ final class QuickBar: ObservableObject {
         }
     }
 
+    // Save Note: the thought goes straight into Idea Space (no agent) and the bar gets out of the way at once.
+    func saveNote() {
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        text = ""; hide()
+        Task { if !(await IdeStore.shared.saveNote(q)) { text = q } }
+    }
+
     func openTask(_ id: Int) {
         hide(); IdeStore.shared.open(task: id)
         NSApp.activate(ignoringOtherApps: true)
@@ -4548,7 +4712,7 @@ struct QuickBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Logo(size: 24)
-                QuickTextField(text: $b.text, placeholder: "Ask or delegate anything…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
+                QuickTextField(text: $b.text, placeholder: "Ask Hive, or jot a note…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
                 IconButton(icon: "scope", help: "Point at Screen") { ScreenPointer.shared.pick() }
                 VoiceMic(target: .quickBar)
@@ -4556,10 +4720,14 @@ struct QuickBarView: View {
                     Spinner().padding(.horizontal, 6)
                 } else {
                     let blank = b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button { b.saveNote() } label: {
+                        Text("Save Note").font(inter(12.5, .semibold)).foregroundStyle(blank ? Ink.faint : Ink.text)
+                            .padding(.horizontal, 11).frame(height: 28).background(Ink.hover, in: Capsule()).contentShape(Capsule())
+                    }.buttonStyle(HandPlain()).disabled(blank).keyboardShortcut(.return, modifiers: .command).help("Save to Idea Space without asking an agent (⌘↩)")
                     Button { b.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 28, height: 28).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(HandPlain()).disabled(blank)
+                    }.buttonStyle(HandPlain()).disabled(blank).help("Send to Hive (↩)")
                 }
                 Button { b.hide() } label: {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)

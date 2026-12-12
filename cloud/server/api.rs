@@ -324,6 +324,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 "approvals": ops::list_approvals(hive, "pending"),
                 "instructions": [],
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
+                "notes": ops::list_objects(hive, "note", "", "", "", 120),
                 "object_kinds": ops::object_kinds_summary(hive),
                 "apps": ops::list_apps(hive),
                 "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
@@ -344,6 +345,23 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             hive.bump();
             Res::json(&json!({"ok":true,"enabled":true,"task":tid}))
         }
+        ("POST", ["api", "projects", slug, "sync"]) => ok_or(hive.project_dir(slug).and_then(|dir| {
+            let res = hive_protocol::sync::apply(&dir, &b)?;
+            ops::touch_project(hive, slug, &json!(["vm"]));
+            hive.bump();
+            Ok(res)
+        }), 400),
+        ("GET", ["api", "projects", slug, "sync"]) => ok_or(hive.project_dir(slug).and_then(|dir| {
+            let target = if dir.is_dir() {
+                dir
+            } else {
+                hive.db.get("select path from projects where lower(slug)=lower(?)", args!(slug))
+                    .map(|r| std::path::PathBuf::from(s(&r["path"])))
+                    .filter(|p| p.is_dir())
+                    .ok_or_else(|| format!("No synced workspace for project `{slug}` on Hive Server yet."))?
+            };
+            hive_protocol::sync::pack(&target)
+        }), 400),
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")), 400),
         ("GET", ["api", "tasks"]) => Res::json(&json!(if !req.q("session").is_empty() {
             ops::session_tasks(hive, req.q("session"), req.q("open") == "1")
@@ -1300,6 +1318,26 @@ mod tests {
         let dt: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/device/tools", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
         assert!(dt["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_devices"));
         assert_eq!(handle(&hive, req("POST", "/api/device/call", &[], &[("authorization", &auth)], br#"{"tool":"mac_type_password","args":{}}"#, "127.0.0.1")).status, 400);
+        // Move-to-Server workspace sync round-trip (POST/GET /api/projects/:slug/sync) + delayed server session scheduling (delay_minutes, model/effort).
+        let snap = json!({"is_git":false,"remote":"","branch":"","commit":"","patch":"","files":[{"path":"src/main.rs","b64":hive_protocol::b64::encode(b"fn main() {}\n")}]});
+        let s_up = handle(&hive, req("POST", "/api/projects/demo/sync", &[], &[("authorization", &auth)], &snap.to_string().into_bytes(), "127.0.0.1"));
+        assert_eq!(s_up.status, 200);
+        let s_up_v: Value = serde_json::from_slice(&s_up.body).unwrap();
+        assert_eq!(s_up_v["files_synced"], 1);
+        assert!(std::path::Path::new(s_up_v["path"].as_str().unwrap()).join("src/main.rs").exists());
+        let s_dn = handle(&hive, req("GET", "/api/projects/demo/sync", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(s_dn.status, 200);
+        assert_eq!(handle(&hive, req("POST", "/api/projects/..bad/sync", &[], &[("authorization", &auth)], &snap.to_string().into_bytes(), "127.0.0.1")).status, 400);
+        let sched = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &json!({"prompt":"Continue training","project":"demo","provider":"claude","model":"claude-fable-5-2","effort":"high","delay_minutes":15}).to_string().into_bytes(), "127.0.0.1"));
+        assert_eq!(sched.status, 200);
+        let sv: Value = serde_json::from_slice(&sched.body).unwrap();
+        assert_eq!(sv["status"], "queued");
+        assert_eq!(sv["delay_minutes"], 15);
+        let st_row = hive.db.get("select status,model,effort,progress from tasks where id=?", args!(sv["id"].clone())).unwrap();
+        assert_eq!(st_row["status"], "queued");
+        assert_eq!(st_row["model"], "claude-fable-5-2");
+        assert_eq!(st_row["effort"], "high");
+        assert!(s(&st_row["progress"]).contains("15m"));
         std::fs::remove_dir_all(state).ok();
     }
 }

@@ -51,7 +51,7 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; }
 #spot::backdrop { background:#080604ad; backdrop-filter:blur(5px); }
 #spot .row { align-items:center; } #find { flex:1; min-width:0; font-size:16px; border:0; background:none; }
 #results { max-height:52dvh; overflow:auto; border-top:1px solid var(--line); }
-#results span, .session input + button span > *, .obj strong, .obj small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+#results span, .session input + button span > *, .agent small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 #choices { margin:0 0 8px; } #choices > :is(select,input) { min-width:0; height:32px; border-radius:16px; border:1px solid var(--line-strong); background:var(--surface); font:500 13px var(--sans); color:var(--muted); padding:0 9px; text-overflow:ellipsis; }
 #s-folder { width:88px; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex:1; } #model { max-width:36%; }
 .pill { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; background:var(--surface-2); color:var(--muted); }
@@ -93,14 +93,14 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 #need { max-height:24vh; overflow-y:auto; overflow-wrap:anywhere; }
 .box { display:flex; align-items:flex-end; gap:6px; padding:10px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
 .box textarea { flex:1; min-width:0; height:28px; max-height:200px; padding:2px 0; margin:4px 0; border:0; resize:none; background:none; font-size:16px; line-height:24px; }
-#attach, #mic { flex:none; width:36px; height:36px; padding:0; }
+#attach, .mic { flex:none; width:36px; height:36px; padding:0; }
 #attach { font-size:20px; }
-#mic[aria-pressed=true] { background:var(--alert-surface); }
-#mic[aria-pressed=true] svg, #mic:disabled svg { display:none; }
-#mic[aria-pressed=true]::after { content:""; width:13px; height:13px; border-radius:3px; background:#ff605e; animation:pulse 1.4s ease-in-out infinite; }
-#mic:disabled { cursor:progress; }
-#mic:disabled::after { content:""; width:14px; height:14px; border:2px solid var(--line-strong); border-top-color:var(--muted); border-radius:50%; animation:spin .9s linear infinite; }
-@media (prefers-reduced-motion:reduce) { #mic[aria-pressed=true]::after, #mic:disabled::after { animation:none; } }
+.mic[aria-pressed=true] { background:var(--alert-surface); }
+.mic[aria-pressed=true] svg, .mic:disabled svg { display:none; }
+.mic[aria-pressed=true]::after { content:""; width:13px; height:13px; border-radius:3px; background:#ff605e; animation:pulse 1.4s ease-in-out infinite; }
+.mic:disabled { cursor:progress; }
+.mic:disabled::after { content:""; width:14px; height:14px; border:2px solid var(--line-strong); border-top-color:var(--muted); border-radius:50%; animation:spin .9s linear infinite; }
+@media (prefers-reduced-motion:reduce) { .mic[aria-pressed=true]::after, .mic:disabled::after { animation:none; } }
 #send { flex:none; width:36px; height:36px; border-radius:50%; background:var(--honey); color:var(--ink); display:grid; place-items:center; transition:background-color .12s, color .12s; }
 #send:hover { background:var(--honey-hover); } #send svg { width:17px; height:17px; } #send:disabled { background:var(--surface-3); color:var(--faint); cursor:default; }
 #note { padding:8px 18px 0; font-size:13px; color:var(--alert); overflow-wrap:anywhere; } #note:empty { display:none; }
@@ -128,12 +128,12 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rules-pill.on { color:var(--fg); background:var(--surface-3); border-color:var(--line-strong); font-weight:600; }
 .rules-pill b { font-size:11px; padding:0 6px; border-radius:999px; background:var(--surface-2); color:var(--faint); }
 .rules-pill.on b { background:var(--honey); color:var(--ink); }
-.rules-grid, .cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(var(--card-min, 280px), 100%), 1fr)); gap:12px; margin-bottom:6px; }
+.rules-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(var(--card-min, 280px), 100%), 1fr)); gap:12px; margin-bottom:6px; }
 .rule-card { display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:14px; background:var(--surface); border:1px solid var(--line); }
 .rule-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
 .rule-card p { margin:0; font-size:13.5px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; white-space:pre-wrap; }
-.rule-card:hover .x { opacity:1; }
+.rule-card:hover .x, .note:hover .x { opacity:1; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide, #bar.wide { max-width:1180px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
@@ -154,7 +154,7 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .obj-hero .latest { margin-top:10px; color:var(--honey); }
 
 button.row { width:100%; text-align:left; transition:background-color .12s; } button.row:hover { background:var(--surface-2); } .row span small { display:block; } a.btn { text-decoration:none; border-color:var(--line-strong); }
-.label, .approval b, .obj-hero .latest, .sub-note, .empty, .banner small, #need, .session input + button span, .obj > button { text-wrap:balance; }
+.label, .approval b, .obj-hero .latest, .sub-note, .empty, .banner small, #need, .session input + button span, .agent small, #idea-note, .digest summary { text-wrap:balance; }
 .obj-hero pre { white-space:pre-wrap; }
 .session input { flex:none; width:20px; height:20px; margin:0; accent-color:var(--honey); cursor:pointer; }
 .session input + button span > * { white-space:normal; }
@@ -163,15 +163,6 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .session { align-items:center; gap:10px; padding:0 16px; }
 .session:hover { background:var(--surface-2); } .session button:first-of-type { display:flex; align-items:center; flex:1; min-width:0; gap:10px; padding:13px 0; text-align:left; }
 .session strong, .session small { display:block; font-weight:550; } .session small { font-weight:400; margin-top:2px; }
-.cards { --card-min:272px; }
-.obj { position:relative; display:flex; flex-direction:column; gap:10px; padding:12px 14px; }
-.obj:hover { border-color:var(--line-strong); }
-.obj > button { text-align:left; overflow-wrap:anywhere; font:550 14px/1.4 var(--sans); }
-.obj > button::after { content:""; position:absolute; inset:0; }
-.obj strong { font-weight:inherit; } .obj.needs strong { color:var(--honey); } .obj .spin { display:inline-block; margin-right:6px; }
-.obj small { margin-top:4px; font:400 13px/1.4 var(--sans); color:var(--muted); }
-.obj .acts { align-items:center; font-size:12px; color:var(--muted); }
-.obj .btn { position:relative; padding:0 10px; font-size:13px; }
 .rule-card h3 { margin:0; font-size:14.5px; overflow-wrap:anywhere; } .badge { max-width:100%; }
 .obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); }
 .obj-hero-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:12.5px; color:var(--faint); }
@@ -180,12 +171,47 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
-@media (hover:none) { .x { opacity:1; } }
+/* Home: the Idea Space in the middle, agents on a quiet side rail, and finished work folded into one Digest line. */
+#scroll.home { display:grid; grid-template-columns:minmax(24px,1fr) minmax(0,700px) 40px 300px minmax(24px,1fr); grid-template-rows:auto auto 1fr; align-content:start; }
+#scroll.home > #view { display:contents; }
+#idea, .stream, .digest { grid-column:2; min-width:0; align-self:start; }
+#idea { grid-row:1; display:flex; flex-wrap:wrap; align-items:flex-start; gap:6px; padding:36px 0 0; }
+#idea textarea { flex:1; min-width:0; height:40px; max-height:45vh; padding:4px 0; border:0; resize:none; background:none; font:400 22px/32px var(--sans); letter-spacing:-.01em; }
+#idea .mic { color:var(--faint); } #idea .mic:hover { color:var(--fg); }
+#idea-note { flex-basis:100%; min-height:30px; padding:2px 0 10px; font-size:12.5px; color:var(--faint); overflow-wrap:anywhere; }
+#idea-note:empty::before { content:"Enter saves it quietly to your Idea Space · Shift+Enter adds a line"; opacity:.7; }
+.stream { grid-row:2; } .stream > .label { padding:4px 2px 6px; }
+.note { padding:12px 2px 10px; border-top:1px solid var(--line); }
+.note p { margin:0; font-size:15px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.note.handed p, .note.done p { color:var(--muted); } .note.done p { text-decoration:line-through 1px var(--faint); }
+.note-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-height:28px; margin-top:4px; font-size:12px; color:var(--faint); }
+.note-meta .tab { height:24px; padding:0 8px; font-size:12px; color:var(--link); }
+.note-acts { display:flex; align-items:center; gap:2px; margin-left:auto; opacity:0; transition:opacity .12s; }
+.note:hover .note-acts, .note:focus-within .note-acts { opacity:1; }
+.note-acts .btn { min-height:26px; padding:0 10px; font-size:12.5px; }
+.empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
+.rail { grid-column:4; grid-row:1 / span 3; align-self:start; position:sticky; top:0; padding:30px 0 24px; }
+.rail > summary { display:flex; align-items:center; gap:8px; padding:6px 4px; list-style:none; font-size:13px; font-weight:600; color:var(--muted); } .rail > summary::-webkit-details-marker { display:none; }
+.rail > summary > i.end { font-style:normal; color:var(--faint); transition:transform .15s; } .rail[open] > summary > i.end { transform:rotate(180deg); }
+.rail .label { padding:14px 4px 6px; } .rail .banner { padding:10px 12px; } .rail .acts { margin-top:12px; }
+.agent { display:flex; flex-direction:column; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
+.agent:hover { background:var(--surface-2); border-color:var(--line-strong); } .agent.needs { background:var(--alert-surface); border-color:var(--alert-border); }
+.agent > span { display:flex; align-items:center; gap:6px; min-width:0; } .agent b { flex:1; min-width:0; font-size:13.5px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.agent time { font-size:11.5px; color:var(--faint); } .agent small { font-size:12.5px; line-height:1.45; color:var(--muted); } .agent small.need { color:var(--honey); } .agent.working small { -webkit-line-clamp:1; }
+.digest { grid-row:3; margin:24px 0 32px; border-top:1px solid var(--line); }
+.digest > summary { display:flex; align-items:center; gap:8px; padding:12px 2px; list-style:none; font-size:13px; color:var(--faint); } .digest > summary::-webkit-details-marker { display:none; }
+.digest > summary:hover { color:var(--muted); } .digest > summary i { display:inline-block; font-style:normal; transition:transform .15s; } .digest[open] > summary i { transform:rotate(180deg); }
+.digest .label { padding:14px 2px 6px; } .digest .session .btn { flex:none; } .digest time { font-size:12px; color:var(--faint); }
+
+@media (hover:none) { .x, .note-acts { opacity:1; } }
 @media (max-width:850px) {
   .top { padding:calc(8px + env(safe-area-inset-top)) 12px 8px; flex-wrap:wrap; }
   .top .tab { padding:0 9px; font-size:13px; } #actions kbd { display:none; }
   .col, #ask, #bar { padding-left:12px; padding-right:12px; } #canvas { margin:12px; }
   .row b { width:100px; } .row:has(>svg) { flex-wrap:wrap; gap:8px; } .row:has(>svg) span { flex-basis:75%; }
+  #scroll.home { grid-template-columns:12px minmax(0,1fr) 12px; grid-template-rows:auto auto auto 1fr; }
+  .rail { grid-column:2; grid-row:1; position:static; padding:10px 0 0; border-bottom:1px solid var(--line); } .rail[open] { padding-bottom:12px; }
+  #idea { grid-row:2; padding-top:18px; } #idea textarea { height:36px; font-size:18px; line-height:28px; } .stream { grid-row:3; } .digest { grid-row:4; }
 }
 @media (max-width:620px) {
   #home { display:none; } #nav { flex:1; justify-content:space-between; }
@@ -208,9 +234,9 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </dialog>
 <main inert>
   <header class="top">
-    <button id="home" aria-label="Hive Board"><img src="icon.png" alt=""></button>
-    <nav id="nav"><button class="tab" data-view="chat">Board<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Data</button><button class="tab" data-view="devices">Devices</button></nav>
-    <div id="objective" hidden><button class="tab" data-view="chat">← Board</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
+    <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
+    <nav id="nav"><button class="tab" data-view="chat">Home<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Data</button><button class="tab" data-view="devices">Devices</button></nav>
+    <div id="objective" hidden><button class="tab" data-view="chat">← Home</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
     <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Activity</button></div>
     <nav class="end" id="actions">
       <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
@@ -226,6 +252,11 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   <div id="bar" aria-live="polite"></div>
   <div id="scroll">
     <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts" title="Task workspace"></iframe></div>
+    <form id="idea" hidden>
+      <textarea id="idea-text" rows="1" placeholder="Capture an idea, thought, or note…" aria-label="Capture an idea, thought, or note" enterkeyhint="done"></textarea>
+      <button type="button" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg></button>
+      <div id="idea-note" role="status"></div>
+    </form>
     <div class="col" id="view"></div>
   </div>
   <form id="ask">
@@ -235,7 +266,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     </div><input id="files" type="file" multiple hidden>
     <div class="box">
       <button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button>
-      <button id="mic" type="button" class="btn" aria-label="Dictate" title="Dictate" aria-pressed="false">
+      <button id="mic" type="button" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false">
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
       </button>
       <textarea id="prompt" rows="1" placeholder="Ask or delegate anything…" aria-label="Message"></textarea>
@@ -269,7 +300,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, showAll = false, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, railOpen = null, digestOpen = false;
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -282,6 +313,7 @@ function indexTasks() {
   byId = new Map(state.tasks.map(t => [t.id,t])); sessions = groupSessions(state.tasks);
 }
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
+const onHome = () => view === 'chat' && !chat && pane() === 'dashboard';
 const harness = t => ['Orchestrator','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
 const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.project ? `<i class="badge">${esc(t.project)}</i>` : ''}`;
 
@@ -291,7 +323,7 @@ async function go(v, id = 0, mode = 'dashboard') {
   panes[id] = mode;
   $('#dash').classList.remove('ready');
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); await refresh(true);
-  if (view === v && chat === id && v === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
+  if (view === v && chat === id && v === 'chat' && !matchMedia('(pointer:coarse)').matches) $(onHome() ? '#idea-text' : '#prompt').focus();
 }
 
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
@@ -324,7 +356,7 @@ function renderTop() {
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
   const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
-  $('#ask').hidden = view !== 'chat'; $('#choices').hidden = !isHome;
+  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#idea').hidden = !onHome(); $('#scroll').classList.toggle('home', onHome());
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
   for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || (isHome && p === 'dashboard'));
@@ -358,7 +390,7 @@ async function decide(btn, action) {
   const box = btn.closest('[data-id]'), id = box.dataset.id, field = box.querySelector('input'), comment = field?.value.trim() || '';
   if (action === 'later' || action === 'review') {
     if (action === 'later') later.add(id); else later.delete(id);
-    renderBar(); if (!chat && pane() === 'dashboard') renderBoard();
+    renderBar(); if (onHome()) renderHome();
     return;
   }
   if (action === 'comment' && !comment) return field.focus();
@@ -601,33 +633,73 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
-function renderBoard() {
-  const aps = state.approvals || [], needs = [], active = [], paused = [], done = [];
-  for (const ts of sessions) {
-    const [t] = ts;
-    if (t.status === 'needs') needs.push(ts);
-    else if (t.status === 'working') active.push(ts);
-    else if (waiting(t)) paused.push(ts);
-    else if (t.status === 'done' && done.length < 12) done.push(ts);
-  }
-  const card = ts => {
-    const [t] = ts, detail = t.status === 'needs' ? needsText(t) : t.status === 'done' ? t.outcome : t.progress || t.last_log || t.quote;
-    const sub = detail?.slice(0,140);
-    const receipt = t.tool_calls > 0 ? `${plural(t.tool_calls,'tool')} · ${plural(t.tool_errors || 0,'error')}` : '';
-    const meta = ts.length > 1 ? plural(ts.length,'task') : waiting(t) ? STATUS[t.status] : receipt;
-    const time = recent(t) ? `<time>${ago(state.now || Date.now(),recent(t))}</time>` : '';
-    return `<div class="card obj ${t.status}"><button onclick="openChat(${t.id})"><strong>${t.status === 'working' ? '<i class="spin"></i>' : ''}${esc(t.title)}</strong>${sub ? `<small>${esc(sub)}</small>` : ''}</button>`
-      + `<div class="acts">${badge(t)}<span>${[time,esc(meta)].filter(Boolean).join(' · ')}</span>`
-      + (waiting(t) ? `<button class="btn end" title="Close ${plural(ts.filter(waiting).length,'waiting task')}" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div></div>';
+// Home: an Idea Space that only ever saves your own notes (Hive objects of kind "note"); agents wait on the side and step in only when handed something.
+const noteText = o => String(o?.data?.text || o?.title || '');
+const noteById = id => (state.notes || []).find(o => o.id === id);
+function renderHome() {
+  const aps = state.approvals || [], needs = [], active = [], paused = [], done = [], now = state.now || Date.now();
+  for (const ts of sessions) ({ needs, working: active, done }[ts[0].status] || (waiting(ts[0]) ? paused : [])).push(ts);
+  const notes = state.notes || [], ideas = notes.filter(o => o.status !== 'done'), checked = notes.filter(o => o.status === 'done');
+  const when = at => at ? `<time>${ago(now, at)}</time>` : '';
+  const agent = ([t]) => {
+    const [why, need] = [t.why, t.need].map(x => (x || '').trim()), line = t.progress || t.last_log || t.quote || '';
+    const showNeed = need && (!why || !need.toLowerCase().includes(why.slice(0, 24).toLowerCase()));
+    const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
+      : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
+    return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(t.title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(t.title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
   };
-  const section = (label, list, requests = [], more = false) => {
-    const n = list.length + requests.length;
-    return !n ? '' : `<div class="label">${label}<span class="${label === 'Needs You' ? 'count' : 'pill'}">${n}</span>${more ? `<button class="tab end" aria-expanded="${showAll}" onclick="toggleWaiting()">${showAll ? 'Show fewer' : 'Show all'}</button>` : ''}</div>`
-      + approvals(requests, true) + (list.length ? `<div class="cards">${(more && !showAll ? list.slice(0,4) : list).map(card).join('')}</div>` : '');
+  const noteRow = o => {
+    const s = o.status, act = (label, call) => `<button class="btn" onclick="${call}">${label}</button>`;
+    const acts = s === 'done' ? act('Reopen', `noteSet(this,${o.id},'open')`) : act('✓ Done', `noteSet(this,${o.id},'done')`) + (s === 'handed' ? '' : act('→ Hand to Agent', `handNote(this,${o.id})`));
+    return `<div class="note ${esc(s)}"><p>${esc(noteText(o))}</p><div class="note-meta">${when(o.updated)}${o.scope ? `<i class="badge">${esc(scopeName(o.scope).replace(/^project:/, ''))}</i>` : ''}`
+      + `${s === 'handed' ? `<button class="tab" onclick="openNote(${o.id})">Handed to Hive ›</button>` : ''}<span class="note-acts">${acts}<button class="x" onclick="delObj(this,${o.id})" aria-label="Remove note">✕</button></span></div></div>`;
   };
-  paint(section('Needs You',needs,aps) + section('Active Now',active) + section('Paused / Waiting',paused,[],paused.length > 4) + section('Completed',done)
-    || '<div class="empty"><div><img src="icon.png" alt=""><div>Ask or delegate anything below.</div></div></div>');
+  const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(t.title)}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
+    + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
+  const nNeeds = aps.length + needs.length, open = railOpen ?? matchMedia('(min-width:851px)').matches;
+  const rail = `<details class="rail"${open ? ' open' : ''}><summary onclick="railOpen=!this.parentNode.open">Agents${nNeeds ? `<span class="count">${nNeeds}</span>` : ''}${active.length ? `<i class="pill working">${active.length} active</i>` : ''}<i class="end">▾</i></summary>`
+    + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
+    + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
+    + (nNeeds || active.length ? '' : '<p class="sub-note">No agents running. Hand any idea to one when you want help.</p>')
+    + '<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="newAgent(true)">+ Folder</button></div></details>';
+  const openIdeas = ideas.filter(o => o.status === 'open').length;
+  const stream = `<section class="stream">${openIdeas >= 4 ? `<div class="label">${plural(openIdeas, 'open idea')}<button class="tab end" onclick="organize(this)">Organize</button></div>` : ''}`
+    + (ideas.map(noteRow).join('') || '<p class="empty-note">Your ideas stay yours here. Hand one to an agent only when you want help.</p>') + '</section>';
+  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'idea')} done`].filter(Boolean).join(' · ');
+  const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
+    + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
+    + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '')
+    + (checked.length ? `<div class="label">Checked-off ideas</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
+  paint(rail + stream + digest);
 }
+async function noteSet(btn, id, status) { btn.disabled = true; await api(`/api/objects/${id}`, { status }, 'PATCH').catch(e => note(e.message)); tick(); }
+// Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
+async function handNote(btn, id) {
+  const o = noteById(id); if (!o) return;
+  btn.disabled = true;
+  try {
+    const r = await api('/api/requests', { text: noteText(o), node: 'dashboard', context: (o.scope || '').startsWith('project:') ? { project: o.scope.slice(8) } : {} });
+    await api(`/api/objects/${id}`, { status: 'handed', data: { ...o.data, text: noteText(o), request_id: r.id } }, 'PATCH');
+  } catch (e) { note(e.message); }
+  tick();
+}
+async function openNote(id) {
+  const d = noteById(id)?.data || {};
+  let tid = d.task_id;
+  if (!tid && d.request_id) {
+    tid = (await api(`/api/requests/${d.request_id}`).catch(() => ({}))).tasks?.[0]?.id;
+    if (tid) api(`/api/objects/${id}`, { data: { ...d, task_id: tid } }, 'PATCH').catch(() => {});
+  }
+  tid ? go('chat', tid) : go('chat', 0, 'chat');
+}
+async function organize(btn) {
+  const open = (state.notes || []).filter(o => o.status === 'open');
+  btn.disabled = true;
+  await api('/api/requests', { text: `Organize my Idea Space: cluster these ${open.length} open notes (Hive objects of kind "note"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n${open.map(o => `- #${o.id} ${noteText(o)}`).join('\n')}`, node: 'dashboard' })
+    .then(() => note('Hive is organizing your ideas. Follow it under Active Now.'), e => note(e.message));
+  tick();
+}
+const newAgent = folder => go('chat', 0, 'chat').then(() => $(folder ? '#s-folder' : '#prompt').focus());
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
 async function endTasks(btn, tasks, outcome) {
@@ -714,7 +786,7 @@ async function refresh(stick) {
   const g = gen;
   if (view === 'chat') {
     if (pane() === 'dashboard') {
-      if (!chat) return renderBoard();
+      if (!chat) return renderHome();
       renderObjectiveDash();
       return task()?.has_view ? loadDash() : loadChat(false);
     }
@@ -773,7 +845,7 @@ async function accounts(action = '', id) {
     }).join('') + '</div>');
   } catch (e) { if (view === 'accounts') action ? alert(e.message) : paint(`<div class="empty">${esc(e.message)}</div>`); }
 }
-const note = t => { $('#note').textContent = t; };
+const note = t => { $('#note').textContent = $('#idea-note').textContent = t; };
 const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim() && !files.count; };
 let sendQueue = Promise.resolve();
 const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
@@ -800,15 +872,16 @@ function voiceWav(blocks, rate) {
   for (let i = 0; i < wav.length; i += 12288) data += btoa(String.fromCharCode(...wav.subarray(i, i + 12288)));
   return data;
 }
-const mic = $('#mic');
-let stopMic, dictation = 0;
+// One recorder for both mics (Home's Idea Space and a session's reply box); the words land in the box beside the mic you tapped.
+let micBtn = $('#mic'), micBox = $('#prompt'), micNote = $('#note'), stopMic, dictation = 0;
 function cancelDictation() { dictation++; stopMic?.(false); }
 addEventListener('pagehide', cancelDictation);
 function micState(label, busy = false) {
-  mic.title = mic.ariaLabel = label;
-  mic.disabled = busy;
-  mic.setAttribute('aria-pressed', String(!!stopMic));
+  micBtn.title = micBtn.ariaLabel = label;
+  micBtn.disabled = busy;
+  micBtn.setAttribute('aria-pressed', String(!!stopMic));
 }
+const voicePrompt = () => { micNote.innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`; };
 async function recordVoice(id) {
   const ctx = new AudioContext(), blocks = [];
   let stream, processor;
@@ -832,33 +905,31 @@ async function recordVoice(id) {
   micState('Transcribing…', true);
   return voiceWav(blocks, ctx.sampleRate);
 }
-mic.onclick = async () => {
+async function dictate(btn) {
   if (stopMic) return stopMic(true);
   if (!navigator.mediaDevices?.getUserMedia) return note('Microphone access requires HTTPS or localhost.');
+  [micBtn, micBox, micNote] = [btn, btn.form.querySelector('textarea'), btn.form.querySelector('[role=status]')];
   const id = ++dictation;
   note(''); micState('Checking voice…', true);
   try {
     const st = await api('/api/voice/status');
     if (id !== dictation) return;
-    if (!st.vm_installed) {
-      $('#note').innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`;
-      return;
-    }
+    if (!st.vm_installed) return voicePrompt();
     micState('Starting microphone…', true);
     const data = await recordVoice(id);
     if (!data) return;
     const { text } = await api('/api/voice/transcribe', { data });
     if (id !== dictation) return;
-    const prompt = $('#prompt'), transcript = text.trim();
-    if (transcript) prompt.value += (/\S$/.test(prompt.value) ? ' ' : '') + transcript;
-    grow(); prompt.focus(); note('');
+    const transcript = text.trim();
+    if (transcript) micBox.value += (/\S$/.test(micBox.value) ? ' ' : '') + transcript;
+    micBox.dispatchEvent(new Event('input')); micBox.focus(); note('');
   } catch (e) {
     if (id !== dictation) return;
-    if (/Turn on Voice/i.test(e.message || '')) {
-      $('#note').innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`;
-    } else note(e.name === 'NotAllowedError' ? 'Allow microphone access in your browser to dictate.' : e.message);
+    if (/Turn on Voice/i.test(e.message || '')) voicePrompt();
+    else note(e.name === 'NotAllowedError' ? 'Allow microphone access in your browser to dictate.' : e.message);
   } finally { micState('Dictate'); }
-};
+}
+document.querySelectorAll('.mic').forEach(b => b.onclick = () => dictate(b));
 async function enableVoice(btn) {
   btn.disabled = true; note('Downloading voice model (~640 MB, once)…');
   try { await api('/api/voice/install', {}); note('Voice is ready — tap the mic to speak.'); }
@@ -866,6 +937,18 @@ async function enableVoice(btn) {
 }
 
 $('#prompt').oninput = grow;
+const idea = $('#idea-text'), growIdea = () => { idea.style.height = 'auto'; idea.style.height = `${idea.scrollHeight}px`; };
+idea.oninput = growIdea;
+idea.onkeydown = e => { if (sendsOnEnter(e)) { e.preventDefault(); $('#idea').requestSubmit(); } };
+// Saving an idea only writes your note into Hive (kind "note"); nothing reaches an agent until you hand it over.
+$('#idea').onsubmit = async e => {
+  e.preventDefault();
+  const text = idea.value.trim(); if (!text) return;
+  idea.value = ''; growIdea(); note('');
+  try { await api('/api/objects', { kind: 'note', scope: '', status: 'open', title: text.split('\n')[0].slice(0, 240), data: { text } }); }
+  catch (err) { idea.value = idea.value ? `${text}\n${idea.value}` : text; growIdea(); note(err.message); }
+  tick();
+};
 $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = e => {
   e.preventDefault();
@@ -887,7 +970,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { toggleWaiting: () => { showAll = !showAll; renderBoard(); }, closeSession, accounts, go, addRule, delRule, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
@@ -946,7 +1029,7 @@ async function start() {
   $('main').inert = false;
   chat = linkedTask() || 0;
   renderTop(); await tick(); setInterval(tick, 4000);
-  if (!matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
+  if (!matchMedia('(pointer:coarse)').matches) $(onHome() ? '#idea-text' : '#prompt').focus();
   api('/api/models').catch(() => ({})).then(m => { catalog = m; accounts(); });
   fetch('/api/vm/screen').then(r => { screenAvailable = r.ok; }).catch(() => {});
 }

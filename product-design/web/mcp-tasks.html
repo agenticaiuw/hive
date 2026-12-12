@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hive Tasks</title>
+<style>
+:root{
+  --bg:var(--color-background-primary,#14110f);
+  --card:var(--color-background-secondary,#1c1815);
+  --hover:var(--color-background-tertiary,#26211c);
+  --fg:var(--color-text-primary,#f4efe6);
+  --muted:var(--color-text-secondary,#a79f93);
+  --faint:var(--color-text-tertiary,#766f65);
+  --line:var(--color-border-primary,rgba(255,244,224,.1));
+  --honey:#f0b43a;
+  --good:var(--color-text-success,#4ec985);
+  --warn:var(--color-text-warning,#f0b43a);
+  --alert:var(--color-text-danger,#f06b65);
+  --font:var(--font-sans,Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased}
+body{padding:12px 14px 16px;min-height:100vh}
+.hdr{display:flex;align-items:center;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:10px}
+.logo{width:18px;height:18px;flex:none}
+.hdr h1{margin:0;font-size:13.5px;font-weight:600;letter-spacing:-.01em}
+.badge{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(240,180,58,.18);color:var(--honey)}
+.proj{font-size:11px;color:var(--muted);padding:1px 7px;border-radius:999px;background:var(--hover);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp{flex:1}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.ibtn{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;color:var(--muted)}
+.ibtn:hover:not(:disabled){background:var(--hover);color:var(--fg)}
+.add{display:flex;gap:6px;margin-bottom:12px}
+.add input{flex:1;min-width:0;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font:12.5px/1.3 var(--font);outline:none}
+.add input:focus{border-color:var(--honey)}
+.add input::placeholder{color:var(--faint)}
+.list{display:flex;flex-direction:column;gap:6px}
+.item{display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border-radius:11px;background:var(--card);border:1px solid var(--line);transition:border-color .12s,background .12s}
+.item.needs{border-color:rgba(240,107,101,.45);background:rgba(240,107,101,.08)}
+.item.done{opacity:.68}
+.chk{width:17px;height:17px;margin-top:1px;border-radius:5px;border:1.5px solid var(--faint);flex:none;display:grid;place-items:center;color:transparent;transition:all .12s}
+.chk:hover:not(:disabled){border-color:var(--honey)}
+.item.done .chk{background:var(--good);border-color:var(--good);color:#14110f}
+.body{flex:1;min-width:0}
+.top{display:flex;align-items:center;gap:6px}
+.title{font-weight:500;color:var(--fg);word-break:break-word;text-wrap:balance}
+.item.done .title{text-decoration:line-through;color:var(--muted)}
+.dot{width:7px;height:7px;border-radius:50%;flex:none;margin-top:5px}
+.dot.working{background:var(--warn);box-shadow:0 0 0 3px rgba(240,180,58,.18)}
+.dot.needs{background:var(--alert)}
+.dot.idle,.dot.open,.dot.queued{background:var(--faint)}
+.meta{font-size:11.5px;color:var(--muted);margin-top:3px;word-break:break-word;text-wrap:balance}
+.item.needs .meta{color:var(--alert)}
+.id{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;margin-left:auto;flex:none}
+.empty{padding:26px 10px;text-align:center;color:var(--muted);font-size:12.5px;text-wrap:balance}
+.toggle{display:flex;align-items:center;gap:6px;margin-top:12px;padding:6px 4px;font-size:12px;font-weight:500;color:var(--muted);width:100%}
+.toggle:hover{color:var(--fg)}
+.err{margin-top:8px;font-size:11.5px;color:var(--alert)}
+</style>
+</head>
+<body>
+<div class="hdr">
+  <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fad973"/><stop offset="100%" stop-color="#d4931d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#1b1713"/><polygon points="21,14 43,14 53,32 43,50 21,50 11,32" fill="url(#g)" stroke="url(#g)" stroke-width="4" stroke-linejoin="round"/></svg>
+  <h1>Agent Tasks</h1>
+  <span id="cnt" class="badge" hidden>0</span>
+  <span id="proj" class="proj" hidden></span>
+  <span class="sp"></span>
+  <button id="ref" class="ibtn" title="Refresh tasks" aria-label="Refresh tasks">↻</button>
+</div>
+<form id="add" class="add">
+  <input id="inp" type="text" placeholder="Add a task for this agent…" autocomplete="off">
+</form>
+<div id="open" class="list"></div>
+<button id="done-btn" class="toggle" hidden></button>
+<div id="done" class="list" hidden></div>
+<div id="err" class="err" hidden></div>
+<script>
+const $=id=>document.getElementById(id);
+let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,busy=false;
+
+function post(msg){window.parent.postMessage(msg,'*');}
+function rpc(method,params){
+  const id=++seq;
+  return new Promise((res,rej)=>{pending.set(id,{res,rej});post({jsonrpc:'2.0',id,method,params});});
+}
+function applyContext(ctx){
+  if(!ctx)return;
+  if(ctx.theme)document.documentElement.dataset.theme=ctx.theme;
+  const vars=ctx.styles&&ctx.styles.variables;
+  if(vars)for(const [k,v] of Object.entries(vars))if(typeof v==='string')document.documentElement.style.setProperty(k.startsWith('--')?k:`--${k}`,v);
+}
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function detailOf(t){
+  if(t.status==='needs')return [t.why,t.need].filter(Boolean).join(' — ');
+  if(t.status==='done')return t.outcome||'';
+  return t.progress||'';
+}
+function rowHtml(t){
+  const done=t.status==='done';
+  const det=detailOf(t);
+  return `<div class="item ${esc(t.status)}">
+    <button class="chk" data-done="${t.id}" ${done||busy?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
+    <div class="body">
+      <div class="top"><span class="title">${esc(t.title)}</span><span class="id">#${t.id}</span></div>
+      ${det?`<div class="meta">${esc(det)}</div>`:''}
+    </div>
+    ${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}
+  </div>`;
+}
+function render(next){
+  if(next&&typeof next==='object'){
+    if(next.session)state.session=next.session;
+    if(next.project!==undefined)state.project=next.project;
+    if(next.folder!==undefined)state.folder=next.folder;
+    if(Array.isArray(next.tasks))state.tasks=next.tasks;
+  }
+  const open=state.tasks.filter(t=>t.status!=='done'&&t.status!=='dropped');
+  const done=state.tasks.filter(t=>t.status==='done');
+  $('cnt').hidden=!open.length; $('cnt').textContent=String(open.length);
+  $('proj').hidden=!state.project; $('proj').textContent=state.project||'';
+  $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
+  $('done-btn').hidden=!done.length;
+  $('done-btn').textContent=`${showDone?'▾':'▸'} ${done.length} completed`;
+  $('done').hidden=!showDone||!done.length;
+  $('done').innerHTML=showDone?done.map(rowHtml).join(''):'';
+  notifySize();
+}
+function setErr(m){$('err').hidden=!m;$('err').textContent=m||'';notifySize();}
+async function callPanel(args){
+  busy=true;$('ref').disabled=true;setErr('');
+  try{
+    const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:Object.assign({session:state.session,folder:state.folder},args)});
+    if(r&&r.structuredContent)render(r.structuredContent);
+    if(r&&r.isError)setErr(r.content&&r.content[0]&&r.content[0].text||'Action failed');
+  }catch(e){setErr(String(e&&e.message||e));}
+  finally{busy=false;$('ref').disabled=false;render();}
+}
+let lastH=0,lastW=0;
+function notifySize(){
+  requestAnimationFrame(()=>{
+    const h=Math.ceil(document.documentElement.getBoundingClientRect().height),w=Math.ceil(window.innerWidth);
+    if(h!==lastH||w!==lastW){lastH=h;lastW=w;post({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{width:w,height:h}});}
+  });
+}
+window.addEventListener('message',ev=>{
+  const m=ev.data; if(!m||m.jsonrpc!=='2.0')return;
+  if(m.id!==undefined&&(m.result!==undefined||m.error!==undefined)){
+    const p=pending.get(m.id);if(!p)return;pending.delete(m.id);
+    if(m.error)p.rej(new Error(m.error.message||'RPC error'));else p.res(m.result);
+    return;
+  }
+  if(m.method==='ping'&&m.id!==undefined){post({jsonrpc:'2.0',id:m.id,result:{}});return;}
+  if(m.method==='ui/notifications/host-context-changed'){applyContext(m.params);return;}
+  if(m.method==='ui/notifications/tool-result'&&m.params&&m.params.structuredContent){render(m.params.structuredContent);return;}
+});
+$('open').onclick=ev=>{
+  const b=ev.target.closest('button[data-done]');
+  if(b&&!b.disabled)callPanel({action:'done',task:Number(b.dataset.done)});
+};
+$('done-btn').onclick=()=>{showDone=!showDone;render();};
+$('ref').onclick=()=>callPanel({action:'list'});
+$('add').onsubmit=ev=>{
+  ev.preventDefault();
+  const title=$('inp').value.trim(); if(!title)return;
+  $('inp').value='';
+  callPanel({action:'add',title});
+};
+new ResizeObserver(notifySize).observe(document.body);
+(async()=>{
+  try{
+    const init=await rpc('ui/initialize',{appInfo:{name:'Hive Tasks',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});
+    applyContext(init&&init.hostContext);
+    post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}});
+    render();
+    if(!state.tasks.length)callPanel({action:'list'});
+  }catch(e){setErr('Connect failed: '+(e&&e.message||e));}
+})();
+</script>
+</body>
+</html>

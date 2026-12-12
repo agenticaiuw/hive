@@ -209,6 +209,24 @@ fn main() {
             },
             None => fail("usage: hive join <hive://endpoint_id#code>".into()),
         },
+        Some("sync") => {
+            let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let slug = hive_protocol::infer_project(&dir.to_string_lossy());
+            if slug.is_empty() { fail("Give a project folder to sync.".into()); }
+            match hive_protocol::sync::pack(&dir).and_then(|snap| mcp::call("POST", &format!("/api/projects/{}/sync", harness::urlencode(&slug)), Some(&snap), 120)) {
+                Ok(v) => println!("Synced `{slug}` to Hive Server ({}).", v["path"].as_str().unwrap_or("ok")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("pull") => {
+            let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let slug = args.get(1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| hive_protocol::infer_project(&dir.to_string_lossy()));
+            if slug.is_empty() { fail("usage: hive pull [project] [folder]".into()); }
+            match mcp::call("GET", &format!("/api/projects/{}/sync", harness::urlencode(&slug)), None, 120).and_then(|snap| hive_protocol::sync::apply(&dir, &snap)) {
+                Ok(v) => println!("Pulled `{slug}` from Hive Server into {} ({} files, {}B patch).", dir.display(), v["files_synced"], v["patch_bytes"]),
+                Err(e) => fail(e),
+            }
+        }
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None | Some("daemon") => {
             #[allow(unused_variables)]

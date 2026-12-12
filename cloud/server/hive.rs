@@ -923,6 +923,7 @@ impl Hive {
             "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",
             args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx),
         );
+        let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);
         let tid = self.add_task(
             rid,
             &json!({
@@ -932,14 +933,30 @@ impl Hive {
                 "nodes": nodes,
                 "level": s(&b["level"]),
                 "provider": s(&b["provider"]),
+                "model": s(&b["model"]),
+                "effort": s(&b["effort"]),
                 "mode": "direct",
             }),
         );
         self.log(0, tid, 0, "owner", prompt.trim());
+        if delay_mins > 0 {
+            let msg = format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)");
+            self.db.run("update tasks set status='queued', progress=?, updated=? where id=?", args!(msg.clone(), now(), tid));
+            self.log(0, tid, 0, "hive", &msg);
+            self.bump();
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs((delay_mins as u64) * 60));
+                if me.db.get("select status from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["status"]) == "queued") {
+                    me.start_agent(tid);
+                }
+            });
+            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "queued", "delay_minutes": delay_mins}));
+        }
         self.bump();
         let me = self.clone();
         std::thread::spawn(move || me.start_agent(tid));
-        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open"}))
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "delay_minutes": 0}))
     }
 
     fn agent_for_session(&self, name: &str, task: i64) -> i64 {
@@ -1045,6 +1062,9 @@ impl Hive {
             } else {
                 format!("- Shell. Shared files: {}.", self.state.join("files").display())
             };
+            if !proj.is_empty() && self.project_dir(&proj).is_ok_and(|d| d.is_dir()) {
+                t += &format!("\n- Synced project workspace (`{proj}`) is already checked out in your working directory ({}).", self.cwd(task).display());
+            }
         }
         if nodes.iter().any(|n| n == "hive") {
             if let Some(repo) = &self.repo {
@@ -1112,13 +1132,40 @@ impl Hive {
         self.bump();
     }
 
+    pub fn project_dir(&self, slug: &str) -> Result<PathBuf, String> {
+        let clean = slug.trim();
+        if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
+            return Err("Give a valid project slug.".into());
+        }
+        Ok(self.state.join("work").join(clean))
+    }
+
     fn cwd(&self, task: &Value) -> PathBuf {
-        let cwd = match &self.repo {
-            Some(r) if list(&task["nodes"]).iter().any(|n| n == "hive") => r.clone(),
-            _ => self.state.join("work").join(s(&task["id"])),
+        let proj = s(&task["project"]);
+        let cwd = if let Some(r) = &self.repo {
+            if list(&task["nodes"]).iter().any(|n| n == "hive") { r.clone() } else { self.project_cwd(&proj, &s(&task["id"])) }
+        } else {
+            self.project_cwd(&proj, &s(&task["id"]))
         };
         std::fs::create_dir_all(&cwd).ok();
         cwd
+    }
+
+    fn project_cwd(&self, proj: &str, task_id: &str) -> PathBuf {
+        if !proj.is_empty() {
+            if let Ok(dir) = self.project_dir(proj) {
+                if dir.is_dir() {
+                    return dir;
+                }
+            }
+            if let Some(p) = self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj)).map(|r| s(&r["path"])).filter(|p| !p.is_empty()) {
+                let pb = PathBuf::from(&p);
+                if pb.is_dir() {
+                    return pb;
+                }
+            }
+        }
+        self.state.join("work").join(task_id)
     }
 
     fn kill_running(&self, agent: i64) {
@@ -1155,8 +1202,10 @@ impl Hive {
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
         let eng = self.resolve_engine(&s(&task["provider"]))?;
-        let ((model, effort), cwd, token) =
+        let ((def_model, def_effort), cwd, token) =
             (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
+        let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
+        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
@@ -1186,9 +1235,9 @@ impl Hive {
                     "--settings",
                     NO_HOOKS,
                     "--model",
-                    model,
+                    &model,
                     "--effort",
-                    effort,
+                    &effort,
                     "--append-system-prompt",
                     &sys,
                     "--mcp-config",
@@ -1212,7 +1261,7 @@ impl Hive {
                     "--skip-git-repo-check",
                     "--dangerously-bypass-approvals-and-sandbox",
                     "-m",
-                    model,
+                    &model,
                     "-c",
                     &format!("model_reasoning_effort=\"{effort}\""),
                     "-c",
@@ -1241,9 +1290,9 @@ impl Hive {
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
                     "--model",
-                    model,
+                    &model,
                     "--effort",
-                    effort,
+                    &effort,
                     "--json-schema",
                     &schema_file.to_string_lossy(),
                 ]);

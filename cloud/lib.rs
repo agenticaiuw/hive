@@ -76,8 +76,15 @@ pub fn hive_icons() -> Value {
     ])
 }
 
+pub fn tool_with_meta(name: &str, description: &str, props: Value, required: &[&str], meta: Option<Value>) -> Value {
+    let mut t = json!({"name":name,"description":description,"icons":hive_icons(),"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
+    if let Some(m) = meta {
+        t["_meta"] = m;
+    }
+    t
+}
 pub fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
-    json!({"name":name,"description":description,"icons":hive_icons(),"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+    tool_with_meta(name, description, props, required, None)
 }
 pub fn s(d: &str) -> Value {
     json!({ "type": "string", "description": d })
@@ -434,11 +441,36 @@ pub mod b64 {
 pub mod mcp {
     use serde_json::{json, Value};
     const VERSIONS: [&str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+    pub struct Resource {
+        pub uri: &'static str,
+        pub name: &'static str,
+        pub mime: &'static str,
+        pub text: &'static str,
+        pub meta: Value,
+    }
+    pub struct CallResult {
+        pub ok: bool,
+        pub text: String,
+        pub images: Vec<String>,
+        pub structured: Option<Value>,
+    }
     pub fn answer(
         m: &Value,
         instructions: &str,
         tools: impl FnOnce() -> Vec<Value>,
         call: impl FnOnce(&str, &Value) -> (bool, String, Vec<String>),
+    ) -> Option<Value> {
+        answer_with_apps(m, instructions, tools, &[], |n, a| {
+            let (ok, text, images) = call(n, a);
+            CallResult { ok, text, images, structured: None }
+        })
+    }
+    pub fn answer_with_apps(
+        m: &Value,
+        instructions: &str,
+        tools: impl FnOnce() -> Vec<Value>,
+        resources: &[Resource],
+        call: impl FnOnce(&str, &Value) -> CallResult,
     ) -> Option<Value> {
         let id = m.get("id").cloned()?;
         let ok = |mut r: Value| {
@@ -454,7 +486,11 @@ pub mod mcp {
             }
         }
         let info = json!({"name":"hive","version":crate::VERSION,"websiteUrl":"https://github.com/agenticaiuw/hive","icons":crate::hive_icons()});
-        let mut caps = json!({"capabilities":{"tools":{}}});
+        let mut caps = if resources.is_empty() {
+            json!({"capabilities":{"tools":{}}})
+        } else {
+            json!({"capabilities":{"tools":{},"resources":{}}})
+        };
         if !instructions.is_empty() {
             caps["instructions"] = json!(instructions);
         }
@@ -472,16 +508,30 @@ pub mod mcp {
             }
             "ping" => ok(json!({})),
             "tools/list" => ok(json!({"tools":tools()})),
+            "resources/list" if !resources.is_empty() => {
+                let list: Vec<Value> = resources.iter().map(|r| json!({"uri":r.uri,"name":r.name,"mimeType":r.mime,"_meta":r.meta})).collect();
+                ok(json!({"resources":list}))
+            }
+            "resources/read" if !resources.is_empty() => {
+                let uri = m["params"]["uri"].as_str().unwrap_or("");
+                match resources.iter().find(|r| r.uri == uri) {
+                    Some(r) => ok(json!({"contents":[{"uri":r.uri,"mimeType":r.mime,"text":r.text,"_meta":r.meta}]})),
+                    None => err(-32602, format!("Unknown resource: {uri}"), Value::Null),
+                }
+            }
             "tools/call" => {
-                let (success, text, images) =
-                    call(m["params"]["name"].as_str().unwrap_or(""), &m["params"]["arguments"]);
-                let mut content = vec![json!({"type":"text","text":text})];
-                for u in &images {
+                let res = call(m["params"]["name"].as_str().unwrap_or(""), &m["params"]["arguments"]);
+                let mut content = vec![json!({"type":"text","text":res.text})];
+                for u in &res.images {
                     if let Some((mime, data)) = u.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
                         content.push(json!({"type":"image","data":data,"mimeType":mime}));
                     }
                 }
-                ok(json!({"content":content,"isError":!success}))
+                let mut out = json!({"content":content,"isError":!res.ok});
+                if let Some(sc) = res.structured {
+                    out["structuredContent"] = sc;
+                }
+                ok(out)
             }
             meth => err(-32601, format!("Hive has no {meth}"), Value::Null),
         }
@@ -553,6 +603,158 @@ pub mod mcp {
                 true
             );
             assert_eq!(a(json!({"id":5,"method":"resources/list"})).unwrap()["error"]["code"], -32601);
+        }
+    }
+}
+
+pub mod sync {
+    use serde_json::{json, Value};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const MAX_PATCH: usize = 2 * 1024 * 1024;
+    const MAX_FILE: usize = 256 * 1024;
+    const MAX_FILES_TOTAL: usize = 2 * 1024 * 1024;
+
+    pub fn is_safe_rel(rel: &str) -> bool {
+        let r = rel.trim();
+        if r.is_empty() || r.starts_with('/') || r.starts_with('\\') || r.contains('\\') || r.contains(':') {
+            return false;
+        }
+        let low = r.to_ascii_lowercase();
+        for seg in low.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" || seg == ".hive" {
+                return false;
+            }
+            if seg == ".env" || seg.starts_with(".env.") || seg.ends_with(".pem") || seg.ends_with(".key") || seg.ends_with(".p12") || seg.starts_with("id_rsa") || seg.starts_with("id_ed25519") || seg.contains("secret") || seg.contains("credential") {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    pub fn pack(dir: &Path) -> Result<Value, String> {
+        if !dir.is_dir() {
+            return Err(format!("Folder does not exist: {}", dir.display()));
+        }
+        let is_git = git_out(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
+        let remote = if is_git { git_out(dir, &["remote", "get-url", "origin"]).unwrap_or_default() } else { String::new() };
+        let branch = if is_git { git_out(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default() } else { String::new() };
+        let commit = if is_git { git_out(dir, &["rev-parse", "HEAD"]).unwrap_or_default() } else { String::new() };
+        let patch = if is_git {
+            let out = Command::new("git").arg("-C").arg(dir).args(["diff", "HEAD", "--binary"]).output().ok().filter(|o| o.status.success()).map(|o| o.stdout).unwrap_or_default();
+            if out.len() > MAX_PATCH {
+                return Err("Uncommitted diff exceeds 2 MB limit; commit large changes first.".into());
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        } else {
+            String::new()
+        };
+        let mut files = Vec::new();
+        let mut total = 0usize;
+        if is_git {
+            if let Some(list) = git_out(dir, &["ls-files", "--others", "--exclude-standard"]) {
+                for rel in list.lines().take(200) {
+                    if !is_safe_rel(rel) { continue; }
+                    let p = dir.join(rel);
+                    let Ok(meta) = std::fs::metadata(&p) else { continue };
+                    if !meta.is_file() || meta.len() as usize > MAX_FILE { continue; }
+                    let Ok(bytes) = std::fs::read(&p) else { continue };
+                    if total + bytes.len() > MAX_FILES_TOTAL { break; }
+                    total += bytes.len();
+                    files.push(json!({"path": rel, "b64": crate::b64::encode(&bytes)}));
+                }
+            }
+        }
+        Ok(json!({"is_git": is_git, "remote": remote, "branch": branch, "commit": commit, "patch": patch, "files": files}))
+    }
+
+    pub fn apply(dir: &Path, snap: &Value) -> Result<Value, String> {
+        let remote = snap["remote"].as_str().unwrap_or("").trim();
+        let branch = snap["branch"].as_str().unwrap_or("").trim();
+        let commit = snap["commit"].as_str().unwrap_or("").trim();
+        if !dir.exists() {
+            if !remote.is_empty() {
+                if let Some(parent) = dir.parent() { std::fs::create_dir_all(parent).ok(); }
+                let st = Command::new("git").args(["clone", remote]).arg(dir).status().map_err(|e| format!("git clone failed: {e}"))?;
+                if !st.success() { return Err(format!("git clone {remote} failed")); }
+            } else {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        if dir.join(".git").exists() {
+            if !remote.is_empty() {
+                let _ = Command::new("git").arg("-C").arg(dir).args(["fetch", "--all", "--prune"]).status();
+            }
+            let target = if !branch.is_empty() && branch != "HEAD" { branch } else { commit };
+            if !target.is_empty() {
+                let ok = Command::new("git").arg("-C").arg(dir).args(["checkout", target]).status().is_ok_and(|s| s.success());
+                if !ok && !branch.is_empty() && branch != "HEAD" {
+                    let _ = Command::new("git").arg("-C").arg(dir).args(["checkout", "-B", branch, &format!("origin/{branch}")]).status();
+                }
+            }
+            if !commit.is_empty() && git_out(dir, &["cat-file", "-t", commit]).as_deref() == Some("commit") {
+                let _ = Command::new("git").arg("-C").arg(dir).args(["reset", "--hard", commit]).status();
+            }
+        }
+        let patch = snap["patch"].as_str().unwrap_or("");
+        if !patch.trim().is_empty() && dir.join(".git").exists() {
+            let apply_args = |extra: &[&str]| -> bool {
+                let Ok(mut child) = Command::new("git").arg("-C").arg(dir).arg("apply").args(extra).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() else { return false };
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(patch.as_bytes());
+                }
+                child.wait().is_ok_and(|s| s.success())
+            };
+            if !apply_args(&["--allow-empty", "--whitespace=nowarn"]) && !apply_args(&["--3way", "--whitespace=nowarn"]) {
+                return Err("Could not apply uncommitted patch cleanly onto server checkout.".into());
+            }
+        }
+        let mut files_synced = 0usize;
+        for f in snap["files"].as_array().into_iter().flatten() {
+            let rel = f["path"].as_str().unwrap_or("");
+            if !is_safe_rel(rel) { continue; }
+            let Some(bytes) = f["b64"].as_str().and_then(crate::b64::decode) else { continue };
+            let dst = dir.join(rel);
+            if let Some(parent) = dst.parent() { std::fs::create_dir_all(parent).ok(); }
+            if std::fs::write(&dst, bytes).is_ok() { files_synced += 1; }
+        }
+        Ok(json!({"ok": true, "path": dir.to_string_lossy(), "branch": branch, "commit": commit, "files_synced": files_synced, "patch_bytes": patch.len()}))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn packs_and_applies_git_diff_and_untracked_while_skipping_secrets() {
+            let root = std::env::temp_dir().join(format!("hive-sync-{}", std::process::id()));
+            std::fs::remove_dir_all(&root).ok();
+            let (src, dst) = (root.join("src"), root.join("dst"));
+            std::fs::create_dir_all(&src).unwrap();
+            let run = |d: &Path, a: &[&str]| assert!(Command::new("git").arg("-C").arg(d).args(a).status().unwrap().success());
+            run(&src, &["init", "-q"]);
+            std::fs::write(src.join("app.txt"), "v1\n").unwrap();
+            run(&src, &["add", "app.txt"]);
+            run(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+            assert!(Command::new("git").args(["clone", "-q"]).arg(&src).arg(&dst).status().unwrap().success());
+            std::fs::write(src.join("app.txt"), "v2-uncommitted\n").unwrap();
+            std::fs::write(src.join("new_note.txt"), "hello world").unwrap();
+            std::fs::write(src.join(".env"), "SECRET=123").unwrap();
+            let mut snap = pack(&src).unwrap();
+            assert_eq!(snap["files"].as_array().unwrap().len(), 1);
+            snap["files"].as_array_mut().unwrap().push(json!({"path":"../escape.txt","b64":"aGk="}));
+            let res = apply(&dst, &snap).unwrap();
+            assert_eq!(res["files_synced"], 1);
+            assert_eq!(std::fs::read_to_string(dst.join("app.txt")).unwrap(), "v2-uncommitted\n");
+            assert_eq!(std::fs::read_to_string(dst.join("new_note.txt")).unwrap(), "hello world");
+            assert!(!dst.join(".env").exists() && !root.join("escape.txt").exists());
+            std::fs::remove_dir_all(&root).ok();
         }
     }
 }

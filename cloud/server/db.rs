@@ -1731,7 +1731,7 @@ pub mod ops {
     /// Search the community marketplace of interfaces and add-ons (see `rank_addons` for the order).
     pub fn search_addons(query: &str) -> Value {
         let url = marketplace_url();
-        let mut items: Vec<Value> = ureq::get(&url)
+        let items: Vec<Value> = ureq::get(&url)
             .timeout(std::time::Duration::from_secs(5))
             .call()
             .ok()
