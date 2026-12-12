@@ -495,6 +495,11 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
             Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status from tasks where agent_id=? and status in ('working','needs')", args!(aid))}))
         }
+        ("GET", ["api", "device", "tools"]) => Res::json(&hive.device_tools()),
+        ("POST", ["api", "device", "call"]) => match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {
+            Ok((text, images)) => Res::json(&json!({"ok": true, "text": text, "images": images})),
+            Err(e) => Res::err(400, &e),
+        },
         ("POST", ["api", "reinstall"]) => match ops::reinstall(hive, Actor::owner(), b["pull"].as_bool().unwrap_or(true)) {
             Ok(v) => Res::json(&json!({"ok": true, "text": v.message, "message": v.message, "commit": v.commit, "previous": v.previous, "changes": v.changes})),
             Err(e) => Res::err(500, &e),
@@ -1064,6 +1069,10 @@ mod tests {
         let vs: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/voice/settings", &[], &[("authorization", &auth)], br#"{"run_on":"vm","auto_paste":true,"copy_clipboard":true}"#, "127.0.0.1")).body).unwrap();
         assert_eq!(vs["settings"]["run_on"], "vm");
         assert_eq!(handle(&hive, req("POST", "/api/voice/transcribe", &[], &[("authorization", &auth)], &[0u8; 64], "127.0.0.1")).status, 503);
+        // External harnesses can discover live device tools via GET /api/device/tools and reject non-device/hidden tools on POST /api/device/call.
+        let dt: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/device/tools", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert!(dt["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_devices"));
+        assert_eq!(handle(&hive, req("POST", "/api/device/call", &[], &[("authorization", &auth)], br#"{"tool":"mac_type_password","args":{}}"#, "127.0.0.1")).status, 400);
         std::fs::remove_dir_all(state).ok();
     }
 }

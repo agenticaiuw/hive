@@ -1707,6 +1707,47 @@ impl Hive {
         out
     }
 
+    pub fn device_tools(&self) -> Value {
+        let devices: Vec<Value> = self
+            .db
+            .all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by seen desc", &[])
+            .into_iter()
+            .map(|n| json!({"id": n["id"], "kind": n["kind"], "name": n["name"], "online": node_online(&n)}))
+            .collect();
+        let kinds = ["browser", "mac", "phone", "windows"].map(String::from);
+        let tools: Vec<Value> = self
+            .tools_for(&kinds)
+            .into_iter()
+            .filter(|t| {
+                let n = s(&t["name"]);
+                n.starts_with("browser_") || n.starts_with("mac_") || n.starts_with("phone_") || n.starts_with("windows_") || matches!(n.as_str(), "type_password" | "page_code")
+            })
+            .collect();
+        json!({"devices": devices, "tools": tools})
+    }
+
+    pub fn call_device_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &str) -> Result<(String, Vec<String>), String> {
+        let name = tool.trim();
+        let allowed = (name.starts_with("browser_") || name.starts_with("mac_") || name.starts_with("phone_") || name.starts_with("windows_") || matches!(name, "type_password" | "page_code"))
+            && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
+        if !allowed {
+            return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
+        }
+        let sname = if session.trim().is_empty() { "external:mcp" } else { session.trim() };
+        let (aid, tid) = self
+            .db
+            .get("select id, task_id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(sname))
+            .and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
+            .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
+        let had_lock = self.locks.lock().unwrap().values().any(|(h, _)| *h == aid);
+        let (ok, text, images) = self.run_tool(name, args, aid, tid);
+        let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
+        if hand_back || (!had_lock && name != "mac_take_over") {
+            self.locks.lock().unwrap().retain(|_, (h, _)| *h != aid);
+        }
+        if ok { Ok((text, images)) } else { Err(text) }
+    }
+
     pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
         let (id, kind) = (s(&node["id"]), s(&node["kind"]));
         if id == PHONE_ID && !hive_phone::connected() {

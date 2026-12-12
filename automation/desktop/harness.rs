@@ -888,7 +888,7 @@ pub mod mcp {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};
 
-    const INSTRUCTIONS: &str = "Use Hive MCP tools: add_task (single {title,quote} or batch tasks:[{title,quote},...] for multi-task prompts) and end_task as the single unified Task tracker for this session (syncs Hive & .hive/ledger.md), hand_off to delegate to another agent (pass provider='codex'|'claude'|'antigravity' + optional model/effort/folder to spawn GPT/Claude/Antigravity directly and visibly in Hive, or omit provider for Hive's orchestrator), add_rule/get_rules for scoped rules, objects(list|search|put|update|delete|feedback) for structured JSON collections & core bug/gap feedback, memory for facts/contacts/playbooks (never secrets), sessions(list|message) for A2A coordination, task_status to inspect tasks, reinstall to test/build/restart Hive Server.";
+    const INSTRUCTIONS: &str = "Use Hive MCP tools: device(action='list'|'call') to directly inspect/control the owner's live Safari/Chrome browser, Mac desktop/Calendar, iPhone, and Windows devices (returns screenshots inline) instead of asking the owner to check manually; add_task (single {title,quote} or batch tasks:[{title,quote},...] for multi-task prompts) and end_task as the single unified Task tracker for this session; hand_off to delegate to another agent (pass provider='codex'|'claude'|'antigravity' + optional model/effort/folder to spawn GPT/Claude/Antigravity directly and visibly in Hive, or omit provider for Hive's orchestrator); add_rule/get_rules for scoped rules; objects for structured JSON collections & core feedback; memory for facts/contacts/playbooks (never secrets); sessions for A2A coordination; task_status to inspect tasks; reinstall to test/build/restart Hive Server.";
 
     pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -914,6 +914,7 @@ pub mod mcp {
 
     fn tools() -> Vec<Value> {
         vec![
+            tool("device", "Control the owner's live connected devices directly from this session — Safari/Chrome browser (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), Mac desktop & Apple Calendar/Reminders (mac_ui, mac_screenshot, mac_input, mac_apple, mac_take_over), iPhone (phone_*), Windows (windows_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_ui, mac_apple, phone_screen"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
             tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] when the owner instructs multiple tasks in one prompt).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words")},"required":["title"]}},"request":n("Request id"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"session":s("Optional session/conversation id")}), &[]),
             tool("hand_off", "Hand work to another AI agent (set provider='codex'|'claude'|'antigravity' with optional model/effort/folder to spawn a live GPT/Claude/Antigravity agent visible on Hive's Board, locally in your repo or on Hive Server) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target agent: codex (or gpt) | claude | antigravity"),"model":s("Optional exact model, e.g. gpt-6.3-astra, claude-fable-5-2, gemini-4-neon"),"effort":s("Optional reasoning effort: low|medium|high|xhigh"),"folder":s("Optional local workspace folder for direct local execution"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Force execution on Hive Server instead of this local machine"},"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
             tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message.", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
@@ -940,7 +941,8 @@ pub mod mcp {
         }
     }
 
-    fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<String, String> {
+    fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<String>), String> {
+        let ok = |s: String| Ok((s, vec![]));
         let id = |k: &str| a[k].as_i64().ok_or(format!("give {k} as a number"));
         let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let scope = || {
@@ -976,6 +978,19 @@ pub mod mcp {
             ledger::sync(folder, project, &rs, &tasks);
         };
         match name {
+            "device" => match text("action").trim() {
+                "" | "list" => ok(serde_json::to_string(&hive("GET", "/api/device/tools", None)?).unwrap_or_default()),
+                "call" => {
+                    let tname = text("tool");
+                    if tname.trim().is_empty() { return Err("Give tool name (call device(action=\"list\") to see available tools).".into()); }
+                    let (_, _, _, agent_name) = resolve_ctx();
+                    let args = if a["args"].is_object() { a["args"].clone() } else { json!({}) };
+                    let r = hive("POST", "/api/device/call", Some(&json!({"tool": tname.trim(), "args": args, "session": agent_name})))?;
+                    let imgs: Vec<String> = r["images"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+                    Ok((r["text"].as_str().unwrap_or("OK").into(), imgs))
+                }
+                other => Err(format!("Unknown device action '{other}' (use list|call).")),
+            },
             "instructions" => {
                 // Backward-compatible alias for in-flight sessions; unified under Tasks.
                 let (_, _, sess_id, _) = resolve_ctx();
@@ -983,22 +998,22 @@ pub mod mcp {
                 match act.trim() {
                     "" | "list" => {
                         let items = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(&sess_id)), None)?.as_array().cloned().unwrap_or_default();
-                        Ok(if items.is_empty() { "No open Tasks for this session.".into() } else { items.iter().map(|t| format!("- [ ] #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or("working"), t["title"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n") })
+                        ok(if items.is_empty() { "No open Tasks for this session.".into() } else { items.iter().map(|t| format!("- [ ] #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or("working"), t["title"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n") })
                     }
                     "done" | "open" | "drop" | "dropped" => {
                         let (iid, st) = (id("id")?, if act.trim() == "drop" { "dropped" } else { act.trim() });
                         hive("PATCH", &format!("/api/instructions/{iid}"), Some(&json!({"status":st,"note":text("note")})))?;
-                        Ok(format!("Legacy instruction #I{iid} marked {st}. Use add_task/end_task going forward."))
+                        ok(format!("Legacy instruction #I{iid} marked {st}. Use add_task/end_task going forward."))
                     }
                     _ => Err("Instructions are unified into Tasks — use add_task and end_task.".into()),
                 }
             }
             "sessions" => match text("action").trim() {
-                "" | "list" => Ok(serde_json::to_string(&hive("GET", "/api/sessions", None)?).unwrap_or_default()),
+                "" | "list" => ok(serde_json::to_string(&hive("GET", "/api/sessions", None)?).unwrap_or_default()),
                 "message" => {
                     let tid = id("task")?;
                     hive("POST", &format!("/api/tasks/{tid}/message"), Some(&json!({"text":format!("[from {}]: {}", me.name, text("text"))})))?;
-                    Ok(format!("Delivered message to session #{tid}."))
+                    ok(format!("Delivered message to session #{tid}."))
                 }
                 other => Err(format!("Unknown sessions action '{other}' (use list|message).")),
             },
@@ -1014,7 +1029,7 @@ pub mod mcp {
                     sync_ledger(&folder, &project, &sess_id);
                     let list: Vec<String> = res["tasks"].as_array().into_iter().flatten().map(|t| format!("#{} {}", t["id"], t["title"].as_str().unwrap_or(""))).collect();
                     let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
-                    return Ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task as each finishes.", items.len()));
+                    return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task as each finishes.", items.len()));
                 }
                 let title = text("title");
                 if title.trim().is_empty() { return Err("Give title (or tasks: [{title, quote}, ...]).".into()); }
@@ -1025,7 +1040,7 @@ pub mod mcp {
                 };
                 let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"agent":agent_name,"project":project,"mode":"external","title":title,"quote":quote,"nodes":[crate::os::KIND]})))?;
                 sync_ledger(&folder, &project, &sess_id);
-                Ok(format!("Task #{} is saved in Hive, and it's yours. When it ends, call end_task.", t["id"]))
+                ok(format!("Task #{} is saved in Hive, and it's yours. When it ends, call end_task.", t["id"]))
             }
             "hand_off" => {
                 let (folder, project, _, _) = resolve_ctx();
@@ -1055,11 +1070,11 @@ pub mod mcp {
                         let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who":"progress","progress":format!("Running local {spec} in {folder}…"),"text":format!("Handed off from {} to local {spec} in `{folder}`.", me.name)})));
                         #[cfg(not(test))]
                         spawn_local_agent(tid, prov.to_string(), model, effort, folder.clone(), full_prompt);
-                        return Ok(format!("Spawned local {spec} agent as Hive task #{tid} in `{folder}` — visible live on Hive's Board. Check progress/result with task_status(task={tid})."));
+                        return ok(format!("Spawned local {spec} agent as Hive task #{tid} in `{folder}` — visible live on Hive's Board. Check progress/result with task_status(task={tid})."));
                     }
                     let s_res = hive("POST", "/api/sessions", Some(&json!({"prompt":full_prompt,"title":title,"folder":folder,"project":project,"provider":prov,"model":model,"effort":effort,"node":crate::os::KIND})))?;
                     let tid = s_res["id"].as_i64().unwrap_or(0);
-                    return Ok(format!("Spawned Hive direct {prov} agent as task #{tid} — visible live on Hive's Board. Follow it with task_status(task={tid}) or message via sessions(action=\"message\", task={tid})."));
+                    return ok(format!("Spawned Hive direct {prov} agent as task #{tid} — visible live on Hive's Board. Follow it with task_status(task={tid}) or message via sessions(action=\"message\", task={tid})."));
                 }
                 let target = match a.get("task") {
                     Some(v) => format!("Message Hive task #{}: ", v.as_i64().filter(|n| *n > 0).ok_or("give task as a positive number")?),
@@ -1069,20 +1084,20 @@ pub mod mcp {
                 let tasks: Vec<String> = r["tasks"].as_array().into_iter().flatten().map(|t| format!("- #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""))).collect();
                 let mut out = format!("Hive has it as request #{}. Its orchestrator says: {}", r["id"], r["reply"].as_str().unwrap_or("(still planning)"));
                 if !tasks.is_empty() { out += &format!("\nTasks:\n{}", tasks.join("\n")); }
-                Ok(out + &format!("\nFollow it with task_status (request {}, or a task's id).", r["id"]))
+                ok(out + &format!("\nFollow it with task_status (request {}, or a task's id).", r["id"]))
             }
             "end_task" => {
                 hive("POST", &format!("/api/tasks/{}/end", id("task")?), Some(&json!({"done":a["done"]==true,"outcome":text("outcome"),"why":text("why"),"need":text("need")})))?;
                 let (folder, project, sess_id, _) = resolve_ctx();
                 sync_ledger(&folder, &project, &sess_id);
-                Ok("Recorded in Hive.".into())
+                ok("Recorded in Hive.".into())
             }
             "task_status" => {
                 let line = |t: &Value| format!("#{} [{}] {}", t["id"], t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""));
                 let Some(task) = a["task"].as_i64() else {
-                    if let Some(req) = a["request"].as_i64() { return Ok(hive("GET", &format!("/api/requests/{req}"), None)?.to_string()); }
+                    if let Some(req) = a["request"].as_i64() { return ok(hive("GET", &format!("/api/requests/{req}"), None)?.to_string()); }
                     let open: Vec<String> = hive("GET", "/api/state", None)?["tasks"].as_array().into_iter().flatten().map(line).collect();
-                    return Ok(if open.is_empty() { "The owner has no open tasks.".into() } else { open.join("\n") });
+                    return ok(if open.is_empty() { "The owner has no open tasks.".into() } else { open.join("\n") });
                 };
                 let r = hive("GET", &format!("/api/tasks/{task}"), None)?;
                 let t = &r["task"];
@@ -1093,7 +1108,7 @@ pub mod mcp {
                 }
                 let log = r["log"].as_array().cloned().unwrap_or_default();
                 for l in &log[log.len().saturating_sub(10)..] { out += &format!("\n{}: {}", l["who"].as_str().unwrap_or(""), l["text"].as_str().unwrap_or("").chars().take(500).collect::<String>()); }
-                Ok(out)
+                ok(out)
             }
             "add_rule" => {
                 let mut body = json!({"scope":text("scope"),"text":text("rule"),"quote":text("quote")});
@@ -1101,25 +1116,25 @@ pub mod mcp {
                 let chk = text("check_cmd");
                 if !chk.trim().is_empty() { body["check_cmd"] = json!(chk.trim()); }
                 if a["when"].is_object() { body["when"] = a["when"].clone(); }
-                Ok(format!("Rule R{} is saved; every agent follows it now.", hive("POST", "/api/rules", Some(&body))?["id"]))
+                ok(format!("Rule R{} is saved; every agent follows it now.", hive("POST", "/api/rules", Some(&body))?["id"]))
             }
             "get_rules" => {
                 let (folder, project) = scope();
                 let r = rules(&hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None)?);
-                Ok(if r.is_empty() { "The owner has no rules for here.".into() } else { format!("The owner's rules here (follow every one):\n{r}") })
+                ok(if r.is_empty() { "The owner has no rules for here.".into() } else { format!("The owner's rules here (follow every one):\n{r}") })
             }
-            "memory" => Ok(serde_json::to_string(&hive("POST", "/api/memory", Some(a))?).unwrap_or_default()),
+            "memory" => ok(serde_json::to_string(&hive("POST", "/api/memory", Some(a))?).unwrap_or_default()),
             "objects" => match text("action").trim() {
-                "" | "list" | "search" => Ok(serde_json::to_string(&hive("GET", &format!("/api/objects?kind={}&scope={}&status={}&q={}", urlencode(&text("kind")), urlencode(&text("scope")), urlencode(&text("status")), urlencode(&text("query"))), None)?).unwrap_or_default()),
-                "put" => Ok(serde_json::to_string(&hive("POST", "/api/objects", Some(a))?).unwrap_or_default()),
-                "update" => Ok(serde_json::to_string(&hive("PATCH", &format!("/api/objects/{}", id("id")?), Some(a))?).unwrap_or_default()),
-                "delete" => { hive("DELETE", &format!("/api/objects/{}", id("id")?), None)?; Ok("Deleted object.".into()) }
-                "feedback" => Ok(format!("Logged feedback #{}.", hive("POST", "/api/feedback", Some(&json!({"category":text("category"),"summary":text("title"),"detail":text("detail"),"component":text("component")})))?["id"])),
+                "" | "list" | "search" => ok(serde_json::to_string(&hive("GET", &format!("/api/objects?kind={}&scope={}&status={}&q={}", urlencode(&text("kind")), urlencode(&text("scope")), urlencode(&text("status")), urlencode(&text("query"))), None)?).unwrap_or_default()),
+                "put" => ok(serde_json::to_string(&hive("POST", "/api/objects", Some(a))?).unwrap_or_default()),
+                "update" => ok(serde_json::to_string(&hive("PATCH", &format!("/api/objects/{}", id("id")?), Some(a))?).unwrap_or_default()),
+                "delete" => { hive("DELETE", &format!("/api/objects/{}", id("id")?), None)?; ok("Deleted object.".into()) }
+                "feedback" => ok(format!("Logged feedback #{}.", hive("POST", "/api/feedback", Some(&json!({"category":text("category"),"summary":text("title"),"detail":text("detail"),"component":text("component")})))?["id"])),
                 other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
             },
             "reinstall" => {
                 let r = hive("POST", "/api/reinstall", Some(&json!({"pull": a["pull"].as_bool().unwrap_or(true)})))?;
-                Ok(r["text"].as_str().or(r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
+                ok(r["text"].as_str().or(r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
             }
             _ => Err(format!("Hive has no tool {name}")),
         }
@@ -1193,14 +1208,14 @@ pub mod mcp {
             if client.is_some() || m["method"] == "tools/call" { *me = Some(Session::new(client.unwrap_or(""), folder.into())); }
         }
         hive_protocol::mcp::answer(m, INSTRUCTIONS, tools, |name, a| match run(name, a, me.as_ref().expect("named"), hive) {
-            Ok(t) => (true, t, vec![]),
+            Ok((t, imgs)) => (true, t, imgs),
             Err(e) => (false, e, vec![]),
         })
     }
 
     pub fn serve() {
         let folder = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p == "/api/reinstall" { 600 } else if p.ends_with("wait=1") { 430 } else { 30 });
+        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p == "/api/reinstall" { 600 } else if p.ends_with("wait=1") { 430 } else if p == "/api/device/call" { 120 } else { 30 });
         let mut me = Session::claude(std::env::var("CLAUDE_CODE_SESSION_ID").ok(), &folder);
         let mut out = std::io::stdout().lock();
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -1239,6 +1254,8 @@ pub mod mcp {
                     "/api/objects" => json!({"id":19,"kind":"flight_watch","title":"MSN-SFO"}),
                     p if p.starts_with("/api/objects?") => json!({"objects":[{"id":19,"kind":"flight_watch","title":"MSN-SFO"}]}),
                     "/api/feedback" => json!({"id":21}),
+                    "/api/device/tools" => json!({"devices":[{"id":"b1","kind":"browser","name":"Safari on Mac","online":true}],"tools":[{"name":"browser_screenshot"}]}),
+                    "/api/device/call" => json!({"ok":true,"text":"Captured Safari tab.","images":["data:image/png;base64,iVBORw0KGgo="]}),
                     "/api/reinstall" => json!({"ok":true,"text":"Verified workspace tests and built at abc123."}),
                     _ => return Err("Hive refused".into()),
                 })
@@ -1246,7 +1263,7 @@ pub mod mcp {
             let mut me = None;
             let mut send = |m: Value| handle(&m, &mut me, "/work/my app", &hive).unwrap();
             assert!(send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}})).to_string().contains("add_task"));
-            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 10);
+            assert_eq!(send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().len(), 11);
             let mut tool = |n: &str, a: Value| {
                 let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}}));
                 (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
@@ -1277,6 +1294,10 @@ pub mod mcp {
             assert!(tool("objects", json!({"action":"put","kind":"flight_watch","title":"MSN-SFO"})).1.contains("MSN-SFO"));
             assert!(tool("objects", json!({"action":"feedback","title":"Hook gap","component":"hooks"})).1.contains("#21"));
             assert!(tool("reinstall", json!({})).1.contains("abc123"));
+            assert!(tool("device", json!({"action":"list"})).1.contains("Safari on Mac"));
+            let shot = send(json!({"id":4,"method":"tools/call","params":{"name":"device","arguments":{"action":"call","tool":"browser_screenshot","args":{}}}}));
+            assert_eq!(shot["result"]["content"][1]["type"], "image");
+            assert_eq!(shot["result"]["content"][1]["mimeType"], "image/png");
             let calls = calls.into_inner();
             assert!(calls[0].1["agent"].as_str().unwrap().starts_with("codex-mcp:"));
             let sent = &calls.iter().find(|c| c.0 == "POST /api/requests?wait=1").unwrap().1["context"];
