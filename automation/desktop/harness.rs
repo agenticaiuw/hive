@@ -489,6 +489,11 @@ pub mod hook {
     fn stop_bucket() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0)
     }
+    fn heartbeat_due(seen_file: Option<&Path>, session: &str) -> bool {
+        if session.is_empty() { return false; }
+        let bucket = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 45).unwrap_or(0);
+        seen_file.is_none_or(|p| !already_seen(p, &format!("hb:{session}:{bucket}")))
+    }
     fn open_task_lines(rows: &[Value]) -> String {
         rows.iter().take(15)
             .map(|t| format!("- [ ] #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or("working"), t["title"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(220).collect::<String>()))
@@ -535,6 +540,9 @@ pub mod hook {
         let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
 
         if event == "PreToolUse" {
+            if heartbeat_due(seen_file, session) {
+                let _ = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None);
+            }
             if agy { return None; }
             let target = touched_path(e, &folder);
             if target.is_empty() { return None; }
@@ -600,6 +608,7 @@ pub mod hook {
                 let msg = "Your uncommitted diff adds >300 lines with 0 deletions. Run a quick code-simplifier pass: consolidate repeated helpers, remove replaced/legacy code, and verify tests before stopping.";
                 return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
             }
+            let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None);
             return None;
         }
 
@@ -653,7 +662,7 @@ pub mod hook {
             }
             return emit(agy, out_event, &out);
         }
-        if !session.is_empty() && inv == 0 {
+        if !session.is_empty() && (inv == 0 || heartbeat_due(seen_file, session)) {
             if let Ok(r) = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None) {
                 for m in r["messages"].as_array().into_iter().flatten() { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             }

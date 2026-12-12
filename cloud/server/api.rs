@@ -488,7 +488,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "node", "result"]) => { hive.db.run("update calls set status='done', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0))); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "inbox"]) => {
             let aid = hive.db.get("select id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(req.q("session"))).and_then(|r| r["id"].as_i64()).unwrap_or(0);
-            if aid > 0 { hive.external_check_in(aid); }
+            if aid > 0 {
+                if req.q("idle") == "1" { hive.external_idle(aid); } else { hive.external_check_in(aid); }
+            }
             let rows = hive.db.all("select id,to_agent as agent_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
             hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
             Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status from tasks where agent_id=? and status in ('working','needs')", args!(aid))}))

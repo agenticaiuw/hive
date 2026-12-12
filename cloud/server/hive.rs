@@ -605,8 +605,16 @@ impl Hive {
     }
 
     pub fn external_check_in(&self, agent: i64) {
-        self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where id=agents.task_id and status in ('idle','working'))", args!(now(), agent));
-        self.db.run("update tasks set status='working', updated=? where agent_id=? and id=(select task_id from agents where id=?) and status in ('idle','working')", args!(now(), agent, agent));
+        let was_idle = self.db.get("select status from agents where id=? and kind='claude'", args!(agent)).is_some_and(|r| s(&r["status"]) != "working");
+        self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where agent_id=agents.id and status in ('idle','working'))", args!(now(), agent));
+        self.db.run("update tasks set status='working', updated=? where agent_id=? and status in ('idle','working')", args!(now(), agent));
+        if was_idle { self.bump(); }
+    }
+
+    pub fn external_idle(&self, agent: i64) {
+        self.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(now(), agent));
+        self.db.run("update agents set status='idle', updated=? where id=? and kind='claude' and status='working'", args!(now(), agent));
+        self.bump();
     }
 
     pub(crate) fn reconcile_statuses(&self) {
@@ -672,10 +680,10 @@ impl Hive {
 
     fn tick(self: &Arc<Self>) {
         self.reconcile_statuses();
-        self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 120_000));
+        self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 300_000));
         self.db.run(
             "update agents set status='idle' where kind='claude' and status='working' and coalesce(updated,at,0)<?",
-            args!(now() - 120_000),
+            args!(now() - 300_000),
         );
         self.db.run(
             "update tasks set status='dropped', updated=? where status='idle' and coalesce(updated,at,0)<?",
