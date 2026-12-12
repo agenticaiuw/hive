@@ -1989,29 +1989,46 @@ impl Hive {
     fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
             let site = s(&a["site"]);
-            return Some(("payment_card", format!("Enter saved payment card '{}' ({}) — one-way door", if site.is_empty() { "default" } else { &site }, s(&a["field"]))));
+            return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));
         }
         if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
-            return Some(("delete_apple", format!("Delete Apple {} ({}) — one-way door", s(&a["action"]), s(&a["external_id"]))));
+            return Some(("delete_apple", format!("Delete an Apple {}. This removes it from your synced devices.", s(&a["action"]).trim_start_matches("delete_"))));
         }
         if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
             let cmd = s(&a["command"]);
             let low = cmd.to_ascii_lowercase();
-            let destructive_rm = (low.contains("rm -rf") || low.contains("rm -fr"))
-                && (low.contains(" /") || low.contains(" ~") || low.contains("$home") || low.contains(".."));
+            let rm = low.find("rm -rf").or_else(|| low.find("rm -fr")).filter(|_| {
+                [" /", " ~", "$home", "..", "\"/", "'/"].iter().any(|p| low.contains(p))
+            });
             let force_push = low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"));
-            let sql_drop = low.contains("drop table") || low.contains("drop database");
             let outbound_send = (low.contains("osascript") && (low.contains("messages") || low.contains("mail")) && low.contains("send"))
                 || low.contains("sendmail ");
-            if destructive_rm || force_push || sql_drop || outbound_send {
-                return Some(("destructive_shell", format!("Run irreversible shell command ({}) — one-way door", short(&cmd, 120))));
+            let mut effects = Vec::new();
+            if let Some(start) = rm {
+                let target = cmd[start + 6..].split([';', '&', '|', '\n', '>', '<']).next().unwrap_or("").trim();
+                effects.push(format!("Delete files with {} ({}). This bypasses Trash.", &cmd[start..start + 6], short(target.trim_start_matches("-- "), 90)));
+            }
+            if force_push {
+                effects.push("Force-push Git changes. This can overwrite remote history.".into());
+            }
+            if low.contains("drop table") {
+                effects.push("Drop a database table. This deletes its records.".into());
+            }
+            if low.contains("drop database") {
+                effects.push("Drop a database. This deletes all its tables and records.".into());
+            }
+            if outbound_send {
+                effects.push("Send an outbound email or message. It may not be possible to recall it.".into());
+            }
+            if !effects.is_empty() {
+                return Some(("destructive_shell", effects.join(" ")));
             }
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
-            return Some(("install_addon", format!("Install external Hive add-on '{}' — one-way door", s(&a["slug"]))));
+            return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
         }
         if a["one_way_door"] == true {
-            return Some(("one_way_door", format!("Execute one-way door action on {name}")));
+            return Some(("one_way_door", format!("Run {name}. The agent flagged this action as irreversible.")));
         }
         None
     }
@@ -2056,8 +2073,9 @@ impl Hive {
         self.check_loop_breaker(agent, &loop_sig)?;
         if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
             let ph = Self::one_way_hash(name, a);
-            if !ops::consume_approval(self, &s(&a["approval_id"]), &ph) {
-                let row = ops::create_approval(self, task, agent, name, action, &summary, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
+            if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
+                let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
+                let row = ops::create_approval(self, task, agent, name, action, &summary, &detail, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
                 let aid = s(&row["id"]);
                 return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
             }
@@ -2999,6 +3017,7 @@ pub mod planner {
                     .unwrap_or_default();
                 let prog = {
                     let p = s(&task["progress"]);
+                    let p = ops::summary_text(&p);
                     if p.is_empty() {
                         String::new()
                     } else {
@@ -3006,7 +3025,7 @@ pub mod planner {
                     }
                 };
                 let ev = last
-                    .map(|l| format!(", last [{}]: {}", s(&l["who"]), short(&s(&l["text"]), 120)))
+                    .map(|l| format!(", last [{}]: {}", s(&l["who"]), short(ops::summary_text(&s(&l["text"])), 120)))
                     .unwrap_or_default();
                 let need = if s(&task["status"]) == "needs" && !s(&task["need"]).is_empty() {
                     format!(", needs: {}", short(&s(&task["need"]), 140))
@@ -3732,6 +3751,18 @@ mod tests {
     }
 
     #[test]
+    fn approval_explains_effects_and_keeps_the_full_script_in_details() {
+        let hive = mk(None);
+        let cmd = format!("STUDIO={}\nrm -rf \"$HOME/old clips\" && git push --force", "x".repeat(240));
+        let args = json!({"command":cmd});
+        hive.tool_inner("mac_shell", &args, 9, 0).unwrap_err();
+        let approval = &ops::list_approvals(&hive, "pending")[0];
+        assert_eq!(approval["detail"], cmd);
+        let summary = s(&approval["summary"]);
+        assert!(summary.contains("$HOME/old clips") && summary.contains("Force-push") && !summary.contains("STUDIO"));
+    }
+
+    #[test]
     fn one_way_door_requires_owner_nonce_and_loop_breaker_halts_repeats() {
         let hive = mk(None);
         // Even passing confirmed=true in JSON cannot bypass a one-way door without a server-minted owner approval nonce.
@@ -3740,7 +3771,8 @@ mod tests {
         assert!(err.contains("one-way door") && err.contains("approval=apr-"), "got: {err}");
         let aid = err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
         // Owner approves -> single-use consumption succeeds once, then replay is rejected!
-        ops::decide_approval(&hive, &aid, true).unwrap();
+        ops::decide_approval(&hive, &aid, &json!({"action":"approve"})).unwrap();
+        assert!(!ops::consume_approval(&hive, &aid, 42, &Hive::one_way_hash("type_password", &card)));
         let mut with_apr = card.clone();
         with_apr["approval_id"] = json!(aid.clone());
         let err2 = hive.tool_inner("type_password", &with_apr, 9, 0).unwrap_err();

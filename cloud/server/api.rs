@@ -259,9 +259,31 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
         ("GET", ["api", "state"]) => {
             let planning_folders = hive.planning_folders();
+            let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
+                case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
+                t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
+                t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
+                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,
+                case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
+                case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors,
+                (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,
+                substr(l.text,1,240) as last_log, l.who as last_log_who
+                from tasks t left join agents a on a.id=t.agent_id
+                left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done')
+                    and text not like '%{"%' order by id desc limit 1)
+                where coalesce(t.quote,'')!='Imported session' and (t.status!='done' or t.id in
+                    (select id from tasks where status='done' and coalesce(quote,'')!='Imported session' order by updated desc, id desc limit 40))
+                order by t.id desc"#, &[]);
+            for task in &mut tasks {
+                for key in ["progress", "last_log", "need", "outcome"] {
+                    if let Some(text) = task[key].as_str() {
+                        task[key] = json!(ops::summary_text(text));
+                    }
+                }
+            }
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
-                "tasks": hive.db.all("select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls, case when coalesce(t.agent_id,0)>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors, (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message, (select substr(text,1,240) from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log, (select who from log where task_id=t.id and who in ('agent','thinking','progress','tool-item','command') order by id desc limit 1) as last_log_who from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (t.status!='done' or t.id in (select id from tasks where status='done' and coalesce(quote,'')!='Imported session' order by updated desc, id desc limit 40)) order by t.id desc", &[]),
+                "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),
                 "instructions": [],
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
@@ -327,7 +349,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let aid = row["agent_id"].as_i64().unwrap_or(0);
             let (who, txt, prog) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]));
             if !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
-            let p = if !prog.trim().is_empty() { prog } else { hive_protocol::short(&txt, 240) };
+            let p = if !prog.trim().is_empty() { ops::summary_text(&prog).to_owned() }
+                else if matches!(who.as_str(), "command" | "tool-item" | "tool") { String::new() }
+                else { hive_protocol::short(ops::summary_text(&txt), 240) };
             if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(p, now(), tid)); }
             hive.bump();
             Res::json(&json!({"ok":true}))
@@ -394,7 +418,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "log"]) => Res::json(&json!(hive.db.all("select * from log where id > ? and (?=0 or request_id=?) order by id desc limit ?", args!(id_q(&req, "after"), id_q(&req, "request"), id_q(&req, "request"), req.q("limit").parse::<i64>().unwrap_or(300))))),
         ("GET", ["api", "rules"]) => Res::json(&json!(if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { hive.db.all("select * from rules where active=1 order by id", &[]) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) })),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
-        ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, b["approved"] == true), 400),
+        ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
         ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).map(|r| { if b.get("check_cmd").is_some() || b.get("when").is_some() { ops::set_rule_meta(hive, id(2), &s(&b["check_cmd"]), &b["when"]); } r }), 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
@@ -860,6 +884,14 @@ mod tests {
         assert_eq!(st2["planning"], false);
         assert_eq!(st2["planning_folders"], json!([]));
         assert_eq!(st2["tasks"][0]["status"], "working");
+        let raw = r#"{"arguments":{"command":"unfinished"#;
+        hive.log(1, 1, 0, "progress", "[working] Checked the folder");
+        hive.log(1, 1, 0, "tool-item", raw);
+        hive.db.run("update tasks set progress=? where id=1", args!(raw));
+        let preview = &get("/api/state", &[])["tasks"][0];
+        assert_eq!(preview["progress"], "");
+        assert_eq!(preview["last_log"], "Checked the folder");
+        assert_eq!(preview["last_log_who"], "progress");
         std::fs::remove_dir_all(state).ok();
     }
 
@@ -992,6 +1024,29 @@ mod tests {
     }
 
     #[test]
+    fn approval_guidance_reaches_only_the_requesting_session() {
+        let (hive, state) = test_hive("approval-guidance", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let task = |name: &str| hive.add_task(0, &json!({"title":"Publish","mode":"external","agent":name}));
+        let (first, second) = (task("codex:first"), task("codex:second"));
+        let request = |task| ops::create_approval(&hive, task, 0, "mac_shell", "destructive_shell", "Force-push Git changes", "same", "hash", "", "");
+        let a = request(first);
+        assert_ne!(a["id"], request(second)["id"]);
+        let path = format!("/api/approvals/{}/decide", s(&a["id"]));
+        let post = |body: &[u8]| handle(&hive, req("POST", &path, &[], &[("authorization", &auth)], body, "127.0.0.1"));
+        assert_eq!(post(br#"{"action":"unknown"}"#).status, 400);
+        assert_eq!(post(br#"{"comment":"Check with me first"}"#).status, 200);
+        assert_eq!(ops::list_approvals(&hive, "pending").len(), 2);
+        let denied = post(br#"{"action":"deny","comment":"Use a branch"}"#);
+        assert_eq!(serde_json::from_slice::<Value>(&denied.body).unwrap()["status"], "denied");
+        let inbox = hive.db.all("select to_task,text from messages where kind='inbox' order by id", &[]);
+        assert_eq!(inbox.len(), 2);
+        assert!(inbox.iter().all(|m| m["to_task"] == first));
+        assert!(s(&inbox[1]["text"]).contains("Use a branch"));
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
     fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
         let (hive, state) = test_hive("sec-approvals", true);
         let auth = format!("Bearer {}", new_token(&hive, "test"));
@@ -1003,16 +1058,23 @@ mod tests {
 
         // Approvals API + deterministic task receipt.
         let tid = hive.db.run("insert into tasks(request_id,title,quote,status,at,updated) values(0,'Deploy','deploy','working',1000,6000)", &[]);
-        let apr = ops::create_approval(&hive, tid, 1, "human_rescue", "rescue", "Touch ID needed on chase.com", "h1", "Safari", "https://chase.com");
+        let apr = ops::create_approval(&hive, tid, 1, "human_rescue", "rescue", "Touch ID needed on chase.com", "Safari|https://chase.com", "h1", "Safari", "https://chase.com");
         let aid = apr["id"].as_str().unwrap().to_string();
         let list: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/approvals", &[("status", "pending")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["target_url"], "https://chase.com");
-        let dec = handle(&hive, req("POST", &format!("/api/approvals/{aid}/decide"), &[], &[("authorization", &auth)], br#"{"approved":true}"#, "127.0.0.1"));
-        assert_eq!(dec.status, 200);
-        assert_eq!(serde_json::from_slice::<Value>(&dec.body).unwrap()["status"], "approved");
+        assert_eq!(list[0]["task_title"], "Deploy");
+        assert_eq!(list[0]["detail"], "Safari|https://chase.com");
         let td: Value = serde_json::from_slice(&handle(&hive, req("GET", &format!("/api/tasks/{tid}"), &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
         assert_eq!(td["receipt"]["elapsed_sec"], 5);
+        let decide = |body: &[u8]| handle(&hive, req("POST", &format!("/api/approvals/{aid}/decide"), &[], &[("authorization", &auth)], body, "127.0.0.1"));
+        assert_eq!(decide(br#"{"action":"comment","comment":" "}"#).status, 400);
+        assert_eq!(decide(br#"{"action":"comment","comment":"Wait for me"}"#).status, 200);
+        assert_eq!(ops::list_approvals(&hive, "pending").len(), 1);
+        assert!(hive.db.get("select id from log where task_id=? and who='owner' and text='Wait for me'", args!(tid)).is_some());
+        let dec = decide(br#"{"approved":true}"#);
+        assert_eq!(dec.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&dec.body).unwrap()["status"], "approved");
         // Add-on marketplace search + SHA-256 tamper rejection + One-Way Door gate on install_addon.
         let bad_addon = json!({"format":"hive-addon-v1","sha256":"0000","app":{"slug":"bad","title":"Bad","description":"","html":"<h1>x</h1>"}}).to_string().into_bytes();
         assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &bad_addon, "127.0.0.1")).status, 400);

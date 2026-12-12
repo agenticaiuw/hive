@@ -111,6 +111,7 @@ struct TaskItem: Identifiable, Equatable {
         if agentRole == "external" || mode == "external" || (agentRole != "worker" && name.contains(":") && harness != nil) { return harness ?? "External" }
         return mode == "direct" ? "Direct" : "Orchestrator"
     }
+    var harness: String { ["Orchestrator", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
     // The conversation it belongs to: tasks sharing an agent (or an outside harness session) are one session.
     var sessionKey: String? {
         if agentRole == "external" && !agentName.isEmpty { return "x:\(agentName)" }
@@ -121,6 +122,7 @@ struct TaskItem: Identifiable, Equatable {
 }
 struct ApprovalItem: Identifiable, Equatable {
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
+    let taskTitle: String, detail: String?
     var rescue: Bool { tool == "human_rescue" }
 }
 struct ObjectItem: Identifiable, Equatable {
@@ -153,6 +155,7 @@ final class IdeStore: ObservableObject {
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var harnesses: [HarnessItem] = []
+    @Published var deferredApprovals: Set<String> = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
@@ -438,12 +441,13 @@ final class IdeStore: ObservableObject {
                 }
                 if let ts = v["tasks"] as? [[String: Any]] {
                     let next = ts.map { r in
-                        TaskItem(
+                        func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
+                        return TaskItem(
                             id: r["id"] as? Int ?? 0, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
-                            need: r["need"] as? String ?? "", updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
-                            quote: r["quote"] as? String ?? "", outcome: r["outcome"] as? String ?? "",
-                            progress: r["progress"] as? String ?? "", lastLog: r["last_log"] as? String ?? "",
+                            need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
+                            quote: summary("quote"), outcome: summary("outcome"),
+                            progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
                             agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
@@ -458,7 +462,8 @@ final class IdeStore: ObservableObject {
                     let text = { (r: [String: Any], k: String) -> String in r[k] as? String ?? "" }
                     let next = rows.map { r in
                         ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
-                                     summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"))
+                                     summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
+                                     taskTitle: text(r, "task_title"), detail: r["detail"] as? String)
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
                 }
@@ -599,6 +604,11 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    nonisolated static func summary(_ text: String) -> String {
+        if text.range(of: "\\{\\s*\"", options: .regularExpression) != nil { return "" }
+        return text.hasPrefix("[working] ") ? String(text.dropFirst(10)) : text
+    }
+
     nonisolated static func liveActivity(who: String, text: String, progress: String) -> String {
         func compact(_ s: String) -> String {
             s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -667,6 +677,7 @@ final class IdeStore: ObservableObject {
             let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
             let text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             if hidden.contains(who) || text.isEmpty { continue }
+            if ["progress", "agent", "done", "needs you"].contains(who) && text.hasPrefix("{") && summary(text).isEmpty { continue }
             // These worker summaries repeat the detailed done/needs message in the task chat.
             // Older summaries may also contain the entire task brief as their title.
             if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }
@@ -689,6 +700,7 @@ final class IdeStore: ObservableObject {
             }
             let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
             let (label, detail) = v.isEmpty ? (String(text.split(separator: "\n").first ?? "").prefix(120) + "", "") : stepDetail(v)
+            if label.hasPrefix("{") && summary(label).isEmpty { continue }
             if who == "tool-item", let key = v["id"].map({ "\($0)" }) {
                 if let at = calls[key] { out[at].text = label; out[at].detail = detail; continue }
                 calls[key] = out.count
@@ -1144,10 +1156,12 @@ final class IdeStore: ObservableObject {
     func dismissTcc() { tccDismissed = true; if appBuild != 0 { defaults.set(appBuild, forKey: "tcc.dismissed") } }
     func openPrivacySettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)") { NSWorkspace.shared.open(url) } }
 
-    // A rescue is marked done (or dismissed); a one-way door is approved once (or denied).
-    func decide(_ a: ApprovalItem, approved: Bool) {
-        approvals.removeAll { $0.id == a.id }
-        Task { _ = await api("POST", "/api/approvals/\(a.id)/decide", body: ["approved": approved]); refreshState() }
+    func decide(_ a: ApprovalItem, action: String, comment: String) async -> Bool {
+        let body: [String: Any] = ["action": action, "approved": action == "approve", "comment": comment]
+        guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { return false }
+        if result["status"] as? String != "pending" { approvals.removeAll { $0.id == a.id } }
+        refreshState()
+        return true
     }
     // Bring forward what needs you: the exact browser tab when it's open, else the page in that app (or your browser), else the app.
     func jump(_ a: ApprovalItem) {
@@ -1461,6 +1475,14 @@ struct WorkspaceSearch: View {
     }
 }
 
+struct TaskStatus: View {
+    let t: TaskItem
+    var body: some View {
+        Tag(text: t.status == "needs" ? "Needs you" : t.status.capitalized,
+            color: t.status == "working" ? Ink.honey : t.status == "needs" ? Ink.alert : Ink.muted).fixedSize()
+    }
+}
+
 struct TopBar: View {
     @ObservedObject var s: IdeStore
     var body: some View {
@@ -1470,7 +1492,7 @@ struct TopBar: View {
             if chat && (s.selectedChat != nil || s.inFolder) {
                 Button("← Board") { s.openHive() }.buttonStyle(.plain).foregroundStyle(Ink.muted)
                 Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
-                if let t { Tag(text: t.status == "needs" ? "Needs you" : t.status.capitalized, color: t.status == "working" ? Ink.honey : t.status == "needs" ? Ink.alert : Ink.muted) }
+                if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
                 let count = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
                 Button { s.openHive() } label: {
@@ -1483,19 +1505,33 @@ struct TopBar: View {
             }
             Spacer(minLength: 8)
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
-            if chat && !s.inFolder {
-                if t != nil { tabButton("Dashboard", on: s.dashboard) { s.dashboard = true } }
-                tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
+            if t != nil && !s.inFolder {
+                HStack(spacing: 2) {
+                    tabButton("Workspace", on: s.dashboard) { s.dashboard = true }
+                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
+                }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
-            if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Drop") { s.dropSelectedTask() }.buttonStyle(Pill()) }
-            if s.inFolder {
-                filterPill("Changes (\(s.gitChanges.count))", active: s.showRight) { s.toggleChanges() }
-                IconButton(icon: "terminal", help: "Terminal", on: s.showTerm) { s.showTerm.toggle() }
-            }
+            Menu {
+                if let t, t.status == "needs" || IdeStore.active.contains(t.status) {
+                    Button("Drop") { s.dropSelectedTask() }
+                }
+                if t == nil && !s.inFolder { Button("Activity") { s.openHive(); s.dashboard = false } }
+                if s.inFolder {
+                    Button("Changes (\(s.gitChanges.count))") { s.toggleChanges() }
+                    Button("Terminal") { s.showTerm.toggle() }
+                }
+                if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
+                    Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                } else {
+                    Button("Open Folder…") { s.addProjectFolder() }
+                }
+                Divider()
+                Button("Apps") { s.show(.apps) }
+                Button("Accounts") { s.show(.accounts) }
+            } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
+            .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().help("More")
             Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
                 .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
-            IconButton(icon: "square.grid.2x2", help: "Apps", on: s.page == .apps) { s.show(.apps) }
-            IconButton(icon: "person.crop.circle", help: "Accounts", on: s.page == .accounts) { s.show(.accounts) }
         }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
     }
 }
@@ -1647,7 +1683,7 @@ struct Workspace: View {
         VStack(spacing: 0) {
             if s.dashboard && !s.inFolder {
                 if let t = s.task {
-                    ObjectiveDashboardView(t: t, s: s)
+                    ObjectiveDashboardView(t: t, s: s).id(t.id)
                 } else {
                     ObjectiveBoardView(s: s)
                 }
@@ -1666,11 +1702,15 @@ struct Workspace: View {
 struct TaskDashboard: NSViewRepresentable {
     let id: Int
     let version: Int64
+    @Binding var loading: Bool
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:\"><style>::-webkit-scrollbar{display:none}</style>"
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: .zero, configuration: config); view.navigationDelegate = context.coordinator
+        view.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 12, *) { view.underPageBackgroundColor = NSColor(Ink.bg) }
+        view.alphaValue = 0
         view.wantsLayer = true; view.layer?.cornerRadius = 16; view.layer?.masksToBounds = true
         return view
     }
@@ -1678,11 +1718,29 @@ struct TaskDashboard: NSViewRepresentable {
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         private var shown = "", html = Data()
+        private var navigation: WKNavigation?
+        private let loading: Binding<Bool>
+        init(loading: Binding<Bool>) { self.loading = loading }
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key
             Task {
-                guard let data = await IdeStore.shared.apiData("GET", "/api/tasks/\(id)/view"), key == shown, data != html else { return }
-                html = data; view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: nil)
+                let result = await IdeStore.shared.apiData("GET", "/api/tasks/\(id)/view")
+                guard key == shown else { return }
+                guard let data = result else { loading.wrappedValue = false; return }
+                guard data != html else { return }
+                html = data; view.alphaValue = 0; loading.wrappedValue = true
+                navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: nil)
+            }
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if navigation === self.navigation { loading.wrappedValue = false }
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard navigation === self.navigation else { return }
+            loading.wrappedValue = false
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                webView.animator().alphaValue = 1
             }
         }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -2393,7 +2451,7 @@ struct Composer: View {
                 ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" }.prefix(2)) { t in
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(t.title).font(inter(13.5, .semibold)).lineLimit(1)
+                            HStack { Tag(text: t.harness); Text(t.title).font(inter(13.5, .semibold)).lineLimit(1) }
                             Text(t.need.isEmpty ? "Needs you" : t.need).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
@@ -2809,10 +2867,13 @@ struct ObjectiveBoardView: View {
                 Button { s.open(task: t.id) } label: {
                     Card {
                         VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Tag(text: t.harness).fixedSize()
+                                if !t.project.isEmpty { Tag(text: t.project) }
+                            }
                             Text(t.title).font(inter(14, .semibold)).foregroundStyle(Ink.text)
                                 .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                             HStack(spacing: 6) {
-                                Text(t.sourceLabel).foregroundStyle(Ink.muted)
                                 Text(IdeStore.ago(s.now, t.updated))
                                 if group.tasks.count > 1 { Tag(text: "\(group.tasks.count) tasks") }
                                 Spacer(minLength: 0)
@@ -2842,7 +2903,7 @@ struct ObjectiveBoardView: View {
                 HStack(spacing: 6) {
                     if t.status == "working" { Spinner() }
                     if g.count > 1 { Tag(text: "\(g.count) tasks") }
-                    if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
+                    Tag(text: t.harness).fixedSize()
                     if !t.project.isEmpty { Tag(text: t.project) }
                     Spacer(minLength: 4)
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
@@ -2861,37 +2922,50 @@ struct ObjectiveBoardView: View {
 
 struct ObjectiveDashboardView: View {
     let t: TaskItem
+    @State private var loading = true
+    @State private var showSpinner = false
+    private var updates: [String] {
+        var seen = Set([t.quote, t.need, t.progress, t.outcome, ""]), result: [String] = []
+        for e in s.log.reversed() where ["progress", "agent", "done", "needs you"].contains(e.who) {
+            let text = IdeStore.summary(e.text)
+            if seen.insert(text).inserted { result.append(text) }
+            if result.count == 5 { break }
+        }
+        return result
+    }
     @ObservedObject var s: IdeStore
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
-        PageColumn {
+        let latest = [t.need, t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
+        PageColumn(maxWidth: t.hasView ? 1180 : 840) {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
+                        Tag(text: t.harness).fixedSize()
                         if !t.project.isEmpty { Tag(text: t.project) }
-                        if !t.receipt.isEmpty { Text(t.receipt).font(mono(11.5)).foregroundStyle(Ink.faint) }
+                        TaskStatus(t: t)
                         Spacer()
                         Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                     if t.hasView {
-                        TaskDashboard(id: t.id, version: t.updated)
-                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - (sessionTasks.count > 1 ? 280 : 140)) }
+                        TaskDashboard(id: t.id, version: t.updated, loading: $loading)
+                            .background(Ink.bg)
+                            .overlay { if showSpinner { Spinner() } }
+                            .task(id: loading) {
+                                showSpinner = false
+                                if loading {
+                                    try? await Task.sleep(for: .milliseconds(150))
+                                    if !Task.isCancelled { showSpinner = true }
+                                }
+                            }
+                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - 110) }
                     } else {
-                        if !t.quote.isEmpty { Text(t.quote).font(inter(14.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled) }
-                        if !t.progress.isEmpty { Text(t.progress).font(inter(13.5, .medium)).foregroundStyle(Ink.honey) }
-                        if !t.outcome.isEmpty { Text(t.outcome).font(inter(14)).foregroundStyle(Ink.good).lineSpacing(3).textSelection(.enabled) }
-                        else if !t.lastLog.isEmpty { Text(t.lastLog).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(4) }
+                        Text(t.quote.isEmpty ? t.title : t.quote).font(inter(14.5)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
+                        if !latest.isEmpty { Text(latest).font(inter(13.5, .medium)).foregroundStyle(Ink.honey).lineLimit(4) }
                     }
-                    HStack {
-                        Button("Open Activity log") { s.dashboard = false }
-                        if t.status != "done" && t.status != "dropped" {
-                            Button("Mark done") { s.settleTask(t.id) }
-                        }
-                    }.buttonStyle(Pill()).padding(.top, 4)
-                }.padding(16)
+                }.padding(18)
             }
-            if sessionTasks.count > 1 {
+            if !sessionTasks.isEmpty {
                 SectionLabel(text: "Session tasks", count: sessionTasks.count).padding(.leading, -6)
                 Card {
                     ForEach(sessionTasks) { item in
@@ -2906,7 +2980,7 @@ struct ObjectiveDashboardView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.title).font(inter(14, .medium)).foregroundStyle(done ? Ink.muted : Ink.text)
-                                        if !detail.isEmpty { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
+                                        if !detail.isEmpty && (item.id != t.id || t.hasView) { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
                                     }.lineLimit(1)
                                     Spacer()
                                     Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
@@ -2914,6 +2988,19 @@ struct ObjectiveDashboardView: View {
                             }
                         }.buttonStyle(.plain).padding(.horizontal, 10)
                             .background(item.id == t.id ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 12)).padding(3)
+                    }
+                }
+            }
+            if !t.hasView {
+                HStack {
+                    SectionLabel(text: "Recent updates").padding(.leading, -6)
+                    Spacer()
+                    Button("View full activity") { s.dashboard = false }.buttonStyle(.plain).foregroundStyle(Ink.link).font(inter(12.5))
+                }
+                Card {
+                    ForEach(updates.filter { $0 != latest }, id: \.self) { update in
+                        Text(update).font(inter(13.5)).lineLimit(3).lineSpacing(2).textSelection(.enabled)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
                     }
                 }
             }
@@ -3224,29 +3311,61 @@ struct AccountsPage: View {
 // One thing waiting on you: a rescue (jump to the app, then Done) or a one-way door (approve once, or deny).
 struct ApprovalCard: View {
     let a: ApprovalItem
-    let s: IdeStore
+    @ObservedObject var s: IdeStore
+    @State private var comment = ""
+    @State private var sending = false
+    @State private var expanded = false
+
+    private func send(_ action: String) {
+        let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sending && (action != "comment" || !note.isEmpty) else { return }
+        sending = true
+        Task {
+            if await s.decide(a, action: action, comment: note) { comment = "" }
+            sending = false
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Label(a.rescue ? "Needs you" : "One-way door", systemImage: a.rescue ? "hand.raised.fill" : "lock.fill").font(inter(11.5, .semibold))
-                    .foregroundStyle(a.rescue ? Ink.muted : Ink.honey).padding(.horizontal, 8).padding(.vertical, 3).background(a.rescue ? Ink.hover : Ink.honeyBg, in: Capsule())
+        let task = s.tasks.first { $0.id == a.taskId }
+        let detail = [a.detail ?? "", a.targetUrl, a.targetApp].first { !$0.isEmpty }
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Tag(text: task?.harness ?? "Hive")
+                if let project = task?.project, !project.isEmpty { Tag(text: project) }
                 Spacer(minLength: 4)
-                if let t = s.tasks.first(where: { $0.id == a.taskId }) { Text(t.sourceLabel).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) }
+                Tag(text: a.rescue ? "Needs you" : "One-way door", color: Ink.honey, fill: Ink.honeyBg)
             }
-            Text(a.summary).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(2).lineLimit(5).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                if a.rescue {
-                    if !a.targetApp.isEmpty || !a.targetUrl.isEmpty {
-                        Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill(primary: true))
+            Text(a.taskTitle.isEmpty ? task?.title ?? "Hive" : a.taskTitle).font(inter(14, .semibold)).lineLimit(2)
+            if s.deferredApprovals.contains(a.id) {
+                Button("Review") { s.deferredApprovals.remove(a.id) }.buttonStyle(Pill())
+            } else {
+                Text(a.summary).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                if let detail {
+                    DisclosureGroup("Details", isExpanded: $expanded) {
+                        ScrollView { Text(detail).font(mono(11.5)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(height: 110).padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
+                    }.font(inter(12)).foregroundStyle(Ink.muted)
+                }
+                if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
+                    Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
+                }
+                HStack(spacing: 8) {
+                    Button(a.rescue ? "Done" : "Approve once") { send("approve") }.buttonStyle(Pill(primary: true))
+                    Button(a.rescue ? "Dismiss" : "Deny") { send("deny") }.buttonStyle(Pill())
+                    Button("Later") {
+                        s.deferredApprovals.insert(a.id)
+                        ApprovalHUD.shared.update(s.approvals)
+                    }.buttonStyle(Pill())
+                }
+                if a.detail != nil {
+                    HStack {
+                        Field(prompt: "Steer this task…", text: $comment) { send("comment") }
+                        Button("Send") { send("comment") }.buttonStyle(Pill()).disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    Button("Done") { s.decide(a, approved: true) }.buttonStyle(Pill())
-                    Button("Dismiss") { s.decide(a, approved: false) }.buttonStyle(Pill())
-                } else {
-                    Button("Approve once") { s.decide(a, approved: true) }.buttonStyle(Pill(primary: true))
-                    Button("Deny") { s.decide(a, approved: false) }.buttonStyle(Pill())
                 }
             }
-        }
+        }.disabled(sending)
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.strong))
     }
@@ -3256,10 +3375,12 @@ struct ApprovalStack: View {
     let items: [ApprovalItem]
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
-            ForEach(items.prefix(3)) { ApprovalCard(a: $0, s: IdeStore.shared) }
-            if items.count > 3 { Button("\(items.count - 3) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
+            ForEach(items.prefix(1)) { ApprovalCard(a: $0, s: IdeStore.shared) }
+            if items.count > 1 { Button("\(items.count - 1) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
         }
-        .frame(width: 380).font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
+        .frame(width: 380).fixedSize(horizontal: false, vertical: true)
+        .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
     }
 }
 
@@ -3274,19 +3395,23 @@ final class ApprovalHUD {
     private var panel: NSPanel?
     private var host: FirstClickHostingView<ApprovalStack>?
 
-    func update(_ items: [ApprovalItem]) {
+    func update(_ pending: [ApprovalItem]) {
+        let items = pending.filter { !IdeStore.shared.deferredApprovals.contains($0.id) }
         guard !items.isEmpty else { panel?.orderOut(nil); return }
         if let host { host.rootView = ApprovalStack(items: items) } else {
-            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
             let h = FirstClickHostingView(rootView: ApprovalStack(items: items))
             p.contentView = h; panel = p; host = h
         }
         guard let panel, let host else { return }
-        let size = host.fittingSize
-        if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
+        resize(host.fittingSize)
         panel.orderFrontRegardless()
+    }
+    func resize(_ size: CGSize) {
+        guard let panel else { return }
+        if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
     }
 }
 

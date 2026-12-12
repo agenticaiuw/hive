@@ -9,7 +9,7 @@ create table if not exists requests(id integer primary key, at integer, node tex
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', mode text default 'worker', view_html text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', at integer, active integer default 1);
-create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
+create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0);
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
@@ -73,6 +73,7 @@ impl Db {
         c.execute_batch("pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
         for sql in [
+            "alter table approvals add column detail text default ''",
             "alter table tasks add column external_ref text default ''",
             "alter table tasks add column progress text default ''",
             "alter table tasks add column provider text default ''",
@@ -1058,12 +1059,11 @@ pub mod ops {
     }
 
     pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
-        let st = status.trim();
-        if st.is_empty() || st == "all" {
-            hive.db.all("select * from approvals order by case when status='pending' then 0 else 1 end, at desc limit 50", &[])
-        } else {
-            hive.db.all("select * from approvals where status=? order by at desc limit 50", args!(st))
-        }
+        hive.db.all(
+            "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id
+             where ?1 in ('','all') or a.status=?1 order by a.status='pending' desc, a.at desc limit 50",
+            args!(status.trim()),
+        )
     }
 
     pub fn create_approval(
@@ -1073,56 +1073,79 @@ pub mod ops {
         tool: &str,
         action: &str,
         summary: &str,
+        detail: &str,
         payload_hash: &str,
         target_app: &str,
         target_url: &str,
     ) -> Value {
-        if let Some(ex) = hive.db.get(
-            "select * from approvals where status='pending' and tool=? and payload_hash=? order by at desc limit 1",
-            args!(tool, payload_hash),
+        if let Some(mut ex) = hive.db.get(
+            "select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1",
+            args!(task_id, tool, payload_hash),
         ) {
+            // A pending approval from an older server can recover its details on an identical retry.
+            if s(&ex["detail"]).is_empty() && !detail.is_empty() {
+                ex["detail"] = json!(detail);
+                ex["summary"] = json!(summary);
+                hive.db.run("update approvals set detail=?, summary=? where id=?", args!(detail, summary, ex["id"]));
+                hive.bump();
+            }
             return ex;
         }
         let id = format!("apr-{}", crate::api::random(8));
         hive.db.run(
-            "insert into approvals(id,at,task_id,agent_id,tool,action,summary,payload_hash,target_app,target_url,status) values(?,?,?,?,?,?,?,?,?,?,'pending')",
-            args!(id.clone(), now(), task_id, agent_id, tool, action, short(summary, 280), payload_hash, target_app.trim(), target_url.trim()),
+            "insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,payload_hash,target_app,target_url,status) values(?,?,?,?,?,?,?,?,?,?,?,'pending')",
+            args!(id.clone(), now(), task_id, agent_id, tool, action, summary, detail, payload_hash, target_app.trim(), target_url.trim()),
         );
         hive.log(agent_id, task_id, 0, "needs you", &format!("Approval {id}: {}", short(summary, 220)));
         hive.bump();
         hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(json!({}))
     }
 
-    pub fn decide_approval(hive: &Hive, id: &str, approved: bool) -> Result<Value, String> {
+    pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value, String> {
         let id = id.trim();
         let ex = hive.db.get("select * from approvals where id=?", args!(id)).ok_or("No such approval request.")?;
         if s(&ex["status"]) != "pending" {
             return Ok(ex);
         }
-        let st = if approved { "approved" } else { "denied" };
-        hive.db.run("update approvals set status=?, decided_at=? where id=?", args!(st, now(), id));
+        let comment = match body.get("comment") {
+            Some(v) => v.as_str().ok_or("Expected a text comment.")?.trim(),
+            None => "",
+        };
+        let approved = match body.get("action") {
+            Some(v) if v == "approve" => Some(true),
+            Some(v) if v == "deny" => Some(false),
+            Some(v) if v == "comment" && !comment.is_empty() => None,
+            None if body["approved"].is_boolean() => body["approved"].as_bool(),
+            None if !comment.is_empty() && body.get("approved").is_none() => None,
+            _ => return Err("Approve, deny, or send a non-empty comment.".into()),
+        };
         let tid = ex["task_id"].as_i64().unwrap_or(0);
+        if !comment.is_empty() {
+            if tid > 0 {
+                hive.message_task(tid, 0, comment, "owner")?;
+            } else {
+                hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}"));
+            }
+        }
+        let Some(approved) = approved else { return Ok(ex) };
+        let st = if approved { "approved" } else { "denied" };
+        let row = hive.db.get("update approvals set status=?, decided_at=? where id=? and status='pending' returning *", args!(st, now(), id))
+            .ok_or("Approval is no longer pending.")?;
         if tid > 0 {
             hive.log(0, tid, 0, "owner", &format!("{} approval {id}: {}", if approved { "Approved" } else { "Denied" }, s(&ex["summary"])));
         }
         hive.bump();
-        Ok(hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(ex))
+        Ok(row)
     }
 
-    pub fn consume_approval(hive: &Hive, id: &str, payload_hash: &str) -> bool {
-        let id = id.trim();
-        if id.is_empty() {
-            return false;
-        }
-        let Some(row) = hive.db.get("select id from approvals where id=? and status='approved' and payload_hash=?", args!(id, payload_hash)) else {
-            return false;
-        };
-        if s(&row["id"]) != id {
-            return false;
-        }
-        hive.db.run("update approvals set status='used', decided_at=? where id=? and status='approved'", args!(now(), id));
-        hive.bump();
-        true
+    pub fn consume_approval(hive: &Hive, id: &str, task: i64, payload_hash: &str) -> bool {
+        if id.trim().is_empty() { return false; }
+        let used = hive.db.get(
+            "update approvals set status='used', decided_at=? where id=? and task_id=? and status='approved' and payload_hash=? returning id",
+            args!(now(), id.trim(), task, payload_hash),
+        ).is_some();
+        if used { hive.bump(); }
+        used
     }
 
     pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
@@ -1172,6 +1195,15 @@ pub mod ops {
         Ok(res)
     }
 
+    // Tool payloads (including truncated ones) belong in Activity, never in a task preview.
+    pub fn summary_text(text: &str) -> &str {
+        let text = text.trim();
+        if text.split('{').skip(1).any(|rest| rest.trim_start().starts_with('"')) {
+            return "";
+        }
+        text.strip_prefix("[working] ").unwrap_or(text)
+    }
+
     pub fn report_progress(
         hive: &Hive,
         actor: Actor,
@@ -1179,7 +1211,7 @@ pub mod ops {
         summary: &str,
         blocker: &str,
     ) -> Result<String, String> {
-        let (phase, summary, blocker) = (phase.trim(), summary.trim(), blocker.trim());
+        let (phase, summary, blocker) = (phase.trim(), summary_text(summary), summary_text(blocker));
         if summary.is_empty() && blocker.is_empty() {
             return Err("Give a progress summary or blocker.".into());
         }
@@ -1249,7 +1281,7 @@ pub mod ops {
                         .unwrap_or(0);
                     w["idle_sec"] = json!((t_now - last_at).max(0) / 1000);
                     if let Some(l) = last {
-                        w["last_event"] = json!(format!("[{}] {}", s(&l["who"]), short(&s(&l["text"]), 160)));
+                        w["last_event"] = json!(format!("[{}] {}", s(&l["who"]), short(summary_text(&s(&l["text"])), 160)));
                     }
                 }
                 Ok(json!({"workers": workers, "locks": hive.locks()}))
@@ -1364,7 +1396,7 @@ pub mod ops {
         if kind == "rescue" {
             let (app, url) = node.split_once('|').unwrap_or((node, ""));
             let ph = crate::api::hash(&format!("rescue:{}:{}:{text}", app.trim(), url.trim()));
-            let row = create_approval(hive, actor.task_id, actor.agent_id, "human_rescue", "rescue", text, &ph, app, url);
+            let row = create_approval(hive, actor.task_id, actor.agent_id, "human_rescue", "rescue", text, node, &ph, app, url);
             return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
         }
         if kind == "capability" && node.is_empty() {
