@@ -255,6 +255,36 @@ pub(crate) fn node_online(n: &Value) -> bool {
     n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_phone::connected())
 }
 
+fn auto_update_clis(state: &std::path::Path) {
+    let stamp = state.join("cli-update.stamp");
+    let recent = stamp
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|e| e < Duration::from_secs(12 * 3600));
+    if recent {
+        return;
+    }
+    let _ = std::fs::write(&stamp, now().to_string());
+    let mut args = vec!["install", "-g", "@anthropic-ai/claude-code@latest", "@openai/codex@latest"];
+    if std::path::Path::new("/root/.local/lib/node_modules").is_dir() {
+        args.splice(1..1, ["--prefix", "/root/.local"]);
+    }
+    let _ = std::process::Command::new("npm")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::process::Command::new("agy")
+        .arg("update")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub(crate) fn list_values(v: &Value) -> Vec<Value> {
     match v {
         Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null),
@@ -595,6 +625,13 @@ impl Hive {
         {
             let me = self.clone();
             std::thread::spawn(move || me.resume_working());
+        }
+        {
+            let state = self.state.clone();
+            std::thread::spawn(move || loop {
+                auto_update_clis(&state);
+                std::thread::sleep(Duration::from_secs(12 * 3600));
+            });
         }
         loop {
             self.tick();

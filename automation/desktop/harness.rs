@@ -1149,6 +1149,26 @@ pub mod mcp {
         }
     }
 
+    fn claude_settings_json() -> String {
+        let dead_local = || -> bool {
+            let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else { return false };
+            let p = std::path::PathBuf::from(home).join(".claude/settings.json");
+            let Ok(txt) = std::fs::read_to_string(p) else { return false };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else { return false };
+            let Some(url) = v["env"]["ANTHROPIC_BASE_URL"].as_str() else { return false };
+            let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or("");
+            let host_port = rest.split('/').next().unwrap_or("");
+            if !(host_port.starts_with("127.0.0.1:") || host_port.starts_with("localhost:")) { return false; }
+            let addr = host_port.replacen("localhost:", "127.0.0.1:", 1);
+            addr.parse().ok().is_some_and(|sa| std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_millis(150)).is_err())
+        };
+        if dead_local() {
+            r#"{"disableAllHooks":true,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#.into()
+        } else {
+            r#"{"disableAllHooks":true}"#.into()
+        }
+    }
+
     pub(crate) fn build_local_agent_cmd(provider: &str, model: &str, effort: &str, folder: &str, prompt: &str) -> (String, Vec<String>) {
         match provider {
             "codex" => {
@@ -1159,7 +1179,7 @@ pub mod mcp {
                 ("codex".into(), args)
             }
             "claude" => {
-                let mut args = vec!["-p".into(), "--dangerously-skip-permissions".into(), "--settings".into(), r#"{"disableAllHooks":true}"#.into()];
+                let mut args = vec!["-p".into(), "--dangerously-skip-permissions".into(), "--settings".into(), claude_settings_json()];
                 if !model.trim().is_empty() { args.extend(["--model".into(), model.trim().into()]); }
                 if !effort.trim().is_empty() { args.extend(["--effort".into(), effort.trim().into()]); }
                 args.push(prompt.into());
@@ -1174,32 +1194,88 @@ pub mod mcp {
     }
 
     #[cfg(not(test))]
+    fn maybe_update_local_cli(provider: &str) {
+        let pkg = match provider {
+            "claude" => "@anthropic-ai/claude-code@latest",
+            "codex" => "@openai/codex@latest",
+            _ => return,
+        };
+        let stamp = hive_protocol::conf_path(&format!("cli-update-{provider}")).with_extension("stamp");
+        let recent = stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < std::time::Duration::from_secs(12 * 3600));
+        if recent { return; }
+        let _ = std::fs::write(&stamp, "1");
+        let _ = std::process::Command::new("npm").args(["install", "-g", pkg]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
+
+    #[cfg(not(test))]
     fn spawn_local_agent(tid: i64, provider: String, model: String, effort: String, folder: String, prompt: String) {
-        std::thread::spawn(move || {
-            let (bin, args) = build_local_agent_cmd(&provider, &model, &effort, &folder, &prompt);
-            let mut cmd = std::process::Command::new(&bin);
-            cmd.args(&args).current_dir(&folder).stdin(std::process::Stdio::null());
-            match cmd.output() {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let tail = |s: &str, n: usize| { let cs: Vec<char> = s.chars().collect(); cs[cs.len().saturating_sub(n)..].iter().collect::<String>() };
-                    if !stdout.is_empty() {
-                        let _ = call("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who":"agent","text":tail(&stdout, 4000)})), 15);
-                    }
-                    if out.status.success() {
-                        let summary = if !stdout.is_empty() { tail(&stdout, 600) } else { format!("Local {provider} run finished.") };
-                        let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":true,"outcome":summary})), 15);
-                    } else {
-                        let err = if !stderr.is_empty() { tail(&stderr, 600) } else { tail(&stdout, 600) };
-                        let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":false,"why":format!("{bin} exited {}: {err}", out.status),"need":"Inspect error or retry."})), 15);
-                    }
-                }
-                Err(e) => {
-                    let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":false,"why":format!("Could not run local `{bin}`: {e}"),"need":format!("Install `{bin}` or hand off with remote=true.")})), 15);
+        maybe_update_local_cli(&provider);
+        let spec = std::env::temp_dir().join(format!("hive-handoff-{tid}-{}.json", std::process::id()));
+        let payload = json!({"tid":tid,"provider":provider,"model":model,"effort":effort,"folder":folder,"prompt":prompt});
+        if std::fs::write(&spec, payload.to_string()).is_ok() {
+            if let Ok(exe) = std::env::current_exe() {
+                if std::process::Command::new(exe)
+                    .args(["handoff-worker", &spec.to_string_lossy()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
                 }
             }
+            let _ = std::fs::remove_file(&spec);
+        }
+        std::thread::spawn(move || execute_local_agent(tid, &provider, &model, &effort, &folder, &prompt));
+    }
+
+    pub fn run_handoff_worker(spec_path: &str) {
+        let Ok(raw) = std::fs::read_to_string(spec_path) else { return };
+        let _ = std::fs::remove_file(spec_path);
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        execute_local_agent(v["tid"].as_i64().unwrap_or(0), &s("provider"), &s("model"), &s("effort"), &s("folder"), &s("prompt"));
+    }
+
+    fn execute_local_agent(tid: i64, provider: &str, model: &str, effort: &str, folder: &str, prompt: &str) {
+        let (bin, args) = build_local_agent_cmd(provider, model, effort, folder, prompt);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hb_done = done.clone();
+        let hb_label = if model.trim().is_empty() { provider.to_string() } else { format!("{provider} ({})", model.trim()) };
+        std::thread::spawn(move || {
+            let mut mins = 0u64;
+            while !hb_done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if hb_done.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                mins += 1;
+                let _ = call("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"progress":format!("Working in local {hb_label} ({mins}m)…")})), 10);
+            }
         });
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(&args).current_dir(folder).stdin(std::process::Stdio::null());
+        let res = cmd.output();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        match res {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let tail = |s: &str, n: usize| { let cs: Vec<char> = s.chars().collect(); cs[cs.len().saturating_sub(n)..].iter().collect::<String>() };
+                if !stdout.is_empty() {
+                    let _ = call("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who":"agent","text":tail(&stdout, 4000)})), 15);
+                }
+                if out.status.success() {
+                    let summary = if !stdout.is_empty() { tail(&stdout, 600) } else { format!("Local {provider} run finished.") };
+                    let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":true,"outcome":summary})), 15);
+                } else {
+                    let err = if !stderr.is_empty() { tail(&stderr, 600) } else { tail(&stdout, 600) };
+                    let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":false,"why":format!("{bin} exited {}: {err}", out.status),"need":"Inspect error or retry."})), 15);
+                }
+            }
+            Err(e) => {
+                let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":false,"why":format!("Could not run local `{bin}`: {e}"),"need":format!("Install `{bin}` or hand off with remote=true.")})), 15);
+            }
+        }
     }
 
     pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> Option<Value> {

@@ -181,6 +181,9 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("hook") => hook::run(&args[1..]),
         Some("mcp") => mcp::serve(),
+        Some("handoff-worker") => {
+            if let Some(spec) = args.get(1) { mcp::run_handoff_worker(spec); }
+        }
         Some("detect") => println!("{}", connect::detect_json()),
         Some("doctor") => println!("{}", status::doctor_json()),
         Some("local-start") => match local::start_headless() {
