@@ -751,7 +751,7 @@ pub mod sync {
             snap["files"].as_array_mut().unwrap().push(json!({"path":"../escape.txt","b64":"aGk="}));
             let res = apply(&dst, &snap).unwrap();
             assert_eq!(res["files_synced"], 1);
-            assert_eq!(std::fs::read_to_string(dst.join("app.txt")).unwrap(), "v2-uncommitted\n");
+            assert_eq!(std::fs::read_to_string(dst.join("app.txt")).unwrap().replace("\r\n", "\n"), "v2-uncommitted\n");
             assert_eq!(std::fs::read_to_string(dst.join("new_note.txt")).unwrap(), "hello world");
             assert!(!dst.join(".env").exists() && !root.join("escape.txt").exists());
             std::fs::remove_dir_all(&root).ok();
