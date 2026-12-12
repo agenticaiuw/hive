@@ -248,7 +248,7 @@ const MAX_STALL_CHECKS: u8 = 2;
 pub(crate) const PHONE_ID: &str = "phone-iphone";
 const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
 const RECHECK: &str = "Before stopping for the owner: is this truly only theirs (a decision, one-way door, or biometric)? If you need another device node, call request_help(kind=\"capability\", ...). Otherwise keep going; if truly theirs, end the same way again.";
-const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP server. End every turn by calling `end_turn` (or outputting the end JSON) with done=true+outcome or done=false+why+need.";
+const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP server. End every turn by calling `end_turn` (or outputting the end JSON) with done=true+outcome ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified; otherwise use done=false+why+need.";
 const VM_NOTES: &str = "- VM shell (Ubuntu, root). Screen Xvfb :99 (`DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99`; `vm-chrome`, `vm-shot`, xdotool). Credential vault: `hive-cred list`, `type_password`. Shared files: /var/lib/hive/files.";
 
 pub(crate) fn node_online(n: &Value) -> bool {
@@ -310,8 +310,8 @@ fn end_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false, "required": ["done", "outcome", "why", "need"],
         "properties": {
-            "done": { "type": "boolean", "description": "Every part asked for is done." },
-            "outcome": st("What was done."), "why": st("Why you stopped."), "need": st("What you need from owner.")
+            "done": { "type": "boolean", "description": "True ONLY after every requested observable deliverable has already happened, been delivered/rendered, and been verified." },
+            "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Why you stopped."), "need": st("What you need from owner.")
         }
     })
 }
@@ -1617,7 +1617,7 @@ impl Hive {
         let tid = task["id"].as_i64().unwrap_or(0);
         let tools = || {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
-            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action.","inputSchema":end_schema()}));
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified.","inputSchema":end_schema()}));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
