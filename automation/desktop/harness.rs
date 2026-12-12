@@ -1266,7 +1266,8 @@ pub mod mcp {
             let (cbin, cargs) = build_local_agent_cmd("codex", "gpt-6.3-astra", "high", "/tmp", "polish UI");
             assert_eq!(cbin, "codex");
             assert!(cargs.contains(&"features.hooks=false".to_string()) && cargs.contains(&"gpt-6.3-astra".to_string()));
-            let ho_local = tool("hand_off", json!({"request":"Polish board","provider":"gpt","model":"gpt-6.3-astra","effort":"high","folder":"/tmp"}));
+            let tmp = std::env::temp_dir().to_string_lossy().to_string();
+            let ho_local = tool("hand_off", json!({"request":"Polish board","provider":"gpt","model":"gpt-6.3-astra","effort":"high","folder":tmp}));
             assert!(!ho_local.0 && ho_local.1.contains("Spawned local codex (gpt-6.3-astra, high) agent as Hive task #12"));
             let ho_remote = tool("hand_off", json!({"request":"Draft summary","provider":"claude","model":"claude-fable-5-2","remote":true}));
             assert!(!ho_remote.0 && ho_remote.1.contains("Spawned Hive direct claude agent"));
