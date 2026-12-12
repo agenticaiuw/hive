@@ -819,17 +819,34 @@ impl Hive {
         };
         let nodes = if t["nodes"].is_array() { t["nodes"].clone() } else { json!(["vm"]) };
         let req_row = self.db.get("select agent, context from requests where id=?", args!(request));
-        let req_prov = req_row
+        let req_ctx = req_row
             .as_ref()
             .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
-            .map(|c| s(&c["provider"]))
-            .unwrap_or_default();
+            .unwrap_or(Value::Null);
+        let model = {
+            let m = s(&t["model"]);
+            if !m.trim().is_empty() { m.trim().to_string() } else { s(&req_ctx["model"]).trim().to_string() }
+        };
+        let effort = {
+            let e = s(&t["effort"]);
+            if !e.trim().is_empty() { e.trim().to_string() } else { s(&req_ctx["effort"]).trim().to_string() }
+        };
         let prov = {
             let p = s(&t["provider"]);
-            if !p.trim().is_empty() {
-                p.trim().into()
+            let raw = if !p.trim().is_empty() { p.trim().to_string() } else { s(&req_ctx["provider"]).trim().to_string() };
+            if !raw.is_empty() {
+                raw
             } else {
-                req_prov
+                let low = model.to_ascii_lowercase();
+                if low.starts_with("claude") || low.contains("fable") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku") {
+                    "claude".into()
+                } else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") || low.contains("codex") || low.contains("astra") {
+                    "codex".into()
+                } else if low.starts_with("gemini") || low.contains("neon") || low.contains("agy") {
+                    "antigravity".into()
+                } else {
+                    String::new()
+                }
             }
         };
         let (every, dep, cont, proj) = (
@@ -844,7 +861,11 @@ impl Hive {
             "external" => "external",
             _ => "worker",
         };
-        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider,mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov, mode));
+        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,continue_agent,at,updated,provider,model,effort,mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, cont, now(), now(), prov, model, effort, mode));
+        if let Some(old_id) = t["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
+            let note = format!("Superseded by task #{tid}: {}", short(&s(&t["title"]), 120));
+            self.db.run("update tasks set status='done', outcome=?, progress=?, updated=? where id=? and status!='done'", args!(note.clone(), note, now(), old_id));
+        }
         if let Some(req) = req_row
             .map(|r| s(&r["agent"]))
             .filter(|x| !x.is_empty())
@@ -1063,7 +1084,9 @@ impl Hive {
                 return;
             }
         };
-        let ((model, effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
+        let ((def_model, def_effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
+        let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
+        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0
@@ -2394,16 +2417,44 @@ impl Hive {
         }
     }
 
+    /// The owner worked a control in a task's live view: save the state they changed, then steer the task's agent with the exact action.
+    pub fn view_action(self: &Arc<Self>, task_id: i64, action: &Value) -> Result<Value, String> {
+        let state = ops::task_state(self, task_id, &action["state"])?;
+        self.message_task(task_id, 0, &ops::action_text("this task's live view", action, &state), "owner")?;
+        Ok(json!({"ok": true, "state": state}))
+    }
+
+    /// A new request from the owner for the orchestrator to plan.
+    pub fn owner_request(&self, node: &str, text: &str, context: &Value) -> i64 {
+        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node, text, context.clone()));
+        self.log(0, 0, rid, &format!("owner via {node}"), text);
+        self.bump();
+        rid
+    }
+
+    /// "Tweak with Agent": open a session whose live view is the interface itself, so the owner can point at any part and say what to change.
+    pub fn tweak_app(self: &Arc<Self>, slug: &str) -> Result<Value, String> {
+        let app = ops::list_apps(self).into_iter().find(|a| a["slug"] == slug).ok_or("No such app.")?;
+        let title = s(&app["title"]);
+        let task = self.start_direct_session(&json!({
+            "title": format!("Tweak {title}"),
+            "prompt": format!("Customize my installed interface \"{title}\" (`{slug}`). It is this task's live view: I'll point at parts of it and say what to change. Read its HTML with ui(action=\"export_addon\", slug=\"{slug}\"), save each change with ui(action=\"publish_app\", slug=\"{slug}\"), then show it again with ui(action=\"use_interface\", slug=\"{slug}\")."),
+        }))?;
+        ops::use_interface(self, task["id"].as_i64().unwrap_or(0), slug, &Value::Null)?;
+        Ok(task)
+    }
+
     fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
         match s(&a["action"]).trim() {
-            "task_view" => ops::set_task_view(self, task_id, &s(&a["html"])),
-            "publish_app" => ops::save_app(self, &s(&a["slug"]), &s(&a["title"]), &s(&a["description"]), &s(&a["html"]))
+            "task_view" => ops::set_task_view(self, task_id, &s(&a["html"]), &a["state"]),
+            "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
+            "publish_app" => ops::save_app(self, a)
                 .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
             "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|publish_app|list_apps|export_addon|search_addons|install_addon).")),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon).")),
         }
     }
 
@@ -3253,8 +3304,8 @@ pub mod planner {
             &["reply", "tasks", "messages", "grant", "rules", "projects", "start", "drop"],
             json!({
                 "reply": st,
-                "tasks": arr(obj(&["title","quote","nodes","level","project","depends_on","continue_worker","every"],
-                    json!({"title":st,"quote":st,"project":st,"nodes":ns,"level":{"type":"string","enum":["easy","normal","hard","hardest"]},"depends_on":int,"continue_worker":int,"every":int}))),
+                "tasks": arr(obj(&["title","quote","nodes","level","project","provider","model","effort","depends_on","continue_worker","every"],
+                    json!({"title":st,"quote":st,"project":st,"provider":st,"model":st,"effort":st,"nodes":ns,"level":{"type":"string","enum":["easy","normal","hard","hardest"]},"depends_on":int,"continue_worker":int,"every":int}))),
                 "messages": arr(obj(&["task","text"], json!({"task":int,"text":st}))),
                 "grant": arr(obj(&["task","nodes"], json!({"task":int,"nodes":ns}))),
                 "rules": arr(obj(&["text","quote","scope"], json!({"text":st,"quote":st,"scope":st}))),
@@ -3834,5 +3885,22 @@ mod tests {
         }
         let tripped = hive.tool_inner("memory", &bad, 77, 0).unwrap_err();
         assert!(tripped.contains("LOOP_CIRCUIT_BREAKER"), "expected loop breaker, got: {tripped}");
+    }
+
+    #[test]
+    fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
+        let hive = mk(None);
+        let schema = planner::plan_schema(&["vm".into(), "mac".into()]);
+        let props = &schema["properties"]["tasks"]["items"]["properties"];
+        assert!(props["provider"].is_object() && props["model"].is_object() && props["effort"].is_object());
+        let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-fable-5-2","effort":"high"}));
+        let row = hive.db.get("select provider, model, effort, status from tasks where id=?", args!(old)).unwrap();
+        assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-fable-5-2".into(), "high".into()));
+        let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6.3-astra","replaces":old}));
+        let old_after = hive.db.get("select status, outcome from tasks where id=?", args!(old)).unwrap();
+        let new_row = hive.db.get("select provider, model from tasks where id=?", args!(newer)).unwrap();
+        assert_eq!(s(&old_after["status"]), "done");
+        assert!(s(&old_after["outcome"]).contains(&format!("Superseded by task #{newer}")));
+        assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6.3-astra".into()));
     }
 }

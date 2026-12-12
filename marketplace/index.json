@@ -1,0 +1,73 @@
+{
+  "addons": [
+    {
+      "slug": "video-clip-studio",
+      "title": "Video Clip Studio",
+      "description": "Reorder, trim, crop and mute clips, and tune transitions and the look, on a playable timeline. Your agent re-runs ffmpeg with each change.",
+      "kind": "interface",
+      "category": "video",
+      "tags": [
+        "video",
+        "clips",
+        "trim",
+        "timeline",
+        "crop",
+        "transitions",
+        "effects"
+      ],
+      "oss_engines": [
+        "ffmpeg"
+      ],
+      "votes": 0,
+      "author": "Hive",
+      "repo_url": "https://github.com/agenticaiuw/hive-addons",
+      "tweakable": true,
+      "url": "interfaces/video-clip-studio.html",
+      "sha256": "e47e4ef8acf0d1353e887fee1058678aed61cbc1f7954465d9e6cebb15c59bba"
+    },
+    {
+      "slug": "disk-space-cleaner",
+      "title": "Disk Space Cleaner",
+      "description": "See what takes space, largest first, tick what can go, and watch the space you get back add up. Your agent scans with du or ncdu.",
+      "kind": "interface",
+      "category": "files",
+      "tags": [
+        "disk",
+        "storage",
+        "cleanup",
+        "files"
+      ],
+      "oss_engines": [
+        "du",
+        "ncdu"
+      ],
+      "votes": 0,
+      "author": "Hive",
+      "repo_url": "https://github.com/agenticaiuw/hive-addons",
+      "tweakable": true,
+      "url": "interfaces/disk-space-cleaner.html",
+      "sha256": "c82de7c385571e65d96e4b7f8defa04b45ac053ccd4c62faa1fcbcef2c2e3785"
+    },
+    {
+      "slug": "compare-decide",
+      "title": "Compare & Decide",
+      "description": "A sortable comparison table that re-ranks as you drag what matters most, with filters and one click to pick or open an option.",
+      "kind": "interface",
+      "category": "decisions",
+      "tags": [
+        "compare",
+        "decide",
+        "table",
+        "shopping",
+        "research"
+      ],
+      "oss_engines": [],
+      "votes": 0,
+      "author": "Hive",
+      "repo_url": "https://github.com/agenticaiuw/hive-addons",
+      "tweakable": true,
+      "url": "interfaces/compare-decide.html",
+      "sha256": "5a07b00757a2e910ffd417fb23910979a429eddbf21af2c94a70efcf98c3935a"
+    }
+  ]
+}

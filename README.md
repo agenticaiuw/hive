@@ -37,6 +37,7 @@ Standalone server installers are also available for [Mac](https://github.com/age
 | `automation/browser/` | Chrome/Edge/Brave/Safari WebExtension (`browser_*` tools, Iroh WASM client, popup UI) | Automation + Product Design |
 | `automation/phone/` | iPhone driver (`hive-phone`) + XCUITest/Swift UI (`ios/`) and Android Kotlin AccessibilityService node (`android/`) | Automation + Product Design |
 | `product-design/` | Shared web dashboard/setup UI (`web/`) and brand assets | Product Design |
+| `marketplace/` | Community interfaces and add-ons (`index.json` + self-contained HTML), hosted on their own and never compiled into Hive | Everyone |
 
 Research works on experiment branches and benchmarks, merging validated improvements into `main`.
 

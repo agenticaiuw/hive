@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Disk Space Cleaner</title>
+<style>
+/* Disk Space Cleaner, a Hive Marketplace interface (engines: du, ncdu). Colours, checkboxes and cards come from Hive's Design Kit.
+   State: { root, items: [{ path, name, size (bytes), safe, note }], selected: [path] } */
+body { max-width:860px; margin:0 auto; }
+header { justify-content:space-between; margin-bottom:14px; }
+#reclaim { font:620 30px/1.1 var(--mono); color:var(--honey); letter-spacing:-.02em; }
+#map { display:flex; gap:2px; height:14px; margin-bottom:12px; border-radius:7px; overflow:hidden; }
+#map i { min-width:3px; background:var(--line-strong); transition:background-color .12s; } #map i.on { background:var(--honey); }
+#list { padding:0; }
+.bucket { display:grid; grid-template-columns:auto minmax(0, 1fr) auto auto; align-items:center; gap:4px 12px; padding:12px 14px; border-top:1px solid var(--line); cursor:pointer; }
+.bucket:first-child { border-top:0; }
+.bucket b, .bucket small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.bucket .bar { grid-column:2 / -1; height:3px; border-radius:2px; background:var(--line-strong); }
+.bucket .bar i { display:block; height:100%; border-radius:2px; background:var(--muted); } .bucket:has(:checked) .bar i { background:var(--honey); }
+.bucket button { min-height:28px; padding:0 11px; font-size:12.5px; }
+.review { color:var(--alert); }
+/* Phone: the name gets the full row; size and Reveal sit under it. */
+@media (max-width:560px) { .bucket { grid-template-columns:auto minmax(0, 1fr) auto; } .bucket > span:first-of-type { grid-column:2 / -1; } .bucket .hive-tag { grid-column:2; justify-self:start; } }
+</style>
+<header class="hive-row"><div><h1>Disk Space Cleaner</h1><small id="root"></small></div><div class="hive-row"><span id="reclaim"></span><button id="clean" class="primary">Clean up</button></div></header>
+<div id="map"></div>
+<section id="list" class="hive-card"></section>
+<script>
+const s = hive.state, $ = q => document.querySelector(q), esc = t => String(t ?? '').replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+const items = (s.items || []).slice().sort((a, b) => b.size - a.size), largest = items[0]?.size || 1;
+const size = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB';
+// Only what the scan marked safe starts ticked; anything else waits for the person to tick it themselves.
+const picked = new Set(s.selected || items.filter(i => i.safe).map(i => i.path));
+
+function tally() {
+  const chosen = items.filter(i => picked.has(i.path)), bytes = chosen.reduce((n, i) => n + i.size, 0);
+  $('#reclaim').textContent = size(bytes); $('#clean').disabled = !chosen.length;
+  $('#map').innerHTML = items.map(i => `<i class="${picked.has(i.path) ? 'on' : ''}" style="flex:${i.size} 0 0" title="${esc(i.name || i.path)}"></i>`).join('');
+  return { chosen, bytes };
+}
+$('#root').textContent = items.length ? `${s.root || 'This computer'} · ${items.length} places, largest first` : 'Ask your agent to scan a folder and what takes space appears here.';
+$('#list').innerHTML = items.map((i, n) => `<label class="bucket">
+  <input type="checkbox" data-n="${n}" ${picked.has(i.path) ? 'checked' : ''}>
+  <span><b>${esc(i.name || i.path)}</b><small class="hive-mono">${esc(i.path)}${i.note ? ' · ' + esc(i.note) : ''}</small></span>
+  <span class="hive-tag ${i.safe ? '' : 'review'}">${i.safe ? size(i.size) : size(i.size) + ' · review first'}</span>
+  <button type="button" data-n="${n}">Reveal</button>
+  <span class="bar"><i style="width:${i.size / largest * 100}%"></i></span></label>`).join('');
+$('#list').hidden = !items.length;
+$('#list').addEventListener('change', e => {
+  const path = items[e.target.dataset.n].path;
+  e.target.checked ? picked.add(path) : picked.delete(path);
+  hive.setState({ selected: [...picked] }); tally();
+});
+// Reveal opens the place in Finder or Explorer; it never ticks the row.
+$('#list').addEventListener('click', e => { if (e.target.matches('button')) { e.preventDefault(); hive.openNative(items[e.target.dataset.n].path); } });
+$('#clean').onclick = () => {
+  const { chosen, bytes } = tally();
+  hive.action({ kind: 'clean', engine: 'du', paths: chosen.map(i => i.path), bytes, review_first: chosen.filter(i => !i.safe).map(i => i.path) });
+  $('#clean').disabled = true; $('#clean').textContent = 'Cleaning…';
+};
+tally();
+</script>
+</html>

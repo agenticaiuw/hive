@@ -1,0 +1,113 @@
+<style id="hive-kit">
+/* Hive Design Kit: served ahead of every task view and mini-app, so a page looks like Hive before it adds a rule of its own.
+   Element rules sit in :where() (no specificity): anything the page says wins. Dark only, Inter, honey for the one main action. */
+@font-face { font-family:Inter; src:local("Inter"), url(/inter.woff2) format("woff2"); font-weight:100 900; font-display:swap; }
+:root { color-scheme:dark; --bg:#11100e; --surface:#191714; --surface-2:#221f1b; --line:#2b2722; --line-strong:#3f3932; --fg:#f4efe4; --muted:#aaa193; --faint:#7c7468;
+  --honey:#ebb852; --honey-surface:rgb(235 184 82 / .13); --ink:#1d1404; --good:#86c79b; --alert:#ec8a70; --radius:14px;
+  --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
+* { box-sizing:border-box; scrollbar-width:none; } ::-webkit-scrollbar { display:none; } [hidden] { display:none !important; }
+:where(body) { margin:0; padding:20px; background:var(--bg); color:var(--fg); font:14.5px/1.55 var(--sans); -webkit-font-smoothing:antialiased; overflow-wrap:anywhere; }
+:where(h1,h2,h3) { margin:0 0 6px; font-weight:620; letter-spacing:-.012em; line-height:1.25; text-wrap:balance; } :where(h1) { font-size:21px; } :where(h2) { font-size:16.5px; } :where(h3) { font-size:14.5px; }
+:where(p) { margin:0 0 12px; color:var(--muted); text-wrap:pretty; } :where(small,figcaption,caption) { color:var(--muted); font-size:12.5px; text-wrap:balance; }
+:where(a) { color:var(--honey); text-decoration:underline 1px rgb(235 184 82 / .35); text-underline-offset:3px; }
+:where(code,kbd,pre,.hive-mono) { font:12.5px/1.5 var(--mono); font-variant-numeric:tabular-nums; } :where(pre) { margin:0 0 12px; padding:12px; overflow:auto; background:var(--surface); border:1px solid var(--line); border-radius:10px; }
+:where(hr) { height:1px; margin:16px 0; border:0; background:var(--line); } :where(img,video,canvas) { max-width:100%; border-radius:10px; } :where(video) { background:#000; }
+:where(table) { width:100%; border-collapse:collapse; font-size:13.5px; } :where(th,td) { padding:9px 10px; text-align:left; border-bottom:1px solid var(--line); }
+:where(th) { font-size:12px; font-weight:600; color:var(--faint); white-space:nowrap; }
+:where(button,select,input,textarea) { font:inherit; color:inherit; }
+:where(button,select,.hive-pill) { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:32px; padding:0 14px; border-radius:999px; border:1px solid var(--line-strong); background:none; color:var(--muted); font-size:13.5px; font-weight:550; white-space:nowrap; cursor:pointer; transition:background-color .12s, color .12s, border-color .12s; }
+:where(button,select,.hive-pill):hover { color:var(--fg); background:var(--surface-2); } :where(button):disabled { opacity:.45; cursor:default; }
+:where(button.primary) { border-color:transparent; background:var(--honey); color:var(--ink); font-weight:650; } :where(button.primary):hover { background:#f2c76c; color:var(--ink); }
+:where(button[aria-pressed="true"], .hive-pill[aria-pressed="true"]) { border-color:var(--honey); background:var(--honey-surface); color:var(--honey); }
+:where(input:not([type]),input[type=text],input[type=search],input[type=number],textarea) { min-height:34px; padding:6px 12px; border-radius:10px; border:1px solid var(--line-strong); background:var(--surface); }
+:where(input,textarea,select):focus-visible { outline:0; border-color:var(--honey); } :where(button,a,[tabindex]):focus-visible { outline:2px solid var(--honey); outline-offset:2px; }
+:where(input[type=checkbox],input[type=radio]) { width:17px; height:17px; margin:0; accent-color:var(--honey); cursor:pointer; }
+/* Sliders you can feel: a hairline track that fills with honey (set --fill:0–100% to show the value) and a thumb that grows under the hand. */
+:where(input[type=range]) { -webkit-appearance:none; appearance:none; width:100%; height:22px; margin:0; background:none; cursor:pointer; }
+input[type=range]::-webkit-slider-runnable-track { height:4px; border-radius:2px; background:linear-gradient(90deg, var(--honey) var(--fill,0%), var(--line-strong) var(--fill,0%)); }
+input[type=range]::-moz-range-track { height:4px; border-radius:2px; background:linear-gradient(90deg, var(--honey) var(--fill,0%), var(--line-strong) var(--fill,0%)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:16px; margin-top:-6px; border-radius:50%; border:2px solid var(--bg); background:var(--fg); box-shadow:0 1px 4px #0009; transition:transform .1s, background-color .1s; }
+input[type=range]::-moz-range-thumb { width:13px; height:13px; border-radius:50%; border:2px solid var(--bg); background:var(--fg); box-shadow:0 1px 4px #0009; }
+input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2); background:var(--honey); }
+/* Trim: two range inputs laid over one track (start and end handles); only the thumbs take the pointer. Set --from/--to (0–100%) to fill between them. */
+.hive-trim { position:relative; height:22px; } .hive-trim input { position:absolute; inset:0; pointer-events:none; }
+.hive-trim::before { content:""; position:absolute; inset:9px 0; border-radius:2px; background:linear-gradient(90deg, var(--line-strong) var(--from,0%), var(--honey) var(--from,0%) var(--to,100%), var(--line-strong) var(--to,100%)); }
+.hive-trim input::-webkit-slider-runnable-track { background:none; } .hive-trim input::-moz-range-track { background:none; }
+.hive-trim input::-webkit-slider-thumb { pointer-events:auto; width:10px; height:20px; margin-top:-8px; border-radius:4px; background:var(--honey); cursor:ew-resize; }
+.hive-trim input::-moz-range-thumb { pointer-events:auto; width:7px; height:17px; border-radius:4px; background:var(--honey); cursor:ew-resize; }
+.hive-card, .hive-clip { padding:14px; border-radius:var(--radius); background:var(--surface); border:1px solid var(--line); }
+.hive-clip { display:flex; flex-direction:column; gap:8px; cursor:grab; transition:border-color .12s, opacity .12s; } .hive-clip:active { cursor:grabbing; }
+.hive-clip[aria-selected="true"] { border-color:var(--honey); } .hive-clip.dragging { opacity:.4; }
+.hive-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.hive-tag { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; background:var(--surface-2); color:var(--muted); font:500 11.5px var(--mono); white-space:nowrap; }
+/* ⌖ Point & tweak, drawn by the SDK below. */
+#hive-point > * { position:fixed; z-index:2147483647; font-family:var(--sans); }
+#hive-point > button { right:14px; bottom:14px; width:34px; min-height:34px; padding:0; font-size:17px; background:var(--surface); opacity:.6; } #hive-point > button:hover { opacity:1; color:var(--honey); }
+#hive-point > i { display:none; pointer-events:none; border:1.5px solid var(--honey); border-radius:6px; background:var(--honey-surface); }
+#hive-point > form { display:flex; gap:6px; width:min(340px, calc(100vw - 24px)); padding:6px; border-radius:999px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 12px 40px #000a; }
+#hive-point input { flex:1; min-width:0; min-height:32px; border:0; background:none; font-size:13.5px; }
+#hive-point > output { left:50%; bottom:16px; translate:-50%; padding:7px 14px; border-radius:999px; background:var(--surface-2); color:var(--fg); font-size:13px; white-space:nowrap; } #hive-point > output:empty { display:none; }
+.hive-pointing, .hive-pointing * { cursor:crosshair !important; } .hive-pointing #hive-point > button { opacity:1; border-color:var(--honey); background:var(--honey); color:var(--ink); }
+</style>
+<script id="hive-sdk">
+// Hive SDK: the one door between this page and its agent. Controls call hive.action(...); ⌖ lets anyone point at a part and say what should change.
+(() => {
+  const about = /*hive*/{}, native = window.webkit?.messageHandlers?.hive, framed = parent !== window;
+  const home = about.task ? `/api/tasks/${about.task}` : `/api/apps/${about.app}`;
+  // Out through whoever hosts the page: Hive's Mac app, the dashboard around this frame, or (opened on its own) this view's own two endpoints.
+  const send = (type, body) => native ? native.postMessage({ type, body }) : framed ? parent.postMessage({ type: 'hive:' + type, body }, '*')
+    : type === 'openNative' && /^https?:/.test(body.target) ? open(body.target, '_blank', 'noopener')
+    : fetch(`${home}/${type === 'state' ? 'state' : 'action'}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  // Control positions are saved a beat after the last change; an action carries any still unsaved, so the agent reads what the person sees.
+  let unsaved = null, timer = 0;
+  const save = () => { clearTimeout(timer); if (unsaved) send('state', unsaved); unsaved = null; };
+  const hive = window.hive = {
+    taskId: about.task || 0,
+    state: about.state || {},
+    action: payload => { const state = { ...unsaved, ...payload.state }; unsaved = null; clearTimeout(timer); return send('action', Object.keys(state).length ? { ...payload, state } : payload); },
+    setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
+    openNative: target => send('openNative', { kind: 'open_native', target }),
+    point,
+  };
+  addEventListener('pagehide', save);
+
+  const ui = document.createElement('div'); ui.id = 'hive-point';
+  ui.innerHTML = '<button type="button" title="Point & tweak" aria-label="Point and tweak">⌖</button><i></i><form hidden><input placeholder="What should change here?" aria-label="What should change here?" autocomplete="off"><button class="primary">Send</button></form><output></output>';
+  const [button, ring, form, said] = ui.children, words = form.firstChild, root = document.documentElement;
+  let picking = false, target = null;
+  const selector = el => {
+    const parts = [];
+    for (; el?.parentElement && el !== document.body; el = el.parentElement) {
+      if (el.id) { parts.unshift('#' + CSS.escape(el.id)); break; }
+      const twins = [...el.parentElement.children].filter(c => c.localName === el.localName);
+      parts.unshift(el.localName + (twins.length > 1 ? `:nth-of-type(${twins.indexOf(el) + 1})` : ''));
+    }
+    return parts.join(' > ') || 'body';
+  };
+  const outline = el => { const r = el.getBoundingClientRect(); Object.assign(ring.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' }); return r; };
+  const stop = () => { picking = false; target = null; ring.style.display = ''; form.hidden = true; root.classList.remove('hive-pointing'); };
+  function point() { stop(); picking = true; root.classList.add('hive-pointing'); }
+  // While pointing, the page's own controls stay still: the next click picks an element instead of using it.
+  for (const type of ['pointermove', 'pointerdown', 'mousedown', 'click']) addEventListener(type, e => {
+    if (!picking || ui.contains(e.target)) return;
+    if (type === 'pointermove') { if (!target) outline(e.target); return; }
+    e.stopPropagation(); e.preventDefault();
+    if (type !== 'click') return;
+    target = e.target;
+    const r = outline(target); form.hidden = false;
+    form.style.left = Math.max(12, Math.min(r.left, innerWidth - form.offsetWidth - 12)) + 'px';
+    form.style.top = (r.bottom + 8 + form.offsetHeight > innerHeight ? Math.max(12, r.top - form.offsetHeight - 8) : r.bottom + 8) + 'px';
+    words.value = ''; words.focus();
+  }, true);
+  addEventListener('keydown', e => { if (picking && e.key === 'Escape') stop(); }, true);
+  form.onsubmit = e => {
+    e.preventDefault();
+    const prompt = words.value.trim(), r = target?.getBoundingClientRect(); if (!prompt || !r) return;
+    hive.action({ kind: 'point', selector: selector(target), text: (target.innerText || target.value || target.alt || '').trim().slice(0, 200), rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }, prompt });
+    stop(); said.textContent = 'Sent to your agent'; setTimeout(() => { said.textContent = ''; }, 2400);
+  };
+  button.onclick = () => picking ? stop() : point();
+  // Beside <body>, not inside it, so a page that redraws its whole body keeps the button.
+  addEventListener('DOMContentLoaded', () => root.append(ui));
+})();
+</script>

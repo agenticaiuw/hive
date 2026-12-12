@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const DASHBOARD: &str = include_str!("../../product-design/web/index.html");
+const KIT: &str = include_str!("../../product-design/web/hive-kit.html");
 const ICON: &[u8] = include_bytes!("../../product-design/icon.png");
 const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#14110f","theme_color":"#14110f","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
@@ -38,6 +39,39 @@ fn valid(hive: &Hive, t: &str) -> bool {
 }
 fn authed(hive: &Hive, req: &Req) -> bool {
     valid(hive, &token(req))
+}
+fn session_cookie(token: &str) -> String {
+    format!("hive={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+}
+/// A read-only pass to Hive's stored files, derived from a sign-in and good for nothing else. A task view's sandboxed
+/// frame sends no cookie, so its `/api/files/` links carry this instead of Hive's token.
+fn file_key(token_hash: &str) -> String {
+    hash(&format!("files:{token_hash}"))
+}
+/// A task view or mini-app as served: Hive's Design Kit and SDK come first (so the page's own styles win), told which
+/// task or app this is and the state its controls were left in.
+fn with_kit(html: &str, about: Value) -> String {
+    format!("<!doctype html>{}{html}", KIT.replace("/*hive*/{}", &about.to_string().replace('<', "\\u003c")))
+}
+/// A stored file, or only the slice a `Range: bytes=a-b` request asks for, read from disk without loading the rest:
+/// Safari and the Mac app only play video they can seek this way.
+fn file_res(req: &Req, path: &std::path::Path, name: &str) -> std::io::Result<Res> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let span = req.headers.get("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, b)| match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(a), Ok(b)) => Some((a, (b + 1).min(total))),
+        (Ok(a), Err(_)) => Some((a, total)),
+        (Err(_), Ok(n)) => Some((total.saturating_sub(n), total)),
+        _ => None,
+    });
+    let span = span.filter(|(a, b)| a < b);
+    let (start, end) = span.unwrap_or((0, total));
+    let mut body = vec![0; (end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut body)?;
+    let res = Res::new(if span.is_some() { 206 } else { 200 }, mime(name), body).header("Accept-Ranges", "bytes").header("Content-Disposition", &format!("inline; filename=\"{name}\""));
+    Ok(if span.is_some() { res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1)) } else { res })
 }
 fn phone_token_matches(hive: &Hive, candidate: &str) -> bool {
     let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default();
@@ -124,6 +158,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", [""]) => return Res::new(200, "text/html; charset=utf-8", DASHBOARD),
         ("GET", ["inter.woff2"]) => {
             return Res::new(200, "font/woff2", include_bytes!("../../product-design/inter.woff2").as_slice())
+                .header("Access-Control-Allow-Origin", "*")
         }
         ("GET", ["chat.js"]) => {
             return Res::new(200, "text/javascript", include_str!("../../product-design/web/chat.js"))
@@ -142,10 +177,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             if !ok {
                 return Res::err(403, "Open your dashboard on your Hive Server or pair with a Hive pairing link.");
             }
-            return Res::json(&json!({"ok":true})).header(
-                "Set-Cookie",
-                &format!("hive={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000", new_token(hive, "dashboard")),
-            );
+            return Res::json(&json!({"ok":true})).header("Set-Cookie", &session_cookie(&new_token(hive, "dashboard")));
         }
         ("GET", ["phone", "device"]) => {
             if !phones(hive, &req) {
@@ -209,7 +241,13 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         _ => {}
     }
-    if !authed(hive, &req) {
+    let file_pass = matches!((m, parts.as_slice()), ("GET", ["api", "files", key, _]) if hive.db.all("select hash from tokens", &[]).iter().any(|r| file_key(&s(&r["hash"])) == *key));
+    // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
+    // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
+    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"]) {
+        return Res::new(302, "text/plain", "").header("Location", &req.path).header("Set-Cookie", &session_cookie(req.q("key")));
+    }
+    if !(file_pass || authed(hive, &req)) {
         return Res::err(401, "Sign in to Hive first.");
     }
     let (b, id) = (req.json(), |i: usize| parts.get(i).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0));
@@ -229,8 +267,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let rules = ops::rules_for(hive, &[node], &site, &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":rules}));
             }
-            let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node.clone(), text, c.clone()));
-            hive.log(0, 0, rid, &format!("owner via {node}"), &text); hive.bump();
+            let rid = hive.owner_request(&node, &text, c);
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
             hive.wait_until(430_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
             let r = hive.db.get("select * from requests where id=?", args!(rid)).unwrap_or(json!({}));
@@ -263,7 +300,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
-                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,
+                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors,
                 (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,
@@ -327,7 +364,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                     let title = s(&item["title"]).trim().to_string();
                     if title.is_empty() { continue; }
                     let mut m = item.clone();
-                    for k in ["project", "mode", "nodes", "level", "provider", "agent"] {
+                    for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "replaces"] {
                         if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); }
                     }
                     if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
@@ -353,18 +390,28 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 else if matches!(who.as_str(), "command" | "tool-item" | "tool") { String::new() }
                 else { hive_protocol::short(ops::summary_text(&txt), 240) };
             if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(p, now(), tid)); }
+            else { hive.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
+            if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
             hive.bump();
             Res::json(&json!({"ok":true}))
         }
         ("POST", ["api", "tasks", _, "end"]) => ok_or(hive.end_task(id(2), &b).map(|()| json!({"ok":true})), 400),
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
-        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select view_html from tasks where id=?", args!(id(2))) {
-            Some(r) if !s(&r["view_html"]).trim().is_empty() => Res::new(200, "text/html; charset=utf-8", s(&r["view_html"]))
-                .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"),
+        ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
+        ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
+        ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
+        // The agent's own page, locked down: it reaches nothing but Hive's stored files, Hive's font, and this task's action and state.
+        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select view_html, view_state from tasks where id=?", args!(id(2))) {
+            Some(r) if !s(&r["view_html"]).trim().is_empty() => {
+                let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
+                let html = s(&r["view_html"]).replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
+                Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}))})))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
+            }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
-        ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view(hive, id(2), &s(&b["html"])).map(|m| json!({"ok":true,"message":m})), 400),
+        ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view(hive, id(2), &s(&b["html"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
         ("GET", ["api", "sessions"]) => Res::json(&json!(ops::list_sessions(hive))),
         ("POST", ["api", "sessions"]) => ok_or(hive.start_direct_session(&b), 400),
         ("GET", ["api", "instructions"]) => Res::json(&json!(ops::list_instructions(hive, req.q("folder"), req.q("project"), req.q("session"), req.q("status")))),
@@ -383,7 +430,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             ok_or(ops::transcribe_voice(hive, &data), 503)
         }
         ("GET", ["api", "apps"]) => Res::json(&json!(ops::list_apps(hive))),
-        ("POST", ["api", "apps"]) => ok_or(ops::save_app(hive, &s(&b["slug"]), &s(&b["title"]), &s(&b["description"]), &s(&b["html"])), 400),
+        ("POST", ["api", "apps"]) => ok_or(ops::save_app(hive, &b), 400),
         ("POST", ["api", "apps", "import"]) => ok_or(ops::import_addon(hive, &b), 400),
         ("DELETE", ["api", "apps", slug]) => { hive.db.run("delete from apps where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "apps", slug, "export"]) => ok_or(ops::export_addon(hive, slug), 404),
@@ -406,8 +453,11 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             }
         }
         ("POST", ["api", "apps", slug, "state"]) => ok_or(ops::update_app_state(hive, slug, &b), 400),
-        ("GET", ["app", slug]) => match hive.db.get("select html from apps where slug=?", args!(slug)) {
-            Some(r) => Res::new(200, "text/html; charset=utf-8", s(&r["html"]))
+        // An app opened on its own has no task to steer, so what its controls ask for becomes a new request for the orchestrator.
+        ("POST", ["api", "apps", slug, "action"]) => ok_or(ops::update_app_state(hive, slug, &b["state"]).map(|st| json!({"ok":true,"id":hive.owner_request(&format!("{slug} app"), &ops::action_text(&format!("the \"{slug}\" app"), &b, &st["state"]), &json!({"interface":slug}))})), 404),
+        ("POST", ["api", "apps", slug, "tweak"]) => ok_or(hive.tweak_app(slug), 404),
+        ("GET", ["app", slug]) => match hive.db.get("select html, state_json from apps where slug=?", args!(slug)) {
+            Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(&s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
                 .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'"),
             None => Res::err(404, "No such app."),
         },
@@ -464,8 +514,8 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) { return Res::err(500, "Couldn't save attachment"); }
             Res::json(&json!({"path":path.to_string_lossy()}))
         },
-        ("GET", ["api", "files", _]) => match hive.db.get("select * from files where id=?", args!(id(2))) {
-            Some(f) => match std::fs::read(hive.state.join("files").join(format!("{}-{}", id(2), s(&f["name"])))) { Ok(d) => Res::new(200, mime(&s(&f["name"])), d).header("Content-Disposition", &format!("inline; filename=\"{}\"", s(&f["name"]))), Err(_) => Res::err(404, "file gone") },
+        ("GET", ["api", "files", .., fid]) => match hive.db.get("select * from files where id=?", args!(fid.parse::<i64>().unwrap_or(0))) {
+            Some(f) => file_res(&req, &hive.state.join("files").join(format!("{fid}-{}", s(&f["name"]))), &s(&f["name"])).unwrap_or_else(|_| Res::err(404, "file gone")),
             None => Res::err(404, "no such file"),
         },
         ("GET", ["api", "tools"]) => Res::json(&json!([json!({"node":"orchestrator (agent)","tools":crate::tools::orchestrator()}), json!({"node":"worker (cloud)","tools":crate::tools::worker(&["vm".into(),"browser".into(),"hive".into()])})].into_iter().chain(hive.db.all("select id,kind,coalesce(display_name,name) as name,tools from nodes order by kind", &[]).into_iter().map(|n| json!({"node":format!("{} ({})", s(&n["kind"]), s(&n["name"])),"tools":serde_json::from_str::<Value>(&s(&n["tools"])).unwrap_or(json!([]))}))).collect::<Vec<_>>())),
@@ -547,6 +597,12 @@ fn mime(name: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
         "txt" | "md" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -1024,6 +1080,117 @@ mod tests {
     }
 
     #[test]
+    fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_interfaces_rank_and_hydrate() {
+        let (hive, state) = test_hive("live-views", true);
+        let token = new_token(&hive, "test");
+        let auth = format!("Bearer {token}");
+        let call = |m: &str, p: &str, extra: &[(&str, &str)], body: Value| {
+            let bytes = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let headers = [&[("authorization", auth.as_str()), ("host", "127.0.0.1:8790")], extra].concat();
+            handle(&hive, req(m, p, &[], &headers, &bytes, "127.0.0.1"))
+        };
+        let json = |r: &Res| serde_json::from_slice::<Value>(&r.body).unwrap();
+        let text = |r: &Res| String::from_utf8_lossy(&r.body).to_string();
+        let csp = |r: &Res| r.headers.iter().find(|h| h.0 == "Content-Security-Policy").map(|h| h.1.clone()).unwrap_or_default();
+        let tid = hive.add_task(0, &json!({"title":"Cut the trip video"}));
+        let (view, act, st) = (format!("/api/tasks/{tid}/view"), format!("/api/tasks/{tid}/action"), format!("/api/tasks/{tid}/state"));
+
+        // A served task view: Design Kit and SDK first, told its task and saved state, and locked to Hive's files, font and this task's two endpoints.
+        assert_eq!(call("PUT", &view, &[], json!({"html":"<video src=\"/api/files/7\"></video>","state":{"clips":[{"id":"a","start":0,"end":8}],"note":"</script>"}})).status, 200);
+        let served = call("GET", &view, &[], Value::Null);
+        let page = text(&served);
+        assert!(page.starts_with("<!doctype html><style id=\"hive-kit\">") && page.contains("<script id=\"hive-sdk\">") && page.contains("window.hive = {"), "kit and SDK lead the page");
+        assert!(page.contains(&format!("\"task\":{tid}")) && page.contains("\"clips\":[{") && page.contains("\\u003c/script>") && !page.contains("\"note\":\"</script>"), "state rides in the SDK without breaking out of it");
+        let pass = file_key(&hash(&token));
+        assert!(page.contains(&format!("<video src=\"/api/files/{pass}/7\">")) && !page.contains(&token), "media links carry the file pass, never the token");
+        let policy = csp(&served);
+        assert!(policy.starts_with("default-src 'none';") && policy.contains("media-src blob: 127.0.0.1:8790/api/files/;") && policy.contains("img-src data: blob: 127.0.0.1:8790/api/files/;"), "got: {policy}");
+        assert!(policy.contains(&format!("connect-src 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state;")) && policy.ends_with("form-action 'none'") && !policy.contains("http"), "got: {policy}");
+
+        // The file pass opens stored files (ranges included, for video) and nothing else; a link with the key trades it for the cookie.
+        let path = hive.save_file("clip.mp4", b"0123456789", "test");
+        let fid = path.file_name().unwrap().to_string_lossy().split('-').next().unwrap().to_string();
+        let anon = |p: &str, headers: &[(&str, &str)]| handle(&hive, req("GET", p, &[], headers, &[], "127.0.0.1"));
+        let part = anon(&format!("/api/files/{pass}/{fid}"), &[("range", "bytes=2-5")]);
+        assert_eq!((part.status, part.ctype.as_str(), part.body.as_slice()), (206, "video/mp4", &b"2345"[..]));
+        assert!(part.headers.contains(&("Content-Range".into(), "bytes 2-5/10".into())));
+        assert_eq!(anon(&format!("/api/files/{pass}/{fid}"), &[("range", "bytes=-3")]).body, b"789");
+        assert_eq!(anon(&format!("/api/files/{fid}"), &[]).status, 401);
+        assert_eq!(anon(&format!("/api/files/wrong/{fid}"), &[]).status, 401);
+        assert_eq!(anon(&format!("/api/tasks/{pass}/view"), &[]).status, 401);
+        let traded = handle(&hive, req("GET", &view, &[("key", &token)], &[], &[], "127.0.0.1"));
+        assert_eq!(traded.status, 302);
+        assert!(traded.headers.contains(&("Location".into(), view.clone())) && traded.headers.iter().any(|h| h.0 == "Set-Cookie" && h.1.contains("HttpOnly")));
+
+        // State is patched quietly; an action saves its state patch and reaches the agent with the exact values.
+        assert_eq!(json(&call("POST", &st, &[], json!({"crop":"9:16","note":null})))["state"], json!({"clips":[{"id":"a","start":0,"end":8}],"crop":"9:16"}));
+        let steers = || hive.db.all("select text from log where task_id=? and who='owner' order by id", args!(tid)).iter().map(|r| s(&r["text"])).collect::<Vec<_>>();
+        assert!(steers().is_empty(), "saving state alone never messages the agent");
+        let acted = call("POST", &act, &[], json!({"kind":"edit","engine":"ffmpeg","changes":[{"kind":"trim","clip":"a","start":1.5,"end":6}],"state":{"clips":[{"id":"a","start":1.5,"end":6}]}}));
+        assert_eq!(json(&acted)["state"]["clips"][0]["start"], 1.5);
+        assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"]["crop"], "9:16");
+        let steer = steers().pop().unwrap();
+        assert!(steer.starts_with("The owner used a control in this task's live view. Do exactly this") && steer.contains(r#"Action: {"changes":[{"clip":"a","end":6,"kind":"trim","start":1.5}],"engine":"ffmpeg","kind":"edit"}"#) && steer.contains(r#"View state: {"clips":[{"end":6,"id":"a","start":1.5}],"crop":"9:16"}"#), "got: {steer}");
+        assert_eq!(call("POST", &act, &[], json!({"kind":"point","selector":"#timeline > article:nth-of-type(2)","text":"Beach","rect":{"x":1,"y":2,"w":3,"h":4},"prompt":"trim 0.5s off this clip"})).status, 200);
+        let pointed = steers().pop().unwrap();
+        assert!(pointed.starts_with("The owner pointed at `#timeline > article:nth-of-type(2)` in this task's live view and said: \"trim 0.5s off this clip\"."), "got: {pointed}");
+        assert_eq!(call("POST", "/api/tasks/99999/action", &[], json!({"kind":"x"})).status, 409);
+
+        // Marketplace: name, tag and engine matches outrank a mention in the description, votes order the rest, and metadata defaults are filled in.
+        let ranked = ops::rank_addons(vec![
+            json!({"slug":"notes","description":"Keep notes on a video","votes":900}),
+            json!({"slug":"clip-lite","tags":["video"],"votes":3}),
+            json!({"slug":"studio","oss_engines":["ffmpeg"],"category":"video","kind":"interface","votes":40}),
+            json!({"slug":"weather","votes":5000}),
+        ], "video");
+        assert_eq!(ranked.iter().map(|a| s(&a["slug"])).collect::<Vec<_>>(), ["studio", "clip-lite", "notes"]);
+        assert_eq!((&ranked[0]["kind"], &ranked[1]["kind"], &ranked[1]["tweakable"]), (&json!("interface"), &json!("addon"), &json!(true)));
+        assert_eq!(s(&ops::rank_addons(vec![json!({"slug":"a","votes":1}), json!({"slug":"b","votes":7})], "")[0]["slug"]), "b");
+
+        // The repo's own marketplace/ folder (hosted on its own, never built into Hive): each entry installs with its
+        // hash checked, goes onto a task in one step with that task's state, and exports with its metadata.
+        let index: Value = serde_json::from_str(include_str!("../../marketplace/index.json")).unwrap();
+        let html = [include_str!("../../marketplace/interfaces/video-clip-studio.html"), include_str!("../../marketplace/interfaces/disk-space-cleaner.html"), include_str!("../../marketplace/interfaces/compare-decide.html")];
+        let found = ops::rank_addons(index["addons"].as_array().unwrap().clone(), "ffmpeg trim");
+        assert_eq!((found.len(), s(&found[0]["slug"]), &found[0]["oss_engines"]), (1, "video-clip-studio".into(), &json!(["ffmpeg"])));
+        for (entry, html) in index["addons"].as_array().unwrap().iter().zip(html) {
+            let mut app = entry.clone();
+            app["html"] = json!(html);
+            assert_eq!(s(&entry["url"]), format!("interfaces/{}.html", s(&entry["slug"])));
+            assert_eq!(call("POST", "/api/apps/import", &[], json!({"sha256":entry["sha256"],"app":app})).status, 200, "{} must match its index hash", s(&entry["slug"]));
+        }
+        let installed = json(&call("GET", "/api/apps", &[], Value::Null));
+        assert!(installed.as_array().unwrap().iter().all(|a| a["kind"] == "interface" && a["tweakable"] == true && a["author"] == "Hive" && a.get("meta").is_none()));
+        assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"not-installed"}), 2, tid).unwrap_err().contains("isn't installed"));
+        let clips = json!({"clips":[{"id":"b","name":"Beach","file":7,"duration":9,"start":0,"end":9}]});
+        assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"video-clip-studio","state":clips}), 2, tid).unwrap().as_str().unwrap().contains("window.hive.action"));
+        let studio = text(&call("GET", &view, &[], Value::Null));
+        assert!(studio.contains("<title>Video Clip Studio</title>") && studio.contains("\"name\":\"Beach\"") && !studio.contains("\"crop\":\"9:16\""), "the interface shows this task's state, replacing the old one");
+        assert_eq!(call("POST", &format!("/api/tasks/{tid}/use_interface"), &[], json!({"slug":"compare-decide"})).status, 200);
+        assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"], clips, "hydrating without state keeps what the task had");
+        assert_eq!(json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["view_rev"], 3);
+        hive.tool_inner("ui", &json!({"action":"publish_app","slug":"compare-decide","html":"<h1>mine</h1>","tags":["mine"]}), 2, tid).unwrap();
+        let bundle = json(&call("GET", "/api/apps/compare-decide/export", &[], Value::Null));
+        assert_eq!((&bundle["app"]["kind"], &bundle["app"]["tags"], &bundle["app"]["author"]), (&json!("interface"), &json!(["mine"]), &json!("Hive")), "a re-publish keeps the metadata it doesn't restate");
+
+        // "Tweak with Agent" opens a session whose live view is the interface itself.
+        let tweak = json(&call("POST", "/api/apps/video-clip-studio/tweak", &[], Value::Null));
+        assert_eq!((s(&tweak["title"]).as_str(), s(&tweak["mode"]).as_str()), ("Tweak Video Clip Studio", "direct"));
+        assert!(text(&call("GET", &format!("/api/tasks/{}/view", tweak["id"]), &[], Value::Null)).contains("<title>Video Clip Studio</title>"));
+        assert_eq!(call("POST", "/api/apps/nope/tweak", &[], Value::Null).status, 404);
+
+        // A mini-app opened on its own gets the same kit; with no task to steer, its actions become requests for the orchestrator.
+        let app = call("GET", "/app/disk-space-cleaner", &[], Value::Null);
+        assert!(text(&app).contains("<script id=\"hive-sdk\">") && text(&app).contains("\"app\":\"disk-space-cleaner\""));
+        let asked = json(&call("POST", "/api/apps/disk-space-cleaner/action", &[], json!({"kind":"clean","paths":["~/Library/Caches"],"state":{"selected":["~/Library/Caches"]}})));
+        let request = hive.db.get("select text, node from requests where id=?", args!(asked["id"].clone())).unwrap();
+        assert!(s(&request["text"]).contains("the \"disk-space-cleaner\" app") && s(&request["text"]).contains(r#""paths":["~/Library/Caches"]"#) && s(&request["node"]) == "disk-space-cleaner app");
+        assert_eq!(json(&call("GET", "/api/apps/disk-space-cleaner/state", &[], Value::Null))["state"]["selected"][0], "~/Library/Caches");
+        assert!(call("GET", "/inter.woff2", &[], Value::Null).headers.contains(&("Access-Control-Allow-Origin".into(), "*".into())));
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
     fn approval_guidance_reaches_only_the_requesting_session() {
         let (hive, state) = test_hive("approval-guidance", true);
         let auth = format!("Bearer {}", new_token(&hive, "test"));
@@ -1161,6 +1328,16 @@ pub mod tools {
         )
     }
 
+    fn ui_tool() -> Value {
+        let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
+        tool(
+            "ui",
+            "Give the owner something to see and directly manipulate instead of chat. Let terminal commands and open-source engines (ffmpeg, ImageMagick, DuckDB, any CLI or GitHub tool) do the work underneath, and put an interactive HTML view on top. Search the community Marketplace first (`search_addons`, ranked by votes) and put a fitting interface on the task in one step with `use_interface` (slug + this task's `state`); write HTML with `task_view` when nothing fits, and share what you build with `publish_app`. Every view gets Hive's Design Kit (tokens --bg --surface --line --fg --muted --honey; classes hive-card hive-clip hive-pill hive-trim hive-row hive-tag; styled buttons, range sliders, checkboxes) and `window.hive` {taskId, state, action(payload), setState(patch), openNative(target), point()}: wire every control to `hive.action({kind, ...values})`, which reaches you as a message with the exact values to re-run, and remember control positions with `hive.setState`. Stored media plays from `/api/files/<id>`.",
+            json!({"action":s("task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML"),"state":{"type":"object","description":"what the view's controls start from (task_view, use_interface)"},"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, files, decisions"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}),
+            &["action"],
+        )
+    }
+
     fn history_tool() -> Value {
         tool(
             "history",
@@ -1205,12 +1382,7 @@ pub mod tools {
                 json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}),
                 &[],
             ),
-            tool(
-                "ui",
-                "Publish live per-task HTML dashboards, shareable P2P mini-apps, or search/install local Hive add-ons.",
-                json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id for task_view"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
-                &["action"],
-            ),
+            ui_tool(),
         ]
     }
 
@@ -1244,12 +1416,7 @@ pub mod tools {
                 json!({"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}),
                 &["text", "quote", "scope"],
             ),
-            tool(
-                "ui",
-                "Publish a live HTML dashboard (`task_view`), shareable P2P app (`publish_app`), or search/install local add-ons (`search_addons`/`install_addon`).",
-                json!({"action":s("task_view|publish_app|list_apps|export_addon|search_addons|install_addon"),"slug":s("app/addon slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML")}),
-                &["action"],
-            ),
+            ui_tool(),
         ];
         if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
             t.push(tool("type_password", "Blind-type vault login or confirmed card (confirmed=true).", json!({"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON"),"kind":s("login|card"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &["site", "username", "tool", "args"]));

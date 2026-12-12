@@ -7,11 +7,11 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', mode text default 'worker', view_html text default '');
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', at integer, active integer default 1);
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
-create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0);
+create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
 create table if not exists log(id integer primary key, at integer, agent_id integer, task_id integer, request_id integer, who text, text text);
@@ -77,8 +77,13 @@ impl Db {
             "alter table tasks add column external_ref text default ''",
             "alter table tasks add column progress text default ''",
             "alter table tasks add column provider text default ''",
+            "alter table tasks add column model text default ''",
+            "alter table tasks add column effort text default ''",
             "alter table tasks add column mode text default 'worker'",
             "alter table tasks add column view_html text default ''",
+            "alter table tasks add column view_state text default '{}'",
+            "alter table tasks add column view_rev integer default 0",
+            "alter table apps add column meta text default '{}'",
             "alter table projects add column path text default ''",
             "alter table projects add column node text default ''",
             "alter table nodes add column display_name text",
@@ -1567,16 +1572,55 @@ pub mod ops {
         )
     }
 
-    pub fn set_task_view(hive: &Hive, task_id: i64, html: &str) -> Result<String, String> {
+    /// Publish a task's live view. A given `state` replaces what the view's controls start from (e.g. this task's clips).
+    pub fn set_task_view(hive: &Hive, task_id: i64, html: &str, state: &Value) -> Result<String, String> {
         if task_id <= 0 || hive.db.get("select id from tasks where id=?", args!(task_id)).is_none() {
             return Err(format!("no task #{task_id}"));
         }
         if html.len() > 512 * 1024 {
             return Err("Task dashboard HTML must be under 512 KB.".into());
         }
-        hive.db.run("update tasks set view_html=?, updated=? where id=?", args!(html, now(), task_id));
+        if state.is_object() {
+            hive.db.run("update tasks set view_state=? where id=?", args!(state.to_string(), task_id));
+        }
+        hive.db.run("update tasks set view_html=?, view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(html, now(), task_id));
         hive.bump();
         Ok(format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view)."))
+    }
+
+    /// What the person has set in a task view's controls, after laying `patch` (if any) over it. The merge is one
+    /// atomic step in SQLite (RFC 7396: null removes a key, nested objects merge), so quick successive saves never
+    /// lose each other. Saving never wakes the agent.
+    pub fn task_state(hive: &Hive, task_id: i64, patch: &Value) -> Result<Value, String> {
+        let row = if patch.is_null() {
+            hive.db.get("select view_state from tasks where id=?", args!(task_id))
+        } else {
+            hive.db.get("update tasks set view_state=json_patch(view_state, ?1) where id=?2 and length(json_patch(view_state, ?1)) <= 262144 returning view_state", args!(patch.to_string(), task_id))
+        };
+        let row = row.ok_or(format!("no task #{task_id}, or its view state would pass 256 KB"))?;
+        Ok(serde_json::from_str(&s(&row["view_state"])).unwrap_or(json!({})))
+    }
+
+    /// The steer an agent gets when the owner works a live view's controls: the exact action, then the view's current state.
+    pub fn action_text(view: &str, action: &Value, state: &Value) -> String {
+        let mut action = action.clone();
+        if let Some(a) = action.as_object_mut() { a.remove("state"); }
+        let ask = s(&action["prompt"]);
+        let lead = if ask.trim().is_empty() {
+            format!("The owner used a control in {view}. Do exactly this with the underlying command or code, using these values, then refresh the view if anything changed.")
+        } else {
+            format!("The owner pointed at `{}` in {view} and said: \"{}\". Make that change (or answer it), then refresh the view.", s(&action["selector"]), ask.trim())
+        };
+        format!("{lead}\nAction: {action}\nView state: {}", short(&state.to_string(), 6000))
+    }
+
+    /// Put an installed interface on a task as its live view with this task's own state, instead of writing the HTML again.
+    pub fn use_interface(hive: &Hive, task_id: i64, slug: &str, state: &Value) -> Result<String, String> {
+        let slug = clean_slug(slug)?;
+        let app = hive.db.get("select html from apps where slug=?", args!(slug.clone()))
+            .ok_or(format!("Interface '{slug}' isn't installed. Find it with search_addons, then install it with install_addon."))?;
+        set_task_view(hive, task_id, &s(&app["html"]), state)?;
+        Ok(format!("Task #{task_id} now shows the '{slug}' interface (/api/tasks/{task_id}/view); its controls report back through window.hive.action."))
     }
 
     fn clean_slug(raw: &str) -> Result<String, String> {
@@ -1593,44 +1637,64 @@ pub mod ops {
         Ok(slug)
     }
 
-    pub fn save_app(hive: &Hive, slug: &str, title: &str, description: &str, html: &str) -> Result<Value, String> {
-        let slug = clean_slug(slug)?;
+    const META: [&str; 8] = ["kind", "category", "tags", "oss_engines", "votes", "author", "repo_url", "tweakable"];
+
+    /// Marketplace metadata of an interface or add-on: what `item` states wins over what is already `known`;
+    /// anything unstated is an add-on the owner's agent may tweak.
+    fn addon_meta(item: &Value, known: &Value) -> serde_json::Map<String, Value> {
+        META.iter()
+            .filter_map(|&k| {
+                let default = match k { "kind" => Some(json!("addon")), "tweakable" => Some(json!(true)), _ => None };
+                Some((k.to_string(), [&item[k], &known[k]].into_iter().find(|v| !v.is_null()).cloned().or(default)?))
+            })
+            .collect()
+    }
+
+    /// A stored app as clients and bundles see it: its metadata sits beside its title, like a marketplace entry's.
+    fn app_row(mut row: Value) -> Value {
+        let known = serde_json::from_str(&s(&row["meta"])).unwrap_or(Value::Null);
+        if let Some(r) = row.as_object_mut() {
+            r.remove("meta");
+            r.extend(addon_meta(&Value::Null, &known));
+        }
+        row
+    }
+
+    /// Save a mini-app or interface from `{slug, title, description, html}` plus any marketplace metadata; a re-publish keeps the metadata it doesn't restate.
+    pub fn save_app(hive: &Hive, app: &Value) -> Result<Value, String> {
+        let (slug, html) = (clean_slug(&s(&app["slug"]))?, s(&app["html"]));
         if html.trim().is_empty() || html.len() > 1024 * 1024 {
             return Err("Give non-empty app HTML under 1 MB.".into());
         }
-        let title = if title.trim().is_empty() { slug.clone() } else { title.trim().into() };
+        let title = Some(s(&app["title"])).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| slug.clone());
+        let known = hive.db.get("select meta from apps where slug=?", args!(slug.clone())).and_then(|r| serde_json::from_str(&s(&r["meta"])).ok()).unwrap_or(Value::Null);
         hive.db.run(
-            "insert into apps(slug,title,description,html,updated) values(?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,updated=excluded.updated",
-            args!(slug.clone(), title, description.trim(), html, now()),
+            "insert into apps(slug,title,description,html,meta,updated) values(?,?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,meta=excluded.meta,updated=excluded.updated",
+            args!(slug.clone(), title.trim(), s(&app["description"]).trim(), html, Value::Object(addon_meta(app, &known)).to_string(), now()),
         );
         hive.bump();
-        Ok(hive.db.get("select slug,title,description,version,updated from apps where slug=?", args!(slug)).unwrap_or(json!({})))
+        Ok(list_apps(hive).into_iter().find(|a| a["slug"] == slug.as_str()).unwrap_or(json!({})))
     }
 
     pub fn list_apps(hive: &Hive) -> Vec<Value> {
-        hive.db.all("select slug,title,description,version,updated from apps order by updated desc limit 100", &[])
+        hive.db.all("select slug,title,description,version,updated,meta from apps order by updated desc limit 100", &[]).into_iter().map(app_row).collect()
     }
 
     pub fn update_app_state(hive: &Hive, slug: &str, patch: &Value) -> Result<Value, String> {
         let slug = clean_slug(slug)?;
-        let cur = hive.db.get("select state_json, version from apps where slug=?", args!(slug.clone())).ok_or(format!("no app '{slug}'"))?;
-        let mut obj = serde_json::from_str::<Value>(&s(&cur["state_json"])).unwrap_or_else(|_| json!({}));
-        if let (Some(dst), Some(src)) = (obj.as_object_mut(), patch.as_object()) {
-            for (k, v) in src {
-                if v.is_null() { dst.remove(k); } else { dst.insert(k.clone(), v.clone()); }
-            }
+        let row = if patch.is_null() {
+            hive.db.get("select state_json, version from apps where slug=?", args!(slug.clone()))
         } else {
-            obj = patch.clone();
-        }
-        let ver = cur["version"].as_i64().unwrap_or(1) + 1;
-        hive.db.run("update apps set state_json=?, version=?, updated=? where slug=?", args!(obj.to_string(), ver, now(), slug));
+            hive.db.get("update apps set state_json=json_patch(state_json, ?), version=version+1, updated=? where slug=? returning state_json, version", args!(patch.to_string(), now(), slug.clone()))
+        };
+        let row = row.ok_or(format!("no app '{slug}'"))?;
         hive.bump();
-        Ok(json!({"version": ver, "state": obj}))
+        Ok(json!({"version": row["version"], "state": serde_json::from_str::<Value>(&s(&row["state_json"])).unwrap_or(json!({}))}))
     }
 
     pub fn export_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
         let slug = clean_slug(slug)?;
-        let app = hive.db.get("select slug,title,description,html from apps where slug=?", args!(slug.clone())).ok_or(format!("no app '{slug}'"))?;
+        let app = hive.db.get("select slug,title,description,html,meta from apps where slug=?", args!(slug.clone())).map(app_row).ok_or(format!("no app '{slug}'"))?;
         let rules = hive.db.all("select text,scope,code,coalesce(check_cmd,'') as check_cmd from rules where active=1 and lower(scope)=lower(?)", args!(format!("project:{slug}")));
         let sha256 = crate::api::hash(&s(&app["html"]));
         Ok(json!({"format": "hive-addon-v1", "permissions": [], "sha256": sha256, "app": app, "rules": rules}))
@@ -1643,7 +1707,7 @@ pub mod ops {
         if !want_hash.is_empty() && crate::api::hash(&html) != want_hash.trim().to_ascii_lowercase() {
             return Err("Add-on SHA-256 integrity check failed; refused to install.".into());
         }
-        let saved = save_app(hive, &s(&app["slug"]), &s(&app["title"]), &s(&app["description"]), &html)?;
+        let saved = save_app(hive, app)?;
         let mut added_rules = 0;
         for r in bundle["rules"].as_array().into_iter().flatten() {
             let text = s(&r["text"]);
@@ -1657,6 +1721,8 @@ pub mod ops {
         Ok(json!({"app": saved, "rules_added": added_rules, "permissions": bundle["permissions"]}))
     }
 
+    const FALLBACK_MARKETPLACE_URL: &str = "https://raw.githubusercontent.com/agenticaiuw/hive/main/marketplace/index.json";
+
     pub fn marketplace_url() -> String {
         std::env::var("HIVE_MARKETPLACE_URL")
             .ok()
@@ -1664,17 +1730,28 @@ pub mod ops {
             .unwrap_or_else(|| "https://agenticaiuw.github.io/hive-addons/index.json".into())
     }
 
-    pub fn search_addons(query: &str) -> Value {
-        let q = query.trim().to_ascii_lowercase();
-        let url = marketplace_url();
-        let mut items: Vec<Value> = ureq::get(&url)
+    fn fetch_registry(url: &str) -> Vec<Value> {
+        ureq::get(url)
             .timeout(std::time::Duration::from_secs(5))
             .call()
             .ok()
             .and_then(|r| r.into_string().ok())
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .and_then(|v| v["addons"].as_array().cloned().or_else(|| v.as_array().cloned()))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Search the community marketplace of interfaces and add-ons (see `rank_addons` for the order).
+    pub fn search_addons(query: &str) -> Value {
+        let mut url = marketplace_url();
+        let mut items = fetch_registry(&url);
+        if items.is_empty() && std::env::var("HIVE_MARKETPLACE_URL").ok().filter(|u| !u.trim().is_empty()).is_none() {
+            let fallback = fetch_registry(FALLBACK_MARKETPLACE_URL);
+            if !fallback.is_empty() {
+                url = FALLBACK_MARKETPLACE_URL.into();
+                items = fallback;
+            }
+        }
         if items.is_empty() {
             items.push(json!({
                 "slug": "parakeet-voice",
@@ -1685,10 +1762,26 @@ pub mod ops {
                 "source": "builtin-catalog"
             }));
         }
-        if !q.is_empty() {
-            items.retain(|it| format!("{} {} {}", s(&it["slug"]), s(&it["title"]), s(&it["description"])).to_ascii_lowercase().contains(&q));
-        }
-        json!({"registry": url, "addons": items})
+        json!({"registry": url, "addons": rank_addons(items, query)})
+    }
+
+    /// Collective wisdom first: entries whose name, tags, category or engines match the query outrank a mention in the
+    /// description, and community votes order the rest. Each entry comes back with its full metadata.
+    pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
+        let terms: Vec<String> = query.to_ascii_lowercase().split_whitespace().map(String::from).collect();
+        let text = |it: &Value, keys: &[&str]| keys.iter().map(|k| it[*k].to_string()).collect::<String>().to_ascii_lowercase();
+        let mut ranked: Vec<(i64, i64, Value)> = items
+            .into_iter()
+            .filter_map(|mut it| {
+                let (name, rest) = (text(&it, &["slug", "title", "tags", "category", "oss_engines"]), text(&it, &["description", "author"]));
+                let hits: i64 = terms.iter().map(|t| if name.contains(t) { 3 } else { rest.contains(t) as i64 }).sum();
+                let meta = addon_meta(&it, &Value::Null);
+                it.as_object_mut()?.extend(meta);
+                (terms.is_empty() || hits > 0).then(|| (hits, it["votes"].as_i64().unwrap_or(0), it))
+            })
+            .collect();
+        ranked.sort_by_key(|(hits, votes, _)| std::cmp::Reverse((*hits, *votes)));
+        ranked.into_iter().map(|r| r.2).collect()
     }
 
     const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
@@ -1734,6 +1827,10 @@ load();
 </script>"#
     }
 
+    fn save_parakeet(hive: &Hive) -> Result<Value, String> {
+        save_app(hive, &json!({"slug": "parakeet-voice", "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "description": "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", "html": parakeet_html()}))
+    }
+
     pub fn voice_settings(hive: &Hive) -> Value {
         let mut st = hive
             .db
@@ -1751,7 +1848,7 @@ load();
 
     pub fn save_voice_settings(hive: &Hive, patch: &Value) -> Result<Value, String> {
         if hive.db.get("select slug from apps where slug='parakeet-voice'", &[]).is_none() {
-            let _ = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html())?;
+            save_parakeet(hive)?;
         }
         let mut cur = voice_settings(hive);
         if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
@@ -1820,7 +1917,7 @@ load();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         }
-        let _ = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html());
+        let _ = save_parakeet(hive);
         Ok(json!({"ok": true, "message": "Installed NVIDIA Parakeet TDT 0.6B v3 INT8 on Hive Server VM.", "status": voice_status(hive)}))
     }
 
@@ -1845,35 +1942,43 @@ load();
         if target.is_empty() {
             return Err("Give an add-on slug or https:// .hive-addon.json URL.".into());
         }
-        let (url, expected_hash) = if target.starts_with("https://") {
-            (target.to_string(), String::new())
+        let (entry, registry_url) = if target.starts_with("https://") {
+            (json!({"url": target, "slug": target.rsplit('/').next().unwrap_or("").trim_end_matches(".html")}), marketplace_url())
         } else {
-            let found = search_addons(target)["addons"]
+            let found = search_addons(target);
+            let reg = s(&found["registry"]);
+            let it = found["addons"]
                 .as_array()
-                .cloned()
-                .unwrap_or_default()
                 .into_iter()
+                .flatten()
                 .find(|it| s(&it["slug"]).eq_ignore_ascii_case(target))
+                .cloned()
                 .ok_or_else(|| format!("Add-on '{target}' not found in marketplace."))?;
-            let dl = s(&found["url"]);
-            if dl.is_empty() {
-                if s(&found["slug"]).eq_ignore_ascii_case("parakeet-voice") {
-                    let saved = save_app(hive, "parakeet-voice", "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", parakeet_html())?;
-                    return Ok(json!({"app": saved, "rules_added": 0, "permissions": ["mic"]}));
-                }
-                return Err(format!("Add-on '{target}' is listed in the catalog without a hosted bundle URL yet."));
-            }
-            (dl, s(&found["sha256"]))
+            (it, if reg.is_empty() { marketplace_url() } else { reg })
         };
+        let url = s(&entry["url"]);
+        if url.is_empty() {
+            if target.eq_ignore_ascii_case("parakeet-voice") {
+                return Ok(json!({"app": save_parakeet(hive)?, "rules_added": 0, "permissions": ["mic"]}));
+            }
+            return Err(format!("Add-on '{target}' is listed in the catalog without a hosted bundle URL yet."));
+        }
+        // An index may name files beside it (interfaces/x.html), so a marketplace can be moved or self-hosted as one folder.
+        let url = if url.starts_with("https://") { url } else { format!("{}/{url}", registry_url.rsplit_once('/').map_or("", |p| p.0)) };
         let body = ureq::get(&url)
             .timeout(std::time::Duration::from_secs(15))
             .call()
             .map_err(|e| format!("Failed downloading add-on: {e}"))?
             .into_string()
             .map_err(|e| format!("Invalid add-on response: {e}"))?;
-        let mut bundle: Value = serde_json::from_str(&body).map_err(|e| format!("Invalid add-on JSON: {e}"))?;
-        if !expected_hash.is_empty() {
-            bundle["sha256"] = json!(expected_hash);
+        // What was downloaded is a whole .hive-addon.json bundle, or a plain HTML interface that its index entry describes.
+        let mut bundle = serde_json::from_str::<Value>(&body).ok().filter(|b| b["app"].is_object()).unwrap_or_else(|| {
+            let mut app = entry.clone();
+            app["html"] = json!(body);
+            json!({"app": app})
+        });
+        if !s(&entry["sha256"]).is_empty() {
+            bundle["sha256"] = entry["sha256"].clone();
         }
         import_addon(hive, &bundle)
     }

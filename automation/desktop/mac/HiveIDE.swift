@@ -101,7 +101,7 @@ struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug,
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
     var quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
-    var hasView = false
+    var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0
     // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
@@ -132,7 +132,18 @@ struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let k
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
-struct AppItem: Identifiable, Equatable { var id: String { slug }; let slug, title, description: String }
+// An installed app or a Marketplace entry: the server gives both the same shape.
+struct AppItem: Identifiable, Equatable {
+    var id: String { slug }
+    let slug, title, description, kind: String, engines: [String], tweakable: Bool, votes: Int
+    init(_ r: [String: Any]) {
+        slug = r["slug"] as? String ?? ""; title = r["title"] as? String ?? ""; description = r["description"] as? String ?? ""
+        kind = r["kind"] as? String ?? "addon"; engines = r["oss_engines"] as? [String] ?? []
+        tweakable = r["tweakable"] as? Bool ?? true; votes = (r["votes"] as? NSNumber)?.intValue ?? 0
+    }
+    var name: String { title.isEmpty ? slug : title }
+    var tags: [String] { (kind == "interface" ? ["Interface"] : []) + engines }
+}
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
 enum Page { case chat, rules, knowledge, apps, devices, accounts }
 
@@ -154,6 +165,7 @@ final class IdeStore: ObservableObject {
     @Published var objects: [ObjectItem] = []
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
+    @Published var market: [AppItem]? = nil
     @Published var harnesses: [HarnessItem] = []
     @Published var deferredApprovals: Set<String> = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
@@ -449,7 +461,7 @@ final class IdeStore: ObservableObject {
                             quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
-                            hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
+                            hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                             agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
                             toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0
@@ -479,7 +491,7 @@ final class IdeStore: ObservableObject {
                     if next != objectKinds { objectKinds = next }
                 }
                 if let rows = v["apps"] as? [[String: Any]] {
-                    let next = rows.map { AppItem(slug: $0["slug"] as? String ?? "", title: $0["title"] as? String ?? "", description: $0["description"] as? String ?? "") }
+                    let next = rows.map(AppItem.init)
                     if next != apps { apps = next }
                 }
                 if let ns = v["nodes"] as? [[String: Any]] {
@@ -1128,6 +1140,30 @@ final class IdeStore: ObservableObject {
         guard let data = try? Data(contentsOf: url), let addon = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { flash("That file isn’t a Hive add-on."); return }
         Task { if await api("POST", "/api/apps/import", body: addon) != nil { flash("Added \(url.lastPathComponent)") }; refreshState() }
     }
+    // The community Marketplace, best match and most votes first. A slower answer to an older search never replaces a newer one.
+    private var marketQuery = ""
+    func searchMarket(_ query: String) {
+        marketQuery = query
+        Task {
+            let r = await api("GET", "/api/addons/marketplace?q=\(query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")") as? [String: Any]
+            if query == marketQuery { market = (r?["addons"] as? [[String: Any]] ?? []).map(AppItem.init) }
+        }
+    }
+    func installAddon(_ slug: String) { Task { if await api("POST", "/api/addons/install", body: ["slug": slug], timeout: 60) != nil { flash("Installed") }; refreshState() } }
+    // Opens a session whose live view is the interface itself: point at any part of it (⌖) and say what to change.
+    func tweakApp(_ slug: String) {
+        Task { if let r = await api("POST", "/api/apps/\(slug)/tweak", body: [:]) as? [String: Any], let id = r["id"] as? Int { refreshState(); open(task: id) } }
+    }
+    // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
+    // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
+    func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
+        if type == "openNative", let target = body["target"] as? String {
+            if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
+            let path = (target as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
+        }
+        Task { _ = await api("POST", "/api/tasks/\(task)/\(type == "state" ? "state" : "action")", body: body) }
+    }
     func deleteApp(_ slug: String) { apps.removeAll { $0.slug == slug }; Task { _ = await api("DELETE", "/api/apps/\(slug)"); refreshState() } }
     func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
     func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
@@ -1259,6 +1295,23 @@ struct Tag: View {
     let text: String
     var color = Ink.muted, fill = Ink.hover
     var body: some View { Text(text).font(inter(11.5, .semibold)).foregroundStyle(color).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: Capsule()) }
+}
+
+// The small search box at the top of a list (rules, the Marketplace).
+struct FilterField: View {
+    let prompt: String
+    @Binding var text: String
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(inter(13))
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 11).frame(width: 220, height: 30)
+        .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+    }
 }
 
 struct Pill: ButtonStyle {
@@ -1697,16 +1750,20 @@ struct Workspace: View {
     }
 }
 
-// A task's live dashboard: the agent's own HTML, fetched with Hive's token (which never enters the page) and shown locked down:
-// no network, no navigation, nothing stored. It re-renders only when the HTML actually changes.
+// A task's live view: the agent's own HTML (Hive's Design Kit and SDK already lead it), shown locked down. Hive's token
+// never enters the page: stored media and Hive's font load through `hive-view:`, which this app answers itself, and the
+// page's controls talk back through the "hive" message handler. No other network, no navigation, nothing stored.
 struct TaskDashboard: NSViewRepresentable {
     let id: Int
     let version: Int64
     @Binding var loading: Bool
-    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:\"><style>::-webkit-scrollbar{display:none}</style>"
+    static let base = URL(string: "hive-view://task/")!
+    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
+        config.setURLSchemeHandler(context.coordinator, forURLScheme: "hive-view")
+        config.userContentController.add(context.coordinator, name: "hive")
         let view = WKWebView(frame: .zero, configuration: config); view.navigationDelegate = context.coordinator
         view.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { view.underPageBackgroundColor = NSColor(Ink.bg) }
@@ -1716,22 +1773,43 @@ struct TaskDashboard: NSViewRepresentable {
     }
     func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.show(id, version, in: view) }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
-        private var shown = "", html = Data()
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
+        private var shown = "", html = Data(), task = 0
         private var navigation: WKNavigation?
+        private var fetching = Set<ObjectIdentifier>()
         private let loading: Binding<Bool>
         init(loading: Binding<Bool>) { self.loading = loading }
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
-            let key = "\(id).\(version)"; guard key != shown else { return }; shown = key
+            let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
             Task {
                 let result = await IdeStore.shared.apiData("GET", "/api/tasks/\(id)/view")
                 guard key == shown else { return }
                 guard let data = result else { loading.wrappedValue = false; return }
                 guard data != html else { return }
                 html = data; view.alphaValue = 0; loading.wrappedValue = true
-                navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: nil)
+                navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: TaskDashboard.base)
             }
         }
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
+            IdeStore.shared.viewMessage(task, type, m["body"] as? [String: Any] ?? [:])
+        }
+        // Only Hive's stored files and font, fetched here with Hive's token; a video's range requests pass straight through.
+        func webView(_ webView: WKWebView, start schemeTask: WKURLSchemeTask) {
+            guard let url = schemeTask.request.url, url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2", !url.path.contains(".."),
+                  let node = IdeStore.shared.node, let source = URL(string: node.base + url.path) else { return schemeTask.didFailWithError(URLError(.fileDoesNotExist)) }
+            var request = URLRequest(url: source); request.setValue("Bearer \(node.token)", forHTTPHeaderField: "Authorization")
+            request.setValue(schemeTask.request.value(forHTTPHeaderField: "Range"), forHTTPHeaderField: "Range")
+            let key = ObjectIdentifier(schemeTask); fetching.insert(key)
+            Task {
+                let got = try? await URLSession.shared.data(for: request)
+                guard fetching.remove(key) != nil else { return }   // the page stopped waiting; answering now would throw
+                guard let (data, response) = got, let http = response as? HTTPURLResponse,
+                      let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: nil, headerFields: http.allHeaderFields as? [String: String]) else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
+                schemeTask.didReceive(answer); schemeTask.didReceive(data); schemeTask.didFinish()
+            }
+        }
+        func webView(_ webView: WKWebView, stop schemeTask: WKURLSchemeTask) { fetching.remove(ObjectIdentifier(schemeTask)) }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             if navigation === self.navigation { loading.wrappedValue = false }
         }
@@ -1744,8 +1822,9 @@ struct TaskDashboard: NSViewRepresentable {
             }
         }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            if action.navigationType == .linkActivated, let url = action.request.url, ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
-            return action.request.url?.scheme == "about" ? .allow : .cancel
+            guard let url = action.request.url else { return .cancel }
+            if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
+            return url.scheme == "about" || (url.scheme == TaskDashboard.base.scheme && url.path == "/") ? .allow : .cancel
         }
     }
 }
@@ -2778,15 +2857,7 @@ struct RulesPage: View {
                 tabBtn("Agent rules", agentRules.count, 0)
                 tabBtn("Meta-extension", siteTweaks.count, 1)
                 Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
-                    TextField("Filter rules…", text: $query).textFieldStyle(.plain).font(inter(13))
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 11).frame(width: 220, height: 30)
-                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                FilterField(prompt: "Filter rules…", text: $query)
             }.padding(.bottom, 12)
             if tab == 0 {
                 HStack(spacing: 8) {
@@ -2948,7 +3019,7 @@ struct ObjectiveDashboardView: View {
                         Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                     if t.hasView {
-                        TaskDashboard(id: t.id, version: t.updated, loading: $loading)
+                        TaskDashboard(id: t.id, version: t.viewRev > 0 ? t.viewRev : t.updated, loading: $loading)
                             .background(Ink.bg)
                             .overlay { if showSpinner { Spinner() } }
                             .task(id: loading) {
@@ -3073,36 +3144,65 @@ struct KnowledgePage: View {
     }
 }
 
-// Installed add-ons and agent-built apps (agents auto-discover and install add-ons on demand — no manual store clutter).
+// What is installed, then the community Marketplace to find more (agents look there too before building an interface from scratch).
 struct AppsPage: View {
     @ObservedObject var s: IdeStore
     @State private var confirm: String? = nil
+    @State private var query = ""
+    private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
+    private func row(_ a: AppItem, @ViewBuilder actions: () -> some View) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(a.name).font(inter(14, .medium)).lineLimit(1)
+                if !a.description.isEmpty { Text(a.description).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(2) }
+                if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+            }
+            Spacer()
+            actions()
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+    }
     var body: some View {
         PageColumn {
             HStack(alignment: .firstTextBaseline) {
-                SectionLabel(text: "Installed apps & add-ons").padding(.leading, -6)
+                SectionLabel(text: "Installed").padding(.leading, -6)
                 Spacer()
                 Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
             }
-            Text("Agents automatically discover and install add-ons when a request needs them.")
-                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.bottom, 8)
             Card {
-                if s.apps.isEmpty { Text("No apps or add-ons yet. Ask Hive to build an app or enable a capability.").font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
+                if s.apps.isEmpty { note("Nothing installed yet. Ask Hive to build an app, or pick one from the Marketplace.") }
                 ForEach(Array(s.apps.enumerated()), id: \.element.id) { i, a in
                     if i > 0 { Hair() }
-                    HStack(spacing: 12) {
-                        Image(systemName: "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(a.title.isEmpty ? a.slug : a.title).font(inter(14, .medium)).lineLimit(1)
-                            if !a.description.isEmpty { Text(a.description).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(2) }
-                        }
-                        Spacer()
+                    row(a) {
                         Button("Open") { s.openApp(a.slug) }.buttonStyle(Pill(primary: true))
-                        Button("Export") { s.exportApp(a.slug) }.buttonStyle(Pill())
+                        if a.tweakable { Button("Tweak with Agent") { s.tweakApp(a.slug) }.buttonStyle(Pill()) }
+                        Button("Share / Export") { s.exportApp(a.slug) }.buttonStyle(Pill())
                         DeleteButton(armed: confirm == a.slug) { if confirm == a.slug { s.deleteApp(a.slug); confirm = nil } else { confirm = a.slug } }
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                    }
                 }
             }
+            HStack(alignment: .firstTextBaseline) {
+                SectionLabel(text: "Marketplace").padding(.leading, -6)
+                Spacer()
+                FilterField(prompt: "Search interfaces and add-ons…", text: $query)
+            }.padding(.top, 14)
+            Text("Interfaces and add-ons people have shared. Agents look here before building one from scratch.")
+                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.bottom, 8)
+            Card {
+                let found = s.market ?? []
+                if found.isEmpty { note(s.market == nil ? "Looking…" : "Nothing matches yet.") }
+                ForEach(Array(found.enumerated()), id: \.element.id) { i, a in
+                    if i > 0 { Hair() }
+                    row(a) {
+                        if a.votes > 0 { Text("▲ \(a.votes)").font(inter(12)).foregroundStyle(Ink.faint) }
+                        if s.apps.contains(where: { $0.slug == a.slug }) { Tag(text: "Installed") } else { Button("Install") { s.installAddon(a.slug) }.buttonStyle(Pill()) }
+                    }
+                }
+            }
+        }
+        .task(id: query) {
+            try? await Task.sleep(for: .milliseconds(query.isEmpty ? 0 : 250))
+            if !Task.isCancelled { s.searchMarket(query) }
         }
     }
 }

@@ -915,7 +915,7 @@ pub mod mcp {
     fn tools() -> Vec<Value> {
         vec![
             tool("device", "Control the owner's live connected devices directly from this session — Safari/Chrome browser (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), Mac desktop & Apple Calendar/Reminders (mac_ui, mac_screenshot, mac_input, mac_apple, mac_take_over), iPhone (phone_*), Windows (windows_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_ui, mac_apple, phone_screen"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
-            tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] when the owner instructs multiple tasks in one prompt).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words")},"required":["title"]}},"request":n("Request id"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"session":s("Optional session/conversation id")}), &[]),
+            tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] when the owner instructs multiple tasks in one prompt; pass optional replaces=<task_id> to cleanly supersede an outdated task).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task")},"required":["title"]}},"request":n("Request id"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"session":s("Optional session/conversation id")}), &[]),
             tool("hand_off", "Hand work to another AI agent (set provider='codex'|'claude'|'antigravity' with optional model/effort/folder to spawn a live GPT/Claude/Antigravity agent visible on Hive's Board, locally in your repo or on Hive Server) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target agent: codex (or gpt) | claude | antigravity"),"model":s("Optional exact model, e.g. gpt-6.3-astra, claude-fable-5-2, gemini-4-neon"),"effort":s("Optional reasoning effort: low|medium|high|xhigh"),"folder":s("Optional local workspace folder for direct local execution"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Force execution on Hive Server instead of this local machine"},"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
             tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message.", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
             tool("end_task", "Finish a Hive task (done+outcome or not done+why+need).", json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Outcome"),"why":s("Why stopped"),"need":s("Owner action needed")}), &["task", "done"]),
@@ -928,16 +928,16 @@ pub mod mcp {
         ]
     }
 
-    pub struct Session { pub name: String, pub folder: String }
+    pub struct Session { pub name: String, pub folder: String, pub pinned: bool }
     impl Session {
         fn claude(id: Option<String>, folder: &str) -> Option<Session> {
             let id = id?;
-            (!id.trim().is_empty()).then(|| Session { name: format!("claude:{}", id.trim()), folder: folder.into() })
+            (!id.trim().is_empty()).then(|| Session { name: format!("claude:{}", id.trim()), folder: folder.into(), pinned: true })
         }
         fn new(client: &str, folder: String) -> Session {
             let c: String = client.to_lowercase().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            Session { name: format!("{}:{}-{at}", if c.is_empty() { "agent" } else { &c }, std::process::id()), folder }
+            Session { name: format!("{}:{}-{at}", if c.is_empty() { "agent" } else { &c }, std::process::id()), folder, pinned: false }
         }
     }
 
@@ -961,9 +961,14 @@ pub mod mcp {
                 let ag = if s.contains(':') || h.is_empty() { s.clone() } else { format!("{h}:{s}") };
                 let b = s.split_once(':').map(|(_, r)| r.to_string()).unwrap_or(s);
                 (b, ag)
-            } else if let Some((b, ag, lf)) = super::sessions_file().and_then(|p| super::lookup_session_at(&p, &me.name, &f)) {
-                if !lf.is_empty() && canonical_folder(&text("folder")).is_empty() { f = lf; }
-                (b, ag)
+            } else if !me.pinned {
+                if let Some((b, ag, lf)) = super::sessions_file().and_then(|p| super::lookup_session_at(&p, &me.name, &f)) {
+                    if !lf.is_empty() && canonical_folder(&text("folder")).is_empty() { f = lf; }
+                    (b, ag)
+                } else {
+                    let b = me.name.split_once(':').map(|(_, r)| r.to_string()).unwrap_or_else(|| me.name.clone());
+                    (b, me.name.clone())
+                }
             } else {
                 let b = me.name.split_once(':').map(|(_, r)| r.to_string()).unwrap_or_else(|| me.name.clone());
                 (b, me.name.clone())
@@ -1038,7 +1043,9 @@ pub mod mcp {
                     Some(r) => r,
                     None => hive("POST", "/api/requests", Some(&json!({"text":quote,"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
                 };
-                let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"agent":agent_name,"project":project,"mode":"external","title":title,"quote":quote,"nodes":[crate::os::KIND]})))?;
+                let mut body = json!({"request":req,"agent":agent_name,"project":project,"mode":"external","title":title,"quote":quote,"nodes":[crate::os::KIND]});
+                if let Some(rep) = a["replaces"].as_i64().filter(|&n| n > 0) { body["replaces"] = json!(rep); }
+                let t = hive("POST", "/api/tasks", Some(&body))?;
                 sync_ledger(&folder, &project, &sess_id);
                 ok(format!("Task #{} is saved in Hive, and it's yours. When it ends, call end_task.", t["id"]))
             }

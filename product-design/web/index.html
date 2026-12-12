@@ -267,7 +267,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, showAll = false, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, dashHtml = '';
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, showAll = false, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0;
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -654,29 +654,57 @@ function renderObjectiveDash() {
 // Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
 function renderApps() {
   const apps = state.apps || [];
-  const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}`
-    + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a><button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Export</a></div></div>`;
-  paint(`<div class="label">${apps.length ? 'Installed apps & add-ons' : 'No apps or add-ons yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
-    + `<p class="sub-note">Agents automatically discover and install add-ons when a request needs them.</p>`
-    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '<div class="card"><div class="row"><span>Ask any Hive agent to build an interactive app or game, or request a capability like local voice STT — installed apps and add-ons appear here across all your devices.</span></div></div>'));
+  const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
+    + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a>${a.tweakable ? `<button class="btn" onclick="tweakApp(this,'${a.slug}')">Tweak with Agent</button>` : ''}<button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Share / Export</a></div></div>`;
+  if (market === undefined) findMarket('');
+  paint(`<div class="label">${apps.length ? 'Installed' : 'Nothing installed yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
+    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '')
+    + `<div class="label">Marketplace<label class="rules-find end"><input id="market-find" type="search" value="${esc(marketQuery)}" placeholder="Search interfaces and add-ons…" aria-label="Search the Marketplace" oninput="findMarket(this.value)"></label></div>`
+    + `<p class="sub-note">Interfaces and add-ons people have shared. Agents look here before building one from scratch.</p><div id="market" class="rules-grid">${marketHtml()}</div>`);
 }
-// A task's own live dashboard: refetch only after the task changed, and reload the frame only when its HTML did.
-async function loadDash() {
-  const t = task(), g = gen, url = `/api/tasks/${chat}/view`, first = !dashAt;
-  if (!t || (t.updated || 1) === dashAt) return;
-  dashAt = t.updated || 1;
-  const show = src => {
-    const frame = $('#dash').cloneNode(false);
-    frame.classList.remove('ready');
-    frame.onload = () => frame.classList.add('ready');
-    frame.src = src; $('#dash').replaceWith(frame);
-  };
-  if (first) show(url);
-  const html = await fetch(url).then(r => r.ok ? r.text() : dashHtml, () => dashHtml);
-  if (g !== gen) return;
-  if (!first && html !== dashHtml) show(`${url}?v=${dashAt}`);
-  dashHtml = html;
+// The community Marketplace: best match and most votes first; one click installs for every device on this Hive.
+let market, marketQuery = '', marketTimer = 0;
+const engines = a => { const tags = [a.kind === 'interface' ? 'Interface' : '', ...(a.oss_engines || [])].filter(Boolean); return tags.length ? `<div>${tags.map(e => `<i class="badge">${esc(e)}</i>`).join(' ')}</div>` : ''; };
+function marketHtml() {
+  if (!market) return '<p class="sub-note">Looking…</p>';
+  const have = new Set((state.apps || []).map(a => a.slug));
+  return market.map(a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
+    + `<div class="acts">${have.has(a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}${a.author ? `<small>by ${esc(a.author)}</small>` : ''}</div></div>`).join('') || '<p class="sub-note">Nothing matches yet.</p>';
 }
+function findMarket(q) {
+  clearTimeout(marketTimer); marketQuery = q; market ??= null;
+  marketTimer = setTimeout(async () => {
+    market = await api(`/api/addons/marketplace?q=${encodeURIComponent(q)}`).then(r => r.addons, () => []);
+    if ($('#market')) $('#market').innerHTML = marketHtml();
+  }, market ? 250 : 0);
+}
+async function installAddon(btn) {
+  btn.disabled = true; btn.textContent = 'Installing…';
+  await api('/api/addons/install', { slug: btn.dataset.slug }).then(tick, e => alert(e.message));
+  if ($('#market')) $('#market').innerHTML = marketHtml();
+}
+// Opens a session whose live view is the interface itself: point at any part of it (⌖) and say what to change.
+async function tweakApp(btn, slug) {
+  btn.disabled = true;
+  await api(`/api/apps/${slug}/tweak`, {}).then(async s => { await tick(); go('chat', s.id); }, e => { alert(e.message); btn.disabled = false; });
+}
+// A task's own live view, reloaded only when the agent publishes a new one; the person's own tweaks are saved without a reload.
+function loadDash() {
+  const rev = task()?.view_rev;
+  if (!rev || rev === dashAt) return;
+  dashAt = rev;
+  const frame = $('#dash').cloneNode(false);
+  frame.classList.remove('ready');
+  frame.onload = () => frame.classList.add('ready');
+  frame.src = `/api/tasks/${chat}/view`; $('#dash').replaceWith(frame);
+}
+// The view's frame is sandboxed and cannot reach Hive itself: what the person does in it comes here and goes on to its task's agent.
+addEventListener('message', e => {
+  const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
+  if (e.source !== $('#dash').contentWindow || !chat || !['action', 'state', 'openNative'].includes(type)) return;
+  if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
+  api(`/api/tasks/${chat}/${type === 'state' ? 'state' : 'action'}`, body || {}).catch(err => note(err.message));
+});
 function setPane(p) { gen++; panes[chat] = p; viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); refresh(true); }
 
 async function refresh(stick) {
@@ -850,7 +878,7 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { toggleWaiting: () => { showAll = !showAll; renderBoard(); }, closeSession, accounts, go, addRule, delRule, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
-  openChat, markDone, enableVoice, delApp, importApp, copyLink, decide, retry });
+  openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
