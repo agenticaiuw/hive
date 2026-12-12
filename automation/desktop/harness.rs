@@ -7,6 +7,35 @@ pub fn urlencode(v: &str) -> String {
         .collect()
 }
 
+fn harness_kind(name: &str) -> &str {
+    let low = name.to_ascii_lowercase();
+    for k in ["antigravity", "claude", "codex", "cursor", "gemini"] {
+        if low.starts_with(k) { return k; }
+    }
+    ""
+}
+
+fn sessions_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join(".config/hive/active-sessions.json"))
+}
+
+pub fn remember_session_at(path: &std::path::Path, harness: &str, folder: &str, session: &str) {
+    let (h, f, s) = (harness_kind(harness), canonical_folder(folder), session.trim());
+    if h.is_empty() || f.is_empty() || s.is_empty() { return; }
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    map.insert(format!("{h}:{f}"), serde_json::Value::String(s.into()));
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).ok(); }
+    if let Ok(b) = serde_json::to_vec(&map) { let tmp = path.with_extension("tmp"); if std::fs::write(&tmp, b).is_ok() { std::fs::rename(&tmp, path).ok(); } }
+}
+
+pub fn lookup_session_at(path: &std::path::Path, client_name: &str, folder: &str) -> Option<(String, String)> {
+    let (h, f) = (harness_kind(client_name), canonical_folder(folder));
+    if h.is_empty() || f.is_empty() { return None; }
+    let map: serde_json::Map<String, serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
+    let sid = map.get(&format!("{h}:{f}")).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    Some((sid.into(), format!("{h}:{sid}")))
+}
+
 pub mod ledger {
     use super::canonical_folder;
     use serde_json::Value;
@@ -489,6 +518,11 @@ pub mod hook {
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         let (agy, session, folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
+        if !session.is_empty() && !folder.is_empty() {
+            if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")).or_else(super::sessions_file) {
+                super::remember_session_at(&sf, harness, &folder, session);
+            }
+        }
         let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
         let event = norm_event(raw_event);
         let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
@@ -787,8 +821,8 @@ pub mod mcp {
 
     fn tools() -> Vec<Value> {
         vec![
-            tool("instructions", "List, log, or check off owner instructions (syncs Hive & .hive/ledger.md).", json!({"action":s("list|add|done|drop"),"id":n("Instruction id"),"text":s("Instruction"),"folder":s("Folder"),"project":s("Project"),"note":s("Note")}), &["action"]),
-            tool("add_task", "Save new work from the owner as a Hive task.", json!({"title":s("Title"),"quote":s("Owner's words"),"request":n("Request id")}), &["title", "quote"]),
+            tool("instructions", "List, log, or check off owner instructions (syncs Hive & .hive/ledger.md).", json!({"action":s("list|add|done|drop"),"id":n("Instruction id"),"text":s("Instruction"),"folder":s("Folder"),"project":s("Project"),"session":s("Optional session/conversation id"),"note":s("Note")}), &["action"]),
+            tool("add_task", "Save new work from the owner as a Hive task.", json!({"title":s("Title"),"quote":s("Owner's words"),"request":n("Request id"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"session":s("Optional session/conversation id")}), &["title", "quote"]),
             tool("hand_off", "Hand work to Hive's orchestrator/agents (other devices or follow-up).", json!({"request":s("What to do"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
             tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message.", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
             tool("end_task", "Finish a Hive task (done+outcome or not done+why+need).", json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Outcome"),"why":s("Why stopped"),"need":s("Owner action needed")}), &["task", "done"]),
@@ -822,16 +856,32 @@ pub mod mcp {
             let p = { let p = text("project"); if !p.trim().is_empty() { p.trim().into() } else { infer_project(&f) } };
             (f, p)
         };
+        let resolve_sess = |folder: &str| -> (String, String) {
+            let raw = text("session");
+            if !raw.trim().is_empty() {
+                let s = raw.trim().to_string();
+                let h = super::harness_kind(&me.name);
+                let agent = if s.contains(':') || h.is_empty() { s.clone() } else { format!("{h}:{s}") };
+                let bare = s.split_once(':').map(|(_, r)| r.to_string()).unwrap_or(s);
+                return (bare, agent);
+            }
+            if let Some((bare, agent)) = super::sessions_file().and_then(|p| super::lookup_session_at(&p, &me.name, folder)) {
+                return (bare, agent);
+            }
+            let bare = me.name.split_once(':').map(|(_, r)| r.to_string()).unwrap_or_else(|| me.name.clone());
+            (bare, me.name.clone())
+        };
         match name {
             "instructions" => {
                 let (folder, project) = scope();
+                let (sess_id, _) = resolve_sess(&folder);
                 let act = text("action");
                 let res = match act.trim() {
                     "" | "list" => {
-                        let items = hive("GET", &format!("/api/instructions?folder={}&project={}&status=open", urlencode(&folder), urlencode(&project)), None)?.as_array().cloned().unwrap_or_default();
-                        return Ok(if items.is_empty() { "No open logged instructions for this project.".into() } else { items.iter().map(|r| format!("- [ ] #I{} {}", r["id"], r["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n") });
+                        let items = hive("GET", &format!("/api/instructions?folder={}&project={}&session={}&status=open", urlencode(&folder), urlencode(&project), urlencode(&sess_id)), None)?.as_array().cloned().unwrap_or_default();
+                        return Ok(if items.is_empty() { "No open logged instructions for this session.".into() } else { items.iter().map(|r| format!("- [ ] #I{} {}", r["id"], r["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n") });
                     }
-                    "add" => format!("Logged instruction #I{}.", hive("POST", "/api/instructions", Some(&json!({"text":text("text"),"folder":folder,"project":project,"session":me.name,"harness":"mcp"})))?["id"]),
+                    "add" => format!("Logged instruction #I{}.", hive("POST", "/api/instructions", Some(&json!({"text":text("text"),"folder":folder,"project":project,"session":sess_id,"harness":"mcp"})))?["id"]),
                     "done" | "open" | "drop" | "dropped" => {
                         let (iid, st) = (id("id")?, if act.trim() == "drop" { "dropped" } else { act.trim() });
                         hive("PATCH", &format!("/api/instructions/{iid}"), Some(&json!({"status":st,"note":text("note")})))?;
@@ -840,7 +890,7 @@ pub mod mcp {
                     other => return Err(format!("Unknown instructions action '{other}' (use list|add|done|drop).")),
                 };
                 if !folder.is_empty() {
-                    let ins = hive("GET", &format!("/api/instructions?folder={}&project={}&status=open", urlencode(&folder), urlencode(&project)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                    let ins = hive("GET", &format!("/api/instructions?folder={}&project={}&session={}&status=open", urlencode(&folder), urlencode(&project), urlencode(&sess_id)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
                     let rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None).map(|r| rules(&r)).unwrap_or_default();
                     ledger::sync(&folder, &project, &rs, &ins, &[]);
                 }
@@ -857,11 +907,12 @@ pub mod mcp {
             },
             "add_task" => {
                 let (folder, project) = scope();
+                let (_, agent_name) = resolve_sess(&folder);
                 let req = match a["request"].as_i64() {
                     Some(r) => r,
-                    None => hive("POST", "/api/requests", Some(&json!({"text":text("quote"),"node":crate::os::KIND,"agent":me.name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
+                    None => hive("POST", "/api/requests", Some(&json!({"text":text("quote"),"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
                 };
-                let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"project":project,"title":text("title"),"quote":text("quote"),"nodes":[crate::os::KIND]})))?;
+                let t = hive("POST", "/api/tasks", Some(&json!({"request":req,"project":project,"mode":"external","title":text("title"),"quote":text("quote"),"nodes":[crate::os::KIND]})))?;
                 Ok(format!("Task #{} is saved in Hive, and it's yours. When it ends, call end_task.", t["id"]))
             }
             "hand_off" => {
@@ -1027,6 +1078,14 @@ pub mod mcp {
             run("hand_off", &json!({"request":"book","done":"Found the bug"}), &me, &hive).unwrap();
             let calls = calls.into_inner();
             assert_eq!((&calls[0].1["agent"], &calls[2].1["context"]["external_agent"], &calls[2].1["context"]["handoff"]), (&json!("claude:sess-1"), &json!("claude:sess-1"), &json!({"done":"Found the bug"})));
+            // Separate folders under the same Antigravity MCP process resolve to distinct conversation IDs.
+            let sf = std::env::temp_dir().join(format!("hive-sess-map-{}.json", std::process::id()));
+            std::fs::remove_file(&sf).ok();
+            crate::harness::remember_session_at(&sf, "antigravity", "/tmp/hive", "conv-hive");
+            crate::harness::remember_session_at(&sf, "antigravity", "/tmp/omni_codec", "conv-omni");
+            assert_eq!(crate::harness::lookup_session_at(&sf, "antigravity-client:99", "/tmp/hive"), Some(("conv-hive".into(), "antigravity:conv-hive".into())));
+            assert_eq!(crate::harness::lookup_session_at(&sf, "antigravity-client:99", "/tmp/omni_codec"), Some(("conv-omni".into(), "antigravity:conv-omni".into())));
+            std::fs::remove_file(&sf).ok();
         }
     }
 }

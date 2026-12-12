@@ -225,17 +225,19 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             if !agent.trim().is_empty() {
                 let reply = "Staying in source session; use hand_off with relevant context only if you need Hive's orchestrator or another device.";
                 let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external',?)", args!(now(), node.clone(), agent, text, c.clone(), reply));
-                let rules = ops::rules_for(hive, &[node], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
+                let site = if !s(&c["site"]).is_empty() { crate::db::memory::normalize_host(&s(&c["site"])) } else { crate::db::memory::normalize_host(&s(&c["url"])) };
+            let rules = ops::rules_for(hive, &[node], &site, &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":rules}));
             }
             let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node.clone(), text, c.clone()));
-            let _ = ops::add_instruction(hive, &text, &s(&c["folder"]), &s(&c["project"]), "", &node);
+            let _ = ops::add_instruction(hive, &text, &s(&c["folder"]), &s(&c["project"]), &format!("req:{rid}"), &node);
             hive.log(0, 0, rid, &format!("owner via {node}"), &text); hive.bump();
             if req.q("wait") != "1" { return Res::json(&json!({"id":rid})); }
             hive.wait_until(430_000, || hive.db.get("select * from requests where id=? and status not in ('new','planning')", args!(rid)));
             let r = hive.db.get("select * from requests where id=?", args!(rid)).unwrap_or(json!({}));
             let tasks = hive.db.all("select id,title,quote,status from tasks where request_id=?1 or id in (select task_id from log where request_id=?1 and task_id>0 and who in ('owner','orchestrator'))", args!(rid));
-            let rules = ops::rules_for(hive, &[node], &s(&c["site"]), &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
+            let site = if !s(&c["site"]).is_empty() { crate::db::memory::normalize_host(&s(&c["site"])) } else { crate::db::memory::normalize_host(&s(&c["url"])) };
+            let rules = ops::rules_for(hive, &[node], &site, &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
             Res::json(&json!({"id":rid,"status":r["status"],"reply":r["reply"],"tasks":tasks,"rules":rules}))
         }
         ("GET", ["api", "requests", _]) => match hive.db.get("select id,status,reply from requests where id=?", args!(id(2))) {
@@ -986,6 +988,27 @@ mod tests {
         let done_n = st_cap["tasks"].as_array().unwrap().iter().filter(|t| t["status"] == "done").count();
         assert_eq!(done_n, 40, "/api/state must cap historical done tasks to 40");
         assert!(st_cap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "job_application"));
+        // Pointed screen-context requests match both site: (extracted from context.url) and app: rules.
+        let _ = ops::add_rule(&hive, "Summarize calendar changes concisely", "q", "app:Calendar");
+        let _ = ops::add_rule(&hive, "Cite row numbers for Google Sheets", "q", "site:docs.google.com");
+        let pointed = json!({"text":"What changed here?","node":"mac","agent":"pointer-test","context":{"pointed":true,"app":"Calendar","url":"https://docs.google.com/spreadsheets/d/123","screen_context":{"preview":"Launch review"}}});
+        let pres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &pointed.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+        let prules = pres["rules"].as_array().unwrap();
+        assert!(prules.iter().any(|r| r["scope"] == "app:Calendar") && prules.iter().any(|r| r["scope"] == "site:docs.google.com"), "pointed request must match app: and site: rules from context.url, got: {prules:?}");
+        // Instructions are strictly scoped per session (never leak session B into session A in the same project/folder),
+        // and external harness prompts auto-maintain one single live session card that settles to done once all instructions finish.
+        let i1 = ops::add_instruction(&hive, "Session A work", "/tmp/proj", "proj", "sess-a", "antigravity").unwrap();
+        let i2 = ops::add_instruction(&hive, "Session A follow-up", "/tmp/proj", "proj", "sess-a", "antigravity").unwrap();
+        let _ = ops::add_instruction(&hive, "Session B work", "/tmp/proj", "proj", "sess-b", "antigravity").unwrap();
+        let sa = ops::list_instructions(&hive, "/tmp/proj", "proj", "sess-a", "open");
+        assert_eq!(sa.len(), 2);
+        assert!(sa.iter().all(|r| r["session"] == "sess-a"));
+        let ext_a = hive.db.all("select t.status from tasks t join agents a on a.id=t.agent_id where a.name='antigravity:sess-a'", &[]);
+        assert_eq!(ext_a.len(), 1, "multiple prompts in one conversation must reuse one single session card");
+        assert_eq!(ext_a[0]["status"], "working");
+        let _ = ops::update_instruction(&hive, i1["id"].as_i64().unwrap(), "done", "");
+        let _ = ops::update_instruction(&hive, i2["id"].as_i64().unwrap(), "done", "");
+        assert_eq!(hive.db.get("select t.status from tasks t join agents a on a.id=t.agent_id where a.name='antigravity:sess-a'", &[]).unwrap()["status"], "done");
         std::fs::remove_dir_all(state).ok();
     }
 }

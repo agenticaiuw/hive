@@ -2881,8 +2881,13 @@ pub mod planner {
                 .get("select count(*) as n from rules where active=1 and (code is null or code='')", &[])
                 .and_then(|r| r["n"].as_i64())
                 .unwrap_or(0) as usize;
+            let site_ctx = if !s(&ctx["site"]).is_empty() {
+                crate::db::memory::normalize_host(&s(&ctx["site"]))
+            } else {
+                crate::db::memory::normalize_host(&s(&ctx["url"]))
+            };
             let matching =
-                ops::rules_for(self, &rns, &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&ctx["project"]));
+                ops::rules_for(self, &rns, &site_ctx, &s(&ctx["app"]), &s(&ctx["folder"]), &s(&ctx["project"]));
             let fmt = ops::format_rules_organized(&matching);
             let hidden = total.saturating_sub(
                 matching.iter().filter(|r| r["code"].is_null() || s(&r["code"]).trim().is_empty()).count(),

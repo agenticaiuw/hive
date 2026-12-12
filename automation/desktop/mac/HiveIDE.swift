@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import Carbon
+import ScreenCaptureKit
 import EventKit
 import Foundation
 import SafariServices
@@ -97,10 +99,11 @@ struct ProviderInfo: Identifiable {
 struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
 struct TaskItem: Identifiable, Equatable {
-    let id: Int; let title, status, project, need: String; let updated: Int64
+    let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
     var quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
+    var requestId = 0
     var toolCalls = 0, toolErrors = 0
     // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
     var sourceLabel: String {
@@ -114,6 +117,7 @@ struct TaskItem: Identifiable, Equatable {
         if agentRole == "external" && !agentName.isEmpty { return "x:\(agentName)" }
         return agentId > 0 ? "a\(agentId)" : mode == "direct" ? "t\(id)" : nil
     }
+    var groupKey: String { sessionKey ?? "t\(id)" }
     var receipt: String { toolCalls > 0 ? "\(toolCalls) tool\(toolCalls == 1 ? "" : "s") · \(toolErrors) error\(toolErrors == 1 ? "" : "s")" : "" }
 }
 struct ApprovalItem: Identifiable, Equatable {
@@ -127,10 +131,10 @@ struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let k
 struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
-struct InstructionItem: Identifiable, Equatable { let id: Int; let text, project, harness: String; var status: String }
+struct InstructionItem: Identifiable, Equatable { let id: Int; let text, project, harness: String; var status: String; var session = "" }
 struct AppItem: Identifiable, Equatable { var id: String { slug }; let slug, title, description: String }
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
-enum Page { case chat, tasks, rules, knowledge, apps, devices, accounts }
+enum Page { case chat, rules, knowledge, apps, devices, accounts }
 
 @MainActor
 final class IdeStore: ObservableObject {
@@ -138,6 +142,7 @@ final class IdeStore: ObservableObject {
     nonisolated static let pending: Set<String> = ["open", "queued", "idle"]
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle"]
     nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result", "monitor"]
+    @Published var searching = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var nodes: [NodeItem] = []
@@ -154,6 +159,9 @@ final class IdeStore: ObservableObject {
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
+    private var attachedPath = ""
+    @Published private var localSessions: [Int: LocalSession] = [:]
+    var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
     @Published var direct = false      // writing the first message of a new Direct Session
     @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
     @Published var page = Page.chat
@@ -325,11 +333,12 @@ final class IdeStore: ObservableObject {
         refreshState(); refreshChat(); refreshWorkspace()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
-            Task { @MainActor in me.refreshState(); me.refreshChat() }
+            Task { @MainActor in me.refreshState(); me.refreshChat(); if me.inFolder { me.refreshWorkspace() } }
         }
     }
 
     var activeCwd: String {
+        if runTarget == "local" && !attachedPath.isEmpty { return attachedPath }
         if let p = projects.first(where: { $0.slug == selectedProject }), !p.path.isEmpty { return p.path }
         let h = NSHomeDirectory() + "/hive"
         return FileManager.default.fileExists(atPath: h) ? h : NSHomeDirectory()
@@ -424,18 +433,19 @@ final class IdeStore: ObservableObject {
                     if next != projects { projects = next }
                 }
                 if let ts = v["tasks"] as? [[String: Any]] {
-                    let next = ts.prefix(200).map {
+                    let next = ts.map { r in
                         TaskItem(
-                            id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "",
-                            status: $0["status"] as? String ?? "", project: $0["project"] as? String ?? "",
-                            need: $0["need"] as? String ?? "", updated: (($0["updated"] ?? $0["at"]) as? NSNumber)?.int64Value ?? 0,
-                            quote: $0["quote"] as? String ?? "", outcome: $0["outcome"] as? String ?? "",
-                            progress: $0["progress"] as? String ?? "", lastLog: $0["last_log"] as? String ?? "",
-                            lastLogWho: $0["last_log_who"] as? String ?? "", mode: $0["mode"] as? String ?? "",
-                            hasView: ($0["has_view"] as? NSNumber)?.boolValue ?? false,
-                            agentId: ($0["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: $0["agent_role"] as? String ?? "",
-                            agentKind: $0["agent_kind"] as? String ?? "", agentName: $0["agent_name"] as? String ?? "",
-                            toolCalls: ($0["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: ($0["tool_errors"] as? NSNumber)?.intValue ?? 0
+                            id: r["id"] as? Int ?? 0, title: r["title"] as? String ?? "",
+                            status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
+                            need: r["need"] as? String ?? "", updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
+                            quote: r["quote"] as? String ?? "", outcome: r["outcome"] as? String ?? "",
+                            progress: r["progress"] as? String ?? "", lastLog: r["last_log"] as? String ?? "",
+                            lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
+                            hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
+                            agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
+                            agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
+                            requestId: r["request_id"] as? Int ?? 0,
+                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0
                         )
                     }
                     if next != tasks { tasks = next }
@@ -450,7 +460,7 @@ final class IdeStore: ObservableObject {
                     if next != approvals { approvals = next }
                 }
                 if let rows = v["instructions"] as? [[String: Any]] {
-                    let next = rows.map { InstructionItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", project: $0["project"] as? String ?? "", harness: $0["harness"] as? String ?? "", status: $0["status"] as? String ?? "") }
+                    let next = rows.map { r in InstructionItem(id: r["id"] as? Int ?? 0, text: r["text"] as? String ?? "", project: r["project"] as? String ?? "", harness: r["harness"] as? String ?? "", status: r["status"] as? String ?? "", session: r["session"] as? String ?? "") }
                     if next != instructions { instructions = next }
                 }
                 if let rows = v["objects"] as? [[String: Any]] {
@@ -478,11 +488,11 @@ final class IdeStore: ObservableObject {
                 if nextPlanningFolders != planningFolders { planningFolders = nextPlanningFolders }
                 now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
             }
-            if page == .rules, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
+            if page == .rules || searching, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
                 let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "", code: $0["code"] as? String ?? "", checkCmd: $0["check_cmd"] as? String ?? "", whenJson: $0["when_json"] as? String ?? "") }
                 if next != rules { rules = next }
             }
-            if page == .knowledge, let m = await api("GET", "/api/memory") as? [String: Any] {
+            if page == .knowledge || searching, let m = await api("GET", "/api/memory") as? [String: Any] {
                 var next: [Fact] = []
                 for (sec, title) in [("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks")] {
                     for r in m[sec] as? [[String: Any]] ?? [] {
@@ -543,7 +553,7 @@ final class IdeStore: ObservableObject {
 
     func refreshChat() {
         let target = selectedChat, folder = chatFolder, folderQuery = chatFolderQuery
-        if direct { return }   // a new session has no history until its first message starts it
+        if direct || local != nil { return }
         if let busy = pollingChat, busy == target { return }
         pollingChat = .some(target)
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
@@ -690,30 +700,41 @@ final class IdeStore: ObservableObject {
     }
 
     // Moving between chats and pages.
-    func openHive() { page = .chat; runTarget = "all"; selectedProject = ""; selectedChat = nil; dashboard = true; resetRemoteChat(); refreshChat() }
+    func openHive() { openSession(nil) }
+    func open(task id: Int) { openSession(id) }
+    private func openSession(_ id: Int?, project: String = "", path: String = "") {
+        page = .chat; selectedChat = id
+        selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
+        runTarget = attachedPath.isEmpty ? "all" : "local"
+        showRight = false; showTerm = false; rightTab = 0; selectedChange = nil; selectedFile = nil
+        gitChanges = []; diffText = ""; gitBranch = ""; files = []; termLog = ""; termInput = ""; commitMsg = ""
+        resetRemoteChat(); direct = id == nil && inFolder; dashboard = !inFolder
+        if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
+        if inFolder {
+            if provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
+            refreshWorkspace()
+        }
+        refreshChat()
+    }
     // A note in the top bar that clears itself.
     private func flash(_ text: String) {
         statusNote = text
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
-    func open(task id: Int) { page = .chat; runTarget = "all"; selectedChat = id; dashboard = true; resetRemoteChat(); refreshChat() }
     func newChat() { openHive() }
-    func toggleChanges() { showRight.toggle(); if showRight { refreshWorkspace() } }
-    // A folder's chat with Orchestrator, or with `direct` a fresh Direct Session there (nil: not tied to a folder).
-    func run(in slug: String?, direct: Bool = false) {
-        page = .chat; selectedChat = nil; resetRemoteChat(); self.direct = direct; selectedProject = slug ?? ""; runTarget = slug == nil ? "all" : "local"
-        refreshWorkspace(); refreshChat()
-    }
-    func show(_ p: Page) { page = p; refreshState() }
+    func toggleChanges() { showRight.toggle(); if showRight { rightTab = 0; refreshWorkspace() } }
+    @Published var searchResult = ""
+    func show(_ p: Page, result: String = "") { searchResult = result; page = p; refreshState() }
     static func ago(_ now: Int64, _ at: Int64) -> String {
         let m = (now - at) / 60_000
         return at <= 0 ? "" : m < 1 ? "now" : m < 60 ? "\(m)m" : m < 1440 ? "\(m / 60)h" : "\(m / 1440)d"
     }
 
     func refreshWorkspace() {
+        guard inFolder, FileManager.default.fileExists(atPath: activeCwd) else { return }
         let cwd = activeCwd, pe = loginPath, sel = selectedChange, me = self
         Task.detached {
-            let (_, stOut) = Self.runSync("/bin/sh", ["-c", "git status --porcelain=v1 -b 2>&1 || true"], cwd: cwd, pathEnv: pe)
+            let (_, stOut) = Self.runSync("/bin/sh", ["-c", "git status --porcelain=v1 -b 2>/dev/null || true"], cwd: cwd, pathEnv: pe)
             var br = ""; var ch: [(String, String)] = []
             for l in stOut.split(separator: "\n") {
                 if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
@@ -723,7 +744,13 @@ final class IdeStore: ObservableObject {
             let (_, diff) = Self.runSync("/bin/sh", ["-c", dc], cwd: cwd, pathEnv: pe)
             let (_, fls) = Self.runSync("/bin/sh", ["-c", "(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -maxdepth 3 -not -path '*/.*' -not -path './target/*' | sed 's|^./||') | head -n 300"], cwd: cwd, pathEnv: pe)
             let (fBr, fCh, fFl) = (br, ch, fls.split(separator: "\n").map(String.init))
-            await MainActor.run { me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; me.files = fFl }
+            await MainActor.run {
+                guard me.inFolder, me.activeCwd == cwd, me.selectedChange == sel else { return }
+                if !fCh.isEmpty && (!me.gitChanges.elementsEqual(fCh, by: ==) || me.diffText != diff) {
+                    me.showRight = true; me.rightTab = 0
+                }
+                me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; me.files = fFl
+            }
         }
     }
 
@@ -736,14 +763,11 @@ final class IdeStore: ObservableObject {
         }
     }
 
-    // Pick a folder for Orchestrator, or with `direct` attach it to the session being started (a new folder is remembered once).
-    func addProjectFolder(direct: Bool = false) {
-        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = direct ? "Attach" : "Add Project"
-        guard p.runModal() == .OK, let path = p.url?.path else { return }
-        if let known = projects.first(where: { $0.path == path }) { run(in: known.slug, direct: direct); return }
-        let name = URL(fileURLWithPath: path).lastPathComponent, slug = name.lowercased().replacingOccurrences(of: " ", with: "-")
-        projects.insert(.init(slug: slug, title: name, path: path), at: 0); run(in: slug, direct: direct)
-        Task { _ = await api("POST", "/api/projects", body: ["slug": slug, "title": name, "path": path, "default_nodes": ["mac", "vm"]]); refreshState() }
+    func addProjectFolder() {
+        let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.prompt = "Attach"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let slug = projects.first { $0.path == url.path }?.slug ?? url.lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")
+        openSession(nil, project: slug, path: url.path)
     }
 
     func runGit(_ op: String, arg: String = "", create: Bool = false) {
@@ -839,6 +863,87 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    // Local threads use negative IDs. Server polls never replace their history or resume token.
+    final class LocalSession {
+        let folder, provider: String
+        var task: TaskItem, entries: [ChatEntry] = [], sid: String?, process: Process?
+        init(_ task: TaskItem, folder: String, provider: String) { self.task = task; self.folder = folder; self.provider = provider }
+
+        func append(_ who: String, _ text: String) {
+            guard !text.isEmpty else { return }
+            entries.append(ChatEntry(id: entries.count + 1, who: who, text: text))
+        }
+        func consume(_ line: String) {
+            typealias JSON = [String: Any]
+            guard let v = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSON else { append("tool", line); return }
+            let result = v["result"] as? JSON
+            if let token = (v["thread_id"] ?? v["session_id"] ?? v["conversation_id"] ?? result?["conversation_id"]) as? String { sid = token }
+            switch (v["type"] ?? v["event"]) as? String {
+            case "item.completed":
+                if let item = v["item"] as? JSON {
+                    if let text = item["text"] as? String { append("hive", text) }
+                    else { append("tool", (item["command"] ?? item["type"]) as? String ?? "") }
+                }
+            case "assistant":
+                for block in (v["message"] as? JSON)?["content"] as? [JSON] ?? [] {
+                    if let text = block["text"] as? String { append("hive", text) }
+                    else if let name = block["name"] as? String { append("tool", name) }
+                }
+            case "step_update":
+                if let delta = (v["step_update"] as? JSON)?["text_delta"] as? String {
+                    if entries.last?.who == "hive" { entries[entries.count - 1].text += delta } else { append("hive", delta) }
+                }
+            case "result":
+                if entries.last?.who != "hive" { append("hive", (result?["response"] ?? v["result"]) as? String ?? "") }
+            case "error", "turn.failed": append("hive", (v["message"] ?? (v["error"] as? JSON)?["message"]) as? String ?? "CLI error")
+            default: break
+            }
+        }
+    }
+    private func displayLocal(_ thread: LocalSession) {
+        objectWillChange.send()
+        if local === thread { log = thread.entries; latestRowId = log.count }
+    }
+    private func runLocal(_ exe: String, _ text: String, folder: String) -> Bool {
+        let id = selectedChat ?? -(localSessions.count + 1)
+        let thread = local ?? LocalSession(TaskItem(id: id, title: String(text.prefix(90)), status: "working", project: selectedProject, need: "", updated: 0, mode: "direct"), folder: folder, provider: provider)
+        guard thread.process == nil else { flash("Wait for the current turn to finish."); return false }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: exe); process.currentDirectoryURL = URL(fileURLWithPath: folder)
+        process.arguments = Self.localCliArgs(prov: thread.provider, text: text, cwd: folder, mode: mode, effort: effort, sid: thread.sid, model: model)
+        process.environment = ProcessInfo.processInfo.environment.merging(["PATH": loginPath]) { _, path in path }
+        process.standardInput = FileHandle.nullDevice; process.standardOutput = pipe; process.standardError = pipe
+        do { try process.run() } catch { flash(error.localizedDescription); return false }
+        thread.process = process; thread.task.status = "working"; thread.task.updated = Int64(Date().timeIntervalSince1970 * 1000)
+        thread.append("owner", text)
+        localSessions[id] = thread; selectedChat = id; direct = false; dashboard = false; ownerSendRevision &+= 1
+        displayLocal(thread)
+        Task {
+            do {
+                for try await line in pipe.fileHandleForReading.bytes.lines {
+                    thread.consume(line); displayLocal(thread)
+                }
+            } catch { thread.append("hive", error.localizedDescription) }
+            await Task.detached { process.waitUntilExit() }.value
+            thread.process = nil
+            if thread.task.status != "dropped" {
+                thread.task.status = process.terminationStatus == 0 ? "done" : "needs"
+                if process.terminationStatus != 0 {
+                    thread.task.progress = "CLI exited with status \(process.terminationStatus)."
+                    thread.append("hive", thread.task.progress)
+                }
+            }
+            thread.task.updated = Int64(Date().timeIntervalSince1970 * 1000)
+            displayLocal(thread)
+            if local === thread { refreshWorkspace() }
+        }
+        return true
+    }
+
+    private func localExecutable(_ provider: String) -> String? {
+        let name = provider == "antigravity" ? "agy" : provider
+        return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
+    }
     private var sendQueue: Task<Void, Never>?
 
     func send(_ draft: String, files: [URL]) async -> Bool {
@@ -848,6 +953,11 @@ final class IdeStore: ObservableObject {
         for url in files { previewParts.append("Attachment: \(url.path)") }
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
+        if !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
+           let exe = localExecutable(local?.provider ?? prov) {
+            return runLocal(exe, previewText, folder: folder)
+        }
+        if local != nil { flash("Local CLI or folder unavailable."); return false }
         let pid = nextPendingId; nextPendingId -= 1
         pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
         if selectedChat == tid && chatFolder == folder {
@@ -891,7 +1001,7 @@ final class IdeStore: ObservableObject {
                 if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
             } else if fresh {
                 pendingMessages.removeAll { $0.id == pid }
-                if selectedChat == nil, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
+                if selectedChat == nil, chatFolder == folder, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
             } else if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
                 pendingMessages[idx].sent = true
             }
@@ -933,7 +1043,32 @@ final class IdeStore: ObservableObject {
         Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
-    func dropSelectedTask() { guard let tid = selectedChat, tid > 0 else { return }; Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() } }
+    nonisolated static func sessionMatches(_ instruction: InstructionItem, for tasks: [TaskItem]) -> Bool {
+        var ids = Set<String>()
+        for t in tasks {
+            if !t.agentName.isEmpty {
+                ids.insert(t.agentName)
+                if let colon = t.agentName.firstIndex(of: ":") { ids.insert(String(t.agentName[t.agentName.index(after: colon)...])) }
+            }
+            if t.requestId > 0 { ids.insert("direct:\(t.requestId)"); ids.insert("req:\(t.requestId)") }
+        }
+        return !instruction.session.isEmpty && ids.contains(instruction.session)
+    }
+    func settleTask(_ id: Int) {
+        Task {
+            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "outcome": "Closed from Board"])
+            refreshState()
+        }
+    }
+    func dropSelectedTask() {
+        if let local {
+            local.task.status = "dropped"
+            if let p = local.process, p.isRunning { p.terminate() }
+            openHive(); return
+        }
+        guard let tid = selectedChat, tid > 0 else { return }
+        Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() }
+    }
     func loadPairTicket(rotate: Bool = false) {
         Task {
             if let r = await api(rotate ? "POST" : "GET", "/api/pair/ticket", body: rotate ? [:] : nil) as? [String: Any],
@@ -978,10 +1113,6 @@ final class IdeStore: ObservableObject {
     func loadChangelog() { Task { if let r = await api("GET", "/api/changelog") as? [String: Any] { showBuild("What’s in this build", r) } } }
     private func showBuild(_ note: String, _ r: [String: Any]) { buildNote = note; buildChanges = r["changes"] as? [String] ?? [] }
 
-    func logInstruction(_ text: String, project: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
-        Task { _ = await api("POST", "/api/instructions", body: ["text": t, "project": project, "harness": "mac"]); refreshState() }
-    }
     // Check off, reopen or drop a logged instruction; nil deletes it.
     func setInstruction(_ id: Int, _ status: String?) {
         if let i = instructions.firstIndex(where: { $0.id == id }) { instructions[i].status = status ?? "dropped" }
@@ -1226,27 +1357,33 @@ struct Field: View {
     }
 }
 
-extension IdeStore {
-    var task: TaskItem? { selectedChat.flatMap { id in id > 0 ? tasks.first(where: { $0.id == id }) : nil } }
-    var chatTask: TaskItem? { page == .chat ? task : nil }   // the open chat's task, never shown over the other pages
-    var inFolder: Bool { page == .chat && runTarget == "local" }
-    var folderTitle: String { projects.first(where: { $0.slug == selectedProject })?.title ?? "This Mac" }
-    var tasksBadge: Int { instructions.filter { $0.status == "open" }.count + tasks.filter { $0.status == "needs" }.count + approvals.count }
-    var tccNotice: Bool { (tccStale || tccMissing) && !tccDismissed }
-    // Who a chat line speaks for: its task's real source (an outside harness, Direct, Orchestrator); Hive's own chat is Orchestrator.
-    func sourceLabel(_ task: Int) -> String { tasks.first(where: { $0.id == (task > 0 ? task : selectedChat ?? 0) })?.sourceLabel ?? "Orchestrator" }
-    var title: String {
-        switch page {
-        case .tasks: return "Tasks"
-        case .rules: return "Rules"
-        case .knowledge: return "Data"
-        case .apps: return "Apps"
-        case .devices: return "Devices"
-        case .accounts: return "Accounts"
-        case .chat:
-            if let id = selectedChat { return task?.title ?? "Objective #\(id)" }
-            return runTarget == "local" ? folderTitle : "Hive"
+struct BoardSession: Identifiable {
+    let tasks: [TaskItem]
+    let focus: TaskItem
+    var id: String { focus.groupKey }
+    init(_ group: [TaskItem]) {
+        tasks = group
+        focus = group.first { $0.status == "needs" } ?? group.first { $0.status == "working" }
+            ?? group.first { IdeStore.pending.contains($0.status) } ?? group[0]
+    }
+    static func grouped(_ tasks: [TaskItem]) -> [BoardSession] {
+        let newest = tasks.filter { $0.status != "dropped" }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        return Dictionary(grouping: newest, by: \.groupKey).values.map(BoardSession.init).sorted {
+            ($0.tasks[0].updated, $0.tasks[0].id) > ($1.tasks[0].updated, $1.tasks[0].id)
         }
+    }
+}
+
+extension IdeStore {
+    var allTasks: [TaskItem] { tasks + localSessions.values.map(\.task) }
+    var sessions: [BoardSession] { BoardSession.grouped(allTasks) }
+    var task: TaskItem? { selectedChat.flatMap { id in localSessions[id]?.task ?? tasks.first { $0.id == id } } }
+    var inFolder: Bool { page == .chat && runTarget == "local" }
+    var folderTitle: String { (activeCwd as NSString).lastPathComponent }
+    var tccNotice: Bool { (tccStale || tccMissing) && !tccDismissed }
+    func sourceLabel(_ id: Int) -> String {
+        if let local { return providers.first { $0.id == local.provider }?.label ?? local.provider.capitalized }
+        return (id > 0 ? tasks.first { $0.id == id } : task)?.sourceLabel ?? "Orchestrator"
     }
     var waiting: Bool {
         if selectedChat != nil { return task?.status == "working" }
@@ -1265,169 +1402,124 @@ extension IdeStore {
 struct ContentView: View {
     @ObservedObject var s: IdeStore
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar(s: s)
-            Rectangle().fill(Ink.line).frame(width: 1)
-            VStack(spacing: 0) {
-                TopBar(s: s)
-                if !s.serverOnline || s.tccNotice { ConnectionBanner(s: s) }
-                switch s.page {
-                case .chat: Workspace(s: s)
-                case .tasks: TasksPage(s: s)
-                case .rules: RulesPage(s: s)
-                case .knowledge: KnowledgePage(s: s)
-                case .apps: AppsPage(s: s)
-                case .devices: DevicesPage(s: s)
-                case .accounts: AccountsPage(s: s)
+        VStack(spacing: 0) {
+            TopBar(s: s)
+            Hair()
+            if !s.serverOnline || s.tccNotice { ConnectionBanner(s: s) }
+            switch s.page {
+            case .chat:
+                HStack(spacing: 0) {
+                    Workspace(s: s)
+                    if s.inFolder && s.showRight { Rectangle().fill(Ink.line).frame(width: 1); FolderPane(s: s).frame(width: 370) }
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-            if s.inFolder && s.showRight { Rectangle().fill(Ink.line).frame(width: 1); FolderPane(s: s).frame(width: 400) }
+            case .rules: RulesPage(s: s).id(s.searchResult)
+            case .knowledge: KnowledgePage(s: s).id(s.searchResult)
+            case .apps: AppsPage(s: s)
+            case .devices: DevicesPage(s: s)
+            case .accounts: AccountsPage(s: s)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
+        .disabled(s.searching)
+        .overlay {
+            if s.searching {
+                Color.black.opacity(0.45).onTapGesture { s.searching = false }
+                WorkspaceSearch(s: s)
+            }
         }
         .foregroundStyle(Ink.text).font(inter(14)).tint(Ink.honey).preferredColorScheme(.dark).ignoresSafeArea()
         .sheet(isPresented: $s.showBranchSheet) { BranchSheet(s: s) }
     }
 }
 
-struct SideRow: View {
-    let title: String
-    var detail = "", trailing = "", icon = "", pill = ""
-    var count = 0
-    var logo = false, busy = false, inset = false
-    let on: Bool
-    let tap: () -> Void
-    @State private var over = false
-    var body: some View {
-        Button(action: tap) {
-            HStack(spacing: 8) {
-                if logo { Logo(size: 20) }
-                if !icon.isEmpty { Image(systemName: icon).font(.system(size: 12.5, weight: .medium)).foregroundStyle(on ? Ink.text : Ink.muted).frame(width: 20) }
-                if busy { Spinner() }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(inter(13.5, on || logo ? .semibold : .regular)).lineLimit(1)
-                    if !detail.isEmpty { Text(detail).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
-                }
-                Spacer(minLength: 4)
-                if !trailing.isEmpty { Text(trailing).font(inter(11.5)).foregroundStyle(Ink.faint) }
-                if !pill.isEmpty { Text(pill).font(inter(11)).foregroundStyle(Ink.faint).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
-                if count > 0 { Badge(count: count) }
-            }
-            .padding(.leading, inset ? 38 : 10).padding(.trailing, 10).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
-            .background(on ? Ink.on : over ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { over = $0 }
-    }
-}
-
-extension SideRow {
-    // A task in one line: what it needs from you, where it came from when not Orchestrator, its tool receipt, and how long ago once it's over.
-    @MainActor init(_ t: TaskItem, in s: IdeStore, receipt: Bool = false) {
-        let live = t.status == "needs" || IdeStore.active.contains(t.status)
-        let source = t.sourceLabel == "Orchestrator" ? "" : t.sourceLabel
-        let trail = [source, receipt ? t.receipt : "", live ? "" : IdeStore.ago(s.now, t.updated)].filter { !$0.isEmpty }.joined(separator: " · ")
-        self.init(title: t.title, detail: t.status == "needs" ? t.need : "", trailing: trail, busy: t.status == "working", on: s.page == .chat && s.selectedChat == t.id) { s.open(task: t.id) }
-    }
-}
-
-// Everything you can open: a new session, Orchestrator, what needs you, then one row per session. Every task lives in Tasks.
-struct Sidebar: View {
+struct WorkspaceSearch: View {
     @ObservedObject var s: IdeStore
     @State private var query = ""
-    @State private var shown = 12
-    @FocusState private var finding: Bool
-
-    private var needs: [TaskItem] { s.tasks.filter { t in t.status == "needs" && !s.approvals.contains { $0.taskId == t.id } } }   // its approval row already covers it
-    // Newest first; tasks that share an agent (or an outside harness session) fold into one conversation.
-    private var sessions: [(key: String, tasks: [TaskItem])] {
-        var order: [String] = [], groups: [String: [TaskItem]] = [:]
-        for t in s.tasks {
-            guard let k = t.sessionKey else { continue }
-            if groups[k] == nil { order.append(k) }
-            groups[k, default: []].append(t)
-        }
-        return order.compactMap { k in groups[k].map { (k, $0) } }.filter { $0.tasks[0].status != "dropped" }
+    @FocusState private var focused: Bool
+    private func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
+    private func hit(_ label: String, _ text: String, action: @escaping () -> Void) -> some View {
+        Button { s.searching = false; action() } label: {
+            HStack { Tag(text: label); Text(text).lineLimit(2).multilineTextAlignment(.leading); Spacer() }
+                .padding(8).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
-    private func sessionRow(_ g: [TaskItem]) -> some View {
-        let latest = g[0], live = g.contains { $0.status == "needs" || IdeStore.active.contains($0.status) }
-        return SideRow(title: latest.title, detail: [latest.sourceLabel, live ? "" : IdeStore.ago(s.now, latest.updated)].filter { !$0.isEmpty }.joined(separator: " · "),
-                       pill: g.count > 1 ? "\(g.count) tasks" : "", busy: g.contains { $0.status == "working" },
-                       on: s.page == .chat && g.contains { $0.id == s.selectedChat }) { s.open(task: latest.id) }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.faint)
-                TextField("Search", text: $query).textFieldStyle(.plain).font(inter(13.5)).focused($finding)
-                Text("⌘K").font(inter(11)).foregroundStyle(Ink.faint)
-            }
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(finding ? Ink.honey : Ink.line))
-            .padding(.horizontal, 12).padding(.top, 38).padding(.bottom, 8)
-            .background { Button("") { finding = true }.keyboardShortcut("k", modifiers: .command).opacity(0) }
-            ScrollView { LazyVStack(alignment: .leading, spacing: 1) { threads }.padding(.horizontal, 8).padding(.bottom, 12) }.scrollIndicators(.never)
+        let sessions = s.sessions
+        VStack(spacing: 8) {
+            HStack {
+                Image(systemName: "magnifyingglass")
+                TextField("Search sessions, tasks, instructions, rules and data", text: $query).textFieldStyle(.plain).focused($focused)
+                IconButton(icon: "xmark", help: "Close") { s.searching = false }
+            }.padding(.horizontal, 8)
             Hair()
-            VStack(spacing: 1) {
-                SideRow(title: "Tasks", icon: "list.bullet.clipboard", count: s.tasksBadge, on: s.page == .tasks) { s.show(.tasks) }
-                SideRow(title: "Rules", icon: "checklist", on: s.page == .rules) { s.show(.rules) }
-                SideRow(title: "Data", icon: "book.closed", on: s.page == .knowledge) { s.show(.knowledge) }
-                SideRow(title: "Apps", icon: "square.grid.2x2", on: s.page == .apps) { s.show(.apps) }
-                SideRow(title: "Devices", icon: "laptopcomputer.and.iphone", on: s.page == .devices) { s.show(.devices) }
-                SideRow(title: "Accounts", icon: "person.crop.circle", on: s.page == .accounts) { s.show(.accounts) }
-            }.padding(8)
-        }.frame(width: 264).background(Ink.side)
-    }
-
-    @ViewBuilder private var threads: some View {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        if !q.isEmpty {
-            ForEach(Array(s.tasks.filter { $0.title.lowercased().contains(q) }.prefix(60))) { SideRow($0, in: s) }
-        } else {
-            SideRow(title: "Home", logo: true, on: s.page == .chat && s.selectedChat == nil) { s.openHive() }
-            if !needs.isEmpty || !s.approvals.isEmpty {
-                SectionLabel(text: "Needs you", count: needs.count + s.approvals.count)
-                ForEach(s.approvals) { a in
-                    SideRow(title: a.summary, detail: a.rescue ? a.targetApp : "One-way door", icon: a.rescue ? "hand.raised" : "lock", on: false) { s.show(.tasks) }
+            ScrollView {
+                LazyVStack(alignment: .leading) {
+                    ForEach(sessions.filter { matches("\($0.focus.title) \($0.focus.agentName) \($0.focus.project) \($0.focus.sourceLabel)") }) { g in
+                        hit("Session", g.focus.title) { s.open(task: g.focus.id) }
+                    }
+                    if !query.isEmpty {
+                        ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
+                            hit("#\(t.id)", t.title) { s.open(task: t.id) }
+                        }
+                        ForEach(s.instructions.filter { matches("#I\($0.id) \($0.text) \($0.session)") }) { i in
+                            if let group = sessions.first(where: { IdeStore.sessionMatches(i, for: $0.tasks) }) {
+                                hit("#I\(i.id)", i.text) { s.open(task: group.focus.id) }
+                            } else { Text("#I\(i.id)  \(i.text)").textSelection(.enabled).padding(8) }
+                        }
+                        ForEach(s.rules.filter { matches("R\($0.id) \($0.text) \($0.scope)") }) { r in
+                            hit("R\(r.id)", r.text) { s.show(.rules, result: "r\(r.id)") }
+                        }
+                        ForEach(s.facts.filter { matches("\($0.key) \($0.value)") }) { f in
+                            hit(f.section, "\(f.key) · \(f.value)") { s.show(.knowledge, result: f.section) }
+                        }
+                        ForEach(s.objects.filter { matches("\($0.kind) \($0.title) \($0.summary)") }) { o in
+                            hit(o.kind, "\(o.title) · \(o.summary)") { s.show(.knowledge, result: "obj:\(o.kind)") }
+                        }
+                    }
                 }
-                ForEach(needs) { SideRow($0, in: s) }
             }
-            let list = sessions
-            if !list.isEmpty { SectionLabel(text: "Sessions") }
-            ForEach(list.prefix(shown), id: \.key) { sessionRow($0.tasks) }
-            if list.count > shown { SideRow(title: "Show more", on: false) { shown += 20 } }
-        }
+        }.padding(14).frame(width: 590, height: 420).background(Ink.card, in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Ink.strong)).shadow(radius: 30)
+        .onAppear { focused = true; s.refreshState() }.onExitCommand { s.searching = false }
     }
 }
 
 struct TopBar: View {
     @ObservedObject var s: IdeStore
     var body: some View {
-        let t = s.chatTask   // status, source and Drop belong to the open chat only, never to Tasks, Rules or the other pages
-        HStack(spacing: 10) {
-            Text(s.title).font(inter(15, .semibold)).lineLimit(1)
-            if let t {
-                switch t.status {
-                case "needs": Tag(text: "Needs you", color: Ink.alert, fill: Ink.alertBg)
-                case "working": Tag(text: "Working", color: Ink.honey, fill: Ink.honeyBg)
-                case "done": Tag(text: "Done", color: Ink.good, fill: Ink.goodBg)
-                case "open": Tag(text: "Pending")
-                case "queued", "idle", "dropped": Tag(text: t.status.capitalized)
-                default: EmptyView()
-                }
-                if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
+        let chat = s.page == .chat, t = chat ? s.task : nil
+        HStack(spacing: 6) {
+            Logo(size: 20).padding(.trailing, 4)
+            if chat && (s.selectedChat != nil || s.inFolder) {
+                Button("← Board") { s.openHive() }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+                Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
+                if let t { Tag(text: t.status == "needs" ? "Needs you" : t.status.capitalized, color: t.status == "working" ? Ink.honey : t.status == "needs" ? Ink.alert : Ink.muted) }
+            } else {
+                let count = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
+                Button { s.openHive() } label: {
+                    HStack(spacing: 5) { Text("Board"); if count > 0 { Badge(count: count) } }
+                        .font(inter(13, .semibold)).padding(.horizontal, 10).frame(height: 28).background(chat && s.dashboard ? Ink.on : Color.clear, in: Capsule())
+                }.buttonStyle(.plain)
+                tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
+                tabButton("Data", on: s.page == .knowledge) { s.show(.knowledge) }
+                tabButton("Devices", on: s.page == .devices) { s.show(.devices) }
             }
-            Spacer(minLength: 12)
-            if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1) }
-            if s.page == .chat {
-                HStack(spacing: 2) {
-                    tabButton(t == nil ? "Board" : "Dashboard", on: s.dashboard) { s.dashboard = true }
-                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
-                }.padding(2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+            Spacer(minLength: 8)
+            if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
+            if chat && !s.inFolder {
+                if t != nil { tabButton("Dashboard", on: s.dashboard) { s.dashboard = true } }
+                tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
             }
             if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Drop") { s.dropSelectedTask() }.buttonStyle(Pill()) }
             if s.inFolder {
-                IconButton(icon: "sidebar.right", help: "Changes and files", on: s.showRight) { s.toggleChanges() }
+                filterPill("Changes (\(s.gitChanges.count))", active: s.showRight) { s.toggleChanges() }
                 IconButton(icon: "terminal", help: "Terminal", on: s.showTerm) { s.showTerm.toggle() }
             }
-        }.padding(.horizontal, 22).padding(.top, 24).frame(height: 60)  // clear of the hidden title bar, which stays free for dragging the window
+            Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
+                .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
+            Button { ScreenPointer.shared.toggle() } label: { Label("Point", systemImage: "scope") }.buttonStyle(Pill()).help("Point at Screen (⌥Space)")
+            IconButton(icon: "square.grid.2x2", help: "Apps", on: s.page == .apps) { s.show(.apps) }
+            IconButton(icon: "person.crop.circle", help: "Accounts", on: s.page == .accounts) { s.show(.accounts) }
+        }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
     }
 }
 
@@ -1576,14 +1668,9 @@ struct Workspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if s.dashboard {
+            if s.dashboard && !s.inFolder {
                 if let t = s.task {
-                    if t.hasView {
-                        TaskDashboard(id: t.id, version: t.updated).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
-                            .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 12)
-                    } else {
-                        ObjectiveDashboardView(t: t, s: s)
-                    }
+                    ObjectiveDashboardView(t: t, s: s)
                 } else {
                     ObjectiveBoardView(s: s)
                 }
@@ -2262,7 +2349,7 @@ struct Composer: View {
         if s.selectedChat != nil { return "Steer or reply…" }
         return s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…"
     }
-    private var choices: [ProviderInfo] { let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
+    private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var modelSummary: String {
         [s.currentProvider?.label, s.activeModel.isEmpty ? nil : s.activeModel, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
     }
@@ -2327,7 +2414,7 @@ struct Composer: View {
         VStack(spacing: 8) {
             // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
             if home && !s.dashboard {
-                ForEach(Array(s.tasks.filter { $0.status == "needs" }.prefix(2))) { t in
+                ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" }.prefix(2)) { t in
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(t.title).font(inter(13.5, .semibold)).lineLimit(1)
@@ -2386,11 +2473,11 @@ struct Composer: View {
     // Optional folder attachment right on the unified Home composer (defaults to no folder; attaching one runs directly in that repo).
     @ViewBuilder private var folderPill: some View {
         let starting = s.selectedChat == nil
-        let folder = starting ? (s.inFolder ? s.activeCwd : "") : s.task.flatMap { t in s.projects.first { $0.slug == t.project }?.path } ?? ""
+        let folder = s.inFolder ? s.activeCwd : s.task.flatMap { t in s.projects.first { $0.slug == t.project }?.path } ?? ""
         let path = (folder as NSString).abbreviatingWithTildeInPath
         if starting || !folder.isEmpty {
             HStack(spacing: 6) {
-                Button { if starting { s.addProjectFolder(direct: true) } } label: {
+                Button { if starting { s.addProjectFolder() } } label: {
                     HStack(spacing: 5) {
                         Image(systemName: folder.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold))
                         Text(folder.isEmpty ? "Folder" : path.count > 38 ? "\(path.prefix(12))…\(path.suffix(24))" : path).font(inter(12.5)).lineLimit(1)
@@ -2463,7 +2550,7 @@ struct FolderPane: View {
                     HStack(spacing: 5) { Image(systemName: "arrow.triangle.branch").font(.system(size: 11.5, weight: .medium)); Text(s.gitBranch.isEmpty ? "Branch" : s.gitBranch).font(inter(12.5)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
                 }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-            }.padding(.horizontal, 12).padding(.top, 24).frame(height: 60)
+            }.padding(.horizontal, 12).frame(height: 44)
             if s.rightTab == 0 { changes } else { files }
         }.background(Ink.side)
     }
@@ -2572,6 +2659,10 @@ struct RulesPage: View {
     @State private var selectedScope: String? = nil
     @State private var query = ""
 
+    init(s: IdeStore) {
+        self.s = s; _query = State(initialValue: s.searchResult)
+        _tab = State(initialValue: s.rules.contains { "r\($0.id)" == s.searchResult && $0.isExtension } ? 1 : 0)
+    }
     private var agentRules: [RuleItem] { s.rules.filter { !$0.isExtension } }
     private var siteTweaks: [RuleItem] { s.rules.filter { $0.isExtension } }
     private var activeRules: [RuleItem] { tab == 0 ? agentRules : siteTweaks }
@@ -2694,48 +2785,74 @@ struct RulesPage: View {
     }
 }
 
-// Post-chat Live Objective Board (Home): Needs Your Tap, Working, and Ready.
 struct ObjectiveBoardView: View {
     @ObservedObject var s: IdeStore
-    private let cols = [GridItem(.adaptive(minimum: 270, maximum: .infinity), spacing: 12, alignment: .top)]
+    @State private var expanded = false
     var body: some View {
-        let needs = s.tasks.filter { t in t.status == "needs" && !s.approvals.contains { $0.taskId == t.id } }
-        let working = s.tasks.filter { IdeStore.active.contains($0.status) }
-        let ready = Array(s.tasks.filter { $0.status == "done" }.prefix(12))
+        let sessions = s.sessions
+        let needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
+        let paused = sessions.filter { IdeStore.pending.contains($0.focus.status) }, done = sessions.filter { $0.focus.status == "done" }
         PageColumn(maxWidth: 1040) {
             if !s.approvals.isEmpty || !needs.isEmpty {
-                SectionLabel(text: "Needs Your Tap", count: s.approvals.count + needs.count).padding(.leading, -6)
+                SectionLabel(text: "Needs You", count: s.approvals.count + needs.count)
                 ForEach(s.approvals) { ApprovalCard(a: $0, s: s).padding(.bottom, 6) }
-                if !needs.isEmpty {
-                    LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
-                        ForEach(needs) { t in boardCard(t, warn: true) }
-                    }.padding(.bottom, 6)
-                }
+                cards(needs, warn: true)
             }
             if !working.isEmpty {
-                SectionLabel(text: "Working", count: working.count).padding(.leading, -6)
-                LazyVGrid(columns: cols, alignment: .leading, spacing: 12) {
-                    ForEach(working) { t in boardCard(t, warn: false) }
-                }.padding(.bottom, 6)
+                SectionLabel(text: "Active Now", count: working.count)
+                cards(working, warn: false)
             }
-            if !ready.isEmpty {
-                SectionLabel(text: "Ready").padding(.leading, -6)
-                Card { VStack(spacing: 1) { ForEach(ready) { SideRow($0, in: s, receipt: true) } }.padding(4) }
+            if !paused.isEmpty {
+                SectionLabel(text: "Paused / Waiting", count: paused.count)
+                rows(paused.prefix(expanded ? paused.count : 4), waiting: true)
+                if paused.count > 4 {
+                    Button(expanded ? "Show less" : "Show all \(paused.count)") { expanded.toggle() }.buttonStyle(Pill()).padding(.top, 8)
+                }
             }
-            if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && ready.isEmpty {
-                VStack(spacing: 10) {
-                    Text("Ask or delegate anything below").font(inter(15, .semibold)).foregroundStyle(Ink.text)
-                    Text("Attach a folder in the composer to work directly in a repo.").font(inter(13)).foregroundStyle(Ink.faint)
-                }.frame(maxWidth: .infinity).padding(.top, 96)
+            if !done.isEmpty {
+                SectionLabel(text: "Completed")
+                rows(done.prefix(12), waiting: false)
+            }
+            if sessions.isEmpty && s.approvals.isEmpty {
+                Text("Ask or delegate anything below, or attach a folder to start coding.").foregroundStyle(Ink.muted)
+                    .frame(maxWidth: .infinity).padding(.top, 96)
             }
         }
     }
-    private func boardCard(_ t: TaskItem, warn: Bool) -> some View {
-        let detail = warn ? (t.need.isEmpty ? "Needs your confirmation" : t.need) : (!t.progress.isEmpty ? t.progress : !t.lastLog.isEmpty ? t.lastLog : t.quote)
+    private func rows(_ groups: ArraySlice<BoardSession>, waiting: Bool) -> some View {
+        Card {
+            ForEach(groups) { group in
+                let t = group.focus
+                HStack {
+                    Button { s.open(task: t.id) } label: {
+                        HStack {
+                            Text(t.title).lineLimit(1)
+                            if group.tasks.count > 1 { Tag(text: "\(group.tasks.count) tasks") }
+                            Spacer()
+                            Text(waiting ? t.status.capitalized : t.receipt)
+                            Text(t.sourceLabel).foregroundStyle(Ink.muted)
+                            Text(IdeStore.ago(s.now, t.updated)).foregroundStyle(Ink.faint)
+                        }.font(inter(13)).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    if waiting {
+                        Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)")
+                    }
+                }.padding(.horizontal, 14).padding(.vertical, 8)
+            }
+        }
+    }
+    private func cards(_ groups: [BoardSession], warn: Bool) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12, alignment: .top)], spacing: 12) {
+            ForEach(groups) { boardCard($0.tasks, focus: $0.focus, warn: warn) }
+        }
+    }
+    private func boardCard(_ g: [TaskItem], focus t: TaskItem, warn: Bool) -> some View {
+        let detail = (warn ? [t.need, t.progress, "Needs your confirmation"] : [t.progress, t.lastLog, t.quote]).first { !$0.isEmpty } ?? ""
         return Button { s.open(task: t.id) } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     if t.status == "working" { Spinner() }
+                    if g.count > 1 { Tag(text: "\(g.count) tasks") }
                     if t.sourceLabel != "Orchestrator" { Tag(text: t.sourceLabel) }
                     if !t.project.isEmpty { Tag(text: t.project) }
                     Spacer(minLength: 4)
@@ -2759,7 +2876,22 @@ struct ObjectiveDashboardView: View {
     @ObservedObject var s: IdeStore
     @State private var expanded: Set<Int> = []
     var body: some View {
-        let notes = s.instructions.filter { $0.status != "dropped" && (t.project.isEmpty ? $0.status == "open" : $0.project == t.project) }.prefix(20)
+        let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
+        let notes = s.instructions.filter { i in i.status != "dropped" && IdeStore.sessionMatches(i, for: sessionTasks) }
+        if sessionTasks.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(sessionTasks) { item in
+                        filterPill("#\(item.id) · \(item.title.prefix(32))", active: item.id == t.id) { s.open(task: item.id) }
+                    }
+                }.padding(.horizontal, 22)
+            }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 8)
+        }
+        if t.hasView {
+            TaskDashboard(id: t.id, version: t.updated).padding(.horizontal, 22).padding(.bottom, 12)
+        } else { summary(notes) }
+    }
+    private func summary(_ notes: [InstructionItem]) -> some View {
         PageColumn {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -2801,7 +2933,8 @@ struct ObjectiveDashboardView: View {
 
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
-    @State private var tab = "all"
+    @State private var tab: String
+    init(s: IdeStore) { self.s = s; _tab = State(initialValue: s.searchResult.isEmpty ? "all" : s.searchResult) }
     @State private var confirmObj: Int? = nil
     var body: some View {
         let baseSecs = ["Facts", "Contacts", "Playbooks"].filter { sec in s.facts.contains { $0.section == sec } }
@@ -2857,81 +2990,6 @@ struct KnowledgePage: View {
                             }.padding(.horizontal, 14).padding(.vertical, 11)
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-// Everything you asked for and everything Hive is doing about it, for one project or all of them.
-struct TasksPage: View {
-    @ObservedObject var s: IdeStore
-    @State private var project: String? = nil   // nil: everything; "": Personal
-    @State private var draft = ""
-    @State private var expanded: Set<Int> = []
-
-    // Registered folders and anything with 3+ tasks keep their own filter; one-off errands and loose tasks share Personal ("").
-    private func bucket(_ p: String) -> String {
-        !p.isEmpty && (s.projects.contains { $0.slug == p } || s.tasks.filter { $0.project == p }.count >= 3) ? p : ""
-    }
-    private func shown(_ p: String) -> Bool { project == nil || bucket(p) == project }
-    private func name(_ slug: String) -> String { slug.isEmpty ? "Personal" : s.projects.first(where: { $0.slug == slug })?.title ?? slug }
-    private func group(_ status: String) -> String? {
-        status == "needs" ? "Needs you" : status == "working" ? "Working" : IdeStore.pending.contains(status) ? "Pending" : status == "done" ? "Done" : nil
-    }
-    private func log() { s.logInstruction(draft, project: project ?? ""); draft = "" }
-
-    var body: some View {
-        let found = Set((s.tasks.map(\.project) + s.instructions.map(\.project)).map(bucket))
-        let pills = found.filter { !$0.isEmpty }.sorted { name($0).localizedCaseInsensitiveCompare(name($1)) == .orderedAscending } + (found.contains("") ? [""] : [])
-        let notes = s.instructions.filter { $0.status != "dropped" && shown($0.project) }
-        let needing = s.tasks.filter { $0.status == "needs" && shown($0.project) }
-        PageColumn {
-            if pills.contains(where: { !$0.isEmpty }) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        filterPill("All", active: project == nil) { project = nil }
-                        ForEach(pills, id: \.self) { p in filterPill(name(p), active: project == p) { project = project == p ? nil : p } }
-                    }.padding(.vertical, 2)
-                }
-            }
-            if !s.approvals.isEmpty || !needing.isEmpty {
-                SectionLabel(text: "Needs you", count: s.approvals.count + needing.count).padding(.leading, -6)
-                ForEach(s.approvals) { ApprovalCard(a: $0, s: s).padding(.bottom, 8) }
-                if !needing.isEmpty { Card { VStack(spacing: 1) { ForEach(needing) { SideRow($0, in: s, receipt: true) } }.padding(4) } }
-            }
-            SectionLabel(text: "Logged instructions", count: notes.filter { $0.status == "open" }.count).padding(.leading, -6)
-            Card {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 18)
-                    TextField("Log instruction", text: $draft).textFieldStyle(.plain).font(inter(14)).onSubmit(log)
-                }.padding(.horizontal, 14).frame(height: 46)
-                ForEach(notes) { i in
-                    let done = i.status == "done", open = expanded.contains(i.id)
-                    Hair()
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Button { s.setInstruction(i.id, done ? "open" : "done") } label: {
-                            Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 15)).foregroundStyle(done ? Ink.good : Ink.faint).frame(width: 18)
-                        }.buttonStyle(.plain).help(done ? "Reopen" : "Mark done")
-                        // Two lines at most until clicked, so one long instruction never takes over the page.
-                        Text(i.text).font(inter(14)).foregroundStyle(done ? Ink.faint : Ink.text).strikethrough(done, color: Ink.faint).lineSpacing(3).lineLimit(open ? nil : 2)
-                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                            .onTapGesture { if open { expanded.remove(i.id) } else { expanded.insert(i.id) } }
-                        Text("#I\(i.id)").font(mono(11)).foregroundStyle(Ink.faint)
-                        if !i.harness.isEmpty { Tag(text: i.harness) }
-                        if !bucket(i.project).isEmpty { Text(name(i.project)).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1) }
-                    }.padding(.horizontal, 14).padding(.vertical, 11)
-                        .contextMenu {
-                            Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(i.text, forType: .string) }
-                            Button("Drop") { s.setInstruction(i.id, "dropped") }; Button("Delete") { s.setInstruction(i.id, nil) }
-                        }
-                }
-            }
-            ForEach(["Working", "Pending", "Done"], id: \.self) { g in
-                let list = s.tasks.filter { group($0.status) == g && shown($0.project) }
-                if !list.isEmpty {
-                    SectionLabel(text: g).padding(.leading, -6)
-                    Card { VStack(spacing: 1) { ForEach(list) { SideRow($0, in: s, receipt: true) } }.padding(4) }
                 }
             }
         }
@@ -3209,7 +3267,7 @@ struct ApprovalStack: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
             ForEach(items.prefix(3)) { ApprovalCard(a: $0, s: IdeStore.shared) }
-            if items.count > 3 { Button("\(items.count - 3) more in Hive") { NSApp.activate(); IdeStore.shared.show(.tasks) }.buttonStyle(Pill()) }
+            if items.count > 3 { Button("\(items.count - 3) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
         }
         .frame(width: 380).font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
     }
@@ -3242,6 +3300,420 @@ final class ApprovalHUD {
     }
 }
 
+// MARK: - Point at Screen
+
+nonisolated enum ScreenPointerMath {
+    static func cgToAppKit(_ cgRect: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: cgRect.minX, y: primaryHeight - cgRect.maxY, width: cgRect.width, height: cgRect.height)
+    }
+    static func appKitToCG(_ nsPoint: CGPoint, primaryHeight: CGFloat) -> CGPoint {
+        CGPoint(x: nsPoint.x, y: primaryHeight - nsPoint.y)
+    }
+    static func dragSelectionRect(start: CGPoint, end: CGPoint) -> CGRect {
+        CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(start.x - end.x), height: abs(start.y - end.y))
+    }
+    static func anchorCardFrame(target: CGRect, cardSize: CGSize, visibleFrame: CGRect, gap: CGFloat = 10) -> CGRect {
+        let bounds = visibleFrame.insetBy(dx: 12, dy: 12)
+        let w = min(cardSize.width, bounds.width), h = min(cardSize.height, bounds.height)
+        let below = target.minY - gap - h
+        let y = below >= bounds.minY ? below : target.maxY + gap
+        return CGRect(x: min(max(target.midX - w / 2, bounds.minX), bounds.maxX - w),
+                      y: min(max(y, bounds.minY), bounds.maxY - h), width: w, height: h)
+    }
+    static func isSensitiveRole(role: String, subrole: String) -> Bool {
+        [role, subrole].contains { $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password") }
+    }
+    static func truncateContext(_ text: String, maxChars: Int = 3500) -> String { String(text.prefix(max(0, maxChars))) }
+}
+
+private struct PointTarget {
+    var rect: CGRect, pid: pid_t = 0, window = "", url = "", preview = "", surrounding = ""
+    var windowRect = CGRect.zero, sensitive = false, region = false
+}
+
+// Keep cross-process Accessibility calls off the event tap's main run loop.
+private actor ScreenProbe {
+    private let system = AXUIElementCreateSystemWide()
+    private var enhanced = Set<pid_t>()
+    private struct Node {
+        let element: AXUIElement
+        init(_ element: AXUIElement) { self.element = element; AXUIElementSetMessagingTimeout(element, 0.15) }
+        func attribute(_ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+        }
+        func node(_ key: String) -> Node? {
+            guard let v = attribute(key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+            return Node(v as! AXUIElement)
+        }
+        var frame: CGRect? {
+            var p = CGPoint.zero, s = CGSize.zero
+            guard let pos = attribute("AXPosition"), let size = attribute("AXSize"),
+                  CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+                  AXValueGetValue(pos as! AXValue, .cgPoint, &p), AXValueGetValue(size as! AXValue, .cgSize, &s),
+                  s.width > 0, s.height > 0 else { return nil }
+            return CGRect(origin: p, size: s)
+        }
+        func string(_ key: String) -> String {
+            let v = attribute(key)
+            return (v as? URL)?.absoluteString ?? v as? String ?? ""
+        }
+        var role: String { string("AXRole") }
+        var sensitive: Bool {
+            let name = role
+            var subrole: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(element, "AXSubrole" as CFString, &subrole)
+            return name.isEmpty || ![.success, .attributeUnsupported, .noValue].contains(status)
+                || ScreenPointerMath.isSensitiveRole(role: name, subrole: subrole as? String ?? "")
+        }
+        var text: String {
+            guard !sensitive else { return "" }
+            let keys = ["AXTextField", "AXTextArea", "AXStaticText"].contains(role) ? ["AXValue", "AXTitle", "AXDescription"] : ["AXTitle", "AXDescription"]
+            return keys.lazy.map { string($0) }.first { !$0.isEmpty }.map { String($0.prefix(3500)) } ?? ""
+        }
+        var children: [AXUIElement]? {
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, "AXChildren" as CFString, &value) {
+            case .success: return value as? [AXUIElement]
+            case .attributeUnsupported, .noValue: return []
+            default: return nil
+            }
+        }
+    }
+
+    // Check the entire padded crop, including adjacent fields. Skip images on incomplete traversal.
+    private func safe(_ node: Node, crop: CGRect, budget: inout Int, deadline: Date) -> Bool {
+        budget -= 1
+        guard budget >= 0, Date() < deadline else { return false }
+        if let frame = node.frame, !frame.intersects(crop) { return true }
+        guard !node.sensitive, let children = node.children else { return false }
+        return children.allSatisfy { safe(Node($0), crop: crop, budget: &budget, deadline: deadline) }
+    }
+
+    func hit(_ p: CGPoint, region: CGRect? = nil, lock: Bool = false) -> PointTarget {
+        var target = PointTarget(rect: region ?? CGRect(x: p.x - 9, y: p.y - 9, width: 18, height: 18), region: region != nil)
+        var leaf: AXUIElement?, pid: pid_t = 0
+        AXUIElementSetMessagingTimeout(system, 0.15)
+        guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &leaf) == .success, let leaf,
+              AXUIElementGetPid(leaf, &pid) == .success, pid != getpid() else { return target }
+        target.pid = pid
+        if enhanced.insert(pid).inserted {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.15)
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+        let original = Node(leaf)
+        var chain = [original], selected = 0
+        if region == nil, let rect = original.frame { target.rect = rect }
+        let tiny = target.rect.width < 80 || target.rect.height < 22
+        for level in 1...(lock ? 12 : 3) {
+            guard let parent = chain.last?.node("AXParent"), parent.role != "AXApplication" else { break }
+            chain.append(parent)
+            if level <= 3, tiny, selected == 0, region == nil, ["AXCell","AXRow","AXGroup"].contains(parent.role),
+               let r = parent.frame, r.width < 1400, r.height < 380 { target.rect = r; selected = level }
+            if parent.role == "AXWindow" { break }
+        }
+        if chain.contains(where: \.sensitive) { target.sensitive = true; target.preview = "Protected field"; return target }
+        target.preview = original.text
+        if target.preview.isEmpty && selected > 0 { target.preview = chain[selected].text }
+        guard lock else { return target }
+        if let window = original.node("AXWindow") ?? chain.last(where: { $0.role == "AXWindow" }) {
+            target.window = window.string("AXTitle")
+            chain.append(window)
+            var budget = 450
+            if let frame = window.frame, safe(window, crop: target.rect.insetBy(dx: -12, dy: -12), budget: &budget, deadline: Date().addingTimeInterval(0.65)) {
+                target.windowRect = frame
+            }
+        }
+        target.url = chain.lazy.flatMap { [$0.string("AXURL"), $0.string("AXDocument")] }.first { !$0.isEmpty } ?? ""
+        var context = [String]()
+        for (child, parent) in zip(chain, chain.dropFirst()).prefix(3) {
+            let siblings = parent.children ?? []
+            let index = siblings.firstIndex { CFEqual($0, child.element) } ?? 0
+            let nearby = siblings.dropFirst(max(0, index - 5)).prefix(11)
+            for value in [parent.text] + nearby.map({ Node($0).text }) where !value.isEmpty && value != target.preview && !context.contains(value) {
+                context.append(value)
+            }
+        }
+        target.surrounding = ScreenPointerMath.truncateContext(context.joined(separator: "\n"))
+        return target
+    }
+}
+
+@MainActor final class ScreenPointer: ObservableObject {
+    static let shared = ScreenPointer()
+    private let probe = ScreenProbe()
+    private var panels: [NSPanel] = [], card: QuickBarPanel?
+    private var tap: CFMachPort?, monitor: Any?, picking: Task<Void, Never>?, request: Task<Void, Never>?
+    private var start: CGPoint?, target = PointTarget(rect: .zero)
+    var hint: String { tap == nil ? "Drag a region · Esc to cancel" : "Click to point · Drag a region · Esc to cancel" }
+    private var png: Data?, path = ""
+    private var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+    @Published var rect = CGRect.zero
+    @Published var preview = ""
+    @Published var app = ""
+    @Published var icon: NSImage?
+    @Published var text = ""
+    @Published var sending = false
+    @Published var history: [ChatEntry] = []
+    @Published var locked = false
+    private weak var field: NSTextField?
+
+    func toggle() { if panels.isEmpty { pick() } else { close() } }
+    func close() {
+        stopInput(); request?.cancel(); request = nil
+        card?.orderOut(nil); card = nil
+        panels.forEach { $0.orderOut(nil) }; panels.removeAll()
+        start = nil; rect = .zero; locked = false; target = PointTarget(rect: .zero)
+        png = nil; path = ""; text = ""; sending = false; history = []; preview = ""; app = ""; icon = nil
+    }
+    private func stopInput() {
+        picking?.cancel(); picking = nil
+        if let tap { CFMachPortInvalidate(tap); self.tap = nil }
+        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+    }
+    private func panel(_ frame: CGRect) -> QuickBarPanel {
+        let p = QuickBarPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.level = .screenSaver; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.isOpaque = false; p.backgroundColor = .clear; p.hidesOnDeactivate = false; p.hasShadow = false
+        return p
+    }
+    func pick() {
+        close(); QuickBar.shared.hide()
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .rightMouseUp, .keyDown]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
+            MainActor.assumeIsolated {
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = ScreenPointer.shared.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                return ScreenPointer.shared.handle(event) ? nil : Unmanaged.passUnretained(event)
+            }
+        }, userInfo: nil)
+        if let tap {
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+        } else {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.rightMouseUp,.keyDown]) { event in
+                guard let cg = event.cgEvent else { return event }
+                return MainActor.assumeIsolated { ScreenPointer.shared.handle(cg) } ? nil : event
+            }
+        }
+        for screen in NSScreen.screens {
+            let p = panel(screen.frame)
+            p.ignoresMouseEvents = tap != nil
+            p.contentView = FirstClickHostingView(rootView: PointOverlay(pointer: self, screen: screen))
+            p.setFrame(screen.frame, display: true); p.orderFrontRegardless(); panels.append(p)
+        }
+        guard tap != nil else { panels.first?.makeKeyAndOrderFront(nil); return }
+        picking = Task {
+            while !Task.isCancelled {
+                if start == nil {
+                    let p = ScreenPointerMath.appKitToCG(NSEvent.mouseLocation, primaryHeight: primaryHeight)
+                    let hit = await probe.hit(p)
+                    if !Task.isCancelled && start == nil { highlight(hit) }
+                }
+                try? await Task.sleep(for: .milliseconds(33))
+            }
+        }
+    }
+    private func highlight(_ hit: PointTarget) {
+        if hit.pid != target.pid {
+            let running = hit.pid == 0 ? nil : NSRunningApplication(processIdentifier: hit.pid)
+            app = running?.localizedName ?? ""; icon = running?.icon
+        }
+        target = hit
+        let box = ScreenPointerMath.cgToAppKit(hit.rect, primaryHeight: primaryHeight)
+        if rect != box { rect = box }
+        let label = String(hit.preview.prefix(100)).replacingOccurrences(of: "\n", with: " ")
+        if preview != label { preview = label }
+    }
+    private func handle(_ event: CGEvent) -> Bool {
+        let point = event.location
+        switch event.type {
+        case .keyDown:
+            guard event.getIntegerValueField(.keyboardEventKeycode) == kVK_Escape else { return false }
+            close()
+        case .rightMouseDown: break
+        case .rightMouseUp: close()
+        case .leftMouseDown: start = point
+        case .leftMouseDragged, .leftMouseUp:
+            guard let start else { return true }
+            let box = ScreenPointerMath.dragSelectionRect(start: start, end: point)
+            let region = box.width >= 4 && box.height >= 4 ? box : nil
+            if event.type == .leftMouseDragged {
+                if let region { rect = ScreenPointerMath.cgToAppKit(region, primaryHeight: primaryHeight); preview = "Region" }
+            } else {
+                stopInput(); locked = true
+                panels.forEach { $0.ignoresMouseEvents = true }
+                let center = region.map { CGPoint(x: $0.midX, y: $0.midY) } ?? start
+                picking = Task {
+                    let hit = await probe.hit(center, region: region, lock: true)
+                    guard !Task.isCancelled else { return }
+                    highlight(hit)
+                    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) ?? NSScreen.main else { close(); return }
+                    let crop = await screenshot(hit, screen)
+                    guard !Task.isCancelled else { return }
+                    png = crop
+                    let p = panel(frame(expanded: false, screen: screen))
+                    p.hasShadow = true; card = p
+                    let host = FirstClickHostingView(rootView: PointCard(pointer: self))
+                    host.sizingOptions = []; p.contentView = host
+                    p.makeKeyAndOrderFront(nil)
+                    await Task.yield()
+                    if !Task.isCancelled { p.makeFirstResponder(field) }
+                }
+            }
+        default: return false
+        }
+        return true
+    }
+    private func screenshot(_ hit: PointTarget, _ screen: NSScreen) async -> Data? {
+        guard !hit.sensitive, !hit.windowRect.isEmpty, CGPreflightScreenCaptureAccess(),
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              let display = content.displays.first(where: { $0.displayID == id }) else { return nil }
+        let matches = content.windows.filter { $0.owningApplication?.processID == hit.pid && $0.frame.equalTo(hit.windowRect) }
+        guard matches.count == 1, let window = matches.first else { return nil }
+        // Include only the inspected window, excluding Hive overlays and unrelated windows.
+        let filter = SCContentFilter(display: display, including: [window])
+        let crop = hit.rect.insetBy(dx: -12, dy: -12).intersection(display.frame)
+        guard !crop.isEmpty else { return nil }
+        let config = SCStreamConfiguration()
+        config.sourceRect = crop.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        config.width = Int(ceil(crop.width * screen.backingScaleFactor)); config.height = Int(ceil(crop.height * screen.backingScaleFactor))
+        config.showsCursor = false
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
+    private func frame(expanded: Bool, screen: NSScreen) -> CGRect {
+        ScreenPointerMath.anchorCardFrame(target: rect, cardSize: expanded ? CGSize(width: 440, height: 480) : CGSize(width: 420, height: 52), visibleFrame: screen.visibleFrame)
+    }
+    func bind(_ f: NSTextField) { field = f }
+    func send() {
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !sending else { return }
+        if history.isEmpty, let screen = card?.screen {
+            let next = frame(expanded: true, screen: screen)
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; card?.animator().setFrame(next, display: true) }
+        }
+        let prior = history.suffix(6).map { ["who": $0.who, "text": String($0.text.prefix(2000))] }
+        history.append(ChatEntry(id: history.count, who: "owner", text: q)); text = ""; sending = true
+        request = Task {
+            let store = IdeStore.shared
+            defer { if !Task.isCancelled { sending = false; card?.makeFirstResponder(field) } }
+            if let png {
+                let result = await store.api("POST", "/api/files?node=mac&name=screen-point.png", body: ["data": png.base64EncodedString()], timeout: 120) as? [String: Any]
+                guard !Task.isCancelled else { return }
+                guard let uploaded = result?["path"] as? String, !uploaded.isEmpty else {
+                    history.append(ChatEntry(id: history.count, who: "hive", text: "Screenshot upload failed. Try again.")); text = q; return
+                }
+                path = uploaded; self.png = nil
+            }
+            let r = target.rect
+            let context: [String: Any] = ["app": app, "window": target.window, "url": target.url, "preview": target.preview,
+                "surrounding": target.surrounding, "region": target.region, "screenshot": path,
+                "rect": ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]]
+            let answer = await store.ask(q + (path.isEmpty ? "" : "\n\nAttachment: \(path)"),
+                context: ["pointed": true, "app": app, "url": target.url, "screen_context": context, "history": prior])
+            guard !Task.isCancelled else { return }
+            history.append(ChatEntry(id: history.count, who: "hive", text: answer.reply))
+            for t in answer.tasks { history.append(ChatEntry(id: history.count, who: "task", text: t.title, task: t.id)) }
+        }
+    }
+    func open(_ id: Int? = nil) {
+        close()
+        if let id { IdeStore.shared.open(task: id) } else { IdeStore.shared.openHive(); IdeStore.shared.dashboard = false }
+        NSApp.activate()
+        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct PointOverlay: View {
+    @ObservedObject var pointer: ScreenPointer
+    let screen: NSScreen
+    var body: some View {
+        let f = screen.frame, r = pointer.rect
+        let x = r.midX - f.minX, y = f.maxY - r.midY
+        ZStack(alignment: .top) {
+            Color.black.opacity(pointer.locked ? 0 : 0.01)
+            if !r.isEmpty && f.intersects(r) {
+                let box = RoundedRectangle(cornerRadius: 8)
+                box.fill(Ink.honey.opacity(0.09)).overlay(box.stroke(Ink.honey, lineWidth: 2))
+                    .shadow(color: Ink.honey.opacity(0.42), radius: 6)
+                    .frame(width: r.width, height: r.height).position(x: x, y: y)
+                if !pointer.app.isEmpty {
+                    HStack(spacing: 6) {
+                        if let icon = pointer.icon { Image(nsImage: icon).resizable().frame(width: 16, height: 16) }
+                        Text(pointer.app).font(inter(12, .bold)).layoutPriority(1)
+                        Text(pointer.preview).font(inter(12)).foregroundStyle(Ink.muted)
+                    }.lineLimit(1).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: Capsule())
+                    .frame(maxWidth: 340).shadow(radius: 5).position(x: min(max(176, x), f.width - 176), y: max(20, f.maxY - r.maxY - 23))
+                }
+            }
+            if !pointer.locked {
+                Text(pointer.hint).font(inter(12, .medium))
+                    .padding(.horizontal, 14).padding(.vertical, 7).background(Ink.card.opacity(0.94), in: Capsule())
+                    .padding(.top, f.maxY - screen.visibleFrame.maxY + 10)
+            }
+        }.foregroundStyle(Ink.text)
+    }
+}
+
+private struct PointCard: View {
+    @ObservedObject var pointer: ScreenPointer
+    private var close: some View { IconButton(icon: "xmark", help: "Close", tap: pointer.close) }
+    private var scope: some View { IconButton(icon: "scope", help: "Point again", tap: pointer.pick) }
+    var body: some View {
+        let expanded = !pointer.history.isEmpty
+        VStack(spacing: 0) {
+            if expanded {
+                HStack {
+                    close; Spacer(); scope
+                    Button("↗ Open in Hive") { pointer.open() }.font(inter(12)).buttonStyle(.plain)
+                }.overlay { HStack { Logo(size: 18); Text("Hive").font(inter(14, .bold)) } }.padding(10)
+                Hair()
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(pointer.history) { e in
+                                if e.who == "owner" {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        if let icon = pointer.icon { Image(nsImage: icon).resizable().frame(width: 18, height: 18) }
+                                        Text(e.text)
+                                    }.padding(10).background(Ink.on, in: RoundedRectangle(cornerRadius: 14))
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                                } else if e.task > 0 {
+                                    Button("#\(e.task)  \(e.text)") { pointer.open(e.task) }.buttonStyle(Pill()).lineLimit(1)
+                                } else {
+                                    Text(Prose.inline(e.text)).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            if pointer.sending { Spinner() }
+                            Color.clear.frame(height: 1).id("end")
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    }.onChange(of: pointer.history.count) { _, _ in reader.scrollTo("end") }
+                }
+                Hair()
+            }
+            HStack(spacing: 6) {
+                if !expanded { scope }
+                QuickTextField(text: $pointer.text, placeholder: expanded ? "Ask a follow-up…" : "Ask about this…", onBind: pointer.bind, onSubmit: pointer.send, onEscape: pointer.close)
+                    .frame(height: 24)
+                Button(action: pointer.send) {
+                    Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)).foregroundStyle(Ink.onHoney)
+                        .frame(width: 30, height: 30).background(Ink.honey, in: Circle())
+                }.buttonStyle(.plain).disabled(pointer.sending)
+                if !expanded { close }
+            }.padding(.horizontal, 12).frame(height: 52)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Ink.card, in: RoundedRectangle(cornerRadius: expanded ? 20 : 26))
+        .overlay(RoundedRectangle(cornerRadius: expanded ? 20 : 26).strokeBorder(Ink.strong))
+        .font(inter(14)).foregroundStyle(Ink.text).tint(Ink.honey).preferredColorScheme(.dark)
+    }
+}
+
 // MARK: - Floating Quick Bar (`fn` key)
 
 final class QuickBarPanel: NSPanel {
@@ -3250,6 +3722,22 @@ final class QuickBarPanel: NSPanel {
 }
 
 struct QuickTask: Identifiable { let id: Int; let title, status: String }
+
+extension IdeStore {
+    func ask(_ text: String, context: [String: Any]) async -> (reply: String, tasks: [QuickTask]) {
+        let ctx = context.merging(["provider": provider, "effort": effort, "model": model, "mode": mode]) { a, _ in a }
+        let body: [String: Any] = ["text": text, "node": "mac", "context": ctx]
+        defer { refreshState(); refreshChat() }
+        guard let r = await api("POST", "/api/requests?wait=1", body: body, timeout: 430) as? [String: Any] else {
+            return (statusNote.isEmpty ? "Can’t reach Hive." : statusNote, [])
+        }
+        let reply = (r["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tasks = (r["tasks"] as? [[String: Any]] ?? []).map {
+            QuickTask(id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "", status: $0["status"] as? String ?? "")
+        }
+        return (reply.isEmpty && tasks.isEmpty ? "Sent to Hive." : reply, tasks)
+    }
+}
 
 struct QuickTextField: NSViewRepresentable {
     @Binding var text: String
@@ -3294,6 +3782,7 @@ struct QuickTextField: NSViewRepresentable {
     }
     func updateNSView(_ f: NSTextField, context: Context) {
         context.coordinator.parent = self
+        if f.placeholderString != placeholder { f.placeholderString = placeholder }
         if f.stringValue != text { f.stringValue = text }
         onBind(f)
     }
@@ -3316,9 +3805,16 @@ final class QuickBar: ObservableObject {
     private var globalMon: Any?
     private var localMon: Any?
     private var axTimer: Timer?
+    private var pointKey: EventHotKeyRef?
 
     func start() {
         guard localMon == nil else { return }
+        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            Task { @MainActor in ScreenPointer.shared.toggle() }
+            return noErr
+        }, 1, &event, nil, nil)
+        RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), EventHotKeyID(signature: 0x48495645, id: 1), GetApplicationEventTarget(), 0, &pointKey)
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localMon = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
             let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
@@ -3408,21 +3904,9 @@ final class QuickBar: ObservableObject {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !sending else { return }
         text = ""; prompt = q; reply = ""; tasks = []; sending = true; resize()
-        let app = frontApp, store = IdeStore.shared
-        let body: [String: Any] = ["text": q, "node": "mac", "context": ["app": app, "provider": store.provider, "effort": store.effort, "model": store.model, "mode": store.mode]]
         Task {
-            let res = await store.api("POST", "/api/requests?wait=1", body: body, timeout: 430) as? [String: Any]
-            sending = false
-            if let r = res {
-                reply = (r["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                tasks = (r["tasks"] as? [[String: Any]] ?? []).map {
-                    QuickTask(id: $0["id"] as? Int ?? 0, title: $0["title"] as? String ?? "", status: $0["status"] as? String ?? "")
-                }
-                if reply.isEmpty && tasks.isEmpty { reply = "Sent to Hive." }
-            } else {
-                reply = store.statusNote.isEmpty ? "Can’t reach Hive." : store.statusNote
-            }
-            resize(); store.refreshState(); store.refreshChat()
+            (reply, tasks) = await IdeStore.shared.ask(q, context: ["app": frontApp])
+            sending = false; resize()
         }
     }
 
@@ -3442,6 +3926,7 @@ struct QuickBarView: View {
                 Logo(size: 24)
                 QuickTextField(text: $b.text, placeholder: "Ask or delegate anything…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
+                IconButton(icon: "scope", help: "Point at Screen (⌥Space)") { ScreenPointer.shared.toggle() }
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
@@ -3929,6 +4414,7 @@ struct HiveIDEApp: App {
                 }
             }
         MenuBarExtra {
+            Button("Point at Screen (⌥Space)") { ScreenPointer.shared.toggle() }
             Button("Quick Bar (fn)") { QuickBar.shared.toggle() }
             Button("Open Hive") { NSApp.activate(ignoringOtherApps: true) }
             Divider()

@@ -1462,8 +1462,46 @@ pub mod ops {
             "insert into instructions(at,updated,project,folder,session,harness,text,status) values(?,?,?,?,?,?,?,'open')",
             args!(t, t, proj, canon, sess, harn, text),
         );
+        sync_external_session(hive, &harn, &sess, &proj, &text, true);
         hive.bump();
         Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": "open", "text": text})))
+    }
+
+    fn sync_external_session(hive: &Hive, harness: &str, session: &str, project: &str, text: &str, open: bool) {
+        let h = harness.trim().to_ascii_lowercase();
+        if session.is_empty() || !matches!(h.as_str(), "antigravity" | "claude" | "codex" | "cursor" | "gemini") {
+            return;
+        }
+        let agent_name = if session.contains(':') { session.to_string() } else { format!("{h}:{session}") };
+        let t = now();
+        if open {
+            let aid = match hive.db.get("select id from agents where role='external' and name=?", args!(agent_name.clone())) {
+                Some(a) => {
+                    let id = a["id"].as_i64().unwrap_or(0);
+                    hive.db.run("update agents set status='working', updated=? where id=?", args!(t, id));
+                    id
+                }
+                None => hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'working',?,?)", args!(agent_name.clone(), t, t)),
+            };
+            if let Some(existing) = hive.db.get("select id from tasks where agent_id=? and mode='external' order by id desc limit 1", args!(aid)) {
+                let tid = existing["id"].as_i64().unwrap_or(0);
+                hive.db.run("update tasks set status='working', progress=?, project=case when project='' then ? else project end, updated=? where id=?", args!(short(text, 140), project, t, tid));
+                hive.db.run("update agents set task_id=?, updated=? where id=?", args!(tid, t, aid));
+            } else {
+                let title = short(text.lines().next().unwrap_or(text).trim(), 72);
+                let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode,progress) values(0,?,?,?,'[]','normal','working',?,?,?,'external',?)", args!(project, title, text, aid, t, t, short(text, 140)));
+                hive.db.run("update agents set task_id=?, updated=? where id=?", args!(tid, t, aid));
+            }
+        } else {
+            let rem = hive.db.get("select count(*) as n from instructions where status='open' and session=?", args!(session)).and_then(|r| r["n"].as_i64()).unwrap_or(1);
+            if rem == 0 {
+                if let Some(a) = hive.db.get("select id from agents where role='external' and (name=? or name=?)", args!(agent_name, session)) {
+                    let aid = a["id"].as_i64().unwrap_or(0);
+                    hive.db.run("update agents set status='idle', updated=? where id=?", args!(t, aid));
+                    hive.db.run("update tasks set status='done', updated=? where agent_id=? and mode='external' and status in ('working','idle','open')", args!(t, aid));
+                }
+            }
+        }
     }
 
     pub fn list_instructions(hive: &Hive, folder: &str, project: &str, session: &str, status: &str) -> Vec<Value> {
@@ -1477,11 +1515,14 @@ pub mod ops {
         let (f_q, s_q) = (folder.trim(), session.trim());
         rows.into_iter()
             .filter(|r| {
-                if !s_q.is_empty() && s(&r["session"]) == s_q {
-                    return true;
-                }
-                if !s_q.is_empty() && f_q.is_empty() && eff_proj.is_empty() {
-                    return false;
+                if !s_q.is_empty() {
+                    let rs = s(&r["session"]);
+                    if !rs.is_empty() {
+                        return rs == s_q;
+                    }
+                    if f_q.is_empty() && eff_proj.is_empty() {
+                        return false;
+                    }
                 }
                 let rf = s(&r["folder"]);
                 let rp = s(&r["project"]);
@@ -1501,13 +1542,14 @@ pub mod ops {
             "dropped" => "dropped",
             other => return Err(format!("invalid status '{other}' (use open|done|dropped)")),
         };
-        if hive.db.get("select id from instructions where id=?", args!(id)).is_none() {
+        let Some(row) = hive.db.get("select id, session, harness, project, text from instructions where id=?", args!(id)) else {
             return Err(format!("no instruction #I{id}"));
-        }
+        };
         hive.db.run(
             "update instructions set status=?, note=case when ?='' then note else ? end, updated=? where id=?",
             args!(st, note.trim(), note.trim(), now(), id),
         );
+        sync_external_session(hive, &s(&row["harness"]), &s(&row["session"]), &s(&row["project"]), &s(&row["text"]), st == "open");
         hive.bump();
         Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": st})))
     }

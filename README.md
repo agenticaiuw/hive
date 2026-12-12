@@ -4,8 +4,8 @@ Open-source personal agents that use your computer, phone, and browser the way y
 
 ## Download & Start
 
-- **Mac:** Download [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it, and double-click **Hive**. Sign in with your Claude or ChatGPT account, allow Accessibility when prompted, and press **fn** anywhere.
-- **Windows:** Download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe) and open it.
+- **Mac:** Download [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it, and double-click **Hive**. Sign in with your Claude or ChatGPT account, allow Accessibility when prompted, and press **⌥Space** to point at anything on your screen (or **fn** for Quick Bar).
+- **Windows:** Download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe), open it, and press **Ctrl+Alt+Space** to point at anything on your screen.
 - **Browser extension:** Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip), unzip, and load unpacked in Chrome, Edge, or Brave (`Safari` comes inside the Mac app — enable it in **Safari → Settings → Extensions**).
 - **Android (11+):** Download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) and paste your pairing link from **Devices**.
 - **iPhone:** Self-sign [Hive-Unsigned.ipa](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa) with your free Apple ID via [SideStore](https://sidestore.io/) (`https://agenticaiuw.github.io/hive/source.json`) — no device registration required, and the mobile Safari extension is bundled inside.
