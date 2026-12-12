@@ -5141,6 +5141,7 @@ enum HiveInstance {
             preferred.activate(options: [])
             exit(0)
         case .replaceExisting:
+            DistributedNotificationCenter.default().post(name: .init("com.agenticaiuw.hive.quitForReplace"), object: nil)
             for app in others { _ = app.terminate() }
             let deadline = Date().addingTimeInterval(3.0)
             while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
@@ -5157,6 +5158,37 @@ enum HiveInstance {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Process?
+    var allowFullQuit = false
+    var openMainWindowAction: (() -> Void)?
+
+    private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] {
+        NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain }
+    }
+
+    func hideToMenuBar() {
+        for w in mainWindows() { w.close() }
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func showDesktopWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if let existing = mainWindows().first {
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindowAction?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func quitCompletely() {
+        allowFullQuit = true
+        NSApp.terminate(nil)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bin = ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "") + "/hive"
         if FileManager.default.isExecutableFile(atPath: bin) {
@@ -5167,10 +5199,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? p.run()
             daemon = p
         }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let closing = note.object as? NSWindow, !(closing is NSPanel), closing.canBecomeMain else { return }
+            DispatchQueue.main.async {
+                if !self.mainWindows(excluding: closing).contains(where: { $0.isVisible }) {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.allowFullQuit = true
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] _ in
+            self?.allowFullQuit = true
+        }
         Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.cancel(); daemon?.terminate() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowFullQuit || NSApp.activationPolicy() != .regular { return .terminateNow }
+        hideToMenuBar()
+        return .terminateCancel
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showDesktopWindow() }
+        return true
+    }
+    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.cancel() }
 }
 
 @main
@@ -5186,6 +5241,7 @@ enum HiveEntry {
 
 struct HiveIDEApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @Environment(\.openWindow) private var openWindow
     // Hive's own icon in the menu bar, at menu-bar size.
     static let menuIcon: NSImage = {
         let icon = NSApp.applicationIconImage ?? NSImage()
@@ -5194,9 +5250,16 @@ struct HiveIDEApp: App {
         }
     }()
     var body: some Scene {
-        WindowGroup("Hive") { ContentView(s: IdeStore.shared).frame(minWidth: 900, minHeight: 600) }
+        WindowGroup("Hive", id: "main") {
+            ContentView(s: IdeStore.shared)
+                .frame(minWidth: 900, minHeight: 600)
+                .onAppear { delegate.openMainWindowAction = { openWindow(id: "main") } }
+        }
             .defaultSize(width: 1240, height: 800).windowStyle(.hiddenTitleBar)
             .commands {
+                CommandGroup(replacing: .appTermination) {
+                    Button("Close to Menu Bar") { delegate.hideToMenuBar() }.keyboardShortcut("q")
+                }
                 CommandGroup(replacing: .newItem) {
                     Button("New Session") { IdeStore.shared.newChat() }.keyboardShortcut("n")
                     Button("Open Folder…") { IdeStore.shared.addProjectFolder() }.keyboardShortcut("o")
@@ -5210,9 +5273,12 @@ struct HiveIDEApp: App {
         MenuBarExtra {
             Button("Quick Bar & Point (fn)") { QuickBar.shared.toggle() }
             Button("Dictate Everywhere (fn+Shift)") { VoiceEngine.shared.toggle(.superwhisper) }
-            Button("Open Hive") { NSApp.activate(ignoringOtherApps: true) }
+            Button("Open Hive") {
+                delegate.openMainWindowAction = { openWindow(id: "main") }
+                delegate.showDesktopWindow()
+            }
             Divider()
-            Button("Quit Hive") { NSApp.terminate(nil) }
+            Button("Quit Hive Completely") { delegate.quitCompletely() }
         } label: { Image(nsImage: Self.menuIcon) }
     }
 }
