@@ -4074,7 +4074,7 @@ final class VoiceEngine: ObservableObject {
         guard !Task.isCancelled else { return }
         settings = status
         guard let selected = status.route(local: localReady, server: store.node != nil) else {
-            phase = installing ? .installing : .notice(status.runOn == "vm" ? "VM unavailable" : "Parakeet needed")
+            phase = installing ? .installing : .notice(status.runOn == "vm" ? "Server voice not set up" : "Voice model needed")
             return
         }
         route = selected
@@ -4267,7 +4267,7 @@ private struct VoiceStatus: View {
                     Text("Transcribing…")
                 case .installing:
                     Spinner()
-                    Text("Installing Parakeet (~640 MB)…")
+                    Text("Downloading voice model (~640 MB)…")
                 case .micDenied:
                     Text(pill ? "Allow mic" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
                     Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
@@ -4275,8 +4275,8 @@ private struct VoiceStatus: View {
                 case .notice(let note):
                     Text(note).foregroundStyle(Ink.muted)
                     if !voice.localReady {
-                        Button(pill ? "Install" : "Install Local (~640 MB)") { voice.installLocal() }
-                            .help("Install Local (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
+                        Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
+                            .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
                     }
                     Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
                         .foregroundStyle(Ink.honey).fixedSize()

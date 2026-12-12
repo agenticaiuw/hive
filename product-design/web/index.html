@@ -836,8 +836,15 @@ mic.onclick = async () => {
   if (stopMic) return stopMic(true);
   if (!navigator.mediaDevices?.getUserMedia) return note('Microphone access requires HTTPS or localhost.');
   const id = ++dictation;
-  note(''); micState('Starting microphone…', true);
+  note(''); micState('Checking voice…', true);
   try {
+    const st = await api('/api/voice/status');
+    if (id !== dictation) return;
+    if (!st.vm_installed) {
+      $('#note').innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`;
+      return;
+    }
+    micState('Starting microphone…', true);
     const data = await recordVoice(id);
     if (!data) return;
     const { text } = await api('/api/voice/transcribe', { data });
@@ -848,12 +855,12 @@ mic.onclick = async () => {
   } catch (e) {
     if (id !== dictation) return;
     if (/Turn on Voice/i.test(e.message || '')) {
-      $('#note').innerHTML = `${esc(e.message)} <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Turn on Voice</button>`;
+      $('#note').innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`;
     } else note(e.name === 'NotAllowedError' ? 'Allow microphone access in your browser to dictate.' : e.message);
   } finally { micState('Dictate'); }
 };
 async function enableVoice(btn) {
-  btn.disabled = true; note('Setting up NVIDIA Parakeet voice on your Hive server (takes ~1 min once)…');
+  btn.disabled = true; note('Downloading voice model (~640 MB, once)…');
   try { await api('/api/voice/install', {}); note('Voice is ready — tap the mic to speak.'); }
   catch (e) { note(e.message); }
 }

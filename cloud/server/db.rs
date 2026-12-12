@@ -1677,7 +1677,7 @@ pub mod ops {
     }
 
     pub fn list_apps(hive: &Hive) -> Vec<Value> {
-        hive.db.all("select slug,title,description,version,updated,meta from apps order by updated desc limit 100", &[]).into_iter().map(app_row).collect()
+        hive.db.all("select slug,title,description,version,updated,meta from apps where slug!='parakeet-voice' order by updated desc limit 100", &[]).into_iter().map(app_row).collect()
     }
 
     pub fn update_app_state(hive: &Hive, slug: &str, patch: &Value) -> Result<Value, String> {
@@ -1739,16 +1739,6 @@ pub mod ops {
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .and_then(|v| v["addons"].as_array().cloned().or_else(|| v.as_array().cloned()))
             .unwrap_or_default();
-        if items.is_empty() {
-            items.push(json!({
-                "slug": "parakeet-voice",
-                "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice STT)",
-                "description": "Best local on-device speech-to-text (~640 MB INT8 ONNX via sherpa-onnx, 25 languages, 50-150 ms CPU latency, native punctuation) for the fn floating bar — zero cloud calls, zero core bloat.",
-                "permissions": ["mic"],
-                "size_mb": 640,
-                "source": "builtin-catalog"
-            }));
-        }
         json!({"registry": url, "addons": rank_addons(items, query)})
     }
 

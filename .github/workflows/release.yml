@@ -61,13 +61,14 @@ jobs:
           ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
           # What people download: a disk image with Hive Server alone, to double-click: it installs itself into Applications,
           # puts the disk image away and opens (cloud/server/ServerApp.swift). The app never lands in Downloads, as a zip's would.
+          mkdmg() { for i in 1 2 3; do rm -f "$3" && hdiutil create -volname "$1" -srcfolder "$2" -format UDZO "$3" && return 0; sleep 3; done; return 1; }
           mkdir sdmg && mv "out/Hive Server.app" sdmg/
-          hdiutil create -volname "Install Hive Server" -srcfolder sdmg -format UDZO out/Hive-Server.dmg
+          mkdmg "Install Hive Server" sdmg out/Hive-Server.dmg
           codesign -s "$id" --timestamp out/Hive-Server.dmg && notarize out/Hive-Server.dmg && xcrun stapler staple out/Hive-Server.dmg
           rm -rf sdmg
           # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (automation/desktop/mac.rs).
           mkdir dmg && mv out/Hive.app dmg/
-          hdiutil create -volname "Install Hive" -srcfolder dmg -format UDZO out/Hive-Mac.dmg
+          mkdmg "Install Hive" dmg out/Hive-Mac.dmg
           codesign -s "$id" --timestamp out/Hive-Mac.dmg && notarize out/Hive-Mac.dmg && xcrun stapler staple out/Hive-Mac.dmg
           rm -rf key.p8 app.zip server.zip notary.log s dmg
       # What people download must open with macOS's plain "downloaded from the internet" question, never "Apple could not
