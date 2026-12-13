@@ -128,13 +128,13 @@ function render(next){
   notifySize();
 }
 function setErr(m){$('err').hidden=!m;$('err').textContent=m||'';notifySize();}
-async function callPanel(args){
-  busy=true;$('ref').disabled=true;setErr('');
+async function callPanel(args,silent=false){
+  busy=true;if(!silent){$('ref').disabled=true;setErr('');}
   try{
     const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:Object.assign({session:state.session,folder:state.folder},args)});
     if(r&&r.structuredContent)render(r.structuredContent);
-    if(r&&r.isError)setErr(r.content&&r.content[0]&&r.content[0].text||'Action failed');
-  }catch(e){setErr(String(e&&e.message||e));}
+    if(!silent&&r&&r.isError)setErr(r.content&&r.content[0]&&r.content[0].text||'Action failed');
+  }catch(e){if(!silent)setErr(String(e&&e.message||e));}
   finally{busy=false;$('ref').disabled=false;render();}
 }
 let lastH=0,lastW=0;
@@ -175,6 +175,7 @@ new ResizeObserver(notifySize).observe(document.body);
     post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}});
     render();
     if(!state.tasks.length)callPanel({action:'list'});
+    setInterval(()=>{if(!busy&&!document.hidden)callPanel({action:'list'},true);},3000);
   }catch(e){setErr('Connect failed: '+(e&&e.message||e));}
 })();
 </script>

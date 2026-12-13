@@ -1200,10 +1200,10 @@ pub mod mcp {
         let app_only = json!({ "ui": { "visibility": ["app"] } });
         vec![
             tool("device", "Control the owner's live connected devices directly from this session — Safari/Chrome browser (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), Mac desktop & Apple Calendar/Reminders (mac_ui, mac_screenshot, mac_input, mac_apple, mac_take_over), iPhone (phone_*), Windows (windows_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_ui, mac_apple, phone_screen"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
-            tool_with_meta("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] for multi-task prompts; ALWAYS pass session and folder from your Hive hook context so parallel conversations stay isolated; pass optional replaces=<task_id> to supersede an outdated task).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task")},"required":["title"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &[], Some(tasks_ui.clone())),
+            tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] for multi-task prompts; ALWAYS pass session and folder from your Hive hook context so parallel conversations stay isolated; pass optional replaces=<task_id> to supersede an outdated task).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task")},"required":["title"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &[]),
             tool("hand_off", "Hand work to another AI agent (set provider='codex'|'claude'|'antigravity' with optional model/effort/folder to spawn a live GPT/Claude/Antigravity agent visible on Hive's Board, locally in your repo or on Hive Server; set remote=true to move local coding work to your always-on Hive Server — automatically syncs branch, uncommitted diff, and untracked files over Iroh P2P when sync_workspace is not false, and optional delay_minutes schedules the start on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target agent: codex (or gpt) | claude | antigravity"),"model":s("Optional exact model, e.g. gpt-6.3-astra, claude-fable-5-2, claude-opus-5-5-high, gemini-4-neon"),"effort":s("Optional reasoning effort: low|medium|high|xhigh"),"folder":s("Optional local workspace folder for direct local execution or remote sync"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server instead of this local laptop (auto-syncs local workspace over Iroh P2P when folder is set)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, sync branch + uncommitted edits to Hive Server first (default true)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server (e.g. wait for quota reset while laptop sleeps)"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
             tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message.", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
-            tool_with_meta("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"], Some(tasks_ui.clone())),
+            tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
             tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks side panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
             tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add) for this agent's Hive Tasks.", json!({"action":s("list|done|add"),"task":n("Task id"),"title":s("Task title"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
             tool("add_rule", "Save a deterministic standing rule (scope: project:/folder:/node:/site:/app: or \"\"; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
@@ -1329,7 +1329,7 @@ pub mod mcp {
                     sync_ledger(&folder, &project, &sess_id, false);
                     let list: Vec<String> = res["tasks"].as_array().into_iter().flatten().map(|t| format!("#{} {}", t["id"], t["title"].as_str().unwrap_or(""))).collect();
                     let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
-                    return ok_panel(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task only after each deliverable is actually completed, rendered/delivered, and verified.", items.len()), panel_state(&folder, &project, &sess_id));
+                    return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task only after each deliverable is actually completed, rendered/delivered, and verified.", items.len()));
                 }
                 let title = text("title");
                 if title.trim().is_empty() { return Err("Give title (or tasks: [{title, quote}, ...]).".into()); }
@@ -1342,7 +1342,7 @@ pub mod mcp {
                 if let Some(rep) = a["replaces"].as_i64().filter(|&n| n > 0) { body["replaces"] = json!(rep); }
                 let t = hive("POST", "/api/tasks", Some(&body))?;
                 sync_ledger(&folder, &project, &sess_id, false);
-                ok_panel(format!("Task #{} is saved in Hive, and it's yours. Call end_task only after the deliverable is actually completed, rendered/delivered, and verified.", t["id"]), panel_state(&folder, &project, &sess_id))
+                ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task only after the deliverable is actually completed, rendered/delivered, and verified.", t["id"]))
             }
             "hand_off" => {
                 let (folder, project, _, _) = resolve_ctx();
@@ -1413,7 +1413,7 @@ pub mod mcp {
                 hive("POST", &format!("/api/tasks/{}/end", id("task")?), Some(&json!({"done":done,"outcome":outcome,"why":text("why"),"need":text("need")})))?;
                 let (folder, project, sess_id, _) = resolve_ctx();
                 sync_ledger(&folder, &project, &sess_id, true);
-                ok_panel("Recorded in Hive.".into(), panel_state(&folder, &project, &sess_id))
+                ok("Recorded in Hive.".into())
             }
             "task_status" => {
                 let (folder, project, sess_id, _) = resolve_ctx();
@@ -1698,9 +1698,12 @@ pub mod mcp {
             assert!(init.to_string().contains("add_task") && init["result"]["capabilities"]["resources"].is_object());
             let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
             assert_eq!(tlist.len(), 12);
-            let add_meta = &tlist.iter().find(|t| t["name"] == "add_task").unwrap()["_meta"];
-            assert_eq!(add_meta["ui"]["resourceUri"], MCP_TASKS_URI);
-            assert_eq!(add_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
+            // Only task_status exposes the aux_pane entrypoint so add_task/end_task never hijack the user's side-pane tab.
+            let status_meta = &tlist.iter().find(|t| t["name"] == "task_status").unwrap()["_meta"];
+            assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
+            assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
+            assert!(tlist.iter().find(|t| t["name"] == "add_task").unwrap().get("_meta").is_none());
+            assert!(tlist.iter().find(|t| t["name"] == "end_task").unwrap().get("_meta").is_none());
             assert_eq!(tlist.iter().find(|t| t["name"] == "tasks_panel_action").unwrap()["_meta"]["ui"]["visibility"][0], "app");
             let rlist = send(json!({"id":20,"method":"resources/list"}));
             assert_eq!(rlist["result"]["resources"][0]["uri"], MCP_TASKS_URI);
@@ -1708,7 +1711,7 @@ pub mod mcp {
             assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
             assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("ui/initialize"));
             let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix","quote":"fix"}}}));
-            assert!(add_raw["result"]["isError"] == false && add_raw["result"]["structuredContent"]["tasks"].is_array());
+            assert!(add_raw["result"]["isError"] == false && add_raw["result"].get("structuredContent").is_none());
             let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));
             assert!(panel_raw["result"]["isError"] == false && panel_raw["result"]["structuredContent"]["tasks"].is_array());
             let mut tool = |n: &str, a: Value| {
