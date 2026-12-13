@@ -172,6 +172,7 @@ pub mod hook_state {
         if let Some(h) = doc["sessions"][sid_key(session)][&key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return h.into();
         }
+        if !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return String::new(); }
         let Ok(o) = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output() else { return String::new() };
         if !o.status.success() { return String::new(); }
         let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -557,7 +558,8 @@ pub mod hook {
     }
     fn tool_roots(e: &Value) -> [&Value; 5] { [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"], e] }
     fn is_abs_path(p: &str) -> bool {
-        Path::new(p).is_absolute()
+        p.starts_with('/')
+            || Path::new(p).is_absolute()
             || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' && matches!(p.as_bytes()[2], b'\\' | b'/'))
             || p.starts_with("\\\\")
     }
@@ -1235,6 +1237,7 @@ pub mod hook {
             // Gemini CLI BeforeAgent / BeforeTool path_glob / PreCompress / AfterAgent parity.
             let g1 = handle_with_seen(&json!({"hook_event_name":"BeforeAgent","session_id":"g-1","cwd":"/repo","prompt":"hello"}), "gemini", "UserPromptSubmit", &hive, Some(&seen)).unwrap();
             assert!(g1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_task"));
+            assert!(is_abs_path("/other/foo.rs") && is_abs_path("C:\\repo\\a.rs") && !is_abs_path("src/lib.rs"));
             let gtool = handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).unwrap();
             assert!(gtool["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R4 Only inside"));
             assert!(handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).is_none());
