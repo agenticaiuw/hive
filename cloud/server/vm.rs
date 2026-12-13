@@ -141,7 +141,11 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     }
     let commit = head_sha(repo);
     let changes = recent_changes(repo, &previous, 8);
-    let (ok, clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    let (mut ok, mut clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    if !ok && clip_out.contains("is not installed for the toolchain") {
+        let _ = run_cmd("rustup", &["component", "add", "clippy"], repo, &[]);
+        (ok, clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    }
     if !ok {
         return Err(format!("Clippy dead-code gate failed:\n{}", tail(&clip_out, 3000)));
     }

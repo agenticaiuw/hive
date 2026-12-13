@@ -551,6 +551,18 @@ fn interrupted_turn_cannot_idle_its_replacement_or_consume_its_completion() {
     assert_eq!(err_t["status"], "needs");
     assert!(s(&err_t["why"]).contains("5-hour limit"));
     assert!(s(&err_t["need"]).contains("usage limit"));
+
+    // Quota reset duration parser + /goal tasks auto-queue on quota limits instead of abandoning to Needs You.
+    assert_eq!(Hive::parse_quota_reset_secs("Third-party quota reached. Resets in 19h18m58s.", 0), Some(19 * 3600 + 18 * 60 + 58 + 60));
+    assert_eq!(Hive::parse_quota_reset_secs("You've hit your 5-hour limit · resets 6am (UTC)", 4 * 3600 * 1000), Some(2 * 3600 + 60));
+    assert_eq!(Hive::parse_quota_reset_secs("syntax error", 0), None);
+    assert!(hive_protocol::rules::is_verify_command("lake build"));
+    hive.db.run("insert into agents(id,task_id,status) values(2,2,'working')", &[]);
+    hive.db.run("insert into tasks(id,agent_id,title,quote,status) values(2,2,'/goal Solve P vs NP in Lean 4','/goal','working')", &[]);
+    hive.after_turn(2, 2, "completed", Some("You've hit your 5-hour limit · resets 6am (UTC)"));
+    let goal_t = hive.db.get("select status, need, progress from tasks where id=2", &[]).unwrap();
+    assert_eq!(goal_t["status"], "queued");
+    assert!(s(&goal_t["need"]).contains("(at:") && s(&goal_t["progress"]).contains("auto-resuming"));
 }
 
 #[test]

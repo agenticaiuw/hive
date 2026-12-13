@@ -373,6 +373,7 @@ pub fn is_verify_command(cmd: &str) -> bool {
         "cargo test", "cargo clippy", "swiftc", "chat.test.sh", "node --test", "npm test", "pytest",
         "go test", "dotnet test", "jest", "vitest", "privacy.test.mjs", "browser.test.cjs",
         "chat.test.cjs", "browser_verify", "browser_read", "browser_screenshot", "mac_screenshot",
+        "lake build", "lake test", "lake env lean", "lean",
     ];
     cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {
         let s = seg.trim().to_ascii_lowercase();

@@ -284,6 +284,13 @@ impl Hive {
                 "Hive restarted while you were working. Carry on with your task.".into(),
             );
         }
+        for q in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%)'", &[]) {
+            let tid = q["id"].as_i64().unwrap_or(0);
+            if let Some(ts) = s(&q["need"]).split("(at:").nth(1).and_then(|r| r.split(')').next()).and_then(|n| n.parse::<i64>().ok()) {
+                let rem = ((ts - now()).max(5_000) / 1000) as u64;
+                self.schedule_quota_resume(tid, rem);
+            }
+        }
     }
 
     pub fn parse_depends_on(v: &Value) -> Vec<i64> {
@@ -496,6 +503,9 @@ impl Hive {
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") {
             nodes.push("hive".into());
         }
+        let is_goal = b["goal"].as_bool() == Some(true)
+            || prompt.to_ascii_lowercase().contains("/goal")
+            || title.to_ascii_lowercase().contains("/goal");
         let ctx = json!({
             "folder": folder,
             "project": proj,
@@ -503,6 +513,7 @@ impl Hive {
             "model": s(&b["model"]),
             "effort": s(&b["effort"]),
             "direct": true,
+            "goal": is_goal,
             "edit_on_device": if on_device { dev_node.as_str() } else { "" },
         });
         let rid = self.db.run(
