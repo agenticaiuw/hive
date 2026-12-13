@@ -1,7 +1,7 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic instruction ledger hooks, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project};
 
-const DONE_INVARIANT: &str = "Only mark a task done AFTER its actual observable deliverable has already happened and been verified (for answers/reports, render the full visible reply to the user before or with calling `end_task` — never in a silent turn beforehand; for code/builds/deploys/actions, verify the real outcome first).";
+const DONE_INVARIANT: &str = "Call `end_task(task=ID, done=true, outcome=...)` immediately as soon as each individual task's actual observable deliverable is completed, rendered/delivered, and verified — never wait until session end to check off finished tasks, never mark done beforehand, and never leave a built & verified task waiting just for the owner to try it (stop with `done=false, why, need` only when genuinely blocked on owner action).";
 const MEMORY_INVARIANT: &str = "Proactively organize and retrieve the owner's durable context: whenever the owner shares stable facts (orgs, roles, handles, devices, recurring preferences, workflows — never secrets or one-off task logs), save concise structured entries via `memory` (`save_profile`/`save_contact`/`save_playbook`) or `objects` (never `instruction_ledger`), and search `memory`/`objects` first before asking the owner.";
 
 pub fn urlencode(v: &str) -> String {
@@ -830,7 +830,7 @@ pub mod hook {
             let (raw_rs, rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session);
             if let Some(p) = seen_file { if !session.is_empty() { let _ = already_seen(p, &format!("rules:{session}")); } }
-            out += &format!("Hive default engineering invariant: write the minimum code necessary, reuse/consolidate existing helpers instead of duplicating, delete replaced/legacy code in the same commit, and verify all tests before stopping. {DONE_INVARIANT}\n");
+            out += &format!("Hive built-in defaults: answer the owner's questions directly first; write the minimum code necessary, reuse/consolidate existing helpers instead of duplicating, delete replaced/legacy code in the same commit, and verify all tests before stopping. {DONE_INVARIANT}\n");
             if !agy {
                 out += "If this harness has a native checklist (`TaskCreate`/`TaskUpdate` or `update_plan`), mirror your open Hive Tasks there so the owner sees them live.\n";
             }
@@ -898,10 +898,10 @@ pub mod hook {
                     let ctx_hint = if !session.is_empty() && !folder.is_empty() {
                         format!(" — ALWAYS pass `session=\"{session}\"` and `folder=\"{folder}\"` so parallel conversations stay in separate Hive sessions")
                     } else { String::new() };
-                    out += &format!("Active Hive Tasks (single unified tracker): Immediately call `add_task` right now to record clean, context-aware Task(s) for any actionable ask in this prompt{ctx_hint} — pass `tasks: [{{title, quote}}, ...]` when multiple tasks are in one prompt (skip only pure 1-word acks). Save standing preferences via `add_rule` (with deterministic `when` JSON or `check_cmd`). {MEMORY_INVARIANT} Finish EVERY open Task in this session via `end_task` before stopping — {DONE_INVARIANT} Keep code minimal (reuse helpers, delete replaced legacy code in the same commit). Stay in this session; use `hand_off` only when you need Hive's orchestrator or another device.\n");
+                    out += &format!("Active Hive Tasks (single unified tracker): Answer the owner's questions directly first. Immediately call `add_task` right now to record clean, context-aware Task(s) for any actionable ask in this prompt{ctx_hint} — pass `tasks: [{{title, quote}}, ...]` when multiple tasks are in one prompt (skip only pure 1-word acks). Save ONLY owner-specific personal/project/site preferences via `add_rule` (never universal Hive behaviors or Hive bugs — those belong in Hive core). {MEMORY_INVARIANT} Finish EVERY open Task in this session via `end_task` — {DONE_INVARIANT} Keep code minimal (reuse helpers, delete replaced legacy code in the same commit). Stay in this session; use `hand_off` only when you need Hive's orchestrator or another device.\n");
                 } else {
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
-                    out += &format!("Hive: log new asks via `add_task{scope_arg}`; verify work before `end_task`; save preferences via `add_rule`.\n");
+                    out += &format!("Hive: log new asks via `add_task{scope_arg}`; answer questions directly first; call `end_task` immediately as each task is verified; save only personal/project preferences via `add_rule`.\n");
                 }
             } else if let Some(p) = ledger::record_offline(&folder, session, prompt) {
                 out += &format!("Hive offline; owner prompt logged locally to {}. Work through every open item until complete.\n", p.display());
@@ -1284,7 +1284,7 @@ pub mod mcp {
             tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
             tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks side panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
             tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add) for this agent's Hive Tasks.", json!({"action":s("list|done|add"),"task":n("Task id"),"title":s("Task title"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
-            tool("add_rule", "Save a deterministic standing rule (scope: project:/folder:/node:/site:/app: or \"\"; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
+            tool("add_rule", "Save a deterministic personal/project standing rule (scope: project:/folder:/node:/site:/app: or \"\" ONLY for personal global preferences; NEVER save universal Hive agent behaviors or Hive bugs as personal rules — fix Hive core or log objects(action='feedback') instead; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
             tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
             tool("memory", "Proactively save & search durable, concise facts about the owner (`save_profile`: orgs, roles, handles, devices, stable preferences — never secrets or one-off task logs), people (`save_contact`), and verified site workflows (`save_playbook`). Search here first before asking the owner.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
             tool("objects", "Generalized structured JSON collections in Hive Data (custom durable kinds with FTS5 search, scoping, optional HTML views — never task/instruction ledgers, which belong in Tasks) and privacy-scrubbed core feedback (action='feedback').", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("Id"),"kind":s("Kind slug"),"scope":s("Scope"),"status":s("Status"),"title":s("Title"),"query":s("Query"),"data":{"type":"object"},"when":{"type":"object"},"check_cmd":s("Command"),"view_html":s("HTML view"),"category":s("bug|ux|gap|perf|harness"),"component":s("Component"),"detail":s("Details")}), &["action"]),
@@ -1390,7 +1390,7 @@ pub mod mcp {
                     sync_ledger(&folder, &project, &sess_id, false);
                     let list: Vec<String> = res["tasks"].as_array().into_iter().flatten().map(|t| format!("#{} {}", t["id"], t["title"].as_str().unwrap_or(""))).collect();
                     let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
-                    return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task only after each deliverable is actually completed, rendered/delivered, and verified.", items.len()));
+                    return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task immediately as soon as each deliverable is completed, rendered/delivered, and verified (never wait for session end).", items.len()));
                 }
                 let title = text("title");
                 if title.trim().is_empty() { return Err("Give title (or tasks: [{title, quote}, ...]).".into()); }
@@ -1404,7 +1404,7 @@ pub mod mcp {
                 if !a["depends_on"].is_null() { body["depends_on"] = a["depends_on"].clone(); }
                 let t = hive("POST", "/api/tasks", Some(&body))?;
                 sync_ledger(&folder, &project, &sess_id, false);
-                ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task only after the deliverable is actually completed, rendered/delivered, and verified.", t["id"]))
+                ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.", t["id"]))
             }
             "hand_off" => {
                 let (folder, project, _, _) = resolve_ctx();
