@@ -140,7 +140,9 @@ public sealed class MainWindow : Window {
 
     private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _gitBranch = "", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "";
-    private int? _selectedChat, _rawTarget;
+    private int? _selectedChat, _rawTarget, _selectedNoteId;
+    private bool _suppressNoteSave;
+    private readonly DispatcherTimer _noteSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(550) };
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
     private string? _selectedChange, _selectedFile;
@@ -215,10 +217,11 @@ public sealed class MainWindow : Window {
         AddChildren(_composerHost, _needsStack, box);
         AddDock(center, Dock.Bottom, _composerHost);
 
-        // Ideas: only the Idea Space; agents live in their own tab. Enter or Ctrl+Enter only saves a note; Shift+Enter is a new line.
-        _ideaIn.MinHeight = 24; _ideaIn.MaxHeight = 220;
-        _ideaIn.PreviewKeyDown += async (_, a) => { if (a.Key == Key.Enter && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control) { a.Handled = true; await SaveNoteAsync(); } };
-        _ideaBox.Child = Hinted(_ideaIn, Lbl("Capture an idea, thought, or note…", Faint, 15), false); _ideaBox.MouseLeftButtonDown += (_, _) => _ideaIn.Focus();
+        // Notes: plain multi-line note editor; Enter adds a newline and auto-saves quietly (no formatting).
+        _ideaIn.MinHeight = 320; _ideaIn.VerticalAlignment = VerticalAlignment.Stretch;
+        _noteSaveTimer.Tick += async (_, _) => { _noteSaveTimer.Stop(); await PersistActiveNoteAsync(_selectedNoteId, _ideaIn.Text, true); };
+        _ideaIn.TextChanged += (_, _) => { if (!_suppressNoteSave) { _noteSaveTimer.Stop(); _noteSaveTimer.Start(); } };
+        _ideaBox.Child = _ideaIn; _ideaBox.MouseLeftButtonDown += (_, _) => _ideaIn.Focus();
         AddChildren(_home, _ideaHead, _ideaBox, _ideaList);
 
         _checkIn.FontFamily = Mono;
@@ -1078,32 +1081,51 @@ public sealed class MainWindow : Window {
     private Button Quiet(string text, Func<Task> tap) { var b = Plain(Lbl(text, Muted, 12), tap, pad: new(7, 3, 7, 3)); b.HorizontalAlignment = HorizontalAlignment.Left; return b; }
     private Button DelNote(NoteItem n) => Remove(false, "Remove note", () => NoteAsync("DELETE", $"/api/objects/{n.Id}"));
 
-    // Ideas: one calm centered column, the capture box and your notes, newest first. Nothing about agents shows here.
+    // Notes: plain auto-saving notes list and editor.
     private void RenderBoard() {
-        if (_home.Parent == null) { _chatStack.Children.Clear(); _chatStack.Children.Add(_home); }   // kept across redraws, so a note being typed keeps its focus
+        if (_home.Parent == null) { _chatStack.Children.Clear(); _chatStack.Children.Add(_home); }
         _ideaHead.Children.Clear(); _ideaList.Children.Clear();
         var open = _notes.Where(n => n.Status is "open" or "handed").OrderByDescending(n => n.Updated).ToList();
-        var fresh = open.Count(n => n.Status == "open");
+        if (_selectedNoteId == null && string.IsNullOrEmpty(_ideaIn.Text) && open.Count > 0) SelectNote(open[0].Id);
         var head = new DockPanel { Margin = new(2, 6, 0, 10) };
-        if (fresh >= 4) AddDock(head, Dock.Right, Quiet("Organize", OrganizeNotesAsync));
-        var title = Row(0, 0, 0, 0); title.Children.Add(Lbl("Idea Space", Fg, 15, true));
-        if (fresh > 0) title.Children.Add(Lbl(fresh.ToString(), Faint, 12.5, m: new(8, 1, 0, 0)));
-        head.Children.Add(title); _ideaHead.Children.Add(head);
+        AddDock(head, Dock.Right, Quiet("+ New Note", NewNote));
+        var active = open.FirstOrDefault(n => n.Id == _selectedNoteId);
+        if (active != null && active.Status != "handed") AddDock(head, Dock.Right, Quiet("→ Hand to Agent", () => HandNoteAsync(active)));
+        else if (active?.Status == "handed") AddDock(head, Dock.Right, Quiet(active.TaskId > 0 ? $"Agent #{active.TaskId} ›" : "Handed ›", () => active.TaskId > 0 ? OpenTaskAsync(active.TaskId) : Task.CompletedTask));
+        _ideaHead.Children.Add(head);
         foreach (var n in open) {
-            var tid = n.TaskId;   // backfilled from its request on each state read
-            var body = new StackPanel();
-            body.Children.Add(new TextBlock { Text = n.Text, FontSize = 14.5, LineHeight = 21, MaxHeight = 84, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis });
-            var meta = Row(0, 4, 0, 0); meta.Children.Add(Lbl(Ago(_now, n.Updated), Faint, 11.5));
-            if (n.Scope.Length > 0) { var c = Chip(n.Scope.Replace("project:", ""), Muted, HoverBg); c.Margin = new(8, 0, 0, 0); meta.Children.Add(c); }
-            if (n.Status == "handed") { var l = Plain(Lbl(tid > 0 ? $"→ Agent #{tid}" : "Handed", Link, 12), () => tid > 0 ? OpenTaskAsync(tid) : Task.CompletedTask, pad: new(6, 1, 6, 1)); l.Margin = new(4, 0, 0, 0); meta.Children.Add(l); }
-            body.Children.Add(meta);
-            var acts = Row(8, 0, 0, 0); acts.VerticalAlignment = VerticalAlignment.Top; acts.Opacity = 0;   // quiet until hovered (a tap counts)
-            acts.Children.Add(Quiet("✓ Done", () => NoteAsync("PATCH", $"/api/objects/{n.Id}", new { status = "done" })));
-            if (n.Status != "handed") acts.Children.Add(Quiet("→ Hand to Agent", () => HandNoteAsync(n)));
-            acts.Children.Add(DelNote(n));
-            var row = new Border { Padding = new(12, 9, 6, 9), CornerRadius = new(12), Background = Brushes.Transparent, Child = DockPair(acts, Dock.Right, body) };
-            row.MouseEnter += (_, _) => { acts.Opacity = 1; row.Background = Card; }; row.MouseLeave += (_, _) => { acts.Opacity = 0; row.Background = Brushes.Transparent; };
+            var on = n.Id == _selectedNoteId;
+            var first = n.Text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "Untitled";
+            var b = Plain(DockPair(Lbl(Ago(_now, n.Updated), Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(first, Fg, 13.5)), () => { SelectNote(n.Id); return Task.CompletedTask; }, pad: new(10, 7, 10, 7));
+            var row = new Border { CornerRadius = new(8), Background = on ? Sel : Brushes.Transparent, Child = DockPair(DelNote(n), Dock.Right, b) };
             _ideaList.Children.Add(row);
+        }
+    }
+    private void SelectNote(int id) {
+        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
+        _noteSaveTimer.Stop(); _suppressNoteSave = true;
+        _selectedNoteId = id; _ideaIn.Text = _notes.FirstOrDefault(n => n.Id == id)?.Text ?? "";
+        _suppressNoteSave = false; RenderBoard();
+        if (prevId != id) _ = PersistActiveNoteAsync(prevId, prevText, false);
+    }
+    private Task NewNote() {
+        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
+        _noteSaveTimer.Stop(); _suppressNoteSave = true;
+        _selectedNoteId = null; _ideaIn.Text = ""; _suppressNoteSave = false;
+        RenderBoard(); _ideaIn.Focus();
+        return PersistActiveNoteAsync(prevId, prevText, false);
+    }
+    private async Task PersistActiveNoteAsync(int? id, string text, bool selectIfCreated) {
+        var title = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "";
+        if (title.Length > 120) title = title[..120];
+        if (id is { } nid) {
+            if (_notes.FirstOrDefault(n => n.Id == nid)?.Text == text) return;
+            await NoteAsync("PATCH", $"/api/objects/{nid}", new { title, data = new { text } });
+        } else if (!string.IsNullOrWhiteSpace(text)) {
+            var created = await ApiAsync("POST", "/api/objects", new { kind = "note", scope = _selectedProject.Length > 0 ? "project:" + _selectedProject : "", status = "open", title, data = new { text } });
+            var cid = (int)Num(created, "id");
+            if (cid > 0 && selectIfCreated && _selectedNoteId == null) _selectedNoteId = cid;
+            await RefreshStateAsync();
         }
     }
 
@@ -1136,7 +1158,7 @@ public sealed class MainWindow : Window {
             }
             foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
         }
-        if (_pageStack.Children.Count == 1) _pageStack.Children.Add(Lbl("No agents running. Hand any idea to one when you want help.", Faint, 12.5, m: new(10, 14, 0, 0)));
+        if (_pageStack.Children.Count == 1) _pageStack.Children.Add(Lbl("No active agents", Faint, 12.5, m: new(10, 14, 0, 0)));
         // Everything that no longer needs you folds into one line: Paused (one-click Done), Finished, and checked-off notes.
         var paused = sessions[2].ToList(); var finished = sessions[3].ToList(); var checkedOff = _notes.Where(n => n.Status == "done").OrderByDescending(n => n.Updated).ToList();
         if (paused.Count + finished.Count + checkedOff.Count == 0) return;
@@ -1156,13 +1178,6 @@ public sealed class MainWindow : Window {
         var ok = await ApiAsync(method, path, body) != null; if (!ok) SetStatus(_lastFailure);
         while (_pollingState) await Task.Delay(50);
         await RefreshStateAsync(); return ok;
-    }
-    private async Task SaveNoteAsync() {   // only ever saves the thought; never starts an agent
-        var text = _ideaIn.Text.Trim(); if (text.Length == 0) return;
-        var title = text.Split('\n')[0].Trim(); if (title.Length > 120) title = title[..120];
-        _ideaIn.Clear();
-        if (!await NoteAsync("POST", "/api/objects", new { kind = "note", scope = _selectedProject.Length > 0 ? "project:" + _selectedProject : "", status = "open", title, data = new { text } }) && _ideaIn.Text.Length == 0) _ideaIn.Text = text;
-        _ideaIn.Focus();
     }
     private async Task<long> AskHiveAsync(string text) => Num(await ApiAsync("POST", "/api/requests", new { text, node = "windows", context = new { project = _selectedProject } }, 30), "id");
     private async Task HandNoteAsync(NoteItem n) {

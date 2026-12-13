@@ -17,8 +17,11 @@ final class IdeStore: ObservableObject {
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
     @Published var objects: [ObjectItem] = []
-    @Published var notes: [ObjectItem] = []     // Idea Space: the owner's own notes (objects of kind "note")
+    @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note")
     @Published var idea = ""
+    @Published var selectedNoteId: Int? = nil
+    var noteSaveTask: Task<Void, Never>? = nil
+    var suppressNoteAutosave = false
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil

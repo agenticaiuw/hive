@@ -239,43 +239,94 @@ struct RulesPage: View {
     }
 }
 
-// Ideas: one calm centered column holding only your capture box and your notes. Agents live in their own tab.
+// Notes: plain Apple Notes-style two-pane workspace (single font/size, Return=newline, auto-save, zero formatting).
 struct HomeView: View {
     @ObservedObject var s: IdeStore
-    var body: some View {
-        let open = s.notes.filter { $0.status != "done" }, waiting = open.filter { $0.status == "open" }.count
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 8) {
-                    ChatEditor(text: $s.idea, focusToken: 1, fontSize: 19, submit: save, attach: { s.idea += (s.idea.isEmpty ? "" : " ") + $0.path }, attachmentError: {})
-                        .frame(height: 64)
-                        .overlay(alignment: .topLeading) {
-                            if s.idea.isEmpty { Text("Capture an idea, thought, or note…").font(.system(size: 19)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) }
-                        }
-                    VoiceMic(target: .idea)
-                }
-                VoiceStatus(target: .idea)
-                Text("Return saves it quietly to your Idea Space · Shift-Return adds a line").font(inter(12)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.vertical, 8)
-                if waiting >= 4 {
-                    HStack {
-                        Text("\(waiting) open ideas").font(inter(12, .semibold)).foregroundStyle(Ink.faint)
-                        Spacer()
-                        Button("Organize") { s.organizeNotes() }.buttonStyle(Pill()).help("Ask Hive to cluster your ideas into clean structured objects")
-                    }.padding(.vertical, 6)
-                }
-                ForEach(open) { NoteRow(n: $0, s: s) }
-                if open.isEmpty {
-                    Text("Your ideas stay yours here. Hand one to an agent only when you want help.").font(inter(14)).foregroundStyle(Ink.faint).padding(.top, 12)
-                }
-            }
-            .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
-        }.scrollIndicators(.never)
+    @State private var filter = ""
+    @State private var armedDelete: Int? = nil
+
+    private var activeNote: ObjectItem? { s.selectedNoteId.flatMap { id in s.notes.first { $0.id == id } } }
+    private var visibleNotes: [ObjectItem] {
+        let q = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.notes.filter { ($0.status != "done" || $0.id == s.selectedNoteId) && (q.isEmpty || $0.text.localizedCaseInsensitiveContains(q) || $0.title.localizedCaseInsensitiveContains(q)) }
+    }
+    private func firstLine(_ text: String, fallback: String) -> String {
+        let line = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        return line.isEmpty ? fallback : line
     }
 
-    private func save() {
-        let text = s.idea
-        s.idea = ""
-        Task { if !(await s.saveNote(text)) { s.idea = Composer.mergeRestoredDraft(text, current: s.idea) } }
+    var body: some View {
+        let openCount = s.notes.filter { $0.status == "open" }.count
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
+                        TextField("Search", text: $filter).textFieldStyle(.plain).font(inter(12.5))
+                        if !filter.isEmpty { Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
+                    }.padding(.horizontal, 8).frame(height: 28).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    Button { s.newNote() } label: {
+                        Image(systemName: "square.and.pencil").font(.system(size: 13)).foregroundStyle(Ink.text)
+                            .frame(width: 28, height: 28).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    }.buttonStyle(HandPlain()).keyboardShortcut("n", modifiers: .command).help("New note (⌘N)")
+                }.padding(10)
+                Hair()
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        if s.selectedNoteId == nil {
+                            Text(firstLine(s.idea, fallback: "New Note")).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8).background(Ink.on, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        ForEach(visibleNotes) { n in
+                            let on = s.selectedNoteId == n.id
+                            HStack(spacing: 6) {
+                                Button { s.openNoteEditor(n.id) } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(firstLine(n.text, fallback: "Untitled")).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
+                                        Text(IdeStore.ago(s.now, n.updated)).font(inter(11)).foregroundStyle(Ink.faint)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain())
+                                if on || armedDelete == n.id {
+                                    DeleteButton(armed: armedDelete == n.id) {
+                                        if armedDelete == n.id { armedDelete = nil; s.deleteNoteEditor(n.id) }
+                                        else { armedDelete = n.id; Task { try? await Task.sleep(for: .seconds(3)); if armedDelete == n.id { armedDelete = nil } } }
+                                    }.help("Delete note")
+                                }
+                            }.padding(.horizontal, 10).padding(.vertical, 7).background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }.padding(6)
+                }.scrollIndicators(.never)
+                if openCount >= 4 {
+                    Hair()
+                    Button("Organize") { s.organizeNotes() }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted).padding(.vertical, 8)
+                }
+            }.frame(width: 220).background(Ink.side)
+            Rectangle().fill(Ink.line).frame(width: 1)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    VoiceMic(target: .idea)
+                    Spacer()
+                    if let n = activeNote, n.status == "handed" {
+                        Button { s.openNote(n) } label: { Text(n.taskId > 0 ? "Agent #\(n.taskId) ›" : "Handed ›").font(inter(12)).foregroundStyle(Ink.link) }.buttonStyle(HandPlain())
+                    } else if !s.idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("→ Hand to Agent") { s.handActiveNote() }.buttonStyle(Pill())
+                    }
+                }.padding(.horizontal, 16).frame(height: 38)
+                Hair()
+                VoiceStatus(target: .idea).padding(.horizontal, 24)
+                TextEditor(text: $s.idea)
+                    .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
+                    .padding(.horizontal, 28).padding(.vertical, 18)
+                    .frame(maxWidth: 740, maxHeight: .infinity).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: s.idea) { _, next in s.scheduleNoteSave(next) }
+            }.background(Ink.bg)
+        }
+        .onAppear {
+            if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
+        }
+        .onChange(of: s.notes.count) { _, _ in
+            if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
+        }
     }
 }
 
@@ -301,7 +352,7 @@ struct AgentsPage: View {
                     ForEach(working) { agentRow($0.focus) }
                 }
                 if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
-                    Text("No agents running. Hand any idea to one when you want help.").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
+                    Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
                 digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" }, checked: s.notes.filter { $0.status == "done" })
             }

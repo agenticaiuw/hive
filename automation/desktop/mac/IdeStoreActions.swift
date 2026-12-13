@@ -542,9 +542,78 @@ extension IdeStore {
         """
     }
 }
-// Idea Space: saving a note only writes it into Hive's objects (kind "note"); an agent steps in only when a note is handed over.
+// Notes: plain auto-saving notes (objects of kind "note"); an agent steps in only when a note is handed over.
 extension IdeStore {
     var onHome: Bool { page == .chat && dashboard && selectedChat == nil && !inFolder }
+    func openNoteEditor(_ id: Int) {
+        guard selectedNoteId != id else { return }
+        let prevId = selectedNoteId, prevText = idea
+        noteSaveTask?.cancel(); noteSaveTask = nil
+        suppressNoteAutosave = true
+        selectedNoteId = id
+        idea = notes.first { $0.id == id }?.text ?? ""
+        suppressNoteAutosave = false
+        Task { await persistNote(id: prevId, text: prevText, selectIfCreated: false) }
+    }
+    func newNote() {
+        let prevId = selectedNoteId, prevText = idea
+        noteSaveTask?.cancel(); noteSaveTask = nil
+        suppressNoteAutosave = true
+        selectedNoteId = nil
+        idea = ""
+        suppressNoteAutosave = false
+        Task { await persistNote(id: prevId, text: prevText, selectIfCreated: false) }
+    }
+    func scheduleNoteSave(_ text: String) {
+        guard !suppressNoteAutosave else { return }
+        noteSaveTask?.cancel()
+        noteSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(550))
+            guard !Task.isCancelled else { return }
+            await persistNote(id: selectedNoteId, text: idea, selectIfCreated: true)
+        }
+    }
+    func persistNote(id: Int?, text: String, selectIfCreated: Bool) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+        if let id {
+            let ex = notes.first { $0.id == id }
+            if ex?.text == text { return }
+            var data: [String: Any] = ["text": text]
+            if let ex, ex.requestId > 0 { data["request_id"] = ex.requestId }
+            if let ex, ex.taskId > 0 { data["task_id"] = ex.taskId }
+            _ = await api("PATCH", "/api/objects/\(id)", body: ["title": title, "data": data])
+            refreshState()
+        } else if !trimmed.isEmpty {
+            let body: [String: Any] = ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]
+            if let r = await api("POST", "/api/objects", body: body) as? [String: Any],
+               let cid = (r["id"] as? NSNumber)?.intValue, cid > 0, selectIfCreated && selectedNoteId == nil {
+                selectedNoteId = cid
+            }
+            refreshState()
+        }
+    }
+    func deleteNoteEditor(_ id: Int) {
+        if selectedNoteId == id {
+            noteSaveTask?.cancel(); noteSaveTask = nil
+            let next = notes.first { $0.id != id && $0.status != "done" }
+            suppressNoteAutosave = true; selectedNoteId = next?.id; idea = next?.text ?? ""; suppressNoteAutosave = false
+        }
+        deleteObject(id)
+    }
+    func handActiveNote() {
+        Task {
+            noteSaveTask?.cancel(); noteSaveTask = nil
+            await persistNote(id: selectedNoteId, text: idea, selectIfCreated: true)
+            if let id = selectedNoteId, let n = notes.first(where: { $0.id == id }) { handNote(n) }
+            else if let id = selectedNoteId, !idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let r = await api("POST", "/api/requests", body: ["text": idea, "node": "mac", "context": ["project": selectedProject]]) as? [String: Any] {
+                    _ = await api("PATCH", "/api/objects/\(id)", body: ["status": "handed", "data": ["text": idea, "request_id": r["id"] ?? 0]])
+                    refreshState()
+                }
+            }
+        }
+    }
     func saveNote(_ draft: String) async -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return true }

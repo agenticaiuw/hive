@@ -195,21 +195,27 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
-/* Ideas: one calm centered column holding only your capture box and your notes. Agents live in their own tab. */
-#idea { display:flex; flex-wrap:wrap; align-items:flex-start; gap:6px; max-width:780px; margin:0 auto; padding:36px 24px 0; }
-#idea textarea { flex:1; min-width:0; height:40px; max-height:45vh; padding:4px 0; border:0; resize:none; background:none; font:400 22px/32px var(--sans); letter-spacing:-.01em; }
-#idea .mic { color:var(--faint); } #idea .mic:hover { color:var(--fg); }
-#idea-note { flex-basis:100%; min-height:30px; padding:2px 0 10px; font-size:12.5px; color:var(--faint); overflow-wrap:anywhere; }
-#idea-note:empty::before { content:"Enter saves it quietly to your Idea Space · Shift+Enter adds a line"; opacity:.7; }
-.stream > .label { padding:4px 2px 6px; }
-.note { padding:12px 2px 10px; border-top:1px solid var(--line); }
-.note p { margin:0; font-size:15px; white-space:pre-wrap; overflow-wrap:anywhere; }
-.note.handed p, .note.done p { color:var(--muted); } .note.done p { text-decoration:line-through 1px var(--faint); }
-.note-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-height:28px; margin-top:4px; font-size:12px; color:var(--faint); }
-.note-meta .tab { height:24px; padding:0 8px; font-size:12px; color:var(--link); }
-.note-acts { display:flex; align-items:center; gap:2px; margin-left:auto; opacity:0; transition:opacity .12s; }
-.note:hover .note-acts, .note:focus-within .note-acts { opacity:1; }
-.note-acts .btn { min-height:26px; padding:0 10px; font-size:12.5px; }
+/* Notes: plain Apple Notes two-pane layout — single font/size, Enter adds a line, quiet auto-save. */
+#scroll:has(#notes-app:not([hidden])) { display:flex; flex-direction:column; overflow:hidden; }
+#notes-app { display:flex; flex:1; min-height:0; background:var(--bg); }
+.notes-side { width:220px; flex:none; display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--line); }
+.notes-side-top { display:flex; gap:6px; padding:10px; border-bottom:1px solid var(--line); }
+.notes-side-top input { flex:1; min-width:0; height:28px; padding:0 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); font-size:12.5px; }
+.notes-side-top button { width:28px; height:28px; flex:none; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+.notes-list { flex:1; overflow-y:auto; padding:6px; display:flex; flex-direction:column; gap:2px; }
+.note-item { display:flex; align-items:center; gap:6px; width:100%; padding:7px 10px; border-radius:8px; text-align:left; background:none; }
+.note-item:hover { background:var(--surface-2); } .note-item.on { background:var(--surface-3); }
+.note-item-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.note-item-title { font-size:13px; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.note-item-sub { font-size:11px; color:var(--faint); }
+.note-item .x { opacity:0; font-size:11px; padding:2px 6px; border-radius:99px; } .note-item:hover .x, .note-item.on .x { opacity:1; }
+.notes-main { flex:1; min-width:0; display:flex; flex-direction:column; }
+.notes-bar { display:flex; align-items:center; gap:8px; padding:6px 14px; border-bottom:1px solid var(--line); }
+.notes-bar .mic { color:var(--muted); height:26px; width:26px; padding:0; display:grid; place-items:center; }
+.notes-bar .end-grp { margin-left:auto; display:flex; align-items:center; gap:8px; }
+#idea-text { flex:1; width:100%; max-width:740px; margin:0 auto; padding:20px 28px; border:0; resize:none; background:none; outline:none; font:400 15px/1.6 var(--sans); color:var(--fg); }
+#idea-note { padding:0 28px; font-size:12px; color:var(--faint); }
+.notes-back-mob { display:none; }
 .empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
 #view > .acts { padding-top:18px; } #nav .count { background:var(--surface-3); color:var(--muted); }
 .agent { display:flex; flex-direction:column; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
@@ -227,9 +233,11 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .top .tab { padding:0 9px; font-size:13px; } #actions kbd { display:none; }
   .col, #ask, #bar { padding-left:12px; padding-right:12px; } #canvas { margin:12px; }
   .row b { width:100px; } .row:has(>svg) { flex-wrap:wrap; gap:8px; } .row:has(>svg) span { flex-basis:75%; }
-  #idea { padding:18px 12px 0; } #idea textarea { height:36px; font-size:18px; line-height:28px; }
+  .notes-side { width:190px; } #idea-text { padding:14px 16px; }
 }
 @media (max-width:620px) {
+  #notes-app.editing .notes-side { display:none; } #notes-app:not(.editing) .notes-main { display:none; }
+  .notes-side { width:100%; border-right:0; } .notes-back-mob { display:inline-flex; }
   #home { display:none; } #nav { flex:1; justify-content:space-between; }
   #objective { flex:1 0 100%; gap:6px; } #objective h1 { flex:1; font-size:14px; }
   .top, .top nav, #actions { gap:2px; row-gap:6px; } .top .tab { padding:0 6px; }
@@ -268,11 +276,21 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   <div id="bar" aria-live="polite"></div>
   <div id="scroll">
     <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts" title="Task workspace"></iframe></div>
-    <form id="idea" hidden>
-      <textarea id="idea-text" rows="1" placeholder="Capture an idea, thought, or note…" aria-label="Capture an idea, thought, or note" enterkeyhint="done"></textarea>
-      <button type="button" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg></button>
-      <div id="idea-note" role="status"></div>
-    </form>
+    <section id="notes-app" hidden>
+      <aside class="notes-side">
+        <div class="notes-side-top"><input id="note-search" type="search" placeholder="Search" aria-label="Search notes" autocomplete="off"><button id="note-new" type="button" title="New note" aria-label="New note">＋</button></div>
+        <div id="notes-list" class="notes-list"></div>
+      </aside>
+      <div class="notes-main">
+        <div class="notes-bar">
+          <button type="button" class="tab notes-back-mob" id="note-mob-back">← Notes</button>
+          <button type="button" id="note-mic" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg></button>
+          <span class="end-grp" id="note-hand-wrap"></span>
+        </div>
+        <div id="idea-note" role="status"></div>
+        <textarea id="idea-text" aria-label="Note"></textarea>
+      </div>
+    </section>
     <div class="col" id="view"></div>
   </div>
   <form id="ask">
@@ -372,7 +390,7 @@ function renderTop() {
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
   const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
-  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#idea').hidden = !onHome();
+  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#notes-app').hidden = !onHome(); $('#view').hidden = onHome();
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
   for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules');
@@ -728,14 +746,82 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
-// Ideas: an Idea Space that only ever saves your own notes (Hive objects of kind "note"). Agents: its sibling tab, where agents wait until handed something.
+// Notes: plain auto-saving notes (Hive objects of kind "note"). Agents live in their own tab.
 const noteText = o => String(o?.data?.text || o?.title || '');
 const noteById = id => (state.notes || []).find(o => o.id === id);
+const firstLine = (s, fb) => (String(s || '').split('\n').map(l => l.trim()).find(Boolean) || fb).slice(0, 240);
+let activeNoteId = null, noteSaveTimer = null, noteFilter = '', armedDelNote = null, noteEditingMob = false;
+async function persistNote(id, text, selectIfCreated) {
+  const title = firstLine(text, '');
+  if (id) {
+    const ex = noteById(id); if (ex && noteText(ex) === text) return;
+    await api(`/api/objects/${id}`, { title, data: { ...(ex?.data || {}), text } }, 'PATCH').catch(e => note(e.message));
+    tick();
+  } else if (text.trim()) {
+    const r = await api('/api/objects', { kind: 'note', scope: '', status: 'open', title, data: { text } }).catch(e => { note(e.message); return null; });
+    if (r?.id && selectIfCreated && activeNoteId === null) activeNoteId = r.id;
+    tick();
+  }
+}
+function selectNote(id) {
+  const prevId = activeNoteId, prevText = $('#idea-text').value;
+  clearTimeout(noteSaveTimer); noteSaveTimer = null;
+  activeNoteId = id; noteEditingMob = true; $('#notes-app').classList.add('editing');
+  $('#idea-text').value = id ? noteText(noteById(id)) : '';
+  renderNotesPane();
+  if (prevId !== id) persistNote(prevId, prevText, false);
+}
+function createNewNote() {
+  const prevId = activeNoteId, prevText = $('#idea-text').value;
+  clearTimeout(noteSaveTimer); noteSaveTimer = null;
+  activeNoteId = null; noteEditingMob = true; $('#notes-app').classList.add('editing');
+  $('#idea-text').value = '';
+  renderNotesPane(); $('#idea-text').focus();
+  persistNote(prevId, prevText, false);
+}
+async function deleteNoteItem(ev, id) {
+  ev.stopPropagation();
+  if (armedDelNote !== id) { armedDelNote = id; renderNotesPane(); setTimeout(() => { if (armedDelNote === id) { armedDelNote = null; renderNotesPane(); } }, 3000); return; }
+  armedDelNote = null;
+  if (activeNoteId === id) {
+    clearTimeout(noteSaveTimer); noteSaveTimer = null;
+    const next = (state.notes || []).find(n => n.id !== id && n.status !== 'done');
+    activeNoteId = next ? next.id : null; $('#idea-text').value = next ? noteText(next) : '';
+  }
+  await api(`/api/objects/${id}`, undefined, 'DELETE').catch(e => note(e.message)); tick();
+}
+async function handActiveNote(btn) {
+  if (btn) btn.disabled = true;
+  clearTimeout(noteSaveTimer); noteSaveTimer = null;
+  await persistNote(activeNoteId, $('#idea-text').value, true);
+  if (activeNoteId) await handNote(btn || {}, activeNoteId);
+}
+function renderNotesPane() {
+  const listEl = $('#notes-list'), wrap = $('#note-hand-wrap'); if (!listEl) return;
+  const now = state.now || Date.now(), q = noteFilter.trim().toLowerCase(), draft = $('#idea-text').value;
+  const vis = (state.notes || []).filter(n => (n.status !== 'done' || n.id === activeNoteId) && (!q || `${n.title} ${noteText(n)}`.toLowerCase().includes(q)));
+  let html = activeNoteId === null ? `<div class="note-item on"><div class="note-item-main"><span class="note-item-title">${esc(firstLine(draft, 'New Note'))}</span><span class="note-item-sub">now</span></div></div>` : '';
+  for (const n of vis) {
+    const on = activeNoteId === n.id, armed = armedDelNote === n.id;
+    html += `<div class="note-item${on ? ' on' : ''}" onclick="selectNote(${n.id})"><div class="note-item-main"><span class="note-item-title">${esc(firstLine(noteText(n), 'Untitled'))}</span><span class="note-item-sub">${ago(now, n.updated)}</span></div><button type="button" class="x" onclick="deleteNoteItem(event,${n.id})">${armed ? 'Delete' : '✕'}</button></div>`;
+  }
+  listEl.innerHTML = html;
+  const cur = activeNoteId ? noteById(activeNoteId) : null;
+  wrap.innerHTML = cur?.status === 'handed' ? `<button type="button" class="tab" onclick="openNote(${cur.id})">${cur.data?.task_id ? `Agent #${cur.data.task_id} ›` : 'Handed ›'}</button>`
+    : draft.trim() ? `<button type="button" class="btn" onclick="handActiveNote(this)">→ Hand to Agent</button>` : '';
+}
 function renderHome() {
   const aps = state.approvals || [], needs = [], active = [], paused = [], done = [], now = state.now || Date.now();
   for (const ts of sessions) ({ needs, working: active, done }[ts[0].status] || (waiting(ts[0]) ? paused : [])).push(ts);
-  const notes = state.notes || [], ideas = notes.filter(o => o.status !== 'done'), checked = notes.filter(o => o.status === 'done');
+  const notes = state.notes || [], checked = notes.filter(o => o.status === 'done');
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
+  if (view !== 'agents') {
+    if (activeNoteId === null && !$('#idea-text').value && !noteEditingMob) {
+      const first = notes.find(o => o.status !== 'done');
+      if (first) { activeNoteId = first.id; $('#idea-text').value = noteText(first); }
+    }
+    return renderNotesPane();
+  }
   const agent = ([t]) => {
     const [why, need] = [t.why, t.need].map(x => (x || '').trim()), line = t.progress || t.last_log || t.quote || '';
     const showNeed = need && (!why || !need.toLowerCase().includes(why.slice(0, 24).toLowerCase()));
@@ -743,28 +829,19 @@ function renderHome() {
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(t.title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(t.title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
   };
-  const noteRow = o => {
-    const s = o.status, act = (label, call) => `<button class="btn" onclick="${call}">${label}</button>`;
-    const acts = s === 'done' ? act('Reopen', `noteSet(this,${o.id},'open')`) : act('✓ Done', `noteSet(this,${o.id},'done')`) + (s === 'handed' ? '' : act('→ Hand to Agent', `handNote(this,${o.id})`));
-    return `<div class="note ${esc(s)}"><p>${esc(noteText(o))}</p><div class="note-meta">${when(o.updated)}${o.scope ? `<i class="badge">${esc(scopeName(o.scope).replace(/^project:/, ''))}</i>` : ''}`
-      + `${s === 'handed' ? `<button class="tab" onclick="openNote(${o.id})">Handed to Hive ›</button>` : ''}<span class="note-acts">${acts}<button class="x" onclick="delObj(this,${o.id})" aria-label="Remove note">✕</button></span></div></div>`;
-  };
+  const noteRow = o => `<div class="note done"><p>${esc(firstLine(noteText(o), noteText(o)))}</p><div class="note-meta">${when(o.updated)}<span class="note-acts"><button class="btn" onclick="noteSet(this,${o.id},'open')">Reopen</button><button class="x" onclick="delObj(this,${o.id})" aria-label="Remove note">✕</button></span></div></div>`;
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(t.title)}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
-  const openIdeas = ideas.filter(o => o.status === 'open').length;
-  const stream = `<section class="stream">${openIdeas >= 4 ? `<div class="label">${plural(openIdeas, 'open idea')}<button class="tab end" onclick="organize(this)">Organize</button></div>` : ''}`
-    + (ideas.map(noteRow).join('') || '<p class="empty-note">Your ideas stay yours here. Hand one to an agent only when you want help.</p>') + '</section>';
-  if (view !== 'agents') return paint(stream);
   const nNeeds = aps.length + needs.length;
-  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'idea')} done`].filter(Boolean).join(' · ');
+  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'note')} done`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '')
-    + (checked.length ? `<div class="label">Checked-off ideas</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
+    + (checked.length ? `<div class="label">Done notes</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="newAgent(true)">+ Folder</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
-    + (nNeeds || active.length ? '' : '<p class="empty-note">No agents running. Hand any idea to one when you want help.</p>') + digest);
+    + (nNeeds || active.length ? '' : '<p class="empty-note">No active agents</p>') + digest);
 }
 async function noteSet(btn, id, status) { btn.disabled = true; await api(`/api/objects/${id}`, { status }, 'PATCH').catch(e => note(e.message)); tick(); }
 // Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
@@ -1043,7 +1120,7 @@ async function recordVoice(id) {
 async function dictate(btn) {
   if (stopMic) return stopMic(true);
   if (!navigator.mediaDevices?.getUserMedia) return note('Microphone access requires HTTPS or localhost.');
-  [micBtn, micBox, micNote] = [btn, btn.form.querySelector('textarea'), btn.form.querySelector('[role=status]')];
+  [micBtn, micBox, micNote] = btn.id === 'note-mic' ? [btn, $('#idea-text'), $('#idea-note')] : [btn, btn.form.querySelector('textarea'), btn.form.querySelector('[role=status]')];
   const id = ++dictation;
   note(''); micState('Checking voice…', true);
   try {
@@ -1072,18 +1149,11 @@ async function enableVoice(btn) {
 }
 
 $('#prompt').oninput = grow;
-const idea = $('#idea-text'), growIdea = () => { idea.style.height = 'auto'; idea.style.height = `${idea.scrollHeight}px`; };
-idea.oninput = growIdea;
-idea.onkeydown = e => { if (sendsOnEnter(e)) { e.preventDefault(); $('#idea').requestSubmit(); } };
-// Saving an idea only writes your note into Hive (kind "note"); nothing reaches an agent until you hand it over.
-$('#idea').onsubmit = async e => {
-  e.preventDefault();
-  const text = idea.value.trim(); if (!text) return;
-  idea.value = ''; growIdea(); note('');
-  try { await api('/api/objects', { kind: 'note', scope: '', status: 'open', title: text.split('\n')[0].slice(0, 240), data: { text } }); }
-  catch (err) { idea.value = idea.value ? `${text}\n${idea.value}` : text; growIdea(); note(err.message); }
-  tick();
-};
+const idea = $('#idea-text');
+$('#note-search').oninput = e => { noteFilter = e.target.value; renderNotesPane(); };
+$('#note-new').onclick = createNewNote;
+$('#note-mob-back').onclick = () => { noteEditingMob = false; $('#notes-app').classList.remove('editing'); };
+idea.oninput = () => { clearTimeout(noteSaveTimer); noteSaveTimer = setTimeout(() => { noteSaveTimer = null; persistNote(activeNoteId, idea.value, true); }, 550); renderNotesPane(); };
 $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = e => {
   e.preventDefault();
@@ -1105,7 +1175,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
