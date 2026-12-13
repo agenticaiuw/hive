@@ -18,9 +18,10 @@
 html, body { height:100%; }
 body { margin:0; display:flex; overflow:hidden; background:var(--bg); color:var(--fg); font:15px/1.55 var(--sans); -webkit-font-smoothing:antialiased; -webkit-text-size-adjust:100%; }
 button, input, textarea { font:inherit; color:inherit; }
+/* @hive-rule:R165 */
 button { background:none; border:0; padding:0; cursor:pointer; }
-a[href], button:not(:disabled), select:not(:disabled), summary, label:has(input), input:is([type=checkbox],[type=radio],[type=range]):not(:disabled) { cursor:pointer; }
-:is(button,select,input):disabled { cursor:default; }
+a[href], button:not(:disabled), select:not(:disabled), summary, label:has(input:not(:disabled)), input:is([type=checkbox],[type=radio],[type=range]):not(:disabled) { cursor:pointer; }
+:is(button,select,input):disabled, label:has(input:disabled) { cursor:default; }
 a { color:var(--link); text-decoration:underline 1px color-mix(in srgb,var(--link) 35%,transparent); text-underline-offset:3px; transition:text-decoration-color .12s; } a:hover { text-decoration-color:currentColor; }
 [hidden] { display:none !important; }
 ::selection { background:var(--honey); color:var(--ink); }
@@ -203,7 +204,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .notes-side-top input { flex:1; min-width:0; height:28px; padding:0 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); font-size:12.5px; }
 .notes-side-top button { width:28px; height:28px; flex:none; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
 .notes-list { flex:1; overflow-y:auto; padding:6px; display:flex; flex-direction:column; gap:2px; }
-.note-item { display:flex; align-items:center; gap:6px; width:100%; padding:7px 10px; border-radius:8px; text-align:left; background:none; }
+.note-item { display:flex; align-items:center; gap:6px; width:100%; padding:7px 10px; border-radius:8px; text-align:left; background:none; cursor:pointer; }
 .note-item:hover { background:var(--surface-2); } .note-item.on { background:var(--surface-3); }
 .note-item-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
 .note-item-title { font-size:13px; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -253,6 +254,8 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .session { gap:8px; padding:0 10px; }
 }
 .attachment{max-width:calc(100% - 8px);display:inline-flex;align-items:center;gap:6px;padding:6px 10px;margin:4px;border:1px solid var(--line-strong);border-radius:12px;font-size:13px;overflow-wrap:anywhere}.attachment img{width:44px;height:44px;object-fit:cover;border-radius:6px}.attachment button{padding:4px}.worker-link{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;border:1px solid var(--line-strong);border-radius:12px;color:var(--link)}.input-record{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:16px}.input-record summary{cursor:pointer;color:var(--muted)}
+.voice-ctl { flex:none; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.voice-chk { display:inline-flex; align-items:center; gap:5px; font-size:13px; color:var(--muted); margin-left:4px; }
 </style>
 </head>
 <body>
@@ -293,6 +296,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
         </div>
         <div id="nudge-bar" class="nudge-bar" hidden></div>
         <div id="idea-note" role="status"></div>
+        <!-- @hive-rule:R5 -->
         <textarea id="idea-text" aria-label="Note"></textarea>
       </div>
     </section>
@@ -339,7 +343,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false, voiceStatus = null, voiceSaving = false;
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -407,6 +411,8 @@ function renderTop() {
 
 const later = new Set();
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
+const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'install_addon']);
+const canAlwaysAllow = a => a?.can_always_allow != null ? Boolean(a.can_always_allow) : !ASK_FIRST.has(String(a?.action || '').trim().toLowerCase());
 function approvals(list, board = false) {
   return list.map(a => {
     const t = byId.get(a.task_id), rescue = a.tool === 'human_rescue', url = rescue && /^https?:\/\//i.test(a.target_url || '') && a.target_url;
@@ -415,7 +421,7 @@ function approvals(list, board = false) {
     return `<div class="banner approval" data-id="${esc(a.id)}"><div>${badge(t || {})} <b>${title}</b><small>${rescue ? 'Needs you' : 'One-way door'}</small></div>
       <div>${esc(a.summary)}</div>${detail ? `<details><summary>Details</summary><pre class="step-detail">${esc(detail)}</pre></details>` : ''}
       <div class="acts">${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
-      <button class="btn primary" onclick="decide(this,'approve')">${rescue ? 'Done' : 'Approve once'}</button>
+      <button class="btn primary" onclick="decide(this,'approve')">${rescue ? 'Done' : 'Approve once'}</button>${!rescue && canAlwaysAllow(a) ? `<button class="btn" onclick="decide(this,'approve',true)">Always allow</button>` : ''}
       <button class="btn" onclick="decide(this,'deny')">Deny</button><button class="btn" onclick="decide(this,'later')">Later</button></div>
       ${a.detail != null ? `<div class="acts"><input id="note-${esc(a.id)}" aria-label="Comment" placeholder="Steer this task…" onkeydown="if(event.key==='Enter' && !event.isComposing) decide(this,'comment')"><button class="btn" onclick="decide(this,'comment')">Send</button></div>` : ''}</div>`;
   }).join('');
@@ -425,7 +431,7 @@ function renderBar() {
     + (onHome() || view === 'agents' ? '' : approvals(state.approvals || []));
   if (html !== barSig) $('#bar').innerHTML = barSig = html;
 }
-async function decide(btn, action) {
+async function decide(btn, action, alwaysAllow = false) {
   const box = btn.closest('[data-id]'), id = box.dataset.id, field = box.querySelector('input'), comment = field?.value.trim() || '';
   if (action === 'later' || action === 'review') {
     if (action === 'later') later.add(id); else later.delete(id);
@@ -435,7 +441,7 @@ async function decide(btn, action) {
   if (action === 'comment' && !comment) return field.focus();
   box.querySelectorAll('button,input').forEach(b => b.disabled = true);
   try {
-    await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { action, comment, approved: action === 'approve' });
+    await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { action, decision: action, comment, approved: action === 'approve', ...(alwaysAllow && action === 'approve' ? { always_allow: true } : {}) });
     if (field) field.value = '';
     if (action !== 'comment') state.approvals = state.approvals.filter(a => a.id !== id);
     renderBar(); renderTop(); refresh();
@@ -537,8 +543,17 @@ async function loadChat(stick) {
   if (busy) return; busy = true;
   const g = gen, after = rows.at(-1)?.id || 0;
   try {
-    const got = chat ? (await api(`/api/tasks/${chat}?session=1&after=${after}`)).log : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
+    const res = chat ? await api(`/api/tasks/${chat}?session=1&after=${after}`) : null;
+    const got = chat ? (res.log || []) : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
     if (g !== gen) return;
+    if (chat && res) {
+      const t = task();
+      if (t) {
+        const tot = Number(res.usage?.total || 0);
+        if (tot > Number(t.tokens || 0)) t.tokens = tot;
+        if (res.receipt?.context_inject && !t.context_inject) t.context_inject = res.receipt.context_inject;
+      }
+    }
     if (!chat && !after) older = got.length >= 25;
     if (got.length) {
       const seen = new Set(rows.map(r => r.id));
@@ -577,14 +592,29 @@ const KIND = { phone: PHONE_ICON, android: PHONE_ICON, browser: '<circle cx="9" 
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
 function renderDevices() {
   const now = state.now || Date.now();
+  const vst = voiceStatus?.settings || {}, vRun = vst.run_on || 'auto', vPaste = vst.auto_paste !== false, vReady = Boolean(voiceStatus?.vm_installed);
+  const vBadge = !voiceStatus ? 'Checking…' : vReady ? 'Ready' : 'Not installed';
+  const voice = `<div class="label">Voice &amp; Dictation</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="1.8" width="5" height="9.4" rx="2.5"/><path d="M4 8.5a5 5 0 0 0 10 0M9 13.5v3"/></svg><span>Parakeet dictation <i class="pill${vReady ? ' done' : ''}">${vBadge}</i><small>Route: ${esc(vRun === 'vm' ? 'Server' : vRun === 'local' ? 'Local' : 'Auto')} · Shared across desktop &amp; mobile</small></span><div class="voice-ctl"><small>Run on:</small><button type="button" class="rules-pill${vRun === 'local' ? ' on' : ''}" ${voiceSaving ? 'disabled' : ''} onclick="setVoiceSetting({run_on:'local'})">Local</button><button type="button" class="rules-pill${vRun === 'vm' ? ' on' : ''}" ${voiceSaving ? 'disabled' : ''} onclick="setVoiceSetting({run_on:'vm'})">Server</button><label class="voice-chk"><input type="checkbox" ${vPaste ? 'checked' : ''} ${voiceSaving ? 'disabled' : ''} onchange="setVoiceSetting({auto_paste:this.checked})">Auto-paste</label></div></div></div>`;
   const pair = `<div class="label">Connect another device</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Peer-to-peer pairing link (no accounts or router setup)<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTicket || pairNote || 'Starting P2P endpoint…')}</small></span><button class="btn primary" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><button class="btn" onclick="loadPairTicket(true)">New code</button></div></div>`;
   const srv = `<div class="label">Hive Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Update Hive Server<br><small>Updates and restarts Hive Server (not this desktop app).${reinstallNote ? ` ${esc(reinstallNote)}` : ''}</small></span><button class="btn" ${reinstalling ? 'disabled' : ''} onclick="reinstallServer()">${reinstalling ? 'Updating…' : 'Update Server'}</button></div><div class="row"><span><small>Tip: an old laptop left plugged in at home keeps your agents working 24/7, on your home internet, which websites trust more than cloud servers.</small></span></div></div>`;
   const ext = `<div class="label">Browser extension</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND.browser}</svg><span>Chrome, Edge &amp; Brave<small>Unzip, then Load unpacked on the Extensions page. For Safari, it comes with the Mac and iPhone apps: turn it on in Safari's extension settings.</small></span><a class="btn" href="https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip">Hive-Browser.zip</a></div></div>`;
   const devs = state.nodes.length ? '<div class="label">Connected devices</div><div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '';
   const log = build?.changes.length ? `<div class="label">${build.head}</div><div class="card"><ul class="changes">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>` : '';
   const harnesses = `<div class="label">Coding harnesses</div><div class="card"><div class="row"><span>${SOURCES.map(([,name]) => name).join(' · ')}<small>Connect installed agents on your Mac with <code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
-  const html = pair + harnesses + ext + srv + log + devs;
+  const html = pair + voice + harnesses + ext + srv + log + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
+}
+async function loadVoiceStatus() {
+  try { voiceStatus = await api('/api/voice/status'); }
+  catch { voiceStatus = { vm_installed: false, settings: { run_on: 'auto', auto_paste: true } }; }
+  viewSig = null; if (view === 'devices') renderDevices();
+}
+async function setVoiceSetting(patch) {
+  if (voiceSaving) return;
+  voiceSaving = true;
+  try { voiceStatus = await api('/api/voice/settings', patch); }
+  catch (e) { note(e.message); }
+  finally { voiceSaving = false; viewSig = null; if (view === 'devices') renderDevices(); }
 }
 async function loadChangelog() {
   const b = build = { head: "What's in this build", changes: [] };
@@ -636,6 +666,13 @@ function ruleTriggers(r) {
   if (!out.length && ruleTab(r) !== 'tweaks') add('always');
   return out;
 }
+const fmtTokens = n => n <= 0 ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M tok` : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}k tok` : `${n} tok`;
+function taskTokens(t) {
+  const direct = Number(t?.tokens || t?.total_tokens || t?.usage?.total || 0);
+  if (direct > 0) return direct;
+  const aid = Number(t?.agent_id || 0), ag = aid && (state.agents || []).find(a => Number(a.id) === aid), u = parseObj(ag?.usage);
+  return u ? Object.values(u).reduce((s, x) => s + Number(x?.total || 0), 0) : 0;
+}
 function taskProof(t) {
   const parts = [], help = [], tools = Number(t.tool_calls || 0), errs = Number(t.tool_errors || 0);
   const passed = Number(t.checks_passed || 0), failed = Number(t.checks_failed || 0), diff = String(t.diff_stat || '').trim();
@@ -646,11 +683,18 @@ function taskProof(t) {
     else { const s = `${plural(failed, 'check')} failed`; parts.push(s); help.push(`Checks: ${failed} failed`); }
   }
   if (diff) { parts.push(diff.split(' across ')[0]); help.push(`Diff: ${diff}`); }
+  const tokens = taskTokens(t);
+  if (tokens > 0) { parts.push(fmtTokens(tokens)); help.push(`Tokens: ${tokens.toLocaleString()}`); }
   const ci = parseObj(t.context_inject) || {}, trig = trigLabel(ci.trigger || ''), note = String(ci.note || '').trim();
-  const ids = Array.isArray(ci.rule_ids) ? ci.rule_ids.map(Number).filter(n => n > 0) : [];
+  const rawIds = Array.isArray(ci.rule_ids) ? ci.rule_ids : (Array.isArray(ci.rules) ? ci.rules : []);
+  const ids = rawIds.map(Number).filter(n => n > 0), ciCount = Math.max(ids.length, Number(ci.count || 0));
   if (ids.length) {
-    parts.push(`${plural(ids.length, 'rule')} injected` + (trig ? ` (${trig})` : ''));
+    const preview = ids.slice(0, 3).map(id => `R${id}`).join(', ') + (ids.length > 3 ? `, +${ids.length - 3}` : '');
+    parts.push(`${plural(ciCount, 'rule')} (${preview})`);
     help.push(`Injected rules: ${ids.map(id => `R${id}`).join(', ')}` + (trig ? ` (${trig})` : ''));
+  } else if (ciCount > 0) {
+    parts.push(`${plural(ciCount, 'rule')} injected` + (trig ? ` (${trig})` : ''));
+    help.push(`Injected rules: ${ciCount}` + (trig ? ` (${trig})` : ''));
   } else if (trig) { parts.push(`context injected (${trig})`); help.push(`Trigger: ${trig}`); }
   else if (note) parts.push(note);
   if (note) help.push(note);
@@ -1034,7 +1078,7 @@ async function refresh(stick) {
   if (view === 'agents') return renderHome();
   if (view === 'accounts') return accounts();
   if (view === 'apps') return renderApps();
-  if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); return renderDevices(); }
+  if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
   try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -1242,7 +1286,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
@@ -1293,6 +1337,11 @@ async function tick() {
     await flushOfflineNotes();
     const s = await api('/api/state?view=dashboard');
     s.notes = mergeOfflineNotes(s.notes || []);
+    for (const t of s.tasks || []) {
+      const prev = byId.get(t.id);
+      if (!t.tokens && prev?.tokens) t.tokens = prev.tokens;
+      if (!t.context_inject && prev?.context_inject) t.context_inject = prev.context_inject;
+    }
     state = s; saveNotesCache(); offline = ''; indexTasks(); renderTop();
   } catch (e) {
     if (!(state.notes || []).length) state.notes = readLS('hive.notes.v1', []);

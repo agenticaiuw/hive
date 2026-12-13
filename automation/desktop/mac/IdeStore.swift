@@ -24,6 +24,7 @@ final class IdeStore: ObservableObject {
     var noteSaveTask: Task<Void, Never>? = nil
     var suppressNoteAutosave = false
     var lastCalendarSync: Date = .distantPast
+    @Published var calendarConnected = false
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
@@ -323,27 +324,42 @@ final class IdeStore: ObservableObject {
                     let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "") }
                     if next != projects { projects = next }
                 }
+                let usageMap = (v["agents"] as? [[String: Any]] ?? []).reduce(into: [Int: Int]()) { acc, a in
+                    guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0,
+                          let raw = a["usage"] as? String, let d = raw.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: [String: Any]] else { return }
+                    let sum = obj.values.reduce(0) { $0 + (($1["total"] as? NSNumber)?.intValue ?? 0) }
+                    if sum > 0 { acc[aid] = sum }
+                }
                 if let ts = v["tasks"] as? [[String: Any]] {
+                    let prevTok = Dictionary(tasks.map { ($0.id, $0.tokens) }, uniquingKeysWith: max)
                     let next = ts.map { r in
                         func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
                         let ci = (r["context_inject"] as? [String: Any])
                             ?? ((r["context_inject"] as? String).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                             ?? [:]
-                        let ciRules = (ci["rule_ids"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
+                        let ciRules = ((ci["rule_ids"] ?? ci["rules"]) as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
+                        let tid = r["id"] as? Int ?? 0, aid = (r["agent_id"] as? NSNumber)?.intValue ?? 0
+                        let rawTok = (r["tokens"] as? NSNumber)?.intValue
+                            ?? (r["total_tokens"] as? NSNumber)?.intValue
+                            ?? ((r["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue
+                            ?? usageMap[aid] ?? 0
+                        let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
                         return TaskItem(
-                            id: r["id"] as? Int ?? 0, title: r["title"] as? String ?? "",
+                            id: tid, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
                             need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
                             why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
-                            agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
+                            agentId: aid, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0,
+                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
                             checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
                             diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                            contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "", contextInjectRules: ciRules
+                            contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "",
+                            contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0
                         )
                     }
                     if next != tasks { tasks = next }
@@ -352,9 +368,10 @@ final class IdeStore: ObservableObject {
                 if let rows = v["approvals"] as? [[String: Any]] {
                     let text = { (r: [String: Any], k: String) -> String in r[k] as? String ?? "" }
                     let next = rows.map { r in
-                        ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
-                                     summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
-                                     taskTitle: text(r, "task_title"), detail: r["detail"] as? String)
+                        let canAlways = (r["can_always_allow"] as? Bool) ?? (r["can_always_allow"] as? NSNumber).map { $0.intValue != 0 }
+                        return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
+                                            summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
+                                            taskTitle: text(r, "task_title"), detail: r["detail"] as? String, canAlwaysAllow: canAlways)
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
                 }
@@ -458,12 +475,17 @@ final class IdeStore: ObservableObject {
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
         Task {
             defer { if let busy = pollingChat, busy == target { pollingChat = nil } }
-            let got: [[String: Any]]? = if let tid = target {
-                (await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)") as? [String: Any])?["log"] as? [[String: Any]]
-            } else if after > 0 {
-                await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
-            } else {
-                await api("GET", "/api/orchestrator?page=recent\(folderQuery)") as? [[String: Any]]
+            var got: [[String: Any]]? = nil
+            if let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)") as? [String: Any] {
+                got = resp["log"] as? [[String: Any]]
+                if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
+                   let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
+                    tasks[idx].tokens = tok
+                }
+            } else if target == nil {
+                got = after > 0
+                    ? await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
+                    : await api("GET", "/api/orchestrator?page=recent\(folderQuery)") as? [[String: Any]]
             }
             if let rows = got, selectedChat == target && chatFolder == folder && !direct {
                 if !rawActive || rawTarget != target || after == 0 {

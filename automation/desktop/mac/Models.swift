@@ -25,8 +25,8 @@ struct TaskItem: Identifiable, Equatable {
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
-    var toolCalls = 0, toolErrors = 0
-    var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = []
+    var toolCalls = 0, toolErrors = 0, tokens = 0
+    var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = parts.first else { return "" }
@@ -48,6 +48,17 @@ struct TaskItem: Identifiable, Equatable {
     }
     var groupKey: String { sessionKey ?? "t\(id)" }
     var receipt: String { toolCalls > 0 ? "\(toolCalls) tool\(toolCalls == 1 ? "" : "s") · \(toolErrors) error\(toolErrors == 1 ? "" : "s")" : "" }
+    static func formatTokens(_ count: Int) -> String {
+        guard count > 0 else { return "" }
+        let posix = Locale(identifier: "en_US_POSIX")
+        if count >= 1_000_000 {
+            return String(format: "%.1fM tok", locale: posix, Double(count) / 1_000_000.0).replacingOccurrences(of: ".0M", with: "M")
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk tok", locale: posix, Double(count) / 1_000.0).replacingOccurrences(of: ".0k", with: "k")
+        }
+        return "\(count) tok"
+    }
     var proofStrip: (line: String, help: String) {
         var parts: [String] = [], help: [String] = []
         if toolCalls > 0 {
@@ -72,12 +83,23 @@ struct TaskItem: Identifiable, Equatable {
             parts.append(diff.components(separatedBy: " across ").first ?? diff)
             help.append("Diff: \(diff)")
         }
+        if tokens > 0 {
+            parts.append(Self.formatTokens(tokens))
+            let exact = NumberFormatter.localizedString(from: NSNumber(value: tokens), number: .decimal)
+            help.append("Tokens: \(exact)")
+        }
         let trig = hiveTriggerLabel(contextInjectTrigger)
         let note = contextInjectNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ciCount = max(contextInjectRules.count, contextInjectCount)
         if !contextInjectRules.isEmpty {
-            parts.append("\(contextInjectRules.count) rule\(contextInjectRules.count == 1 ? "" : "s") injected" + (trig.isEmpty ? "" : " (\(trig))"))
+            let preview = contextInjectRules.prefix(3).map { "R\($0)" }.joined(separator: ", ")
+            let more = contextInjectRules.count > 3 ? ", +\(contextInjectRules.count - 3)" : ""
+            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") (\(preview)\(more))")
             let ids = contextInjectRules.map { "R\($0)" }.joined(separator: ", ")
             help.append("Injected rules: \(ids)" + (trig.isEmpty ? "" : " (\(trig))"))
+        } else if ciCount > 0 {
+            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") injected" + (trig.isEmpty ? "" : " (\(trig))"))
+            help.append("Injected rules: \(ciCount)" + (trig.isEmpty ? "" : " (\(trig))"))
         } else if !trig.isEmpty {
             parts.append("context injected (\(trig))")
             help.append("Trigger: \(trig)")
@@ -89,8 +111,14 @@ struct TaskItem: Identifiable, Equatable {
     }
 }
 struct ApprovalItem: Identifiable, Equatable {
+    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "install_addon"]
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
-    let taskTitle: String, detail: String?
+    let taskTitle: String, detail: String?; let canAlwaysAllow: Bool
+    init(id: String, taskId: Int, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, canAlwaysAllow: Bool? = nil) {
+        self.id = id; self.taskId = taskId; self.tool = tool; self.action = action; self.summary = summary
+        self.targetApp = targetApp; self.targetUrl = targetUrl; self.status = status; self.taskTitle = taskTitle; self.detail = detail
+        self.canAlwaysAllow = canAlwaysAllow ?? !Self.askFirstActions.contains(action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
     var rescue: Bool { tool == "human_rescue" }
 }
 struct ObjectItem: Identifiable, Equatable {

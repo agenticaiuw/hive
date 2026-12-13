@@ -11,12 +11,12 @@ struct ApprovalCard: View {
     @State private var sending = false
     @State private var expanded = false
 
-    private func send(_ action: String) {
+    private func send(_ action: String, alwaysAllow: Bool = false) {
         let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending && (action != "comment" || !note.isEmpty) else { return }
         sending = true
         Task {
-            if await s.decide(a, action: action, comment: note) { comment = "" }
+            if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow) { comment = "" }
             sending = false
         }
     }
@@ -45,13 +45,25 @@ struct ApprovalCard: View {
                 if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
                     Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
                 }
-                HStack(spacing: 8) {
-                    Button(a.rescue ? "Done" : "Approve once") { send("approve") }.buttonStyle(Pill(primary: true))
-                    Button(a.rescue ? "Dismiss" : "Deny") { send("deny") }.buttonStyle(Pill())
+                let primary = Group {
+                    Button(a.rescue ? "Done" : "Approve once") { send("approve") }.buttonStyle(Pill(primary: true)).fixedSize()
+                    if !a.rescue && a.canAlwaysAllow {
+                        Button("Always allow") { send("approve", alwaysAllow: true) }.buttonStyle(Pill()).fixedSize()
+                    }
+                }
+                let secondary = Group {
+                    Button(a.rescue ? "Dismiss" : "Deny") { send("deny") }.buttonStyle(Pill()).fixedSize()
                     Button("Later") {
                         s.deferredApprovals.insert(a.id)
                         ApprovalHUD.shared.update(s.approvals)
-                    }.buttonStyle(Pill())
+                    }.buttonStyle(Pill()).fixedSize()
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { primary; secondary }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) { primary }
+                        HStack(spacing: 8) { secondary }
+                    }
                 }
                 if a.detail != nil {
                     HStack {
@@ -73,7 +85,7 @@ struct ApprovalStack: View {
             ForEach(items.prefix(1)) { ApprovalCard(a: $0, s: IdeStore.shared) }
             if items.count > 1 { Button("\(items.count - 1) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
         }
-        .frame(width: 380).fixedSize(horizontal: false, vertical: true)
+        .frame(width: 420).fixedSize(horizontal: false, vertical: true)
         .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
     }
@@ -89,7 +101,7 @@ final class ApprovalHUD {
         let items = pending.filter { !IdeStore.shared.deferredApprovals.contains($0.id) }
         guard !items.isEmpty else { panel?.orderOut(nil); return }
         if let host { host.rootView = ApprovalStack(items: items) } else {
-            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
             let h = FirstClickHostingView(rootView: ApprovalStack(items: items))

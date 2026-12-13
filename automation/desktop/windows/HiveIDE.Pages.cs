@@ -1,0 +1,650 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace HiveIDE;
+
+// @hive-rule:R3
+public sealed partial class MainWindow {
+    private static Border StatusChip(string status) => status switch {
+        "needs" => Chip("Needs You", Alert, AlertBg), "working" => Chip("Working", Honey, HoneyBg),
+        "done" => Chip("Done", Good, GoodBg), _ => Chip(status, Muted, HoverBg)
+    };
+
+    private void RenderHeader() {
+        _headLeft.Children.Clear(); _headTools.Children.Clear();
+        Button nav(string label, string icon, Func<Task> go, bool on = false, int count = 0) {
+            var row = Row(0, 0, 0, 0); AddChildren(row, Glyph(icon, on ? Honey : Muted, 15), Lbl(label, on ? Fg : Muted, 12.5, true, new(6, 0, 0, 0)));
+            if (count > 0) { var c = Chip(count.ToString(), Muted, HoverBg); c.Margin = new(7, 0, 0, 0); row.Children.Add(c); }   // one quiet count, never an alert
+            var b = Plain(row, go, () => on, new(9, 6, 9, 6), 15); b.VerticalAlignment = VerticalAlignment.Center; AutomationProperties.SetName(b, label); return b;
+        }
+        AddDock(_headLeft, Dock.Left, new System.Windows.Shapes.Polygon { Points = new PointCollection { new(5, 0), new(15, 0), new(20, 9), new(15, 18), new(5, 18), new(0, 9) }, Fill = Honey, Margin = new(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
+        var opened = _page == "chat" && _selectedChat != null;
+        var task = opened ? _tasks.FirstOrDefault(x => x.Id == _selectedChat) : null;
+        _headLeft.LastChildFill = opened;
+        if (opened) {
+            AddDock(_headLeft, Dock.Left, Pill("← Agents", () => ShowPageAsync("agents")));
+            var status = task?.Status ?? (_selectedChat < 0 ? Waiting ? "working" : "local" : "loading");
+            if (task != null) AddDock(_headLeft, Dock.Right, Chip(task.Badge, Fg, HoverBg));
+            var chip = StatusChip(status); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip);
+            _headLeft.Children.Add(Lbl(HeaderTitle(), Fg, 14, true, new(10, 0, 8, 0)));
+        } else {
+            AddDock(_headLeft, Dock.Left, nav("Ideas", IcoBoard, OpenHiveAsync, OnBoard));
+            AddDock(_headLeft, Dock.Left, nav("Agents", IcoPerson, () => ShowPageAsync("agents"), _page == "agents", NeedsCount));
+            foreach (var (id, label, glyph) in new[] { ("rules", "Rules", IcoRules), ("knowledge", "Data", IcoBook), ("devices", "Devices", IcoDevices) })
+                AddDock(_headLeft, Dock.Left, nav(label, glyph, () => ShowPageAsync(id), _page == id));
+        }
+        var search = nav("Ctrl+K", IcoSearch, SearchAsync); search.ToolTip = "Search (Ctrl+K)"; AutomationProperties.SetName(search, "Search");
+        if (task != null) {
+            var panes = Row(2, 2, 2, 2);
+            AddChildren(panes, Plain("Workspace", () => { RenderWorkspace(); return Task.CompletedTask; }, () => _dashboard, radius: 14),
+                Plain("Activity", ShowActivity, () => !_dashboard, radius: 14));
+            _headTools.Children.Add(CardBox(panes));
+        }
+        var options = new StackPanel { Margin = new(6), MinWidth = 150 };
+        var menu = new Popup { Child = CardBox(options), Placement = PlacementMode.Bottom, AllowsTransparency = true, StaysOpen = false };
+        void item(string title, Func<Task> action) => options.Children.Add(Plain(Lbl(title, Fg, 13), () => { menu.IsOpen = false; return action(); }));
+        if (task != null && (task.Status is "needs" or "working" || Pending.Contains(task.Status)))
+            item("Drop", async () => { await ApiAsync("POST", $"/api/tasks/{task.Id}/drop"); await RefreshStateAsync(); });
+        if (!opened && !InFolder) item("Activity", () => OpenHomeAsync(false));
+        if (task != null && _projects.FirstOrDefault(p => p.Slug == task.Project && Directory.Exists(p.Path)) is { } project)
+            item("Open Folder", () => OpenFolderAsync(project.Slug));
+        else item("Open Folder…", () => AddProjectFolderAsync());
+        if (InFolder) { item("Changes", ToggleChangesAsync); item("Terminal", ToggleTerminal); }
+        item("Apps", () => ShowPageAsync("apps"));
+        item("Accounts", () => ShowPageAsync("accounts"));
+        var shot = IconButton(IcoCamera, "Take full-screen screenshot", false, CaptureScreenshotAsync);
+        var more = Pill("⋯", () => { menu.IsOpen = true; return Task.CompletedTask; });
+        menu.PlacementTarget = more; more.Margin = new(6, 0, 6, 0); AutomationProperties.SetName(more, "More");
+        AddChildren(_headTools, shot, more, search);
+    }
+
+    private void RenderWorkspace() { _dashboard = true; Render(false); _chatScroll.ScrollToTop(); }
+    private Task ShowActivity() { _dashboard = false; Render(); return Task.CompletedTask; }
+
+    // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
+    private void RenderNeeds() {
+        _needsStack.Children.Clear();
+        if (_page != "chat") return;   // a task's state never shows over the other pages
+        if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
+            foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) _needsStack.Children.Add(NeedsCard(nt));
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs" } cur && cur.NeedsSummary.Length > 0)
+            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 } });
+    }
+
+    // A task waiting on you: its title, and why it stopped with what it needs. One click opens it.
+    private Button NeedsCard(TaskItem nt) {
+        var badge = Chip(nt.Badge, Fg, HoverBg); badge.HorizontalAlignment = HorizontalAlignment.Left;
+        var s = new StackPanel(); AddChildren(s, badge, new TextBlock { Text = nt.Title, Foreground = Fg, FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, MaxHeight = 40, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 6, 0, 0) });
+        s.Children.Add(new TextBlock { Text = nt.NeedsSummary.Length == 0 ? "Needs you" : nt.NeedsSummary, Foreground = Muted, FontSize = 13, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 56, Margin = new(0, 2, 0, 0) });
+        if (nt.ProofStrip is { Line.Length: > 0 } proof) { var p = Lbl(proof.Line, proof.Warn ? Alert : Faint, 11.5, m: new(0, 4, 0, 0)); p.ToolTip = proof.Help; s.Children.Add(p); }
+        var b = Hand(new Button { Content = s, Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Template = Tpl(16), HorizontalContentAlignment = HorizontalAlignment.Stretch });
+        b.Click += async (_, _) => await OpenTaskAsync(nt.Id); AutomationProperties.SetName(b, nt.Title); return b;
+    }
+
+    // Above every page: Hive Server being unreachable (with two ways back), otherwise each approval an agent is waiting on.
+    private string BannerSig() => $"{_online}|{_serverError}|{_startingLocal}|{string.Join("|", _approvals)}";
+    private void RenderBanners() {
+        _bannerSig = BannerSig(); _banners.Children.Clear();
+        if (!_online) {
+            var local = Pill(_startingLocal ? "Starting…" : "Run Locally", RunLocallyAsync, true); local.IsEnabled = !_startingLocal;
+            _banners.Children.Add(Banner(AlertBg, AlertLine, "Hive Server is offline", _serverError, Pill("Retry", RetryAsync), local));
+            return;
+        }
+        if (!OnBoard && _page != "agents") foreach (var a in _approvals.Where(a => !_later.Contains(a.Id))) _banners.Children.Add(ApprovalBanner(a));
+    }
+
+    private Border ApprovalBanner(ApprovalItem a) {
+        var task = _tasks.FirstOrDefault(t => t.Id == a.Task);
+        var content = new StackPanel { Margin = new(14, 10, 14, 10) };
+        var card = CardBox(content); card.Margin = new(0, 0, 0, 8);
+        var header = Row(0, 0, 0, 6);
+        AddChildren(header, Chip(task?.Badge ?? "Hive", Fg, HoverBg), Chip(a.Rescue ? "Needs you" : "One-way door", Honey, HoneyBg));
+        if (task?.Project.Length > 0) header.Children.Add(Chip(task.Project, Muted, HoverBg));
+        AddChildren(content, header, Lbl(a.Title.Length > 0 ? a.Title : task?.Title ?? "Hive", Fg, 14, true));
+        if (_later.Contains(a.Id)) {
+            content.Children.Add(Pill("Review", () => { _later.Remove(a.Id); Render(false); return Task.CompletedTask; }));
+            return card;
+        }
+        content.Children.Add(new TextBlock { Text = a.Summary, TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 6) });
+        var detail = string.IsNullOrEmpty(a.Detail) ? (a.TargetUrl.Length > 0 ? a.TargetUrl : a.TargetApp) : a.Detail;
+        if (detail.Length > 0) {
+            var raw = ReadBox(Muted, 90); raw.Text = detail; raw.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            content.Children.Add(new Expander { Header = "Details", Foreground = Muted, Content = raw, Cursor = Cursors.Hand });
+        }
+        var input = Edit(13);
+        async Task send(string action, bool alwaysAllow = false) {
+            var comment = input.Text.Trim();
+            if (action == "comment" && comment.Length == 0) { input.Focus(); return; }
+            if (!_sendingApprovals.Add(a.Id)) return;
+            card.IsEnabled = false;
+            object body = alwaysAllow ? new { action, comment, approved = true, always_allow = true } : new { action, comment, approved = action == "approve" };
+            var result = await ApiAsync("POST", $"/api/approvals/{Uri.EscapeDataString(a.Id)}/decide", body);
+            _sendingApprovals.Remove(a.Id); card.IsEnabled = true;
+            if (result == null) { SetStatus(_lastFailure); return; }
+            input.Clear();
+            if (Str(result, "status") != "pending") { _approvals.Remove(a); Render(false); }
+            await RefreshStateAsync();
+        }
+        var acts = Row(0, 8, 0, 0);
+        if (a.Rescue && a.TargetUrl.Length > 0) acts.Children.Add(Pill("Open tab", () => { OpenUrl(a.TargetUrl); return Task.CompletedTask; }));
+        acts.Children.Add(Pill(a.Rescue ? "Done" : "Approve once", () => send("approve"), true));
+        if (a.CanAlwaysAllow) acts.Children.Add(Pill("Always allow", () => send("approve", true)));
+        AddChildren(acts, Pill("Deny", () => send("deny")), Pill("Later", () => { _later.Add(a.Id); Render(false); return Task.CompletedTask; }));
+        foreach (Button b in acts.Children) b.Margin = new(0, 0, 8, 0);
+        content.Children.Add(acts);
+        if (a.Detail != null) {
+            input.KeyDown += async (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; await send("comment"); } };
+            var steer = DockPair(Pill("Send", () => send("comment")), Dock.Right, Field(input, "Steer this task…", 32));
+            steer.Margin = new(0, 8, 0, 0); content.Children.Add(steer);
+        }
+        return card;
+    }
+
+    private Button Quiet(string text, Func<Task> tap) { var b = Plain(Lbl(text, Muted, 12), tap, pad: new(7, 3, 7, 3)); b.HorizontalAlignment = HorizontalAlignment.Left; return b; }
+    private Button DelNote(NoteItem n) => Remove(false, "Remove note", () => DeleteNoteAsync(n));
+
+    // Notes: plain auto-saving notes list and editor with offline cache + 1-tap Reflect nudges.
+    private void RenderBoard() {
+        if (_home.Parent == null) { _chatStack.Children.Clear(); _chatStack.Children.Add(_home); }
+        _ideaHead.Children.Clear(); _ideaList.Children.Clear();
+        var open = _notes.Where(n => n.Status is "open" or "handed").OrderByDescending(n => n.Updated).ThenByDescending(n => n.Id).ToList();
+        if (_selectedNoteId == null && !_creatingNote && string.IsNullOrEmpty(_ideaIn.Text) && open.Count > 0) SelectNote(open[0].Id);
+        var head = new DockPanel { Margin = new(2, 6, 0, 8) };
+        AddDock(head, Dock.Right, Quiet("+ New Note", NewNote));
+        if (_notes.Count > 0) { var rf = Quiet("Reflect", ReflectNotesAsync); rf.ToolTip = "Suggest 1-tap actions from your notes & rhythm"; AddDock(head, Dock.Right, rf); }
+        var active = open.FirstOrDefault(n => n.Id == _selectedNoteId);
+        if (active != null && active.Status != "handed") AddDock(head, Dock.Right, Quiet("→ Hand to Agent", () => HandNoteAsync(active)));
+        else if (active?.Status == "handed") AddDock(head, Dock.Right, Quiet(active.TaskId > 0 ? $"Agent #{active.TaskId} ›" : "Handed ›", () => active.TaskId > 0 ? OpenTaskAsync(active.TaskId) : Task.CompletedTask));
+        _ideaHead.Children.Add(head);
+        foreach (var nd in _nudges.Take(3)) {
+            var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            copy.Children.Add(Lbl(nd.Title, Fg, 13, true));
+            if (nd.Why.Length > 0) copy.Children.Add(Lbl(nd.Why, Faint, 11.5, m: new(0, 2, 0, 0)));
+            var btns = Row(10, 0, 0, 0); btns.VerticalAlignment = VerticalAlignment.Center;
+            var skip = Quiet("Skip", () => ActNudgeAsync(nd, true)); skip.Margin = new(6, 0, 0, 0); skip.VerticalAlignment = VerticalAlignment.Center;
+            AddChildren(btns, Pill("Do", () => ActNudgeAsync(nd, false), true), skip);
+            _ideaHead.Children.Add(new Border { Background = Side, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 12, 8), Margin = new(0, 0, 0, 8), Child = DockPair(btns, Dock.Right, copy) });
+        }
+        foreach (var n in open) {
+            var on = n.Id == _selectedNoteId;
+            var first = n.Text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "Untitled";
+            var b = Plain(DockPair(Lbl(Ago(_now, n.Updated), Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(first, Fg, 13.5)), () => { SelectNote(n.Id); return Task.CompletedTask; }, pad: new(10, 7, 10, 7));
+            var row = new Border { CornerRadius = new(8), Background = on ? Sel : Brushes.Transparent, Child = DockPair(DelNote(n), Dock.Right, b) };
+            _ideaList.Children.Add(row);
+        }
+    }
+    private void SelectNote(int id) {
+        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
+        _noteSaveTimer.Stop(); _suppressNoteSave = true; _creatingNote = false;
+        _selectedNoteId = id; _ideaIn.Text = _notes.FirstOrDefault(n => n.Id == id)?.Text ?? "";
+        _suppressNoteSave = false; RenderBoard();
+        if (prevId != id) _ = PersistActiveNoteAsync(prevId, prevText, false);
+    }
+    private Task NewNote() {
+        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
+        _noteSaveTimer.Stop(); _suppressNoteSave = true; _creatingNote = true;
+        _selectedNoteId = null; _ideaIn.Text = ""; _suppressNoteSave = false;
+        RenderBoard(); _ideaIn.Focus();
+        return PersistActiveNoteAsync(prevId, prevText, false);
+    }
+    private static string NoteTitle(string text) {
+        var t = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "";
+        return t.Length > 120 ? t[..120] : t;
+    }
+    private static object NoteData(NoteItem? ex, string text) =>
+        ex != null && (ex.RequestId > 0 || ex.TaskId > 0) ? new { text, request_id = ex.RequestId, task_id = ex.TaskId } : new { text };
+    private async Task PersistActiveNoteAsync(int? id, string text, bool selectIfCreated) {
+        var title = NoteTitle(text); var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (id is { } nid) {
+            var ex = _notes.FirstOrDefault(n => n.Id == nid);
+            if (ex?.Text == text) return;
+            var data = NoteData(ex, text);
+            if (nid > 0 && await ApiAsync("PATCH", $"/api/objects/{nid}", new { title, data }) != null) { await RefreshStateAsync(); return; }
+            var scope = ex?.Scope ?? "";
+            var updated = ex != null ? ex with { Text = text, Updated = nowMs } : new NoteItem(nid, scope, "open", text, 0, 0, nowMs);
+            if (_notes.FindIndex(n => n.Id == nid) is >= 0 and var idx) _notes[idx] = updated; else _notes.Insert(0, updated);
+            SaveNotesCache(); UpsertNoteQueue(new(nid < 0 ? "create" : "patch", nid, text, scope, nowMs));
+            if (OnBoard) RenderBoard();
+        } else if (!string.IsNullOrWhiteSpace(text)) {
+            var scope = _selectedProject.Length > 0 ? "project:" + _selectedProject : "";
+            var created = await ApiAsync("POST", "/api/objects", new { kind = "note", scope, status = "open", title, data = new { text } });
+            var cid = (int)Num(created, "id");
+            if (cid > 0) {
+                _creatingNote = false; if (selectIfCreated && _selectedNoteId == null) _selectedNoteId = cid;
+                await RefreshStateAsync(); return;
+            }
+            var lid = Math.Min(-1, (_notes.Count > 0 ? _notes.Min(x => x.Id) : 0) - 1);
+            _notes.Insert(0, new(lid, scope, "open", text, 0, 0, nowMs));
+            _creatingNote = false; if (selectIfCreated && _selectedNoteId == null) _selectedNoteId = lid;
+            SaveNotesCache(); UpsertNoteQueue(new("create", lid, text, scope, nowMs));
+            if (OnBoard) RenderBoard();
+        }
+    }
+    private async Task DeleteNoteAsync(NoteItem n) {
+        if (_selectedNoteId == n.Id) {
+            _noteSaveTimer.Stop(); _suppressNoteSave = true;
+            var next = _notes.FirstOrDefault(x => x.Id != n.Id && x.Status is "open" or "handed");
+            _selectedNoteId = next?.Id; _creatingNote = next == null; _ideaIn.Text = next?.Text ?? "";
+            _suppressNoteSave = false;
+        }
+        _notes.RemoveAll(x => x.Id == n.Id); SaveNotesCache(); if (OnBoard) RenderBoard();
+        if (n.Id < 0) { RemoveNoteQueue(n.Id); return; }
+        if (await ApiAsync("DELETE", $"/api/objects/{n.Id}") != null) await RefreshStateAsync();
+        else UpsertNoteQueue(new("delete", n.Id, "", n.Scope, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+    }
+    private static string NotesCachePath => Path.Combine(HomeDir, ".config", "hive", "notes-cache.json");
+    private static string NotesQueuePath => Path.Combine(HomeDir, ".config", "hive", "notes-queue.json");
+    private static void WriteAtomic(string path, string text) {
+        try {
+            var dir = Path.GetDirectoryName(path)!; Directory.CreateDirectory(dir);
+            var tmp = path + ".tmp"; File.WriteAllText(tmp, text); File.Move(tmp, path, true);
+        } catch { }
+    }
+    private void LoadNotesCache() {
+        try {
+            if (_notes.Count > 0 || !File.Exists(NotesCachePath)) return;
+            if (JsonNode.Parse(File.ReadAllText(NotesCachePath)) is not JsonArray arr) return;
+            foreach (var n in arr) {
+                var d = n?["data"]; var txt = Str(d, "text");
+                _notes.Add(new((int)Num(n, "id"), Str(n, "scope"), Str(n, "status") is { Length: > 0 } st ? st : "open",
+                    txt.Length > 0 ? txt : Str(n, "title"), (int)Num(d, "task_id"), Num(d, "request_id"), Num(n, "updated")));
+            }
+        } catch { }
+    }
+    private void SaveNotesCache() {
+        var arr = new JsonArray(_notes.Take(200).Select(n => (JsonNode?)new JsonObject {
+            ["id"] = n.Id, ["kind"] = "note", ["scope"] = n.Scope, ["status"] = n.Status, ["title"] = NoteTitle(n.Text), ["updated"] = n.Updated,
+            ["data"] = new JsonObject { ["text"] = n.Text, ["task_id"] = n.TaskId, ["request_id"] = n.RequestId }
+        }).ToArray());
+        WriteAtomic(NotesCachePath, arr.ToJsonString());
+    }
+    private static List<NoteQueueOp> LoadNoteQueue() {
+        try {
+            if (!File.Exists(NotesQueuePath)) return [];
+            if (JsonNode.Parse(File.ReadAllText(NotesQueuePath)) is not JsonArray arr) return [];
+            return arr.Select(x => new NoteQueueOp(Str(x, "op"), (int)Num(x, "id"), Str(x, "text"), Str(x, "scope"), Num(x, "updated"))).ToList();
+        } catch { return []; }
+    }
+    private static void SaveNoteQueue(List<NoteQueueOp> q) {
+        if (q.Count == 0) { try { File.Delete(NotesQueuePath); } catch { } return; }
+        var arr = new JsonArray(q.Select(op => (JsonNode?)new JsonObject { ["op"] = op.Op, ["id"] = op.Id, ["text"] = op.Text, ["scope"] = op.Scope, ["updated"] = op.Updated }).ToArray());
+        WriteAtomic(NotesQueuePath, arr.ToJsonString());
+    }
+    private static void UpsertNoteQueue(NoteQueueOp op) { var q = LoadNoteQueue(); q.RemoveAll(x => x.Id == op.Id); q.Add(op); SaveNoteQueue(q); }
+    private static void RemoveNoteQueue(int id) { var q = LoadNoteQueue(); if (q.RemoveAll(x => x.Id == id) > 0) SaveNoteQueue(q); }
+    private static List<NoteItem> MergeOfflineNotes(List<NoteItem> server) {
+        var q = LoadNoteQueue(); if (q.Count == 0) return server;
+        var map = server.ToDictionary(n => n.Id);
+        foreach (var op in q) {
+            if (op.Op == "delete") map.Remove(op.Id);
+            else map[op.Id] = map.TryGetValue(op.Id, out var prev) ? prev with { Text = op.Text, Updated = op.Updated } : new(op.Id, op.Scope, "open", op.Text, 0, 0, op.Updated);
+        }
+        return map.Values.OrderByDescending(n => n.Updated).ThenByDescending(n => n.Id).ToList();
+    }
+    private async Task FlushOfflineNotesAsync() {
+        if (_flushingNotes) return;
+        var q = LoadNoteQueue(); if (q.Count == 0) return;
+        _flushingNotes = true;
+        try {
+            var rest = new List<NoteQueueOp>();
+            foreach (var op in q) {
+                var title = NoteTitle(op.Text); bool ok = false;
+                if (op.Op == "create") {
+                    var res = await ApiAsync("POST", "/api/objects", new { kind = "note", scope = op.Scope, status = "open", title, data = new { text = op.Text } });
+                    if (Num(res, "id") is > 0 and var cid) { if (_selectedNoteId == op.Id) _selectedNoteId = (int)cid; ok = true; }
+                } else if (op.Op == "patch" && op.Id > 0) {
+                    var ex = _notes.FirstOrDefault(n => n.Id == op.Id);
+                    ok = await ApiAsync("PATCH", $"/api/objects/{op.Id}", new { title, data = NoteData(ex, op.Text) }) != null;
+                } else if (op.Op == "delete" && op.Id > 0) {
+                    ok = await ApiAsync("DELETE", $"/api/objects/{op.Id}") != null;
+                } else ok = true;
+                if (!ok) rest.Add(op);
+            }
+            SaveNoteQueue(rest);
+        } finally { _flushingNotes = false; }
+    }
+
+    // Agents: + New Agent / + Folder, what needs you (why and what it needs), what is running, and one quiet Digest line.
+    private void RenderAgents() {
+        int rank(TaskItem t) => t.Status switch { "needs" => 0, "working" => 1, "idle" or "open" or "queued" => 2, "done" => 3, _ => 4 };
+        var sessions = BoardTasks.OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(rank)!).ToLookup(rank);
+        Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.Title, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
+        var add = Row(0, 18, 0, 0);
+        AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false); _composer.Focus(); }), Quiet("+ Folder", () => AddProjectFolderAsync(true)));
+        _pageStack.Children.Add(add);
+        if (NeedsCount > 0) {
+            _pageStack.Children.Add(Section("Needs You"));
+            foreach (var a in _approvals) _pageStack.Children.Add(ApprovalBanner(a));
+            foreach (var t in sessions[0]) _pageStack.Children.Add(NeedsCard(t));
+        }
+        var running = _localThreads.Where(l => l.Running).ToList();
+        if (sessions[1].Any() || running.Count > 0) {
+            _pageStack.Children.Add(Section("Active Now"));
+            foreach (var t in sessions[1]) {
+                var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.Title, Fg, 13.5, true));
+                var badges = Row(0, 4, 0, 0); badges.Children.Add(Chip(t.Badge, Fg, HoverBg));
+                if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 150; badges.Children.Add(p); }
+                info.Children.Add(badges);
+                var outcome = new[] { t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);
+                if (outcome != null) info.Children.Add(Lbl(Regex.Replace(outcome, @"\s+", " "), Muted, 12, m: new(0, 4, 0, 0)));
+                if (t.ProofStrip is { Line.Length: > 0 } proof) { var pl = Lbl(proof.Line, proof.Warn ? Alert : Faint, 11.5, m: new(0, 3, 0, 0)); pl.ToolTip = proof.Help; info.Children.Add(pl); }
+                var spin = Spinner(); spin.VerticalAlignment = VerticalAlignment.Top; spin.Margin = new(0, 3, 0, 0);
+                var b = Plain(DockPair(spin, Dock.Left, info), () => OpenTaskAsync(t.Id), pad: new(10, 8, 10, 8), radius: 12);
+                b.ToolTip = t.Title; AutomationProperties.SetName(b, t.Title); _pageStack.Children.Add(b);
+            }
+            foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
+        }
+        if (_pageStack.Children.Count == 1) _pageStack.Children.Add(Lbl("No active agents", Faint, 12.5, m: new(10, 14, 0, 0)));
+        // Everything that no longer needs you folds into one line: Paused (one-click Done), Finished, and checked-off notes.
+        var paused = sessions[2].ToList(); var finished = sessions[3].ToList(); var checkedOff = _notes.Where(n => n.Status == "done").OrderByDescending(n => n.Updated).ToList();
+        if (paused.Count + finished.Count + checkedOff.Count == 0) return;
+        var line = Row(0, 0, 0, 0); AddChildren(line, Lbl($"{paused.Count} paused · {finished.Count} finished", Faint, 12.5), Lbl(_digestOpen ? "Digest ▴" : "Digest ▾", Muted, 12.5, true, new(10, 0, 0, 0)));
+        var toggle = Plain(line, () => { _digestOpen = !_digestOpen; RenderPage(); return Task.CompletedTask; }, pad: new(8, 5, 8, 5));
+        toggle.HorizontalAlignment = HorizontalAlignment.Left; toggle.Margin = new(4, 24, 0, 6); _pageStack.Children.Add(toggle);
+        if (!_digestOpen) return;
+        var rows = new StackPanel { Margin = new(4) };
+        foreach (var t in paused) { var done = Pill("Done", () => SettleTaskAsync(t.Id)); done.Margin = new(6, 0, 4, 0); rows.Children.Add(DockPair(done, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " · " + Ago(_now, t.Updated) : "")))); }
+        foreach (var t in finished.Take(12)) rows.Children.Add(taskRow(t, Ago(_now, t.Updated)));
+        foreach (var n in checkedOff.Take(12)) rows.Children.Add(DockPair(DelNote(n), Dock.Right, Lbl("✓  " + Regex.Replace(n.Text, @"\s+", " "), Muted, 13, m: new(10, 7, 8, 7))));
+        _pageStack.Children.Add(CardBox(rows));
+    }
+
+    // Notes are plain Data objects (kind "note"); each change is followed by a fresh state read, so Home redraws at once.
+    private async Task<bool> NoteAsync(string method, string path, object? body = null) {
+        var ok = await ApiAsync(method, path, body) != null; if (!ok) SetStatus(_lastFailure);
+        while (_pollingState) await Task.Delay(50);
+        await RefreshStateAsync(); return ok;
+    }
+    private async Task<long> AskHiveAsync(string text) => Num(await ApiAsync("POST", "/api/requests", new { text, node = "windows", context = new { project = _selectedProject } }, 30), "id");
+    private async Task HandNoteAsync(NoteItem n) {
+        if (n.Id <= 0) { await FlushOfflineNotesAsync(); await RefreshStateAsync(); SetStatus("Synced note — try Hand to Agent again."); return; }
+        var rid = await AskHiveAsync(n.Text);
+        if (rid <= 0) { SetStatus(_lastFailure); return; }
+        await NoteAsync("PATCH", $"/api/objects/{n.Id}", new { status = "handed", data = new { text = n.Text, request_id = rid } });
+    }
+    private async Task ReflectNotesAsync() {
+        var recent = string.Join("\n", _notes.Where(n => n.Status != "done").Take(20).Select(n => $"- #{n.Id}: {(n.Text.Length > 400 ? n.Text[..400] : n.Text)}"));
+        _ = ApiAsync("POST", "/api/life/sync", new { kind = "life_pulse", @event = "reflect", at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+        if (await AskHiveAsync($"Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n{recent}") <= 0) {
+            SetStatus(_lastFailure); return;
+        }
+        SetStatus("Reflecting on your notes & rhythm…");
+    }
+    private async Task ActNudgeAsync(ObjectItem n, bool dismiss) {
+        _nudges.RemoveAll(x => x.Id == n.Id); if (OnBoard) RenderBoard();
+        if (await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" }) == null) SetStatus(_lastFailure);
+        await RefreshStateAsync();
+    }
+    private async Task OrganizeNotesAsync() {
+        var notes = string.Join("\n", _notes.Where(n => n.Status == "open").Select(n => "- " + Regex.Replace(n.Text, @"\s+", " ")));
+        if (await AskHiveAsync("Organize my Idea Space notes: cluster related ideas, surface connections, and save the result as structured Hive objects. Don't delete or edit my notes.\n\n" + notes) <= 0) { SetStatus(_lastFailure); return; }
+        SetStatus("Hive is organizing your notes…"); _noteTimer.Start();
+    }
+
+    private void RenderPage() {
+        _pageStack.Children.Clear();
+        if (_page == "agents") RenderAgents();
+        else if (_page == "rules") {
+            var agentRules = _rules.Where(x => !x.IsExtension).ToList();
+            var siteTweaks = _rules.Where(x => x.IsExtension).ToList();
+            _ruleAdd.Visibility = _rulesTab == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var tabs = Row(0, 10, 0, 4);
+            Button tabBtn(string title, int count, int idx) {
+                var active = _rulesTab == idx;
+                var b = Plain(Lbl(count > 0 ? $"{title} ({count})" : title, active ? Fg : Muted, 13, active), () => { _rulesTab = idx; _confirmRule = 0; RenderPage(); return Task.CompletedTask; }, () => active, new(12, 6, 12, 6), 14);
+                b.Margin = new(0, 0, 6, 0); return b;
+            }
+            AddChildren(tabs, tabBtn("Agent rules", agentRules.Count, 0), tabBtn("Meta-extension", siteTweaks.Count, 1));
+            var auditBtn = Pill(_auditingIntent ? "Auditing…" : "Audit codebase", RunIntentAuditAsync);
+            auditBtn.IsEnabled = !_auditingIntent; auditBtn.Margin = new(8, 6, 0, 0);
+            auditBtn.ToolTip = "Scan for orphaned @hive-rule tags and stale code leftovers";
+            _pageStack.Children.Add(DockPair(auditBtn, Dock.Right, tabs));
+            if (_auditFindings != null) {
+                var dismiss = Remove(false, "Dismiss audit", () => { _auditFindings = null; RenderPage(); return Task.CompletedTask; });
+                if (_auditFindings.Count == 0) {
+                    _pageStack.Children.Add(new Border { Background = GoodBg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 10, 8), Margin = new(0, 6, 0, 4), Child = DockPair(dismiss, Dock.Right, Lbl("Codebase clean — no orphaned rule tags or audit findings.", Good, 12.5)) });
+                } else {
+                    var box = new StackPanel { Margin = new(12, 10, 10, 10) };
+                    box.Children.Add(DockPair(dismiss, Dock.Right, Lbl($"Intent audit · {_auditFindings.Count} finding{(_auditFindings.Count == 1 ? "" : "s")}", Honey, 12.5, true, new(0, 0, 0, 6))));
+                    var list = new StackPanel();
+                    foreach (var f in _auditFindings) {
+                        var line = Row(0, 3, 0, 3); line.Children.Add(Chip(f.Badge, Honey, HoneyBg));
+                        if (f.Location.Length > 0) {
+                            var locTxt = Lbl(f.Location, Link, 11.5); locTxt.FontFamily = Mono;
+                            var copyLoc = Plain(locTxt, () => { Clipboard.SetText(f.Location); SetStatus($"Copied {f.Location}"); return Task.CompletedTask; }, pad: new(6, 2, 6, 2), radius: 6);
+                            copyLoc.Margin = new(6, 0, 0, 0); copyLoc.ToolTip = $"Copy {f.Location}"; line.Children.Add(copyLoc);
+                        }
+                        if (f.Detail.Length > 0) line.Children.Add(Lbl(f.Detail, Muted, 12, m: new(6, 0, 0, 0)));
+                        list.Children.Add(line);
+                    }
+                    if (_auditFindings.Count > 6) { var sc = Scroller(); sc.MaxHeight = 180; sc.Content = list; box.Children.Add(sc); } else box.Children.Add(list);
+                    var card = CardBox(box); card.Margin = new(0, 6, 0, 4); _pageStack.Children.Add(card);
+                }
+            }
+            var activeList = _rulesTab == 0 ? agentRules : siteTweaks;
+            if (activeList.Count == 0) _pageStack.Children.Add(Lbl(_rulesTab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet.", Faint, 13.5, m: new(2, 16, 0, 0)));
+            foreach (var g in activeList.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {
+                _pageStack.Children.Add(Section(ScopeName(g.Key)));
+                var rows = new StackPanel();
+                foreach (var r in g) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    var sure = _confirmRule == r.Id;
+                    var del = Remove(sure, "Remove rule", async () => { if (sure) { _confirmRule = 0; await ApiAsync("DELETE", $"/api/rules/{r.Id}"); await RefreshStateAsync(); } else { _confirmRule = r.Id; RenderPage(); } });
+                    var notUseful = Quiet("Not useful", () => OverrideRuleAsync(r.Id));
+                    notUseful.ToolTip = "Flag rule as noisy or not useful"; notUseful.Margin = new(6, 1, 2, 0); notUseful.VerticalAlignment = VerticalAlignment.Top;
+                    var id = Lbl($"R{r.Id}", Faint, 11.5, m: new(10, 3, 4, 0)); id.VerticalAlignment = VerticalAlignment.Top;
+                    var row = new DockPanel { Margin = new(14, 11, 8, 11) }; AddDock(row, Dock.Right, del); AddDock(row, Dock.Right, notUseful); AddDock(row, Dock.Right, id);
+                    var body = new StackPanel(); body.Children.Add(new TextBlock { Text = r.Text, FontSize = 14, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
+                    if (r.CheckCmd.Length > 0) {   // an executable rule: its check command proves it was followed
+                        var exe = Chip("Executable", Good, GoodBg); exe.Margin = new(10, 2, 0, 0); exe.VerticalAlignment = VerticalAlignment.Top; AddDock(row, Dock.Right, exe);
+                        body.Children.Add(new TextBlock { Text = r.CheckCmd, FontFamily = Mono, FontSize = 11.5, Foreground = Faint, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 4, 0, 0) });
+                    }
+                    if (r.WhenJson.Length > 0) {
+                        var tr = Chip("Triggered", Muted, HoverBg); tr.Margin = new(6, 2, 0, 0); tr.VerticalAlignment = VerticalAlignment.Top; AddDock(row, Dock.Right, tr);
+                    }
+                    var meta = new WrapPanel { Margin = new(0, 6, 0, 0) };
+                    var refsOpen = _openRefs.Contains(r.Id);
+                    if (r.CodeRefs is { Count: > 0 } refs) {
+                        var refBtn = Plain(Lbl($"{refs.Count} file{(refs.Count == 1 ? "" : "s")} {(refsOpen ? "▴" : "▾")}", refsOpen ? Fg : Muted, 11.5, true),
+                            () => { if (!_openRefs.Add(r.Id)) _openRefs.Remove(r.Id); RenderPage(); return Task.CompletedTask; }, () => refsOpen, new(8, 2, 8, 2), 9);
+                        refBtn.ToolTip = refsOpen ? "Hide linked files" : "Show linked files"; refBtn.Margin = new(0, 0, 6, 4); meta.Children.Add(refBtn);
+                    }
+                    void addChip(string txt, Brush fg, Brush bg, string? tip = null) { var c = Chip(txt, fg, bg); c.Margin = new(0, 0, 6, 4); if (tip != null) c.ToolTip = tip; meta.Children.Add(c); }
+                    if (r.Noisy) addChip(r.Overrides > 0 ? $"noisy · {r.Overrides} override{(r.Overrides == 1 ? "" : "s")}" : "noisy", Honey, HoneyBg, $"Flagged as not useful {r.Overrides} time{(r.Overrides == 1 ? "" : "s")}");
+                    if (r.Hits > 0) addChip($"{r.Hits} hit{(r.Hits == 1 ? "" : "s")}", Faint, HoverBg);
+                    else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg);
+                    if (r.Fails > 0) addChip($"{r.Fails} fail{(r.Fails == 1 ? "" : "s")}", Alert, AlertBg);
+                    if (meta.Children.Count > 0) body.Children.Add(meta);
+                    if (refsOpen && r.CodeRefs is { Count: > 0 } openList) {
+                        var refList = new StackPanel { Margin = new(0, 4, 0, 0) };
+                        foreach (var rf in openList) {
+                            var lbl = rf.Label; var rt = Lbl(lbl, Link, 11.5); rt.FontFamily = Mono;
+                            var rb = Plain(rt, () => { Clipboard.SetText(lbl); SetStatus($"Copied {lbl}"); return Task.CompletedTask; }, pad: new(6, 3, 6, 3), radius: 6);
+                            rb.HorizontalAlignment = HorizontalAlignment.Left; rb.ToolTip = $"Copy {lbl}"; refList.Children.Add(rb);
+                        }
+                        body.Children.Add(refList);
+                    }
+                    row.Children.Add(body); rows.Children.Add(row);
+                }
+                _pageStack.Children.Add(CardBox(rows));
+            }
+        } else if (_page == "knowledge") {
+            var baseSecs = new[] { "Facts", "Contacts", "Playbooks" }.Where(n => _facts.Any(x => x.Section == n)).ToList();
+            var pills = new List<(string Key, string Label)> { ("all", "All") };
+            foreach (var n in baseSecs) pills.Add((n.ToLowerInvariant(), n));
+            foreach (var k in _objectKinds) pills.Add(($"obj:{k.Kind}", $"{k.Kind.Replace('_', ' ')} ({k.Count})"));
+            if (pills.Count > 1) {
+                var bar = new WrapPanel { Margin = new(0, 10, 0, 0) };
+                foreach (var (k, lbl) in pills) {
+                    var on = _dataTab == k;
+                    var b = Plain(Lbl(lbl, on ? Fg : Muted, 13, on), () => { _dataTab = k; RenderPage(); return Task.CompletedTask; }, () => on, new(12, 6, 12, 6), 14);
+                    b.Margin = new(0, 0, 6, 6); bar.Children.Add(b);
+                }
+                _pageStack.Children.Add(bar);
+            }
+            foreach (var name in new[] { "Facts", "Contacts", "Playbooks" }) {
+                if (_dataTab != "all" && _dataTab != name.ToLowerInvariant()) continue;
+                var facts = _facts.Where(x => x.Section == name).ToList(); if (facts.Count == 0) continue;
+                _pageStack.Children.Add(Section(name));
+                var rows = new StackPanel();
+                foreach (var f in facts) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
+                    rows.Children.Add(new DockPanel { Margin = new(14, 11, 14, 11), Children = { Docked(key, Dock.Left), new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 21, MaxHeight = 126 } } });
+                }
+                _pageStack.Children.Add(CardBox(rows));
+            }
+            foreach (var kc in _objectKinds) {
+                if (_dataTab != "all" && _dataTab != $"obj:{kc.Kind}") continue;
+                var list = _objects.Where(o => o.Kind == kc.Kind).ToList(); if (list.Count == 0) continue;
+                _pageStack.Children.Add(Section(kc.Kind.Replace('_', ' '), kc.Count));
+                var rows = new StackPanel();
+                foreach (var o in list) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    var sure = _confirmObj == o.Id;
+                    var acts = Row(0, 0, 0, 0);
+                    var isTranscript = o.Kind == "transcript";
+                    var body = isTranscript && o.Text.Length > 0 ? o.Text : o.Summary;
+                    if (isTranscript && body.Length > 0) {
+                        var copy = Pill("Copy", () => { Clipboard.SetText(body); SetStatus("Copied"); return Task.CompletedTask; });
+                        copy.Margin = new(0, 0, 8, 0); acts.Children.Add(copy);
+                    }
+                    if (o.HasView) acts.Children.Add(Pill("Open view", () => { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}/api/objects/{o.Id}/view?key={Uri.EscapeDataString(c.Token)}"); return Task.CompletedTask; }));
+                    var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; RenderPage(); } });
+                    del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
+                    var title = o.Title.Length > 0 ? o.Title : $"#{o.Id}";
+                    if (isTranscript && o.Updated > 0) title += $" · {Ago(_now, o.Updated)}";
+                    rows.Children.Add(Listing(title, body, acts, isTranscript ? 76 : 34));
+                }
+                _pageStack.Children.Add(CardBox(rows));
+            }
+        } else if (_page == "apps") {
+            _pageStack.Children.Add(Section("Installed apps & add-ons"));
+            _pageStack.Children.Add(new TextBlock { Text = "Agents automatically discover and install add-ons when a request needs them.", Foreground = Faint, FontSize = 12.5, Margin = new(4, 0, 4, 8) });
+            var rows = new StackPanel();
+            foreach (var a in _apps) {
+                if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                var sure = _confirmApp == a.Slug;
+                var acts = Row(0, 0, 0, 0);
+                acts.Children.Add(Pill("Open", () => { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}/app/{a.Slug}?key={Uri.EscapeDataString(c.Token)}"); return Task.CompletedTask; }, true));
+                var del = Remove(sure, "Remove app", async () => { if (sure) { _confirmApp = ""; await ApiAsync("DELETE", $"/api/apps/{a.Slug}"); await RefreshStateAsync(); } else { _confirmApp = a.Slug; RenderPage(); } });
+                del.Margin = new(8, 0, 0, 0); del.VerticalAlignment = VerticalAlignment.Center; acts.Children.Add(del);
+                rows.Children.Add(Listing(a.Title.Length > 0 ? a.Title : a.Slug, a.Description, acts));
+            }
+            if (_apps.Count == 0) rows.Children.Add(Lbl("No apps or add-ons yet. Ask Hive to build an app or enable a capability.", Faint, 13.5, m: new(14, 14, 14, 14)));
+            _pageStack.Children.Add(CardBox(rows));
+        } else if (_page == "devices") {
+            if (_pairTicket.Length == 0) _ = LoadPairTicketAsync(false);
+            _pageStack.Children.Add(Section("Connect another device"));
+            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } return Task.CompletedTask; }, primary: true);
+            copyBtn.IsEnabled = _pairTicket.Length > 0;
+            var newBtn = Pill("New code", () => LoadPairTicketAsync(true)); newBtn.Margin = new(8, 0, 0, 0);
+            var pairBtns = Row(0, 0, 0, 0); pairBtns.Children.Add(copyBtn); pairBtns.Children.Add(newBtn);
+            var pairText = new StackPanel { Margin = new(0, 10, 12, 10) };
+            AddChildren(pairText, Lbl("Peer-to-peer pairing link", Fg, 14, true), Lbl(_pairTicket.Length > 0 ? _pairTicket : "Starting P2P endpoint…", Faint, 11.5, m: new(0, 2, 0, 0)));
+            var ext = Listing("Browser extension", "Hive-Browser.zip for Chrome, Edge or Brave: unzip it, then Load unpacked.", Pill("Download", () => { OpenUrl(ExtensionUrl); return Task.CompletedTask; }));
+            var pairCard = new StackPanel(); AddChildren(pairCard, new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(pairBtns, Dock.Right), pairText } }, Hair(), ext);
+            _pageStack.Children.Add(CardBox(pairCard));
+            _pageStack.Children.Add(new TextBlock { Text = "Tip: an old laptop left plugged in with Hive running keeps your agents working 24/7.", Foreground = Faint, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(10, 8, 10, 0) });
+            _pageStack.Children.Add(Section("Hive Server"));
+            var reinstallBtn = Pill(_reinstalling ? "Updating…" : "Update Server", ReinstallServerAsync);
+            reinstallBtn.IsEnabled = !_reinstalling;
+            var srvText = new StackPanel { Margin = new(0, 10, 12, 10) };
+            AddChildren(srvText, Lbl("Update Hive Server", Fg, 14, true), Lbl("Updates and restarts Hive Server (not this desktop app).", Faint, 12, m: new(0, 2, 0, 0)));
+            var srv = new StackPanel(); srv.Children.Add(new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(reinstallBtn, Dock.Right), srvText } });
+            if (_buildChanges.Count > 0) {
+                var notes = new StackPanel { Margin = new(14, 10, 14, 12) }; notes.Children.Add(Lbl(_buildNote, Faint, 11.5, true, new(0, 0, 0, 4)));
+                foreach (var c in _buildChanges) notes.Children.Add(new TextBlock { Text = "•  " + c, Foreground = Muted, FontSize = 13, LineHeight = 19, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });
+                AddChildren(srv, Hair(), notes);
+            }
+            _pageStack.Children.Add(CardBox(srv));
+            _pageStack.Children.Add(Section("Voice dictation"));
+            var voiceChip = !_voiceLoaded ? Chip("Checking…", Muted, HoverBg) : _voiceVmInstalled ? Chip("Server ready", Good, GoodBg) : Chip("Not installed on server", Muted, HoverBg);
+            var voiceDesc = _voiceModel.Length > 0 ? $"{_voiceModel} · Run on: {_voiceRunOn}" : "Speech-to-text across your devices";
+            var runBtns = Row(0, 0, 0, 0);
+            foreach (var (val, lbl) in new[] { ("auto", "Auto"), ("local", "This PC"), ("vm", "Server"), ("mobile", "Phone") }) {
+                var on = _voiceRunOn == val;
+                var vb = Plain(Lbl(lbl, on ? Honey : Muted, 12.5, on), () => SetVoiceRunOnAsync(val), () => on, new(10, 5, 10, 5), 14);
+                vb.IsEnabled = !_voiceSaving; vb.Margin = new(4, 0, 0, 0); runBtns.Children.Add(vb);
+            }
+            var voiceCard = new StackPanel();
+            AddChildren(voiceCard, Listing("NVIDIA Parakeet voice", voiceDesc, voiceChip), Hair(),
+                new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(runBtns, Dock.Right), Lbl("Run on", Fg, 13.5) } });
+            _pageStack.Children.Add(CardBox(voiceCard));
+            if (_harnesses.Count > 0) {
+                var connect = Pill("Connect all", ConnectAllHarnessesAsync, true); connect.Margin = new(0, 8, 0, 0);
+                _pageStack.Children.Add(DockPair(connect, Dock.Right, Section("Connected coding harnesses")));
+                var rows = new StackPanel();
+                foreach (var h in _harnesses) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    var state = Row(0, 0, 0, 0);
+                    if (!h.Installed) state.Children.Add(Lbl("Not installed", Faint, 12.5));
+                    if (h.Mcp) state.Children.Add(Chip("MCP", Good, GoodBg));
+                    if (h.Hooks) { var k = Chip("Hooks", Good, GoodBg); k.Margin = new(6, 0, 0, 0); state.Children.Add(k); }
+                    rows.Children.Add(new DockPanel { Height = 48, Margin = new(14, 0, 14, 0), Children = { Docked(state, Dock.Right), Lbl(h.Name, h.Installed ? Fg : Faint, 14) } });
+                }
+                _pageStack.Children.Add(CardBox(rows));
+            }
+            if (_nodes.Count > 0) {
+                _pageStack.Children.Add(Section("Connected devices"));
+                var rows = new StackPanel();
+                foreach (var n in _nodes) {
+                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                    FrameworkElement state = _now - n.Seen < 90_000 ? (FrameworkElement)Chip("Connected", Good, GoodBg) : Lbl(Ago(_now, n.Seen), Faint, 12.5);
+                    rows.Children.Add(new DockPanel { Height = 48, Margin = new(14, 0, 14, 0), Children = { Docked(state, Dock.Right), Lbl(n.Name.Length == 0 ? n.Kind : n.Name, Fg, 14) } });
+                }
+                _pageStack.Children.Add(CardBox(rows));
+            }
+        } else if (_page == "accounts") {
+            _pageStack.Children.Add(Section("On Hive Server"));
+            var rows = new StackPanel();
+            foreach (var p in _providers) {
+                if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                var box = new StackPanel { Margin = new(14, 12, 14, 12) };
+                var right = Row(0, 0, 0, 0);
+                if (p.SignedIn) {
+                    if (p.IsDefault) right.Children.Add(Chip("Default", Honey, HoneyBg)); else right.Children.Add(Pill("Set default", () => SetDefaultProviderAsync(p.Id)));
+                    var ok = Chip("Signed in", Good, GoodBg); ok.Margin = new(8, 0, 0, 0); right.Children.Add(ok);
+                } else if (p.Installed && p.Detail != "Checking…") right.Children.Add(Pill(p.Pending ? "Retry" : "Sign in", () => LoginProviderAsync(p.Id), true));
+                var names = new StackPanel(); AddChildren(names, Lbl(p.Label, Fg, 14, true), Lbl(p.Detail, Faint, 12, m: new(0, 2, 0, 0)));
+                box.Children.Add(DockPair(right, Dock.Right, names));
+                if (p.Pending) {
+                    var more = Row(0, 10, 0, 0);
+                    if (p.LoginUrl.Length > 0) more.Children.Add(Pill("Open sign-in page", () => { OpenUrl(p.LoginUrl); return Task.CompletedTask; }));
+                    if (p.LoginCode.Length > 0) more.Children.Add(new TextBox { Text = $"Code: {p.LoginCode}", IsReadOnly = true, Background = Brushes.Transparent, BorderThickness = new(0), Foreground = Honey, FontFamily = Mono, FontSize = 13, Margin = new(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+                    if (more.Children.Count > 0) box.Children.Add(more);
+                    if (p.NeedsCode) {
+                        var code = Edit(13.5); code.Text = _authCodes.GetValueOrDefault(p.Id, ""); code.TextChanged += (_, _) => _authCodes[p.Id] = code.Text;
+                        code.KeyDown += async (_, a) => { if (a.Key == Key.Enter) await SubmitAccountCodeAsync(p.Id, code.Text); };
+                        var submit = Pill("Submit", () => SubmitAccountCodeAsync(p.Id, code.Text), true); submit.Margin = new(8, 0, 0, 0);
+                        var line = DockPair(submit, Dock.Right, Field(code, "Paste sign-in code or callback URL…")); line.Margin = new(0, 10, 0, 0); box.Children.Add(line);
+                    }
+                }
+                if (p.LoginError.Length > 0) box.Children.Add(new TextBlock { Text = p.LoginError, Foreground = Alert, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 8, 0, 0) });
+                rows.Children.Add(box);
+            }
+            _pageStack.Children.Add(CardBox(rows));
+            var share = CardBox(new DockPanel { Height = 52, Margin = new(14, 0, 14, 0), Children = { Docked(Pill("Connect", ConnectAllHarnessesAsync), Dock.Right), Lbl("Share Hive’s rules and Data with local CLIs", Fg, 14) } });
+            share.Margin = new(0, 12, 0, 0); _pageStack.Children.Add(share);
+        }
+    }
+}

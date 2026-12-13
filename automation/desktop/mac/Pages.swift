@@ -306,6 +306,17 @@ struct HomeView: View {
                 HStack(spacing: 8) {
                     VoiceMic(target: .idea)
                     Spacer()
+                    if !s.calendarConnected {
+                        Button { s.connectAppleCalendar() } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "calendar").font(.system(size: 10.5))
+                                Text("Connect Calendar").font(inter(11.5, .medium))
+                            }
+                            .foregroundStyle(Ink.muted).padding(.horizontal, 9).frame(height: 24)
+                            .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                            .contentShape(Capsule())
+                        }.buttonStyle(HandPlain()).help("Grant Calendar & Reminders access for Reflect nudges")
+                    }
                     if !s.notes.isEmpty {
                         Button("Reflect") { s.reflectOnNotes() }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted).help("Suggest 1-tap actions from your notes, sleep rhythm & calendar")
                     }
@@ -330,6 +341,7 @@ struct HomeView: View {
                     Hair()
                 }
                 VoiceStatus(target: .idea).padding(.horizontal, 24)
+                // @hive-rule:R5
                 TextEditor(text: $s.idea)
                     .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
                     .padding(.horizontal, 28).padding(.vertical, 18)
@@ -338,6 +350,7 @@ struct HomeView: View {
             }.background(Ink.bg)
         }
         .onAppear {
+            s.refreshCalendarStatus()
             if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
         }
         .onChange(of: s.notes.count) { _, _ in
@@ -614,6 +627,16 @@ struct AppsPage: View {
 
 struct DevicesPage: View {
     @ObservedObject var s: IdeStore
+    @State private var voice = IdeStore.shared.voiceSettings
+    @State private var savingVoice = false
+    private func saveVoice(runOn: String? = nil, autoPaste: Bool? = nil) {
+        guard !savingVoice else { return }
+        savingVoice = true
+        Task {
+            voice = await s.saveVoiceSettings(runOn: runOn, autoPaste: autoPaste)
+            savingVoice = false
+        }
+    }
     private func icon(_ kind: String) -> String {
         let k = kind.lowercased()
         return k.contains("phone") || k.contains("android") ? "iphone" : k.contains("browser") ? "globe" : k.contains("vm") || k.contains("server") ? "server.rack" : k.contains("win") ? "pc" : k.contains("wear") ? "applewatch" : "laptopcomputer"
@@ -633,6 +656,39 @@ struct DevicesPage: View {
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }.onAppear { if s.pairTicket.isEmpty { s.loadPairTicket(rotate: false) } }
+            SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
+            Card {
+                let localReady = VoiceEngine.shared.localReady
+                let vmReady = voice.vmInstalled == true
+                let ready = localReady || vmReady
+                let statusText = localReady ? (vmReady ? "Local & Server ready" : "Local Parakeet ready") : (vmReady ? "Server Parakeet ready" : "Local model not installed")
+                let routeControls = HStack(spacing: 6) {
+                    Text("Run on:").font(inter(12)).foregroundStyle(Ink.faint)
+                    filterPill("Local", active: voice.runOn == "local") { saveVoice(runOn: "local") }.disabled(savingVoice)
+                    filterPill("Server", active: voice.runOn == "vm") { saveVoice(runOn: "vm") }.disabled(savingVoice)
+                    Button { saveVoice(autoPaste: !voice.autoPaste) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: voice.autoPaste ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 13)).foregroundStyle(voice.autoPaste ? Ink.honey : Ink.faint)
+                            Text("Auto-paste").font(inter(12.5, .medium)).foregroundStyle(Ink.text)
+                        }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).disabled(savingVoice)
+                }
+                let voiceInfo = HStack(spacing: 12) {
+                    Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Parakeet dictation").font(inter(14, .medium))
+                            Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover)
+                        }
+                        Text("\(statusText) · Route: \(voice.runOn == "vm" ? "Server" : voice.runOn == "local" ? "Local" : "Auto")").font(inter(12)).foregroundStyle(Ink.faint)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { voiceInfo; Spacer(minLength: 8); routeControls }
+                    VStack(alignment: .leading, spacing: 10) { voiceInfo; routeControls.padding(.leading, 36) }
+                }.padding(.horizontal, 14).padding(.vertical, 12)
+            }
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
                 HStack(spacing: 12) {
@@ -738,7 +794,7 @@ struct DevicesPage: View {
                     }
                 }
             }
-        }.onAppear { s.scanHarnesses(); s.loadChangelog() }
+        }.onAppear { s.scanHarnesses(); s.loadChangelog(); Task { voice = await s.loadVoiceSettings() } }
     }
 }
 

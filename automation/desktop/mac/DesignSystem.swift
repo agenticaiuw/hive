@@ -56,6 +56,7 @@ struct FilterField: View {
     }
 }
 
+// @hive-rule:R165
 struct HandCursorModifier: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     @State private var pushed = false

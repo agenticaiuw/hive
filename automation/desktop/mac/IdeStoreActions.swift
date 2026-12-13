@@ -490,8 +490,9 @@ extension IdeStore {
     func dismissTcc() { tccDismissed = true; if appBuild != 0 { defaults.set(appBuild, forKey: "tcc.dismissed") } }
     func openPrivacySettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)") { NSWorkspace.shared.open(url) } }
 
-    func decide(_ a: ApprovalItem, action: String, comment: String) async -> Bool {
-        let body: [String: Any] = ["action": action, "approved": action == "approve", "comment": comment]
+    func decide(_ a: ApprovalItem, action: String, comment: String, alwaysAllow: Bool = false) async -> Bool {
+        var body: [String: Any] = ["action": action, "decision": action, "approved": action == "approve", "comment": comment]
+        if alwaysAllow && action == "approve" { body["always_allow"] = true }
         guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { return false }
         if result["status"] as? String != "pending" { approvals.removeAll { $0.id == a.id } }
         refreshState()
@@ -692,12 +693,46 @@ extension IdeStore {
     func recordLifePulse(_ event: String) {
         Task { _ = await api("POST", "/api/life/sync", body: ["kind": "life_pulse", "event": event, "at": Int64(Date().timeIntervalSince1970 * 1000)]) }
     }
+    func saveVoiceSettings(runOn: String? = nil, autoPaste: Bool? = nil) async -> VoiceSettings {
+        var body: [String: Any] = [:]
+        if let runOn { body["run_on"] = runOn }
+        if let autoPaste { body["auto_paste"] = autoPaste }
+        if let status = await api("POST", "/api/voice/settings", body: body) as? [String: Any] {
+            voiceSettings = VoiceSettings(status)
+        }
+        return voiceSettings
+    }
+    func refreshCalendarStatus() {
+        let granted = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            || EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        if calendarConnected != granted { calendarConnected = granted }
+    }
+    func connectAppleCalendar() {
+        Task {
+            let store = EKEventStore()
+            let evOk = (try? await store.requestFullAccessToEvents()) ?? false
+            let remOk = (try? await store.requestFullAccessToReminders()) ?? false
+            refreshCalendarStatus()
+            if evOk || remOk || calendarConnected {
+                lastCalendarSync = .distantPast
+                syncAppleCalendarOverlay()
+                flash("Calendar connected")
+            } else {
+                flash("Allow Calendar/Reminders access in System Settings")
+                if EKEventStore.authorizationStatus(for: .event) == .denied,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
     func syncAppleCalendarOverlay() {
-        guard Date().timeIntervalSince(lastCalendarSync) > 300 else { return }
-        lastCalendarSync = Date()
         let evOk = EKEventStore.authorizationStatus(for: .event) == .fullAccess
         let remOk = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        if calendarConnected != (evOk || remOk) { calendarConnected = evOk || remOk }
         guard evOk || remOk else { return }
+        guard Date().timeIntervalSince(lastCalendarSync) > 300 else { return }
+        lastCalendarSync = Date()
         Task.detached(priority: .utility) {
             let store = EKEventStore(), iso = ISO8601DateFormatter(), now = Date()
             var events: [[String: Any]] = [], reminders: [[String: Any]] = []
