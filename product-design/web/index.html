@@ -213,6 +213,10 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .notes-bar { display:flex; align-items:center; gap:8px; padding:6px 14px; border-bottom:1px solid var(--line); }
 .notes-bar .mic { color:var(--muted); height:26px; width:26px; padding:0; display:grid; place-items:center; }
 .notes-bar .end-grp { margin-left:auto; display:flex; align-items:center; gap:8px; }
+.nudge-bar { display:flex; align-items:center; gap:10px; padding:8px 16px; border-bottom:1px solid var(--line); background:var(--surface); }
+.nudge-bar > span { flex:1; min-width:0; display:flex; flex-direction:column; gap:1px; }
+.nudge-bar b { font-size:12.5px; font-weight:550; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.nudge-bar small { font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #idea-text { flex:1; width:100%; max-width:740px; margin:0 auto; padding:20px 28px; border:0; resize:none; background:none; outline:none; font:400 15px/1.6 var(--sans); color:var(--fg); }
 #idea-note { padding:0 28px; font-size:12px; color:var(--faint); }
 .notes-back-mob { display:none; }
@@ -287,6 +291,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
           <button type="button" id="note-mic" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg></button>
           <span class="end-grp" id="note-hand-wrap"></span>
         </div>
+        <div id="nudge-bar" class="nudge-bar" hidden></div>
         <div id="idea-note" role="status"></div>
         <textarea id="idea-text" aria-label="Note"></textarea>
       </div>
@@ -751,17 +756,73 @@ const noteText = o => String(o?.data?.text || o?.title || '');
 const noteById = id => (state.notes || []).find(o => o.id === id);
 const firstLine = (s, fb) => (String(s || '').split('\n').map(l => l.trim()).find(Boolean) || fb).slice(0, 240);
 let activeNoteId = null, noteSaveTimer = null, noteFilter = '', armedDelNote = null, noteEditingMob = false;
+const readLS = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || '') ?? d; } catch { return d; } };
+const writeLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+function saveNotesCache() { writeLS('hive.notes.v1', (state.notes || []).slice(0, 200)); }
+function mergeOfflineNotes(server) {
+  const q = readLS('hive.notes.q', []); if (!q.length) return server;
+  const map = new Map((server || []).map(n => [n.id, n]));
+  for (const op of q) {
+    if (op.op === 'delete') map.delete(op.id);
+    else map.set(op.id, { id: op.id, kind: 'note', scope: '', status: 'open', title: firstLine(op.text, ''), updated: op.updated || Date.now(), data: { text: op.text } });
+  }
+  return [...map.values()].sort((a, b) => (b.updated - a.updated) || (b.id - a.id));
+}
+async function flushOfflineNotes() {
+  const q = readLS('hive.notes.q', []); if (!q.length) return;
+  const rest = [];
+  for (const op of q) {
+    try {
+      if (op.op === 'create') {
+        const r = await api('/api/objects', { kind: 'note', scope: '', status: 'open', title: firstLine(op.text, ''), data: { text: op.text } });
+        if (r?.id && activeNoteId === op.id) activeNoteId = r.id;
+      } else if (op.op === 'patch' && op.id > 0) {
+        await api(`/api/objects/${op.id}`, { title: firstLine(op.text, ''), data: { text: op.text } }, 'PATCH');
+      } else if (op.op === 'delete' && op.id > 0) {
+        await api(`/api/objects/${op.id}`, undefined, 'DELETE');
+      }
+    } catch { rest.push(op); }
+  }
+  writeLS('hive.notes.q', rest);
+}
 async function persistNote(id, text, selectIfCreated) {
-  const title = firstLine(text, '');
+  const title = firstLine(text, ''), now = Date.now();
   if (id) {
     const ex = noteById(id); if (ex && noteText(ex) === text) return;
-    await api(`/api/objects/${id}`, { title, data: { ...(ex?.data || {}), text } }, 'PATCH').catch(e => note(e.message));
-    tick();
+    try {
+      if (id < 0) throw new Error('offline');
+      await api(`/api/objects/${id}`, { title, data: { ...(ex?.data || {}), text } }, 'PATCH'); tick();
+    } catch {
+      const local = { ...(ex || { id, kind: 'note', scope: '', status: 'open' }), title, updated: now, data: { ...(ex?.data || {}), text } };
+      state.notes = [local, ...(state.notes || []).filter(n => n.id !== id)]; saveNotesCache();
+      writeLS('hive.notes.q', [...readLS('hive.notes.q', []).filter(x => x.id !== id), { op: id < 0 ? 'create' : 'patch', id, text, updated: now }]);
+      renderNotesPane();
+    }
   } else if (text.trim()) {
-    const r = await api('/api/objects', { kind: 'note', scope: '', status: 'open', title, data: { text } }).catch(e => { note(e.message); return null; });
-    if (r?.id && selectIfCreated && activeNoteId === null) activeNoteId = r.id;
-    tick();
+    try {
+      const r = await api('/api/objects', { kind: 'note', scope: '', status: 'open', title, data: { text } });
+      if (r?.id && selectIfCreated && activeNoteId === null) activeNoteId = r.id;
+      tick();
+    } catch {
+      const lid = Math.min(-1, ...(state.notes || []).map(n => n.id - 1));
+      state.notes = [{ id: lid, kind: 'note', scope: '', status: 'open', title, updated: now, data: { text } }, ...(state.notes || [])];
+      if (selectIfCreated && activeNoteId === null) activeNoteId = lid;
+      saveNotesCache();
+      writeLS('hive.notes.q', [...readLS('hive.notes.q', []), { op: 'create', id: lid, text, updated: now }]);
+      renderNotesPane();
+    }
   }
+}
+async function reflectNotes(btn) {
+  if (btn) btn.disabled = true;
+  const recent = (state.notes || []).filter(n => n.status !== 'done').slice(0, 20).map(n => `- #${n.id}: ${noteText(n).slice(0, 400)}`).join('\n');
+  await api('/api/requests', { text: `Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind="nudge", status="open") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n${recent}`, node: 'dashboard' }).then(() => note('Reflecting on your notes & rhythm…'), e => note(e.message));
+  if (btn) btn.disabled = false;
+}
+async function actNudge(id, dismiss) {
+  state.nudges = (state.nudges || []).filter(x => x.id !== id); renderNotesPane();
+  await api('/api/life/act', { id, mode: dismiss ? 'dismiss' : 'do', node: 'dashboard' }).catch(e => note(e.message));
+  tick();
 }
 function selectNote(id) {
   const prevId = activeNoteId, prevText = $('#idea-text').value;
@@ -807,8 +868,14 @@ function renderNotesPane() {
   }
   listEl.innerHTML = html;
   const cur = activeNoteId ? noteById(activeNoteId) : null;
-  wrap.innerHTML = cur?.status === 'handed' ? `<button type="button" class="tab" onclick="openNote(${cur.id})">${cur.data?.task_id ? `Agent #${cur.data.task_id} ›` : 'Handed ›'}</button>`
-    : draft.trim() ? `<button type="button" class="btn" onclick="handActiveNote(this)">→ Hand to Agent</button>` : '';
+  const reflectBtn = (state.notes || []).length ? `<button type="button" class="tab" onclick="reflectNotes(this)">Reflect</button>` : '';
+  wrap.innerHTML = reflectBtn + (cur?.status === 'handed' ? `<button type="button" class="tab" onclick="openNote(${cur.id})">${cur.data?.task_id ? `Agent #${cur.data.task_id} ›` : 'Handed ›'}</button>`
+    : draft.trim() ? `<button type="button" class="btn" onclick="handActiveNote(this)">→ Hand to Agent</button>` : '');
+  const nbar = $('#nudge-bar'), nd = (state.nudges || [])[0];
+  if (nbar) {
+    nbar.hidden = !nd;
+    if (nd) nbar.innerHTML = `<span><b>${esc(nd.title)}</b>${nd.data?.why ? `<small>${esc(nd.data.why)}</small>` : ''}</span><button type="button" class="btn primary" onclick="actNudge(${nd.id},false)">Do</button><button type="button" class="tab" onclick="actNudge(${nd.id},true)">Skip</button>`;
+  }
 }
 function renderHome() {
   const aps = state.approvals || [], needs = [], active = [], paused = [], done = [], now = state.now || Date.now();
@@ -1175,7 +1242,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
@@ -1222,9 +1289,18 @@ addEventListener('keydown', e => {
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('#search kbd').textContent = 'Ctrl K';
 
 async function tick() {
-  try { state = await api('/api/state?view=dashboard'); offline = ''; indexTasks(); renderTop(); } catch (e) { offline = e.message || String(e); }
+  try {
+    await flushOfflineNotes();
+    const s = await api('/api/state?view=dashboard');
+    s.notes = mergeOfflineNotes(s.notes || []);
+    state = s; saveNotesCache(); offline = ''; indexTasks(); renderTop();
+  } catch (e) {
+    if (!(state.notes || []).length) state.notes = readLS('hive.notes.v1', []);
+    offline = e.message || String(e);
+  }
   renderBar(); refresh();
 }
+addEventListener('online', () => tick());
 function linkedTask() {
   if (location.hash !== '#tasks') return Number(location.hash.match(/^#task=(\d+)$/)?.[1]);
   history.replaceState(null, '', location.pathname + location.search);
