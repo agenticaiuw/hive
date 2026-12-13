@@ -578,6 +578,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             let _ = ops::put_object(hive, &obj);
             Res::json(&json!({"ok": true, "folder": folder, "findings": findings}))
         }
+        ("GET", ["api", "audit", "eggbot"]) => Res::json(&ops::eggbot_report(hive)),
+        ("GET", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_export(hive, req.q("since").parse::<i64>().unwrap_or(0))),
+        ("POST", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_import(hive, &b)),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
         ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
@@ -596,7 +599,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 if !raw.is_empty() {
                     let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
                     if let Some(row) = hive.db.get(
-                        "select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)) and t.status='working' order by t.updated desc, t.id desc limit 1",
+                        "select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)) and t.status in ('working','open','idle') order by t.updated desc, t.id desc limit 1",
                         args!(raw, bare),
                     ) {
                         tid = row["id"].as_i64().unwrap_or(0);
@@ -672,6 +675,25 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                     if let Ok(created) = ops::put_object(hive, &json!({"kind": "note", "scope": "", "status": "open", "title": title, "data": {"text": merged, "merged_from": ids}})) {
                         result["note_id"] = created["id"].clone();
                         for old_id in ids { let _ = ops::update_object(hive, old_id, &json!({"status": "done"})); }
+                    }
+                }
+                "calendar_block" | "reminder" => {
+                    let apple_act = if act == "calendar_block" { "add_event" } else { "add_reminder" };
+                    let title = { let t = s(&data["title"]); if t.is_empty() { s(&row["title"]) } else { t } };
+                    let mut a_args = json!({"action": apple_act, "title": title, "notes": s(&data["why"])});
+                    if act == "calendar_block" {
+                        if !s(&data["start"]).is_empty() { a_args["start"] = json!(s(&data["start"])); }
+                        if !s(&data["end"]).is_empty() { a_args["end"] = json!(s(&data["end"])); }
+                    } else if !s(&data["due"]).is_empty() {
+                        a_args["due"] = json!(s(&data["due"]));
+                    }
+                    match hive.call_device_tool("mac_apple", &a_args, "life-nudge") {
+                        Ok((txt, _)) => { result["apple"] = json!(txt); }
+                        Err(e) => {
+                            let _ = ops::put_object(hive, &json!({"kind": "calendar_pending", "scope": "", "status": "open", "title": title, "data": a_args}));
+                            result["queued_for_mac"] = json!(true);
+                            result["note"] = json!(e);
+                        }
                     }
                 }
                 _ => {}

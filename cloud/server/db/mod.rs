@@ -1,0 +1,210 @@
+//! Hive's one database: requests, projects, tasks, agents, messages, rules, generalized structured objects, FTS5 memory, nodes, calls, files, log.
+use rusqlite::types::{Value as Sql, ValueRef};
+use rusqlite::{params_from_iter, Connection};
+use serde_json::{json, Map, Value};
+use std::sync::Mutex;
+
+pub const SCHEMA: &str = "
+create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
+create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
+create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
+create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
+create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
+create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
+create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
+create table if not exists log(id integer primary key, at integer, agent_id integer, task_id integer, request_id integer, who text, text text);
+create table if not exists nodes(id text primary key, kind text, name text, display_name text, notes text default '', tools text default '[]', seen integer, version text);
+create table if not exists calls(id integer primary key, node text, tool text, args text, status text default 'queued', result text, agent_id integer, at integer);
+create table if not exists tokens(hash text primary key, node text, node_id text default '', at integer);
+create table if not exists memory(id integer primary key, tier text not null, key text default '', title text default '', value text default '', meta text default '{}', uses integer default 0, fails integer default 0, verified_at integer default 0, updated integer default 0);
+create virtual table if not exists memory_fts using fts5(tier, ref_id unindexed, key_or_host, body, tokenize='porter unicode61');
+create table if not exists objects(id integer primary key, kind text not null, scope text not null default '', status text not null default 'open', title text not null default '', when_json text not null default '', check_cmd text not null default '', data_json text not null default '{}', view_html text not null default '', created integer not null, updated integer not null);
+create virtual table if not exists objects_fts using fts5(kind, ref_id unindexed, scope, title, body, tokenize='porter unicode61');
+create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
+create index if not exists log_agent on log(agent_id, id);
+create index if not exists log_task on log(task_id, id);
+create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
+create index if not exists tasks_request on tasks(request_id, id);
+create index if not exists tasks_status on tasks(status);
+create index if not exists messages_pair on messages(from_task, to_task, id);
+create index if not exists messages_inbox on messages(to_agent, kind, seen);
+create index if not exists memory_tier_key on memory(tier, key);
+create index if not exists approvals_status on approvals(status, at);
+create index if not exists calls_agent_status on calls(agent_id, status);
+create index if not exists calls_node_status on calls(node, status, id);
+create index if not exists objects_kind_scope on objects(kind, scope, status, updated desc);
+";
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+pub struct Db(Mutex<Connection>);
+
+fn to_sql(v: &Value) -> Sql {
+    match v {
+        Value::Null => Sql::Null,
+        Value::Bool(b) => Sql::Integer(*b as i64),
+        Value::Number(n) => n.as_i64().map(Sql::Integer).unwrap_or_else(|| Sql::Real(n.as_f64().unwrap_or(0.0))),
+        Value::String(s) => Sql::Text(s.clone()),
+        other => Sql::Text(other.to_string()),
+    }
+}
+
+fn from_sql(v: ValueRef) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+        ValueRef::Blob(b) => json!(format!("<{} bytes>", b.len())),
+    }
+}
+
+#[macro_export]
+macro_rules! args { ($($x:expr),* $(,)?) => { &[$(serde_json::json!($x)),*][..] }; }
+
+impl Db {
+    pub fn open(path: &str) -> Db {
+        if let Some(p) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).ok();
+        }
+        let c = Connection::open(path).expect("open database");
+        c.execute_batch("pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
+        c.execute_batch(SCHEMA).expect("schema");
+        for sql in [
+            "alter table approvals add column detail text default ''",
+            "alter table tasks add column external_ref text default ''",
+            "alter table tasks add column progress text default ''",
+            "alter table tasks add column provider text default ''",
+            "alter table tasks add column model text default ''",
+            "alter table tasks add column effort text default ''",
+            "alter table tasks add column mode text default 'worker'",
+            "alter table tasks add column view_html text default ''",
+            "alter table tasks add column view_state text default '{}'",
+            "alter table tasks add column view_rev integer default 0",
+            "alter table apps add column meta text default '{}'",
+            "alter table projects add column path text default ''",
+            "alter table projects add column node text default ''",
+            "alter table nodes add column display_name text",
+            "alter table tokens add column node_id text default ''",
+            "alter table rules add column check_cmd text default ''",
+            "alter table rules add column when_json text default ''",
+            "alter table rules add column hits integer default 0",
+            "alter table rules add column fails integer default 0",
+            "alter table rules add column last_hit integer default 0",
+            "alter table rules add column overrides integer default 0",
+            "alter table tasks add column depends_on_json text default ''",
+        ] {
+            c.execute_batch(sql).ok();
+        }
+        // Only planner-dispatched worker messages carried a request ID. Direct owner
+        // replies use request_id=0. Repair their historical attribution as well.
+        c.execute_batch(
+            "update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0",
+        )
+        .expect("repair message authors");
+        let db = Db(Mutex::new(c));
+        crate::memory::sync_fts(&db);
+        db
+    }
+
+    pub fn save_usage(&self, thread: &str, agent: i64, usage: &Value) {
+        if !usage["totalTokens"].is_number() || thread.is_empty() {
+            return;
+        }
+        if agent == 0 {
+            self.run("insert or ignore into agents(id,kind,role,name,status,at,updated) values(0,'orchestrator','orchestrator','orchestrator','system',?,?)", args!(now(), now()));
+        }
+        let mut map = self
+            .get("select usage from agents where id=?", args!(agent))
+            .and_then(|r| r["usage"].as_str().and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok()))
+            .unwrap_or_default();
+        map.insert(
+            thread.into(),
+            json!({
+                "total": usage["totalTokens"].as_i64().unwrap_or(0),
+                "input": usage["inputTokens"].as_i64().unwrap_or(0),
+                "output": usage["outputTokens"].as_i64().unwrap_or(0),
+                "cached": usage["cachedInputTokens"].as_i64().unwrap_or(0)
+            }),
+        );
+        self.run("update agents set usage=? where id=?", args!(Value::Object(map).to_string(), agent));
+    }
+
+    pub fn usage_for(&self, agent: i64) -> Option<Value> {
+        let raw = self.get("select usage from agents where id=?", args!(agent))?.get("usage")?.as_str()?.to_string();
+        let map = serde_json::from_str::<Map<String, Value>>(&raw).ok()?;
+        if map.is_empty() {
+            return None;
+        }
+        let sum = |k: &str| map.values().map(|v| v[k].as_i64().unwrap_or(0)).sum::<i64>();
+        Some(json!({ "total": sum("total"), "input": sum("input"), "output": sum("output"), "cached": sum("cached") }))
+    }
+
+    pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {
+        let c = self.0.lock().unwrap();
+        let Ok(mut st) = c.prepare(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return vec![] };
+        let names: Vec<String> = st.column_names().into_iter().map(String::from).collect();
+        let out = match st.query_map(params_from_iter(args.iter().map(to_sql)), |r| {
+            let mut m = Map::new();
+            for (i, n) in names.iter().enumerate() {
+                m.insert(n.clone(), from_sql(r.get_ref(i)?));
+            }
+            Ok(Value::Object(m))
+        }) {
+            Ok(rows) => rows.flatten().collect(),
+            Err(e) => {
+                eprintln!("sql {sql}: {e}");
+                vec![]
+            }
+        };
+        out
+    }
+
+    pub fn get(&self, sql: &str, args: &[Value]) -> Option<Value> {
+        self.all(sql, args).into_iter().next()
+    }
+
+    pub fn run(&self, sql: &str, args: &[Value]) -> i64 {
+        let c = self.0.lock().unwrap();
+        match c.execute(sql, params_from_iter(args.iter().map(to_sql))) {
+            Ok(_) => c.last_insert_rowid(),
+            Err(e) => {
+                eprintln!("sql {sql}: {e}");
+                0
+            }
+        }
+    }
+
+    pub fn vacuum_into(&self, path: &std::path::Path) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute_batch(&format!("VACUUM INTO '{}'", path.to_string_lossy().replace('\'', "''")))
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub use hive_protocol::{canonical_folder, folder_matches, infer_project as infer_project_from_folder};
+
+pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> bool {
+    let Some((kind, val)) = scope.split_once(':') else { return scope.is_empty() };
+    let val = val.trim();
+    match kind {
+        "project" => !project.is_empty() && project.eq_ignore_ascii_case(val),
+        "node" => nodes.iter().any(|n| n == val),
+        "site" => {
+            let (s, v) = (site.trim_start_matches("www."), val.trim_start_matches("www."));
+            !s.is_empty() && (s == v || s.ends_with(&format!(".{v}")) || s.starts_with(v))
+        }
+        "app" => !app.is_empty() && app.eq_ignore_ascii_case(val),
+        "folder" => folder_matches(folder, val),
+        _ => false,
+    }
+}
+
+
+pub mod memory;
+pub mod ops;

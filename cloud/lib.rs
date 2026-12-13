@@ -789,6 +789,7 @@ pub mod rules {
         let prose: Vec<&Value> = rows.iter().filter(|x| {
             (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
                 && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
+                && x["noisy"].as_bool() != Some(true)
                 && !is_jit_rule(x)
         }).collect();
         let jit_hidden = rows.iter().filter(|x| {
@@ -875,6 +876,7 @@ pub mod rules {
         None
     }
 
+    // @hive-rule:R4
     pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
         let low = cmd.to_ascii_lowercase();
         for key in ["anthropic_api_key=", "openai_api_key=", "gemini_api_key=", "xai_api_key="] {
@@ -906,9 +908,18 @@ pub mod rules {
     }
 
     pub fn is_verify_command(cmd: &str) -> bool {
-        let low = cmd.to_ascii_lowercase();
-        ["cargo test", "cargo check", "cargo clippy", "cargo build", "swiftc", "chat.test.sh", "node --test", "npm test", "pytest", "go test", "dotnet build", "dotnet test", "jest", "vitest", "privacy.test.mjs", "browser.test.cjs", "browser_read", "browser_screenshot", "mac_screenshot"]
-            .iter().any(|k| low.contains(k))
+        const VERIFY_CMDS: &[&str] = &[
+            "cargo test", "cargo clippy", "swiftc", "chat.test.sh", "node --test", "npm test", "pytest",
+            "go test", "dotnet test", "jest", "vitest", "privacy.test.mjs", "browser.test.cjs",
+            "chat.test.cjs", "browser_verify", "browser_read", "browser_screenshot", "mac_screenshot",
+        ];
+        cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {
+            let s = seg.trim().to_ascii_lowercase();
+            if s.is_empty() || s.starts_with("echo ") || s.starts_with("printf ") || s.starts_with('#') {
+                return false;
+            }
+            VERIFY_CMDS.iter().any(|k| s == *k || s.starts_with(&format!("{k} ")) || s.contains(&format!("/{k}")) || s.starts_with(&format!("bash {k}")) || s.starts_with(&format!("sh {k}")))
+        })
     }
 
     pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), String> {
@@ -1194,20 +1205,54 @@ pub mod rules {
         findings
     }
 
+    pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
+        let mut files = Vec::new();
+        let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
+        let out = Command::new("git").args(["-C", folder, "diff", "--name-only", ref_arg]).output()
+            .ok().filter(|o| o.status.success())
+            .or_else(|| Command::new("git").args(["-C", folder, "diff", "--name-only"]).output().ok());
+        if let Some(o) = out {
+            for l in String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if !files.iter().any(|x| x == l) { files.push(l.to_string()); }
+            }
+        }
+        if let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
+            for l in String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if !files.iter().any(|x| x == l) { files.push(l.to_string()); }
+            }
+        }
+        files
+    }
+
     pub fn diff_risk_tier(folder: &str) -> (u8, String, Vec<String>) {
-        let Ok(o) = Command::new("git").args(["-C", folder, "diff", "HEAD", "--numstat"]).output() else { return (0, String::new(), vec![]); };
+        diff_risk_tier_from(folder, "HEAD")
+    }
+
+    pub fn diff_risk_tier_from(folder: &str, base_ref: &str) -> (u8, String, Vec<String>) {
+        let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
+        let Ok(o) = Command::new("git").args(["-C", folder, "diff", ref_arg, "--numstat"]).output() else { return (0, String::new(), vec![]); };
         let (mut added, mut deleted, mut files, mut sensitive) = (0usize, 0usize, Vec::new(), false);
+        let is_sens = |f: &str| {
+            let low = f.to_ascii_lowercase();
+            is_protected_path(f) || ["db.rs", "ops.rs", "p2p", "auth", "cred", "vm.rs", "migration", ".github/workflows"].iter().any(|k| low.contains(k))
+        };
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let mut cols = line.split('\t');
             let a = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
             let d = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
             let Some(f) = cols.next().filter(|s| !s.is_empty()) else { continue };
             added += a; deleted += d;
-            let low = f.to_ascii_lowercase();
-            if is_protected_path(f) || ["db.rs", "p2p", "auth", "cred", "vm.rs", "migration", ".github/workflows"].iter().any(|k| low.contains(k)) {
-                sensitive = true;
-            }
+            if is_sens(f) { sensitive = true; }
             files.push(f.to_string());
+        }
+        if let Ok(u) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
+            for f in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if files.iter().any(|x| x == f) { continue; }
+                let lines = std::fs::read_to_string(Path::new(folder).join(f)).map(|s| s.lines().count()).unwrap_or(0);
+                added += lines;
+                if is_sens(f) { sensitive = true; }
+                files.push(f.to_string());
+            }
         }
         if files.is_empty() { return (0, String::new(), files); }
         let stat = format!("+{} -{} across {} file{}", added, deleted, files.len(), if files.len() == 1 { "" } else { "s" });
@@ -1338,7 +1383,7 @@ pub mod sync {
 
     pub fn is_safe_rel(rel: &str) -> bool {
         let r = rel.trim();
-        if r.is_empty() || r.starts_with('/') || r.starts_with('\\') || r.contains('\\') || r.contains(':') {
+        if r.is_empty() || r.starts_with('/') || r.starts_with('\\') || r.contains('\\') || r.contains(':') || r.contains('\0') {
             return false;
         }
         let low = r.to_ascii_lowercase();
@@ -1475,6 +1520,27 @@ pub mod sync {
             assert_eq!(std::fs::read_to_string(dst.join("new_note.txt")).unwrap(), "hello world");
             assert!(!dst.join(".env").exists() && !root.join("escape.txt").exists());
             std::fs::remove_dir_all(&root).ok();
+        }
+
+        proptest::proptest! {
+            #[test]
+            fn prop_b64_roundtrip_and_safe_rel_and_glob_never_panic(
+                raw in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+                rel in ".*",
+                glob in "[a-zA-Z0-9_./*{},|?-]{0,40}",
+                path in "[a-zA-Z0-9_./-]{0,40}",
+            ) {
+                let enc = crate::b64::encode(&raw);
+                proptest::prop_assert_eq!(crate::b64::decode(&enc), Some(raw));
+                if is_safe_rel(&rel) {
+                    let r = rel.trim();
+                    proptest::prop_assert!(!r.is_empty() && !r.starts_with('/') && !r.starts_with('\\') && !r.split('/').any(|s| s == "..") && !r.contains('\0'));
+                }
+                let _ = crate::rules::glob_matches(&glob, &path);
+                if !path.is_empty() {
+                    proptest::prop_assert!(crate::rules::glob_matches(&path, &path));
+                }
+            }
         }
     }
 }

@@ -471,12 +471,14 @@ impl Hive {
         let loop_sig = crate::api::hash(&format!("{name}:{a}"));
         self.check_loop_breaker(agent, &loop_sig)?;
         if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
-            let ph = Self::one_way_hash(name, a);
-            if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
-                let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
-                let row = ops::create_approval(self, task, agent, name, action, &summary, &detail, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
-                let aid = s(&row["id"]);
-                return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+            if !ops::is_always_allowed(self, name, action) {
+                let ph = Self::one_way_hash(name, a);
+                if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
+                    let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
+                    let row = ops::create_approval(self, task, agent, name, action, &summary, &detail, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
+                    let aid = s(&row["id"]);
+                    return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+                }
             }
         }
         let res = self.tool_dispatch(name, a, agent, task);

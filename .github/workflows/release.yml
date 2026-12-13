@@ -3,7 +3,8 @@ name: release
 on:
   workflow_dispatch:
     inputs:
-      publish: { description: "Publish to latest release", type: boolean, default: true }
+      publish: { description: "Publish to release", type: boolean, default: true }
+      canary: { description: "Publish as canary prerelease instead of latest", type: boolean, default: false }
   push:
     tags: ['v*']
   schedule:
@@ -28,10 +29,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           run=true
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          ok=$(gh run list -w check.yml -L 10 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+          if [ "$ok" != "success" ]; then
+            echo "::error::Refusing to release $GITHUB_SHA without a green check.yml run."
+            run=false
+          fi
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$run" = "true" ]; then
             cur=$(gh release download latest -p version -O - 2>/dev/null | tr -d '\r\n' || true)
-            ok=$(gh run list -w check.yml -b main -L 1 --json conclusion,headSha -q ".[0] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\") | .conclusion" 2>/dev/null || true)
-            if [ "$cur" = "${GITHUB_SHA::12}" ] || [ "$ok" != "success" ]; then run=false; fi
+            if [ "$cur" = "${GITHUB_SHA::12}" ]; then run=false; fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
   mac:
@@ -143,12 +148,12 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Only the release's source archives follow the tag. GitHub refuses this token a tag move across changed workflow
-          # files, and that mustn't stop the downloads.
-          git tag -f latest && git push -f origin latest || echo "::warning::the latest tag stays where it was"
-          gh release view latest > /dev/null 2>&1 || gh release create latest --title "Hive" --notes "Automated release from main."
-          gh release upload latest out/* --clobber
-          echo "${GITHUB_SHA::12}" > version && gh release upload latest version --clobber
-          # One release, `latest`, whose files each release replaces: GitHub shows when it was first made, so its title says
-          # when these files were built.
-          gh release edit latest --title "Hive, built $(date -u '+%b %-d %H:%M UTC') from ${GITHUB_SHA::7}" --notes "Built from ${GITHUB_REF_NAME} at ${GITHUB_SHA::12}."
+          TAG=$([ "${{ inputs.canary }}" = "true" ] && echo "canary" || echo "latest")
+          PRE=$([ "$TAG" = "canary" ] && echo "--prerelease" || echo "")
+          prev=$(gh release download "$TAG" -p version -O - 2>/dev/null | tr -d '\r\n' || true)
+          log=$([ -n "$prev" ] && git log --oneline "${prev}..HEAD" -n 15 2>/dev/null || git log --oneline -n 10)
+          git tag -f "$TAG" && git push -f origin "$TAG" || echo "::warning::tag $TAG stays where it was"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" $PRE --title "Hive ($TAG)" --notes "Automated release."
+          gh release upload "$TAG" out/* --clobber
+          echo "${GITHUB_SHA::12}" > version && gh release upload "$TAG" version --clobber
+          gh release edit "$TAG" $PRE --title "Hive ($TAG), built $(date -u '+%b %-d %H:%M UTC') from ${GITHUB_SHA::7}" --notes "$(printf 'Built from %s at %s.\n\n### Changes\n%s' "${GITHUB_REF_NAME}" "${GITHUB_SHA::12}" "$log")"

@@ -1,7 +1,7 @@
 //! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Iroh P2P transport.
-mod api;
-mod db;
-mod hive;
+pub mod api;
+pub mod db;
+pub mod hive;
 mod vm;
 pub use api::{random, tools};
 pub use db::{memory, ops};
@@ -95,7 +95,7 @@ pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()
     Ok(std::thread::spawn(move || hive.run()))
 }
 
-mod http {
+pub mod http {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -170,7 +170,7 @@ mod http {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    fn parse(stream: &mut impl Read, max_body: usize) -> Option<Req> {
+    pub fn parse(stream: &mut impl Read, max_body: usize) -> Option<Req> {
         let (mut r, mut line) = (BufReader::new(stream), String::new());
         r.read_line(&mut line).ok()?;
         let mut parts = line.split_whitespace();
@@ -234,7 +234,12 @@ mod http {
     }
 
     pub fn serve(addr: &str, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) -> std::io::Result<()> {
-        for stream in TcpListener::bind(addr)?.incoming().flatten() {
+        serve_listener(TcpListener::bind(addr)?, handler);
+        Ok(())
+    }
+
+    pub fn serve_listener(listener: TcpListener, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) {
+        for stream in listener.incoming().flatten() {
             let handler = handler.clone();
             stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
             std::thread::spawn(move || {
@@ -253,7 +258,6 @@ mod http {
                 }
             });
         }
-        Ok(())
     }
 
     fn read_preamble(stream: &mut impl Read) -> Option<String> {

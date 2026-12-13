@@ -192,6 +192,17 @@ impl Hive {
                 t += &format!("\nVerified site playbook(s):\n{hint}\n");
             }
         }
+        let fmaps = ops::list_objects(self, "feature_map", "", "", "", 8);
+        let relevant_fmaps: Vec<Value> = fmaps.into_iter().filter(|o| {
+            let sc = s(&o["scope"]);
+            sc.is_empty() || crate::db::scope_applies(&sc, &nodes, &site, &app, &folder, &proj)
+        }).take(4).collect();
+        if !relevant_fmaps.is_empty() && (nodes.iter().any(|n| matches!(n.as_str(), "browser" | "mac" | "windows" | "hive")) || !folder.is_empty()) {
+            t += "\nFeature Map (authoritative UI/module locations):\n";
+            for fm in &relevant_fmaps {
+                t += &format!("- {}: {}\n", s(&fm["title"]), short(&fm["data"].to_string(), 240));
+            }
+        }
         t += "\nWhere you work:\n";
         if nodes.iter().any(|n| n == "vm" || n == "hive") {
             t += &if self.repo.is_some() {
@@ -233,21 +244,34 @@ impl Hive {
         }
     }
 
-    fn verify_diff_tier2(&self, cwd: &Path, title: &str, quote: &str) -> Option<(bool, String)> {
+    fn verify_diff_tier2(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str) -> Result<(bool, String), String> {
         if self.is_stub() {
-            return None;
+            return Ok((true, "stub".into()));
         }
-        let diff = Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "HEAD"]).output().ok()
+        let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
+        let mut diff = Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", ref_arg]).output().ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        if let Ok(u) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "ls-files", "--others", "--exclude-standard"]).output() {
+            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).take(5) {
+                if let Ok(body) = std::fs::read_to_string(cwd.join(rel)) {
+                    diff.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n{}\n", short(&body, 2_000)));
+                }
+            }
+        }
         if diff.trim().is_empty() {
-            return None;
+            return Ok((true, "empty diff".into()));
         }
         let cur = self.engine_name();
-        let eng = ["claude", "codex", "antigravity"]
-            .into_iter()
-            .filter(|&p| p != cur)
-            .chain(std::iter::once(cur))
-            .find_map(|p| self.resolve_engine(p).ok())?;
+        let eng = if std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok() {
+            self.engine.clone()
+        } else {
+            ["claude", "codex", "antigravity"]
+                .into_iter()
+                .filter(|&p| p != cur)
+                .chain(std::iter::once(cur))
+                .find_map(|p| self.resolve_engine(p).ok())
+                .ok_or_else(|| "no verifier engine available".to_string())?
+        };
         let sel = match &eng {
             Engine::Codex { .. } => PLANNER_MODEL,
             Engine::Claude { .. } => CLAUDE_PLANNER,
@@ -257,39 +281,42 @@ impl Hive {
             "type": "object", "additionalProperties": false, "required": ["approve", "issues"],
             "properties": {"approve": {"type": "boolean"}, "issues": {"type": "string"}}
         });
-        let input = format!("Task: {title}\nRequest: {}\n\nGit diff (HEAD):\n{}", short(quote, 500), short(&diff, 12_000));
-        let (v, _) = runner::plan_with_timeout(
+        let input = format!("Task: {title}\nRequest: {}\n\nGit diff ({ref_arg}):\n{}", short(quote, 500), short(&diff, 12_000));
+        let (v, _) = runner::plan_read_only(
             &eng, cwd, &self.state,
-            "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Do not run commands or edit files. Return JSON {approve, issues}.",
-            &schema, &input, None, sel, 90,
-        ).ok()?;
-        Some((v["approve"].as_bool().unwrap_or(true), s(&v["issues"])))
+            "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Return JSON {approve, issues}.",
+            &schema, &input, sel, 90,
+        )?;
+        let approve = v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?;
+        Ok((approve, s(&v["issues"])))
     }
 
-    fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
-        let edited = {
+    pub(super) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
+        let (edited, base_head) = {
             let m = self.evidence.lock().unwrap();
             let ev = m.get(&agent).cloned().unwrap_or_default();
             if let Some(hit) = gate_completion(end, &ev) {
                 return Err(hit);
             }
-            ev.edited
+            (ev.edited, ev.base_head)
         };
+        let base_ref = base_head.as_deref().unwrap_or("HEAD");
         let task_row = self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({}));
-        let cwd = self.cwd(&task_row);
+        let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
+        let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+        let ctx_folder = s(&ctx["folder"]);
+        let cwd = if !ctx_folder.trim().is_empty() && Path::new(ctx_folder.trim()).is_dir() {
+            Path::new(ctx_folder.trim()).to_path_buf()
+        } else {
+            self.cwd(&task_row)
+        };
         let cwd_str = cwd.to_string_lossy().into_owned();
         let is_git = Command::new("git")
             .args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"])
             .output()
             .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
         let diff_files: Vec<String> = if is_git {
-            let o = Command::new("git").args(["-C", &cwd_str, "diff", "--name-only", "HEAD"]).output();
-            let raw = match o {
-                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-                _ => Command::new("git").args(["-C", &cwd_str, "diff", "--name-only"]).output()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default(),
-            };
-            raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+            hive_protocol::rules::diff_files_from(&cwd_str, base_ref)
         } else {
             vec![]
         };
@@ -299,8 +326,6 @@ impl Hive {
                 format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again."),
             ));
         }
-        let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
-        let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
         let (nodes, site, app, folder, proj) = (
             self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]),
         );
@@ -336,30 +361,29 @@ impl Hive {
             if let Some(report) = hive_protocol::rules::bloat_report(&cwd_str) {
                 return Err(("anti-bloat guard", report));
             }
-            let (tier, stat, _) = hive_protocol::rules::diff_risk_tier(&cwd_str);
+            let (tier, stat, _) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
             diff_stat = stat;
             risk_tier = tier;
-            let need_verifier = tier == 2 && {
-                let mut m = self.evidence.lock().unwrap();
-                let ev = m.entry(agent).or_default();
-                if !ev.verifier_done {
-                    ev.verifier_done = true;
-                    true
-                } else {
-                    false
-                }
-            };
+            let need_verifier = tier == 2 && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done);
             if need_verifier {
-                match self.verify_diff_tier2(&cwd, &s(&task_row["title"]), &s(&task_row["quote"])) {
-                    Some((false, issues)) => {
+                match self.verify_diff_tier2(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
+                    Ok((true, _)) => {
+                        self.evidence.lock().unwrap().entry(agent).or_default().verifier_done = true;
+                        self.log(agent, task, 0, "check", "pass: verifier");
+                    }
+                    Ok((false, issues)) => {
                         self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240)));
                         return Err((
                             "tier-2 verifier rejected",
                             format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."),
                         ));
                     }
-                    _ => {
-                        self.log(agent, task, 0, "check", "pass: verifier");
+                    Err(err) => {
+                        self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200)));
+                        return Err((
+                            "tier-2 verifier unavailable",
+                            format!("Independent Tier-2 verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."),
+                        ));
                     }
                 }
             }

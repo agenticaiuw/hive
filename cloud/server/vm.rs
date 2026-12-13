@@ -142,13 +142,29 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     }
     let commit = head_sha(repo);
     let changes = recent_changes(repo, &previous, 8);
+    let (ok, clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    if !ok {
+        return Err(format!("Clippy dead-code gate failed:\n{}", tail(&clip_out, 3000)));
+    }
     let (ok, test_out) = run_cargo(&["test", "--workspace"], repo);
     if !ok {
         return Err(format!("Tests failed:\n{}", tail(&test_out, 4000)));
     }
+    if repo.join(".github/privacy.test.mjs").exists() {
+        let (ok, p_out) = run_cmd("node", &["--test", ".github/privacy.test.mjs"], repo, &[]);
+        if !ok {
+            return Err(format!("Privacy gate failed:\n{}", tail(&p_out, 2000)));
+        }
+    }
+    let bin = repo.join("target/release/hive-server");
+    let prev_bin = repo.join("target/release/hive-server.prev");
+    if bin.exists() {
+        let _ = std::fs::copy(&bin, &prev_bin);
+    }
     let (ok, build_out) = run_cargo(&["build", "--release", "-p", "hive-server"], repo);
     if !ok {
-        return Err(format!("Build failed:\n{}", tail(&build_out, 4000)));
+        if prev_bin.exists() { let _ = std::fs::copy(&prev_bin, &bin); }
+        return Err(format!("Build failed (previous binary preserved):\n{}", tail(&build_out, 4000)));
     }
     let summary = if changes.is_empty() {
         String::new()

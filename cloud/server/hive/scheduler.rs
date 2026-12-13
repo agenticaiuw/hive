@@ -232,6 +232,39 @@ impl Hive {
             let (id, title, mins) = (t["id"].as_i64().unwrap_or(0), s(&t["title"]), ((now() - t["last_act"].as_i64().unwrap_or(0)).max(0) / 60_000).max(1));
             self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
         }
+        self.tick_object_triggers();
+    }
+
+    pub fn tick_object_triggers(self: &Arc<Self>) {
+        let t_now = now();
+        for o in self.db.all("select id, scope, title, when_json, check_cmd, data_json, updated from objects where status='open' and trim(check_cmd)!='' limit 20", &[]) {
+            let w: Value = serde_json::from_str(&s(&o["when_json"])).unwrap_or(json!({}));
+            let interval_ms = w["interval_sec"].as_i64().unwrap_or(300).clamp(30, 86_400) * 1000;
+            if t_now - o["updated"].as_i64().unwrap_or(0) < interval_ms {
+                continue;
+            }
+            let cwd = w["folder"].as_str().map(std::path::PathBuf::from).filter(|p| p.is_dir())
+                .or_else(|| self.repo.clone())
+                .unwrap_or_else(|| self.state.clone());
+            let (oid, cmd, title) = (o["id"].as_i64().unwrap_or(0), s(&o["check_cmd"]), s(&o["title"]));
+            let mut data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or(json!({}));
+            match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 20) {
+                Ok(()) => {
+                    data["last_status"] = json!("pass");
+                    data["last_error"] = json!("");
+                }
+                Err(err) => {
+                    let prev = s(&data["last_error"]);
+                    let short_err = short(&err, 300);
+                    data["last_status"] = json!("fail");
+                    data["last_error"] = json!(short_err.clone());
+                    if w["on_fail_task"].as_bool().unwrap_or(false) && prev != short_err {
+                        self.owner_request("trigger", &format!("Watch trigger #{oid} ({title}) failed (`{cmd}`): {short_err}"), &json!({"object_id": oid}));
+                    }
+                }
+            }
+            self.db.run("update objects set data_json=?, updated=? where id=?", args!(data.to_string(), t_now, oid));
+        }
     }
 
     fn resume_working(self: &Arc<Self>) {
@@ -739,6 +772,12 @@ impl Hive {
             .get("select agent_id from tasks where id=?", args!(task))
             .and_then(|r| r["agent_id"].as_i64())
             .ok_or(format!("there's no task #{task} with an agent"))?;
+        if e["done"] == true {
+            if let Err((tag, msg)) = self.check_completion_gates(agent, task, e) {
+                self.log(agent, task, 0, "gate", tag);
+                return Err(msg);
+            }
+        }
         if self.finish(agent, task, e) {
             Ok(())
         } else {

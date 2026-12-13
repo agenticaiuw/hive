@@ -25,6 +25,7 @@ pub(super) struct TurnEvidence {
     pub(super) gate_rejections: u8,
     pub(super) last_gate_tag: String,
     pub(super) verifier_done: bool,
+    pub(super) base_head: Option<String>,
 }
 
 #[derive(Clone)]
@@ -626,7 +627,7 @@ impl Hive {
         })
     }
 
-    pub(super) fn lock_files(&self, files: &[String], agent: i64) -> Result<Value, String> {
+    pub fn lock_files(&self, files: &[String], agent: i64) -> Result<Value, String> {
         let root = self.repo.as_ref().map(|r| format!("{}/", r.display())).unwrap_or_default();
         let files: Vec<String> = files
             .iter()
@@ -652,7 +653,7 @@ impl Hive {
         Ok(json!(format!("Locked {}. No other worker can lock them until your turn ends.", files.join(", "))))
     }
 
-    pub(crate) fn release_all(self: &Arc<Self>, agent: i64) {
+    pub fn release_all(self: &Arc<Self>, agent: i64) {
         let (t0, mut macs) = (now(), vec![]);
         self.locks.lock().unwrap().retain(|lock, v| {
             if v.0 != agent {

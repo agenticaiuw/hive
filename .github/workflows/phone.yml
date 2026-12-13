@@ -106,7 +106,7 @@ jobs:
       - if: env.RESIGNED != 'true'
         run: |
           clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
-          automation/phone/ios/build.sh
+          automation/phone/ios/build.sh test
       - uses: actions/upload-artifact@v4
         with:
           name: Hive

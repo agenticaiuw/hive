@@ -10,9 +10,22 @@ jobs:
       - run: cargo test --workspace
       - run: bash automation/desktop/chat.test.sh
       - run: swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
+      - run: |
+          node -e '
+            const fs = require("fs"), html = fs.readFileSync("product-design/web/index.html", "utf8");
+            const m = html.match(/<script>([\s\S]*?)<\/script>/);
+            if (!m) throw new Error("missing inline script");
+            new Function(m[1]);
+          '
       - run: node --test .github/privacy.test.mjs
       - run: node --test automation/browser/browser.test.cjs
       - run: node --test automation/browser/chat.test.cjs
+      - name: macOS Hive.app bundle & launch smoke check
+        run: |
+          cargo build -p hive -p hive-server
+          automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server
+          test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive
+          rm -rf target/Hive-ci.app
       - run: rustup target add wasm32-unknown-unknown && rustup component add llvm-tools
       - run: clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
       - run: cloud/p2p-wasm/build.sh

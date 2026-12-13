@@ -21,6 +21,17 @@ pub enum Ev {
     Error(String),
 }
 
+pub fn worker_hook_settings() -> String {
+    let bin = if cfg!(target_os = "macos") && Path::new("/Applications/Hive.app/Contents/MacOS/hive").exists() {
+        Some("/Applications/Hive.app/Contents/MacOS/hive".to_string())
+    } else {
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("hive"))).filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+    let Some(b) = bin else { return NO_HOOKS.into(); };
+    json!({"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":format!("\"{b}\" hook claude PreToolUse"),"timeout":15}]}]}}).to_string()
+}
+
 pub fn base_cmd(cmd: &str, env: &[(String, String)], cwd: &Path) -> Command {
     let mut c = Command::new(cmd);
     c.envs(env.iter().cloned())
@@ -324,6 +335,34 @@ pub fn plan_with_timeout(
     selection: (&str, &str),
     timeout_secs: u64,
 ) -> Result<(Value, Option<Value>), String> {
+    plan_exec(eng, cwd, state, prompt, schema, input, mcp_url, selection, timeout_secs, false)
+}
+
+pub fn plan_read_only(
+    eng: &Engine,
+    cwd: &Path,
+    state: &Path,
+    prompt: &str,
+    schema: &Value,
+    input: &str,
+    selection: (&str, &str),
+    timeout_secs: u64,
+) -> Result<(Value, Option<Value>), String> {
+    plan_exec(eng, cwd, state, prompt, schema, input, None, selection, timeout_secs, true)
+}
+
+fn plan_exec(
+    eng: &Engine,
+    cwd: &Path,
+    state: &Path,
+    prompt: &str,
+    schema: &Value,
+    input: &str,
+    mcp_url: Option<&str>,
+    selection: (&str, &str),
+    timeout_secs: u64,
+    read_only: bool,
+) -> Result<(Value, Option<Value>), String> {
     let sf = state.join(format!("plan-schema-{}.json", now()));
     match eng {
         Engine::Claude { cmd, env } => {
@@ -341,13 +380,15 @@ pub fn plan_with_timeout(
                 "--append-system-prompt",
                 prompt,
                 "--strict-mcp-config",
-                "--permission-mode",
-                "bypassPermissions",
-                "--dangerously-skip-permissions",
                 "--no-session-persistence",
                 "--settings",
                 NO_HOOKS,
             ]);
+            if read_only {
+                c.args(["--tools", ""]);
+            } else {
+                c.args(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
+            }
             if let Some(u) = mcp_url {
                 c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
             }
@@ -363,7 +404,6 @@ pub fn plan_with_timeout(
                 "--ignore-user-config",
                 "--ephemeral",
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
                 "-C",
                 &cwd.to_string_lossy(),
                 "-m",
@@ -373,6 +413,11 @@ pub fn plan_with_timeout(
                 "--output-schema",
                 &sf.to_string_lossy(),
             ]);
+            if read_only {
+                c.args(["--sandbox", "read-only"]);
+            } else {
+                c.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
             if let Some(u) = mcp_url {
                 c.args([
                     "-c",
@@ -408,7 +453,6 @@ pub fn plan_with_timeout(
                 "json",
                 "--json-schema",
                 &sf.to_string_lossy(),
-                "--dangerously-skip-permissions",
                 "--disable-slash-commands",
                 "--model",
                 selection.0,
@@ -417,6 +461,9 @@ pub fn plan_with_timeout(
                 "--print",
                 &short(&format!("{prompt}\n\n{input}"), 110_000),
             ]);
+            if !read_only {
+                c.arg("--dangerously-skip-permissions");
+            }
             let res = run_timed(c, "", timeout_secs);
             std::fs::remove_file(&sf).ok();
             if let Some(h) = agy_home {
@@ -538,6 +585,18 @@ impl Hive {
         let eng = self.resolve_engine(&s(&task["provider"]))?;
         let ((def_model, def_effort), cwd, token) =
             (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
+        if let Ok(o) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", "HEAD"]).output() {
+            if o.status.success() {
+                let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !sha.is_empty() {
+                    let mut m = self.evidence.lock().unwrap();
+                    let ev = m.entry(agent).or_default();
+                    if ev.base_head.is_none() {
+                        ev.base_head = Some(sha);
+                    }
+                }
+            }
+        }
         let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
         let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
@@ -564,6 +623,8 @@ impl Hive {
         let (mut cmd, prompt) = match &eng {
             Engine::Claude { cmd, env } => {
                 let mut c = base_cmd(cmd, env, &cwd);
+                let worker_settings = worker_hook_settings();
+                c.env("HIVE_AGENT_ID", agent.to_string());
                 c.args([
                     "-p",
                     "--output-format",
@@ -574,7 +635,7 @@ impl Hive {
                     "--dangerously-skip-permissions",
                     "--strict-mcp-config",
                     "--settings",
-                    NO_HOOKS,
+                    &worker_settings,
                     "--model",
                     &model,
                     "--effort",

@@ -73,7 +73,7 @@ pub mod ledger {
                 std::fs::write(ex, format!("{cur}{}.hive/\n", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" })).ok();
             }
         }
-        Some(dir.join("ledger.md"))
+        Some(dir.join("ledger.json"))
     }
 
     fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "local" } else { s } }
@@ -95,31 +95,26 @@ pub mod ledger {
     fn str_list(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
 
     pub fn sync(folder: &str, project: &str, session: &str, rules: &str, tasks: &[Value], prune_prompts: bool) -> Option<PathBuf> {
-        let path = prepare(folder)?;
-        let mut md = format!("# Hive Tasks{}\n<!-- Auto-managed by Hive hooks. -->\n\n## Open Tasks (complete all before stopping)\n",
-            if project.is_empty() { String::new() } else { format!(" ({project})") });
-        if tasks.is_empty() { md.push_str("- _(none)_\n"); }
-        for t in tasks { md.push_str(&format!("- [ ] #{} [{}] {}\n", t["id"], t["status"].as_str().unwrap_or("open"), t["title"].as_str().unwrap_or(""))); }
-        if !rules.trim().is_empty() { md.push_str(&format!("\n## Active Rules\n{}\n", rules.trim())); }
-        write_atomic(&path, md.as_bytes());
-        let jp = path.with_extension("json");
+        let jp = prepare(folder)?;
+        let _ = std::fs::remove_file(jp.with_extension("md"));
         let mut doc = read_doc(&jp);
         let had_tasks = doc["tasks"].as_array().is_some_and(|a| !a.is_empty());
         doc["project"] = json!(project);
         doc["tasks"] = json!(tasks);
+        doc["rules"] = json!(rules.trim());
         if (prune_prompts || had_tasks) && tasks.is_empty() && !session.trim().is_empty() {
             if let Some(s) = doc.get_mut("sessions").and_then(|x| x.get_mut(sid_key(session))).and_then(Value::as_object_mut) {
                 s.insert("prompts".into(), json!([]));
             }
         }
         if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
-        Some(path)
+        Some(jp)
     }
 
     pub fn record_prompt(folder: &str, session: &str, prompt: &str) {
         let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean.is_empty() { return; }
-        let Some(jp) = prepare(folder).map(|p| p.with_extension("json")) else { return };
+        let Some(jp) = prepare(folder) else { return };
         let mut doc = read_doc(&jp);
         if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
         let sid = sid_key(session);
@@ -142,7 +137,7 @@ pub mod ledger {
 
     pub fn prune_prompts(folder: &str, session: &str) {
         if session.trim().is_empty() { return; }
-        let Some(jp) = prepare(folder).map(|p| p.with_extension("json")) else { return };
+        let Some(jp) = prepare(folder) else { return };
         let mut doc = read_doc(&jp);
         if let Some(s) = doc.get_mut("sessions").and_then(|x| x.get_mut(sid_key(session))).and_then(Value::as_object_mut) {
             if !s.get("prompts").and_then(Value::as_array).is_none_or(Vec::is_empty) {
@@ -153,28 +148,30 @@ pub mod ledger {
     }
 
     pub fn session_state(folder: &str, session: &str) -> (Vec<String>, Vec<String>) {
-        let Some(jp) = prepare(folder).map(|p| p.with_extension("json")) else { return (vec![], vec![]) };
+        let Some(jp) = prepare(folder) else { return (vec![], vec![]) };
         let doc = read_doc(&jp);
         let s = &doc["sessions"][sid_key(session)];
         (str_list(&s["prompts"]), str_list(&s["constraints"]))
     }
 
     pub fn record_offline(folder: &str, session: &str, prompt: &str) -> Option<PathBuf> {
-        let path = prepare(folder)?;
-        let cur = std::fs::read_to_string(&path).unwrap_or_else(|_| "# Hive Ledger (offline)\n\n## Open Owner Instructions\n".into());
-        let line = format!("- [ ] [{}] {}", sid_key(session), prompt.trim().replace('\n', " "));
-        if !cur.contains(&line) {
-            std::fs::write(&path, format!("{cur}{}{line}\n", if cur.ends_with('\n') { "" } else { "\n" })).ok();
-        }
+        let jp = prepare(folder)?;
         record_prompt(folder, session, prompt);
-        Some(path)
+        let mut doc = read_doc(&jp);
+        if !doc["offline_open"].is_object() { doc["offline_open"] = json!({}); }
+        let sid = sid_key(session);
+        let mut items = str_list(&doc["offline_open"][sid]);
+        push_capped(&mut items, prompt.trim().replace('\n', " "), 10, 220, None);
+        doc["offline_open"][sid] = json!(items);
+        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
+        Some(jp)
     }
 
     pub fn offline_open(folder: &str, session: &str) -> String {
-        let p = Path::new(folder).join(".hive/ledger.md");
-        let Ok(raw) = std::fs::read_to_string(&p) else { return String::new() };
-        let tag = format!("- [ ] [{}] ", sid_key(session));
-        raw.lines().filter(|l| l.starts_with(&tag)).take(10).collect::<Vec<_>>().join("\n")
+        let jp = Path::new(folder).join(".hive/ledger.json");
+        let doc = read_doc(&jp);
+        str_list(&doc["offline_open"][sid_key(session)])
+            .into_iter().take(10).map(|s| format!("- [ ] {s}")).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -407,7 +404,7 @@ pub mod connect {
 
 pub mod hook {
     use super::{canonical_folder, infer_project, ledger, mcp::{call, rules, Hive}, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT};
-    use hive_protocol::rules::{bloat_report, bloat_report_staged, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules};
+    use hive_protocol::rules::{bloat_report, bloat_report_staged, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::Path;
@@ -701,6 +698,19 @@ pub mod hook {
             if is_edit && !target.is_empty() && is_protected_path(&target) {
                 return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
             }
+            if is_edit && !target.is_empty() {
+                if let Ok(locks) = hive("GET", "/api/locks", None) {
+                    let my_aid: i64 = std::env::var("HIVE_AGENT_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let norm_t = target.replace('\\', "/");
+                    for l in locks.as_array().into_iter().flatten() {
+                        let lk = l["lock"].as_str().unwrap_or("").replace('\\', "/");
+                        let holder = l["agent"].as_i64().unwrap_or(0);
+                        if !lk.is_empty() && (my_aid == 0 || holder != my_aid) && (norm_t == lk || norm_t.ends_with(&format!("/{lk}")) || lk.ends_with(&format!("/{norm_t}"))) {
+                            return Some(deny_pretool(agy, format!("Blocked edit to locked file `{target}` (currently locked by Hive agent #{holder}). Coordinate via `sessions` or wait for unlock.")));
+                        }
+                    }
+                }
+            }
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = is_destructive_shell(cmd) {
                     return Some(deny_pretool(agy, format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended.")));
@@ -716,6 +726,7 @@ pub mod hook {
                     }
                 }
             }
+            // @hive-rule:R3
             let target_low = target.to_ascii_lowercase();
             let non_code = target_low.ends_with(".lock") || target_low.ends_with(".md") || target_low.contains("/.gemini/");
             if write_lines > 250 && !target.is_empty() && !non_code {
@@ -777,7 +788,7 @@ pub mod hook {
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
                     for r in rv.as_array().into_iter().flatten() {
                         let cmd = r["check_cmd"].as_str().unwrap_or("").trim();
-                        if cmd.is_empty() { continue; }
+                        if cmd.is_empty() || !when_matches(r, "Stop", &folder, "") { continue; }
                         let rid = r["id"].as_i64().unwrap_or(0);
                         match run_check_cmd(cmd, Path::new(&folder), 30) {
                             Ok(()) => send_telemetry(hive, &[rid], "check_cmd", session, cmd, true),
@@ -830,7 +841,7 @@ pub mod hook {
         }
         if event == "PreCompact" {
             if let Some(p) = seen_file { clear_compacted(p, session); }
-            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`), structured data (`objects`/`memory`, never secrets), and check `.hive/ledger.md` so no open Tasks are lost.");
+            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`), structured data (`objects`/`memory`, never secrets), and check `.hive/ledger.json` so no open Tasks are lost.");
         }
 
         let inv = e["invocationNum"].as_i64().unwrap_or(0);
@@ -913,8 +924,8 @@ pub mod hook {
             let first = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let sys = first["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
             assert!(sys.contains("R113 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_task") && first.get("hookSpecificOutput").is_none());
-            let md = std::fs::read_to_string(dir.join(".hive/ledger.md")).unwrap();
-            assert!(md.contains("#42 [working] Fix color shift") && md.contains("R113 Answer first"));
+            let md = std::fs::read_to_string(dir.join(".hive/ledger.json")).unwrap();
+            assert!(md.contains("Fix color shift") && md.contains("R113 Answer first"));
             let mut ev2 = ev.clone(); ev2["invocationNum"] = json!(1);
             assert!(handle_with_seen(&ev2, "antigravity", "PreInvocation", &hive, Some(&seen)).is_none());
             assert_eq!((reqs.load(Ordering::SeqCst), rules_n.load(Ordering::SeqCst)), (0, 1));
