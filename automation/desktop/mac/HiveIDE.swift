@@ -4233,40 +4233,91 @@ final class VoiceEngine: ObservableObject {
         }
     }
 
-    private static func hasEditableFocus() -> Bool {
+    private static func canPasteIntoFrontApp() -> Bool {
         let sys = AXUIElementCreateSystemWide()
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-        let el = raw as! AXUIElement
-        var roleRef: CFTypeRef?
-        let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil) ?? ""
-        if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role) { return true }
-        var settable: DarwinBoolean = false
-        if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue { return true }
-        var editableRef: CFTypeRef?
-        return AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &editableRef) == .success && editableRef != nil
+        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+           let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            let el = raw as! AXUIElement
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil) ?? ""
+            if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role) { return true }
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue { return true }
+            var editableRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &editableRef) == .success && editableRef != nil { return true }
+        }
+        // Electron/Chromium/WebView apps (Antigravity, VS Code, Chrome) return -25204/-25212 for AX focused element,
+        // so fall back to the frontmost app's Edit -> Paste (⌘V) menu state (enabled when pasteable, disabled on Finder/read-only pages).
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return true }
+        let appEl = AXUIElementCreateApplication(pid)
+        var mb: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &mb) == .success,
+              let mb, CFGetTypeID(mb) == AXUIElementGetTypeID() else { return true }
+        var menus: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(mb as! AXUIElement, kAXChildrenAttribute as CFString, &menus) == .success,
+              let bar = menus as? [AXUIElement] else { return true }
+        for m in bar {
+            var sub: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(m, kAXChildrenAttribute as CFString, &sub) == .success,
+                  let menu = (sub as? [AXUIElement])?.first else { continue }
+            var items: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &items) == .success,
+                  let arr = items as? [AXUIElement] else { continue }
+            for it in arr {
+                var cmd: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(it, kAXMenuItemCmdCharAttribute as CFString, &cmd) == .success,
+                      (cmd as? String)?.uppercased() == "V" else { continue }
+                var mods: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(it, kAXMenuItemCmdModifiersAttribute as CFString, &mods)
+                if ((mods as? Int) ?? 0) != 0 { continue }
+                var en: CFTypeRef?
+                if AXUIElementCopyAttributeValue(it, kAXEnabledAttribute as CFString, &en) == .success, let ok = en as? Bool {
+                    return ok
+                }
+            }
+        }
+        return true
     }
 
     private func deliver(_ words: String) {
-        if settings.autoPaste, AXIsProcessTrusted(), Self.hasEditableFocus() {
-            guard copy(words, temporary: !settings.copyClipboard) else { return }
-            let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
-            finish(label)
-            // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
-            Task {
-                try? await Task.sleep(for: .milliseconds(45))
-                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
-                    down.flags = .maskCommand
-                    up.flags = .maskCommand
-                    down.post(tap: .cghidEventTap)
-                    try? await Task.sleep(for: .milliseconds(15))
-                    up.post(tap: .cghidEventTap)
-                }
-            }
-        } else {
+        guard settings.autoPaste, AXIsProcessTrusted() else {
             copyManually(words)
+            return
+        }
+        let board = NSPasteboard.general
+        let saved: [NSPasteboardItem] = settings.copyClipboard ? [] : (board.pasteboardItems ?? []).map { item in
+            let snap = NSPasteboardItem()
+            for type in item.types { if let data = item.data(forType: type) { snap.setData(data, forType: type) } }
+            return snap
+        }
+        // Populate pasteboard first so macOS enables Edit -> Paste even if the clipboard started empty.
+        guard copy(words, temporary: false) else { return }
+        guard Self.canPasteIntoFrontApp() else {
+            finish("Copied to clipboard")
+            return
+        }
+        if !settings.copyClipboard {
+            let count = board.changeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                guard board.changeCount == count else { return }
+                board.clearContents()
+                if !saved.isEmpty { board.writeObjects(saved) }
+            }
+        }
+        let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
+        finish(label)
+        // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
+        Task {
+            try? await Task.sleep(for: .milliseconds(45))
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.post(tap: .cghidEventTap)
+                try? await Task.sleep(for: .milliseconds(15))
+                up.post(tap: .cghidEventTap)
+            }
         }
     }
 
