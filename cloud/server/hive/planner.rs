@@ -29,8 +29,9 @@ impl Hive {
             return;
         };
         let is_monitor = s(&req["node"]).starts_with("monitor:#");
-        self.log(0, 0, id, "orchestrator input", &self.planner_input(&req));
-        match self.plan_inner(&req) {
+        let input = self.planner_input(&req);
+        self.log(0, 0, id, "orchestrator input", &input);
+        match self.plan_inner(&req, &input) {
             Ok(reply) => {
                 self.db.run("update requests set status='planned', reply=? where id=?", args!(reply, id));
                 self.settle_burst(id, true);
@@ -121,7 +122,13 @@ impl Hive {
             }
         }
         let t_now = now();
-        let open = self.db.all("select t.id,t.title,t.status,t.nodes,t.project,t.agent_id,t.depends_on,t.need,t.progress,t.provider,t.at,t.updated,a.task_id as on_task from tasks t left join agents a on a.id=t.agent_id where t.status in ('open','queued','working','needs','idle') order by t.id", &[]);
+        let open = self.db.all(
+            "select t.id,t.title,t.status,t.nodes,t.project,t.agent_id,t.depends_on,t.need,t.progress,t.provider,t.at,t.updated,a.task_id as on_task,l.at as last_at,l.who as last_who,substr(l.text,1,160) as last_text \
+             from tasks t left join agents a on a.id=t.agent_id \
+             left join log l on l.id=(select id from log where task_id=t.id and who in ('progress','agent','command','tool-item','needs you') order by id desc limit 1) \
+             where t.status in ('open','queued','working','needs','idle') order by t.id",
+            &[],
+        );
         let cnt = |st: &str| open.iter().filter(|r| s(&r["status"]) == st).count();
         t += &format!(
             "\n\nOpen tasks ({} working, {} needs, {} queued):\n",
@@ -131,9 +138,7 @@ impl Hive {
         );
         for task in &open {
             let tid = task["id"].as_i64().unwrap_or(0);
-            let last = self.db.get("select at, who, substr(text,1,160) as text from log where task_id=? and who in ('progress','agent','command','tool-item','needs you') order by id desc limit 1", args!(tid));
-            let last_at =
-                last.as_ref().and_then(|r| r["at"].as_i64()).or_else(|| task["updated"].as_i64()).unwrap_or(t_now);
+            let last_at = task["last_at"].as_i64().or_else(|| task["updated"].as_i64()).unwrap_or(t_now);
             let age_m = (t_now - task["at"].as_i64().unwrap_or(t_now)).max(0) / 60_000;
             let idle_m = (t_now - last_at).max(0) / 60_000;
             let who = match (task["agent_id"].as_i64(), task["on_task"].as_i64()) {
@@ -152,12 +157,15 @@ impl Hive {
                 if p.is_empty() {
                     String::new()
                 } else {
-                    format!(", progress: {}", short(&p, 140))
+                    format!(", progress: {}", short(p, 140))
                 }
             };
-            let ev = last
-                .map(|l| format!(", last [{}]: {}", s(&l["who"]), short(ops::summary_text(&s(&l["text"])), 120)))
-                .unwrap_or_default();
+            let lwho = s(&task["last_who"]);
+            let ev = if lwho.is_empty() {
+                String::new()
+            } else {
+                format!(", last [{lwho}]: {}", short(ops::summary_text(&s(&task["last_text"])), 120))
+            };
             let need = if s(&task["status"]) == "needs" && !s(&task["need"]).is_empty() {
                 format!(", needs: {}", short(&s(&task["need"]), 140))
             } else {
@@ -251,7 +259,7 @@ impl Hive {
         std::fs::write(&path, text).map_err(|e| format!("Couldn't save them: {e}"))
     }
 
-    fn plan_inner(self: &Arc<Self>, req: &Value) -> Result<String, String> {
+    fn plan_inner(self: &Arc<Self>, req: &Value, input: &str) -> Result<String, String> {
         let id = req["id"].as_i64().unwrap_or(0);
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
         let eng = self.resolve_engine(&s(&ctx["provider"]))?;
@@ -261,17 +269,20 @@ impl Hive {
             self.mcp.lock().unwrap().insert(tok.clone(), 0);
             format!("{}/mcp/{tok}", self.local)
         });
-        let (prompt, schema, input) =
-            (self.prompt("orchestrator").unwrap_or_default(), plan_schema(&self.kinds()), self.planner_input(req));
+        let (prompt, schema) = (self.prompt("orchestrator").unwrap_or_default(), plan_schema(&self.kinds()));
         let res = runner::plan(
             &eng,
             cwd,
             &self.state,
-            &prompt,
-            &schema,
-            &input,
-            mcp_url.as_deref(),
-            (&selection.0, &selection.1),
+            runner::PlanOpts {
+                prompt: &prompt,
+                schema: &schema,
+                input,
+                mcp_url: mcp_url.as_deref(),
+                selection: (&selection.0, &selection.1),
+                timeout_secs: 900,
+                read_only: false,
+            },
         );
         self.mcp.lock().unwrap().remove(&tok);
         self.release_all(0);

@@ -59,7 +59,7 @@ pub fn upsert_project(
     summary: &str,
     default_nodes: Option<&Value>,
 ) -> Result<Value, String> {
-    upsert_project_full(hive, actor, slug, title, summary, default_nodes, None, None)
+    upsert_project_full(hive, actor, slug, title, summary, default_nodes, (None, None))
 }
 
 pub fn upsert_project_full(
@@ -69,9 +69,9 @@ pub fn upsert_project_full(
     title: &str,
     summary: &str,
     default_nodes: Option<&Value>,
-    path: Option<&str>,
-    node: Option<&str>,
+    loc: (Option<&str>, Option<&str>),
 ) -> Result<Value, String> {
+    let (path, node) = loc;
     if !actor.is_control_plane() {
         return Err("Only the owner or orchestrator can manage projects.".into());
     }
@@ -224,6 +224,28 @@ pub fn override_rule(hive: &Hive, id: i64) -> Result<Value, String> {
     Ok(json!({"ok": true, "id": id, "overrides": overrides, "noisy": rule_is_noisy(hits, overrides)}))
 }
 
+fn load_shared_rules(hive: &Hive, folder: &str) -> Vec<Value> {
+    let p = std::path::Path::new(folder.trim()).join(".hive-rules.json");
+    let Ok(meta) = std::fs::metadata(&p) else { return vec![] };
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    if let Some((cached_mt, cached)) = hive.hive_rules_cache.lock().unwrap().get(&p) {
+        if *cached_mt == mtime {
+            return cached.clone();
+        }
+    }
+    let parsed: Vec<Value> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(40)
+        .collect();
+    let mut cache = hive.hive_rules_cache.lock().unwrap();
+    if cache.len() >= 64 { cache.clear(); }
+    cache.insert(p, (mtime, parsed.clone()));
+    parsed
+}
+
 pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
     let eff_proj = resolve_project(hive, folder, project);
     let mut rows: Vec<Value> = hive
@@ -235,20 +257,15 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
         .collect();
     // Teammate-shared repo rules: optional tracked `.hive-rules.json` merges cleanly alongside personal rules.
     if !folder.trim().is_empty() {
-        let p = std::path::Path::new(folder.trim()).join(".hive-rules.json");
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
-                for (i, item) in arr.into_iter().take(40).enumerate() {
-                    let txt = s(&item["text"]);
-                    if txt.trim().is_empty() || rows.iter().any(|r| is_duplicate_rule(&s(&r["text"]), &txt)) { continue; }
-                    let sc = { let v = s(&item["scope"]); if v.is_empty() { format!("folder:{}", folder.trim()) } else { v } };
-                    let wj = if item["when"].is_object() { item["when"].to_string() } else { s(&item["when_json"]) };
-                    rows.push(hydrate_rule(json!({
-                        "id": -(i as i64 + 1), "text": txt, "scope": sc, "code": Value::Null,
-                        "check_cmd": s(&item["check_cmd"]), "when_json": wj, "hits": 0, "fails": 0, "last_hit": 0, "overrides": 0, "shared": true
-                    })));
-                }
-            }
+        for (i, item) in load_shared_rules(hive, folder).into_iter().enumerate() {
+            let txt = s(&item["text"]);
+            if txt.trim().is_empty() || rows.iter().any(|r| is_duplicate_rule(&s(&r["text"]), &txt)) { continue; }
+            let sc = { let v = s(&item["scope"]); if v.is_empty() { format!("folder:{}", folder.trim()) } else { v } };
+            let wj = if item["when"].is_object() { item["when"].to_string() } else { s(&item["when_json"]) };
+            rows.push(hydrate_rule(json!({
+                "id": -(i as i64 + 1), "text": txt, "scope": sc, "code": Value::Null,
+                "check_cmd": s(&item["check_cmd"]), "when_json": wj, "hits": 0, "fails": 0, "last_hit": 0, "overrides": 0, "shared": true
+            })));
         }
     }
     rows.sort_by_key(|r| {
@@ -352,7 +369,7 @@ pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
     }
 }
 
-pub const ASK_FIRST: &[&str] = &["payment_card", "destructive_shell", "install_addon"];
+pub const ASK_FIRST: &[&str] = &["payment_card", "destructive_shell", "install_addon", "one_way_door"];
 
 pub fn is_always_allowed(hive: &Hive, tool: &str, action: &str) -> bool {
     if ASK_FIRST.contains(&action) { return false; }
@@ -375,16 +392,12 @@ pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
 
 pub fn create_approval(
     hive: &Hive,
-    task_id: i64,
-    agent_id: i64,
-    tool: &str,
-    action: &str,
-    summary: &str,
-    detail: &str,
-    payload_hash: &str,
-    target_app: &str,
-    target_url: &str,
+    ids: (i64, i64),
+    what: (&str, &str),
+    info: (&str, &str, &str),
+    target: (&str, &str),
 ) -> Value {
+    let ((task_id, agent_id), (tool, action), (summary, detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
     if let Some(mut ex) = hive.db.get(
         "select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1",
         args!(task_id, tool, payload_hash),
@@ -442,10 +455,10 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     let action_k = s(&ex["action"]);
     let always = approved && body["always_allow"].as_bool().unwrap_or(false) && !ASK_FIRST.contains(&action_k.as_str());
     if always {
-        let _ = put_object(hive, &json!({
+        let _ = save_object(hive, None, &json!({
             "kind": "approval_allow", "scope": s(&ex["tool"]), "status": "open",
             "title": action_k, "data": {"tool": s(&ex["tool"]), "action": action_k, "from_approval": id}
-        }));
+        }), true, None);
     }
     row["always_allow_saved"] = json!(always);
     row["can_always_allow"] = json!(!ASK_FIRST.contains(&action_k.as_str()));
@@ -625,17 +638,17 @@ pub fn inspect(hive: &Hive, kind: &str, id: i64, name: &str) -> Result<Value, St
             else { hive.db.all("select id,text,scope,quote from rules where active=1 and lower(scope) like lower(?) order by id", args!(format!("{}%", name.trim()))) }}),
         ),
         "worker" if id <= 0 => {
-            let mut workers = hive.db.all("select a.id,a.role,a.kind,a.name,a.status,a.task_id,a.model,a.effort,t.title,t.project,t.status as task_status,t.progress,t.why,t.need,t.updated as task_updated from agents a left join tasks t on t.id=a.task_id where a.status in ('working','idle') order by a.id desc limit 20", &[]);
+            let mut workers = hive.db.all("select a.id,a.role,a.kind,a.name,a.status,a.task_id,a.model,a.effort,t.title,t.project,t.status as task_status,t.progress,t.why,t.need,t.updated as task_updated,l.at as last_at,l.who as last_who,substr(l.text,1,200) as last_text from agents a left join tasks t on t.id=a.task_id left join log l on l.id=(select id from log where task_id=a.task_id and who in ('progress','agent','command','tool-item','needs you','done') order by id desc limit 1) where a.status in ('working','idle') order by a.id desc limit 20", &[]);
             for w in &mut workers {
-                let last = hive.db.get("select at,who,substr(text,1,200) as text from log where task_id=? and who in ('progress','agent','command','tool-item','needs you','done') order by id desc limit 1", args!(w["task_id"].as_i64().unwrap_or(0)));
-                let last_at = last
-                    .as_ref()
-                    .and_then(|r| r["at"].as_i64())
-                    .or_else(|| w["task_updated"].as_i64())
-                    .unwrap_or(0);
+                let last_at = w["last_at"].as_i64().or_else(|| w["task_updated"].as_i64()).unwrap_or(0);
                 w["idle_sec"] = json!((t_now - last_at).max(0) / 1000);
-                if let Some(l) = last {
-                    w["last_event"] = json!(format!("[{}] {}", s(&l["who"]), short(summary_text(&s(&l["text"])), 160)));
+                if !s(&w["last_who"]).is_empty() {
+                    w["last_event"] = json!(format!("[{}] {}", s(&w["last_who"]), short(summary_text(&s(&w["last_text"])), 160)));
+                }
+                if let Some(m) = w.as_object_mut() {
+                    m.remove("last_at");
+                    m.remove("last_who");
+                    m.remove("last_text");
                 }
             }
             Ok(json!({"workers": workers, "locks": hive.locks()}))
@@ -750,7 +763,7 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
     if kind == "rescue" {
         let (app, url) = node.split_once('|').unwrap_or((node, ""));
         let ph = crate::api::hash(&format!("rescue:{}:{}:{text}", app.trim(), url.trim()));
-        let row = create_approval(hive, actor.task_id, actor.agent_id, "human_rescue", "rescue", text, node, &ph, app, url);
+        let row = create_approval(hive, (actor.task_id, actor.agent_id), ("human_rescue", "rescue"), (text, node, &ph), (app, url));
         return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
     }
     if kind == "capability" && node.is_empty() {
@@ -813,15 +826,36 @@ pub fn reinstall(hive: &Hive, actor: Actor, pull: bool) -> Result<crate::vm::Rei
     Ok(res)
 }
 
-pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
+pub const SESSION_NAME_SQL: &str = "(a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2))";
+
+pub fn session_args(session: &str) -> (&str, &str) {
     let raw = session.trim();
+    let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
+    (raw, bare)
+}
+
+pub fn resolve_session_agent(hive: &Hive, session: &str) -> Option<(i64, i64)> {
+    let (raw, bare) = session_args(session);
+    if raw.is_empty() { return None; }
+    let sql = format!("select a.id, a.task_id from agents a where a.kind='claude' and {SESSION_NAME_SQL} order by a.id desc limit 1");
+    hive.db.get(&sql, args!(raw, bare)).and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
+}
+
+pub fn resolve_active_session_task(hive: &Hive, session: &str) -> Option<(i64, i64)> {
+    let (raw, bare) = session_args(session);
+    if raw.is_empty() { return None; }
+    let sql = format!("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where {SESSION_NAME_SQL} and t.status in ('working','open','idle') order by t.updated desc, t.id desc limit 1");
+    hive.db.get(&sql, args!(raw, bare)).map(|r| (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0)))
+}
+
+pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
+    let (raw, bare) = session_args(session);
     if raw.is_empty() {
         return vec![];
     }
-    let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
     let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
     let sql = format!(
-        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)){filter} order by t.id desc limit 100"
+        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by t.id desc limit 100"
     );
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
@@ -891,18 +925,16 @@ pub fn use_interface(hive: &Hive, task_id: i64, slug: &str, state: &Value) -> Re
     Ok(format!("Task #{task_id} now shows the '{slug}' interface (/api/tasks/{task_id}/view); its controls report back through window.hive.action."))
 }
 
-fn clean_slug(raw: &str) -> Result<String, String> {
-    let slug: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+fn clean_ident(raw: &str, extra: &str, err: &str) -> Result<String, String> {
+    let v: String = raw.trim().to_ascii_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || extra.contains(c) { c } else { '-' })
         .collect();
-    let slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() || slug.len() > 64 {
-        return Err("Give a short app slug (1-64 letters, digits, or dashes).".into());
-    }
-    Ok(slug)
+    let v = v.trim_matches('-').to_string();
+    if v.is_empty() || v.len() > 64 { Err(err.into()) } else { Ok(v) }
+}
+
+fn clean_slug(raw: &str) -> Result<String, String> {
+    clean_ident(raw, "", "Give a short app slug (1-64 letters, digits, or dashes).")
 }
 
 const META: [&str; 8] = ["kind", "category", "tags", "oss_engines", "votes", "author", "repo_url", "tweakable"];
@@ -1229,27 +1261,7 @@ pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
 }
 
 fn clean_kind(raw: &str) -> Result<String, String> {
-    let k: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':') { c } else { '-' })
-        .collect();
-    let k = k.trim_matches('-').to_string();
-    if k.is_empty() || k.len() > 64 {
-        return Err("Give an object kind (1-64 chars, e.g. fact, job_application, meta-extension).".into());
-    }
-    Ok(k)
-}
-
-fn objects_fts_query(raw: &str) -> String {
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .take(12)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect::<Vec<_>>()
-        .join(" OR ")
+    clean_ident(raw, ":", "Give an object kind (1-64 chars, e.g. fact, job_application, meta-extension).")
 }
 
 fn clean_object_scope(raw: &str) -> String {
@@ -1284,14 +1296,14 @@ fn hydrate_object(mut row: Value) -> Value {
 }
 
 pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> {
-    save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b)
+    save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b, false, None)
 }
 
 pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> {
-    save_object(hive, Some(id), b)
+    save_object(hive, Some(id), b, false, None)
 }
 
-fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value) -> Result<Value, String> {
+fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, fixed_updated: Option<i64>) -> Result<Value, String> {
     let cur = match existing_id {
         Some(id) => Some(hive.db.get("select * from objects where id=?", args!(id)).ok_or(format!("No object #{id}."))?),
         None => None,
@@ -1303,6 +1315,9 @@ fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value) -> Result<Value
     let kind = clean_kind(&raw_kind)?;
     if matches!(kind.as_str(), "instruction_ledger" | "instruction_ledgers" | "instructions" | "task_ledger") {
         return Err("Refused: track tasks with add_task/end_task, not Data objects.".into());
+    }
+    if !trusted && (kind == "approval_allow" || cur.as_ref().is_some_and(|c| s(&c["kind"]) == "approval_allow")) {
+        return Err("Refused: approval_allow can only be created by owner approval decisions.".into());
     }
     let scope = clean_object_scope(&pick("scope", ""));
     let status = {
@@ -1328,7 +1343,7 @@ fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value) -> Result<Value
     if view_html.len() > 512 * 1024 {
         return Err("Object view_html must be under 512 KB.".into());
     }
-    let t = now();
+    let t = fixed_updated.unwrap_or_else(now);
     let id = match existing_id {
         Some(eid) => {
             hive.db.run(
@@ -1361,7 +1376,7 @@ pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &
     let lim = limit.clamp(1, 200);
     let (k, sc, st, q) = (kind.trim(), clean_object_scope(scope), status.trim(), query.trim());
     let rows = if !q.is_empty() {
-        let fts = objects_fts_query(q);
+        let fts = crate::memory::fts_query(q, true);
         if fts.is_empty() {
             vec![]
         } else {
@@ -1388,26 +1403,46 @@ pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
     )
 }
 
+fn replace_spans(src: &str, spans: Vec<(usize, usize)>, rep: &str) -> String {
+    if spans.is_empty() { return src.into(); }
+    let (mut out, mut cur) = (String::with_capacity(src.len()), 0);
+    for (s, e) in spans { if s >= cur && e <= src.len() { out.push_str(&src[cur..s]); out.push_str(rep); cur = e; } }
+    out.push_str(&src[cur..]); out
+}
+
 pub fn scrub_privacy(raw: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    for tok in raw.split_whitespace() {
-        let low = tok.to_ascii_lowercase();
-        if tok.contains('@') && tok.contains('.') && !tok.starts_with("http") {
-            tokens.push("[redacted-email]".into());
-        } else if ["sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "aiza", "akia"]
-            .iter()
-            .any(|p| low.starts_with(p))
-        {
-            tokens.push("[redacted-token]".into());
-        } else if tok.starts_with("/Users/") || tok.starts_with("/home/") {
-            let mut parts = tok.splitn(4, '/');
-            let _ = (parts.next(), parts.next(), parts.next());
-            tokens.push(format!("~/{}", parts.next().unwrap_or("")));
-        } else {
-            tokens.push(tok.into());
+    let s = replace_spans(raw, crate::memory::url_cred_spans(raw), "[redacted-credentials]");
+    let s = replace_spans(&s, crate::memory::secret_token_spans(&s), "[redacted-token]");
+    let s = replace_spans(&s, crate::memory::luhn_pan_spans(&s), "[redacted-card]");
+    let (b, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0);
+    while i < b.len() {
+        let ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        let plen = if ok && s[i..].starts_with("/Users/") { 7 }
+            else if ok && s[i..].starts_with("/home/") { 6 }
+            else if ok && i + 9 < b.len() && b[i].is_ascii_alphabetic() && b[i + 1] == b':' && s.get(i + 2..i + 9).is_some_and(|p| p.eq_ignore_ascii_case("\\users\\") || p.eq_ignore_ascii_case("/users/")) { 9 }
+            else { 0 };
+        if plen > 0 {
+            let mut end = i + plen;
+            while end < b.len() && !b[end].is_ascii_whitespace() && !b"/\\\"',;)]}>?#".contains(&b[end]) { end += 1; }
+            if end > i + plen { out.push('~'); i = end; continue; }
         }
+        let ch = s[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8();
     }
-    tokens.join(" ")
+    let (b, mut spans, mut i) = (out.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'@' {
+            let (mut ls, mut re) = (i, i + 1);
+            while ls > 0 && (b[ls - 1].is_ascii_alphanumeric() || b"._%+-".contains(&b[ls - 1])) { ls -= 1; }
+            while re < b.len() && (b[re].is_ascii_alphanumeric() || b".-".contains(&b[re])) { re += 1; }
+            while re > i + 1 && matches!(b[re - 1], b'.' | b'-') { re -= 1; }
+            let dom = &out[i + 1..re];
+            if ls < i && dom.contains('.') && dom.rsplit('.').next().is_some_and(|t| t.len() >= 2 && t.bytes().all(|x| x.is_ascii_alphabetic())) && !out[..ls].ends_with("://") {
+                spans.push((ls, re)); i = re; continue;
+            }
+        }
+        i += 1;
+    }
+    replace_spans(&out, spans, "[redacted-email]")
 }
 
 pub fn report_feedback(hive: &Hive, category: &str, summary: &str, detail: &str, component: &str) -> Result<Value, String> {
@@ -1463,8 +1498,9 @@ pub fn eggbot_report(hive: &Hive) -> Value {
         if rule_is_noisy(h, o) { noisy_rules.push(r); } else if h == 0 { dead_rules.push(r["id"].clone()); }
     }
     let total_tokens: i64 = hive.db.all("select usage from agents where coalesce(usage,'')!=''", &[]).into_iter()
-        .filter_map(|r| serde_json::from_str::<Value>(&s(&r["usage"])).ok())
-        .map(|u| u["total"].as_i64().unwrap_or(0)).sum();
+        .filter_map(|r| serde_json::from_str::<serde_json::Map<String, Value>>(&s(&r["usage"])).ok())
+        .map(|m| m.get("total").and_then(Value::as_i64).unwrap_or_else(|| m.values().filter_map(|v| v["total"].as_i64()).sum()))
+        .sum();
     json!({
         "ok": true,
         "total_agent_tokens": total_tokens,
@@ -1503,25 +1539,39 @@ pub fn sync_peer_import(hive: &Hive, body: &Value) -> Value {
             if let Ok(rid) = add_rule(hive, &txt, &qt, &sc) {
                 let w: Value = serde_json::from_str(&s(&r["when_json"])).unwrap_or(Value::Null);
                 set_rule_meta(hive, rid, &s(&r["check_cmd"]), &w);
+                if let Some(at) = r["at"].as_i64().filter(|&x| x > 0) {
+                    hive.db.run("update rules set at=? where id=?", args!(at, rid));
+                }
                 added_rules += 1;
             }
         }
     }
     for m in body["memory"].as_array().into_iter().flatten() {
-        if s(&m["tier"]) == "profile" && !s(&m["key"]).is_empty() {
-            if super::memory::save_profile(&hive.db, &s(&m["key"]), &s(&m["value"])).is_ok() { added_mem += 1; }
+        if super::memory::import_peer_row(&hive.db, m).is_ok_and(|changed| changed) {
+            added_mem += 1;
         }
     }
     for o in body["objects"].as_array().into_iter().flatten() {
         let (k, t) = (s(&o["kind"]), s(&o["title"]));
         if k.is_empty() || t.is_empty() { continue; }
-        if hive.db.get("select 1 from objects where kind=? and title=? limit 1", args!(k.clone(), t.clone())).is_none() {
-            let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or(json!({}));
-            let when: Value = serde_json::from_str(&s(&o["when_json"])).unwrap_or(Value::Null);
-            if put_object(hive, &json!({"kind": k, "scope": s(&o["scope"]), "status": s(&o["status"]), "title": t, "check_cmd": s(&o["check_cmd"]), "when": when, "data": data})).is_ok() {
-                added_obj += 1;
-            }
+        let scope = clean_object_scope(&s(&o["scope"]));
+        let remote_ts = o["updated"].as_i64().unwrap_or(0).max(0);
+        let existing = hive.db.get(
+            "select id, updated from objects where kind=? and lower(scope)=lower(?) and title=? limit 1",
+            args!(k.clone(), scope.clone(), t.clone()),
+        );
+        if existing.as_ref().is_some_and(|ex| ex["updated"].as_i64().unwrap_or(0) >= remote_ts) {
+            continue;
         }
+        let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or(json!({}));
+        let when: Value = serde_json::from_str(&s(&o["when_json"])).unwrap_or(Value::Null);
+        let payload = json!({"kind": k, "scope": scope, "status": s(&o["status"]), "title": t, "check_cmd": s(&o["check_cmd"]), "when": when, "data": data});
+        if save_object(hive, existing.and_then(|ex| ex["id"].as_i64()), &payload, true, Some(remote_ts)).is_ok() {
+            added_obj += 1;
+        }
+    }
+    if added_rules + added_mem + added_obj > 0 {
+        hive.bump();
     }
     json!({"ok": true, "added_rules": added_rules, "added_memory": added_mem, "added_objects": added_obj})
 }
@@ -1565,11 +1615,11 @@ mod tests {
         assert!(override_rule(&hive, 99999).is_err());
 
         // ASK_FIRST precedence + Always allow + EggBot + Peer sync.
-        let card = create_approval(&hive, 0, 0, "type_password", "payment_card", "Card", "", "h1", "", "");
+        let card = create_approval(&hive, (0, 0), ("type_password", "payment_card"), ("Card", "", "h1"), ("", ""));
         let dec_card = decide_approval(&hive, &s(&card["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
         assert_eq!(dec_card["always_allow_saved"], false);
         assert!(!is_always_allowed(&hive, "type_password", "payment_card"));
-        let del = create_approval(&hive, 0, 0, "mac_apple", "delete_apple", "Del", "", "h2", "", "");
+        let del = create_approval(&hive, (0, 0), ("mac_apple", "delete_apple"), ("Del", "", "h2"), ("", ""));
         let dec_del = decide_approval(&hive, &s(&del["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
         assert_eq!(dec_del["always_allow_saved"], true);
         assert!(is_always_allowed(&hive, "mac_apple", "delete_apple"));

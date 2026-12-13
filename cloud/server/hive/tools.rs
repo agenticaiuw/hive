@@ -120,16 +120,14 @@ impl Hive {
             return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
         }
         let sname = if session.trim().is_empty() { "external:mcp" } else { session.trim() };
-        let (aid, tid) = self
-            .db
-            .get("select id, task_id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(sname))
-            .and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
+        let (aid, tid) = ops::resolve_session_agent(self, sname)
             .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
-        let had_lock = self.locks.lock().unwrap().values().any(|(h, _)| *h == aid);
+        let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
         let (ok, text, images) = self.run_tool(name, args, aid, tid);
         let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
-        if hand_back || (!had_lock && name != "mac_take_over") {
-            self.locks.lock().unwrap().retain(|_, (h, _)| *h != aid);
+        if hand_back || (!had_dev_lock && name != "mac_take_over") {
+            self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
+            self.bump();
         }
         if ok { Ok((text, images)) } else { Err(text) }
     }
@@ -475,7 +473,7 @@ impl Hive {
                 let ph = Self::one_way_hash(name, a);
                 if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
                     let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
-                    let row = ops::create_approval(self, task, agent, name, action, &summary, &detail, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
+                    let row = ops::create_approval(self, (task, agent), (name, action), (&summary, &detail, &ph), (&s(&a["target_app"]), &s(&a["target_url"])));
                     let aid = s(&row["id"]);
                     return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
                 }
@@ -744,8 +742,13 @@ impl Hive {
             .unwrap_or_default()),
             "put" => ops::put_object(self, a).map(|v| v.to_string()),
             "update" => ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a).map(|v| v.to_string()),
-            "delete" => ops::delete_object(self, a["id"].as_i64().ok_or("give object id")?)
-                .map(|()| "Deleted object.".into()),
+            "delete" => {
+                let id = a["id"].as_i64().ok_or("give object id")?;
+                if self.db.get("select 1 from objects where id=? and kind='approval_allow'", args!(id)).is_some() {
+                    return Err("Refused: approval_allow cannot be deleted via objects tool.".into());
+                }
+                ops::delete_object(self, id).map(|()| "Deleted object.".into())
+            }
             "feedback" => ops::report_feedback(
                 self,
                 &s(&a["category"]),
@@ -772,4 +775,64 @@ impl Hive {
         }
     }
 
+}
+
+pub mod schema {
+    use hive_protocol::{n, s, tool};
+    use serde_json::{json, Value};
+
+    fn memory_tool() -> Value {
+        tool("memory", "Structured facts, contacts, and verified site playbooks with FTS5 search; never store secrets.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook|''"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"ok":{"type":"boolean"}}), &["action"])
+    }
+    fn objects_tool() -> Value {
+        tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"])
+    }
+    fn ui_tool() -> Value {
+        let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
+        tool("ui", "Give the owner something to see and directly manipulate instead of chat. Let terminal commands and open-source engines (ffmpeg, ImageMagick, DuckDB, any CLI or GitHub tool) do the work underneath, and put an interactive HTML view on top. Search the community Marketplace first (`search_addons`, ranked by votes) and put a fitting interface on the task in one step with `use_interface` (slug + this task's `state`); write HTML with `task_view` when nothing fits, and share what you build with `publish_app`. Every view gets Hive's Design Kit (tokens --bg --surface --line --fg --muted --honey; classes hive-card hive-clip hive-pill hive-trim hive-row hive-tag; styled buttons, range sliders, checkboxes) and `window.hive` {taskId, state, action(payload), setState(patch), openNative(target), point()}: wire every control to `hive.action({kind, ...values})`, which reaches you as a message with the exact values to re-run, and remember control positions with `hive.setState`. Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML"),"state":{"type":"object","description":"what the view's controls start from (task_view, use_interface)"},"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, files, decisions"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
+    }
+    fn history_tool() -> Value {
+        tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])
+    }
+    pub fn orchestrator() -> Vec<Value> {
+        vec![
+            tool("inspect", "Inspect live project, task, request, rules, or workers (with elapsed/idle/last_event).", json!({"kind":s("project|task|request|rules|worker"),"id":n("id"),"name":s("slug/scope")}), &["kind", "id", "name"]),
+            history_tool(), memory_tool(), objects_tool(),
+            tool("manage_worker", "Supervise workers live: check_in, message, grant nodes, start queued, or drop.", json!({"action":s("check_in|message|grant|start|drop"),"task":n("task id"),"text":s("message"),"nodes":{"type":"array","items":{"type":"string"}}}), &["action", "task"]),
+            tool("rule", "Add, update, replace, or delete scoped owner rules (optional `when` JSON trigger and executable `check_cmd`).", json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}), &["action"]),
+            tool("lock", "Lock Hive repo files before direct self-editing until turn ends.", json!({"files":{"type":"array","items":{"type":"string"}}}), &["files"]),
+            tool("reinstall", "Test workspace, build hive-server, and restart after your reply is saved.", json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}), &[]),
+            ui_tool(),
+        ]
+    }
+    pub fn worker(nodes: &[String]) -> Vec<Value> {
+        let has = |k: &str| nodes.iter().any(|n| n == k);
+        let mut t = vec![
+            tool("report_progress", "Report milestone or blocker to owner & orchestrator.", json!({"phase":s("plan|working|verifying|blocked"),"summary":s("progress & next step"),"blocker":s("optional blocker")}), &["phase", "summary"]),
+            tool("handoff", "Agent-to-agent bus: list live sessions (action='list') or send typed message/handoff to another active session/task (max 2 hops).", json!({"action":s("send|list"),"task":n("target task/session id"),"kind":s("artifact|fact|lock_release|question"),"text":s("payload")}), &[]),
+            tool("request_help", "Escalate to orchestrator or pop up a clickable Touch ID / CAPTCHA rescue HUD on Mac (kind='rescue', target_app, target_url).", json!({"kind":s("orchestrator|capability|propose_task|rescue"),"text":s("details"),"node":s("node kind"),"target_app":s("app to jump to on rescue"),"target_url":s("tab URL to focus on rescue")}), &["kind", "text"]),
+            history_tool(), memory_tool(), objects_tool(),
+            tool("rule", "Save a deterministic scoped owner rule (optional `when` JSON condition: event/path_glob/keywords, and optional executable `check_cmd` verified by Stop hooks).", json!({"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}), &["text", "quote", "scope"]),
+            ui_tool(),
+        ];
+        if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
+            t.push(tool("type_password", "Blind-type vault login or confirmed card (confirmed=true).", json!({"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON"),"kind":s("login|card"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &["site", "username", "tool", "args"]));
+        }
+        if has("browser") {
+            t.push(tool("browser_devices", "List browser devices.", json!({}), &[]));
+            t.push(tool("page_code", "Attach Meta-extension CSS/JS to a site rule.", json!({"rule":n("rule id"),"css":s("CSS"),"js":s("JS")}), &["rule", "css", "js"]));
+        }
+        if has("hive") {
+            t.push(tool("lock", "Lock repo files until turn ends.", json!({"files":{"type":"array","items":{"type":"string"}}}), &["files"]));
+            t.push(tool("reinstall", "Test workspace, build hive-server, and restart Hive server.", json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}), &[]));
+        }
+        t
+    }
+    pub fn for_mcp(t: &Value) -> Value {
+        let mut out = json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]});
+        if matches!(t["name"].as_str(), Some("inspect" | "history" | "browser_devices")) {
+            out["annotations"] = json!({"readOnlyHint": true});
+        }
+        out
+    }
 }

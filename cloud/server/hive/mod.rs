@@ -6,6 +6,7 @@ pub mod runner;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+pub use tools::schema as tools_schema;
 mod tools;
 
 use crate::{args, db::{now, Db}};
@@ -35,6 +36,16 @@ pub enum Engine {
     Antigravity { cmd: String, env: Vec<(String, String)> },
 }
 
+#[derive(Default)]
+pub(crate) struct TokenCache {
+    pub rev: u64,
+    pub hashes: HashSet<String>,
+    pub file_keys: HashSet<String>,
+}
+
+pub(crate) type RuleRefsPair = (HashMap<i64, Vec<Value>>, Vec<Value>);
+type RuleRefsKey = (String, String, u128, u64);
+
 pub struct Hive {
     pub db: Db,
     pub state: PathBuf,
@@ -58,6 +69,9 @@ pub struct Hive {
     pub moved_to: Mutex<Option<String>>,
     model_cache: Mutex<HashMap<String, (Instant, Vec<String>)>>,
     pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
+    pub(crate) token_cache: Mutex<TokenCache>,
+    pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
+    pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
 }
 
 pub const LEVELS: [(&str, &str, &str); 4] = [
@@ -318,7 +332,14 @@ impl Hive {
             moved_to: Mutex::new(None),
             model_cache: Mutex::new(HashMap::new()),
             call_loops: Mutex::new(HashMap::new()),
+            token_cache: Mutex::new(TokenCache { rev: u64::MAX, ..Default::default() }),
+            hive_rules_cache: Mutex::new(HashMap::new()),
+            rule_refs_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn state_ver(&self) -> u64 {
+        *self.changed.0.lock().unwrap()
     }
 
     pub(super) fn is_stub(&self) -> bool {
@@ -419,9 +440,6 @@ impl Hive {
         };
         let (_, m, eff) = t.iter().find(|l| l.0 == level).copied().unwrap_or(t[1]);
         (m, eff)
-    }
-    pub fn model_for(&self, level: &str) -> (&'static str, &'static str) {
-        Self::model_for_engine(&self.engine, level)
     }
     pub(super) fn mk_engine(state: &Path, id: &str, bin: &Path) -> Engine {
         let (cmd, env) = (bin.to_string_lossy().into(), crate::setup::engine_env(state, id));
@@ -605,7 +623,7 @@ impl Hive {
 
     // --- Locks & Tool Dispatch ---
 
-    pub(crate) fn take_lock(&self, name: &str, agent: i64) -> Result<(), String> {
+    pub fn take_lock(&self, name: &str, agent: i64) -> Result<(), String> {
         let got = self.wait_until(120_000, || {
             let mut l = self.locks.lock().unwrap();
             match l.get(name) {
@@ -628,12 +646,18 @@ impl Hive {
     }
 
     pub fn lock_files(&self, files: &[String], agent: i64) -> Result<Value, String> {
-        let root = self.repo.as_ref().map(|r| format!("{}/", r.display())).unwrap_or_default();
-        let files: Vec<String> = files
+        let root_norm = self.repo.as_ref().map(|r| hive_protocol::normalize_rel_path(&r.to_string_lossy())).unwrap_or_default();
+        let root_pre = (!root_norm.is_empty()).then(|| format!("{root_norm}/"));
+        let mut files: Vec<String> = files
             .iter()
-            .map(|f| f.trim().strip_prefix(root.as_str()).unwrap_or(f.trim()).trim_start_matches("./").into())
-            .filter(|f: &String| !f.is_empty())
+            .map(|f| {
+                let n = hive_protocol::normalize_rel_path(f);
+                root_pre.as_deref().and_then(|p| n.strip_prefix(p)).unwrap_or(&n).to_string()
+            })
+            .filter(|f| !f.is_empty())
             .collect();
+        files.sort();
+        files.dedup();
         if files.is_empty() {
             return Err("Name the files to lock.".into());
         }
@@ -642,11 +666,11 @@ impl Hive {
             .iter()
             .find_map(|f| locks.get(&format!("file {f}")).filter(|h| h.0 != agent).map(|h| (f.clone(), h.0)))
         {
-            drop(locks);
             return Err(format!("{f} is locked by agent {h}; wait or handoff."));
         }
+        let t = now();
         for f in &files {
-            locks.insert(format!("file {f}"), (agent, now()));
+            locks.insert(format!("file {f}"), (agent, t));
         }
         drop(locks);
         self.bump();

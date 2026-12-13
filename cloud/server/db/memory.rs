@@ -5,17 +5,11 @@ use serde_json::{json, Value};
 pub const STALE_FAILS: i64 = 2;
 
 pub fn normalize_host(raw: &str) -> String {
-    let t = raw.trim().to_ascii_lowercase();
-    let h = t.split_once("://").map(|(_, r)| r).unwrap_or(&t).split(['/', '?', '#']).next().unwrap_or("");
-    h.rsplit('@')
-        .next()
-        .unwrap_or(h)
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches("www.")
-        .trim_matches('.')
-        .into()
+    let t = raw.trim();
+    let after_scheme = t.split_once("://").map(|(_, r)| r).unwrap_or(t);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    hive_protocol::normalize_host(host_port).trim_matches('.').into()
 }
 
 pub fn extract_hosts(text: &str) -> Vec<String> {
@@ -49,74 +43,84 @@ pub fn extract_hosts(text: &str) -> Vec<String> {
     out
 }
 
-pub fn looks_like_secret(key: &str, value: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
-    const KEYS: &[&str] = &[
-        "password",
-        "passwd",
-        "passcode",
-        "cvv",
-        "cvc",
-        "pin",
-        "secret",
-        "api_key",
-        "apikey",
-        "access_token",
-        "refresh_token",
-        "auth_token",
-        "ssn",
-        "card_number",
-        "credit_card",
-    ];
-    const PRES: &[&str] =
-        &["sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "AIza", "AKIA"];
-    if KEYS.iter().any(|sk| k == *sk || k.ends_with(&format!("_{sk}"))) || value.contains("PRIVATE KEY-----") {
-        return true;
-    }
-    if value.split_whitespace().any(|tok| {
-        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
-        PRES.iter().any(|p| t.starts_with(p) && t.len() >= p.len() + 12)
-    }) {
-        return true;
-    }
-    let luhn = |r: &str| {
-        let d: Vec<u32> = r.chars().filter_map(|c| c.to_digit(10)).collect();
-        (13..=19).contains(&d.len())
-            && d.iter()
-                .rev()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if i % 2 == 1 {
-                        let y = x * 2;
-                        if y > 9 {
-                            y - 9
-                        } else {
-                            y
-                        }
-                    } else {
-                        x
-                    }
-                })
-                .sum::<u32>()
-                % 10
-                == 0
-    };
-    let mut run = String::new();
-    for c in value.chars() {
-        if c.is_ascii_digit() || matches!(c, ' ' | '-') {
-            run.push(c);
-        } else {
-            if luhn(&run) {
-                return true;
+pub const SECRET_PREFIXES: &[&str] =
+    &["sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "aiza", "akia"];
+
+pub fn secret_token_spans(s: &str) -> Vec<(usize, usize)> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if i == 0 || b[i - 1].is_ascii_whitespace() || b"=:\"',;()[]{}<>/".contains(&b[i - 1]) {
+            if let Some(p) = SECRET_PREFIXES.iter().find(|p| s.get(i..i + p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p))) {
+                let mut e = i + p.len();
+                while e < b.len() && (b[e].is_ascii_alphanumeric() || b"_-.".contains(&b[e])) { e += 1; }
+                while e > i + p.len() && matches!(b[e - 1], b'.' | b'-') { e -= 1; }
+                if e - i >= p.len() + 8 { out.push((i, e)); i = e; continue; }
             }
-            run.clear();
         }
+        i += 1;
     }
-    luhn(&run)
+    out
 }
 
-fn fts_query(raw: &str) -> String {
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+pub fn url_cred_spans(s: &str) -> Vec<(usize, usize)> {
+    let (b, mut out, mut pos) = (s.as_bytes(), Vec::new(), 0);
+    while let Some(rel) = s[pos..].find("://") {
+        let (as_, mut ae) = (pos + rel + 3, pos + rel + 3);
+        while ae < b.len() && !b[ae].is_ascii_whitespace() && !b"/?#\"'<>)]}".contains(&b[ae]) { ae += 1; }
+        if pos + rel > 0 && b[pos + rel - 1].is_ascii_alphanumeric() {
+            if let Some(at) = s[as_..ae].find('@') {
+                let (ui, host) = (&s[as_..as_ + at], &s[as_ + at + 1..ae]);
+                if !host.is_empty() && ui.split_once(':').is_some_and(|(u, p)| !u.is_empty() && !p.is_empty()) {
+                    out.push((as_, as_ + at));
+                }
+            }
+        }
+        pos = ae.max(as_);
+    }
+    out
+}
+
+pub fn luhn_pan_spans(s: &str) -> Vec<(usize, usize)> {
+    let is_luhn = |d: &[u8]| (13..=19).contains(&d.len()) && d.iter().rev().enumerate().map(|(i, &x)| { let v = (x - b'0') as u32; if i % 2 == 1 { let y = v * 2; if y > 9 { y - 9 } else { y } } else { v } }).sum::<u32>() % 10 == 0;
+    let (b, mut g, mut out, mut i) = (s.as_bytes(), Vec::new(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let st = i;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            if !((st > 0 && b[st - 1].is_ascii_alphabetic()) || (i < b.len() && b[i].is_ascii_alphabetic())) { g.push((st, i)); }
+        } else { i += 1; }
+    }
+    let mut k = 0;
+    while k < g.len() {
+        let (gs, ge) = g[k];
+        if (13..=19).contains(&(ge - gs)) && is_luhn(&b[gs..ge]) { out.push((gs, ge)); k += 1; continue; }
+        let mut hit = None;
+        if k + 2 < g.len() && (3..=6).contains(&(ge - gs)) && g[k + 1].0 == ge + 1 && matches!(b[ge], b' ' | b'-' | b'.') {
+            let (sep, mut d, mut j) = (b[ge], b[gs..ge].to_vec(), k + 1);
+            while j < g.len() && j - k < 5 && g[j].0 == g[j - 1].1 + 1 && b[g[j - 1].1] == sep && (1..=6).contains(&(g[j].1 - g[j].0)) {
+                d.extend_from_slice(&b[g[j].0..g[j].1]);
+                if j - k >= 2 && (13..=19).contains(&d.len()) && is_luhn(&d) { hit = Some((j, g[j].1)); break; }
+                if g[j].1 - g[j].0 < 3 { break; }
+                j += 1;
+            }
+        }
+        if let Some((ej, eb)) = hit { out.push((gs, eb)); k = ej + 1; } else { k += 1; }
+    }
+    out
+}
+
+pub fn looks_like_secret(key: &str, value: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    const KEYS: &[&str] = &["password", "passwd", "passcode", "cvv", "cvc", "pin", "secret", "api_key", "apikey", "access_token", "refresh_token", "auth_token", "ssn", "card_number", "credit_card"];
+    KEYS.iter().any(|sk| k == *sk || k.ends_with(&format!("_{sk}")))
+        || value.contains("PRIVATE KEY-----")
+        || !secret_token_spans(value).is_empty()
+        || !url_cred_spans(value).is_empty()
+        || !luhn_pan_spans(value).is_empty()
+}
+
+pub(crate) fn fts_query(raw: &str, allow_dash: bool) -> String {
+    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && !(allow_dash && c == '-'))
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .take(12)
@@ -181,6 +185,34 @@ pub fn sync_fts(db: &Db) {
     for (t, rid, k, b) in want {
         db.run("insert into memory_fts(tier, ref_id, key_or_host, body) values(?,?,?,?)", args!(t, rid, k, b));
     }
+}
+
+pub fn import_peer_row(db: &Db, m: &Value) -> Result<bool, String> {
+    let (tier, raw_k, title, val, meta, ts) = (s(&m["tier"]).trim().to_ascii_lowercase(), s(&m["key"]).trim().to_string(), s(&m["title"]).trim().to_string(), s(&m["value"]), s(&m["meta"]), m["updated"].as_i64().unwrap_or(0).max(0));
+    let key = if tier == "playbook" { normalize_host(&raw_k) } else { raw_k };
+    if key.is_empty() || looks_like_secret(&key, &val) || looks_like_secret(&title, &val) || looks_like_secret("meta", &meta) {
+        return Err("Refused invalid or secret peer memory row.".into());
+    }
+    let ex = match tier.as_str() {
+        "profile" if val.trim().is_empty() => return Err("Empty profile value.".into()),
+        "profile" => db.get("select id, updated from memory where tier='profile' and key=?", args!(key.clone())),
+        "contact" => db.get("select id, updated from memory where tier='contact' and lower(key)=lower(?)", args!(key.clone())),
+        "playbook" => {
+            if val.to_ascii_lowercase().contains("data-hive") || meta.to_ascii_lowercase().contains("data-hive") { return Err("Invalid playbook.".into()); }
+            db.get("select id, updated from memory where tier='playbook' and key=? and lower(title)=lower(?)", args!(key.clone(), title.clone()))
+        }
+        other => return Err(format!("Unknown memory tier '{other}'.")),
+    };
+    if ex.as_ref().is_some_and(|r| r["updated"].as_i64().unwrap_or(0) >= ts) { return Ok(false); }
+    let (meta, uses, fails, ver) = (if meta.trim().is_empty() { "{}".into() } else { meta }, m["uses"].as_i64().unwrap_or(0), m["fails"].as_i64().unwrap_or(0), m["verified_at"].as_i64().unwrap_or(ts));
+    let id = match ex.and_then(|r| r["id"].as_i64()) {
+        Some(id) => { db.run("update memory set key=?,title=?,value=?,meta=?,uses=?,fails=?,verified_at=?,updated=? where id=?", args!(key, title, val, meta, uses, fails, ver, ts, id)); id }
+        None => db.run("insert into memory(tier,key,title,value,meta,uses,fails,verified_at,updated) values(?,?,?,?,?,?,?,?,?)", args!(tier, key, title, val, meta, uses, fails, ver, ts)),
+    };
+    let raw = db.get("select * from memory where id=?", args!(id)).unwrap_or(json!({"id":id}));
+    let rid = if tier == "profile" { s(&raw["key"]) } else { id.to_string() };
+    index_row(db, &tier, &rid, &s(&raw["key"]), &fts_body(&raw));
+    Ok(true)
 }
 
 pub fn save_profile(db: &Db, key: &str, value: &str) -> Result<String, String> {
@@ -354,7 +386,7 @@ pub fn format_playbooks_hint(rows: &[Value]) -> String {
 }
 
 pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
-    let (limit, tier, fq) = (limit.clamp(1, 25), tier.trim().to_ascii_lowercase(), fts_query(query));
+    let (limit, tier, fq) = (limit.clamp(1, 25), tier.trim().to_ascii_lowercase(), fts_query(query, false));
     if fq.is_empty() {
         return vec![];
     }

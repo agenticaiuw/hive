@@ -282,10 +282,19 @@ impl Hive {
             "properties": {"approve": {"type": "boolean"}, "issues": {"type": "string"}}
         });
         let input = format!("Task: {title}\nRequest: {}\n\nGit diff ({ref_arg}):\n{}", short(quote, 500), short(&diff, 12_000));
-        let (v, _) = runner::plan_read_only(
-            &eng, cwd, &self.state,
-            "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Return JSON {approve, issues}.",
-            &schema, &input, sel, 90,
+        let (v, _) = runner::plan(
+            &eng,
+            cwd,
+            &self.state,
+            runner::PlanOpts {
+                prompt: "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Return JSON {approve, issues}.",
+                schema: &schema,
+                input: &input,
+                mcp_url: None,
+                selection: sel,
+                timeout_secs: 90,
+                read_only: true,
+            },
         )?;
         let approve = v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?;
         Ok((approve, s(&v["issues"])))
@@ -358,7 +367,7 @@ impl Hive {
         }
         let (mut diff_stat, mut risk_tier) = (String::new(), 0u8);
         if is_git {
-            if let Some(report) = hive_protocol::rules::bloat_report(&cwd_str) {
+            if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, 0, "") {
                 return Err(("anti-bloat guard", report));
             }
             let (tier, stat, _) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
@@ -389,13 +398,17 @@ impl Hive {
             }
         }
         if !diff_files.is_empty() || edited {
-            let mut injected: Vec<i64> = self
-                .db
-                .all("select text from log where task_id=? and who='context' order by id desc limit 10", args!(task))
+            let ctx_rows = self.db.all("select text from log where task_id=? and who='context' order by id desc limit 10", args!(task));
+            let active_ids: std::collections::HashSet<i64> = if ctx_rows.is_empty() {
+                Default::default()
+            } else {
+                self.db.all("select id from rules where active=1", &[]).into_iter().filter_map(|r| r["id"].as_i64()).collect()
+            };
+            let mut injected: Vec<i64> = ctx_rows
                 .into_iter()
                 .filter_map(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok())
                 .flat_map(|v| v["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>())
-                .filter(|id| *id > 0 && self.db.get("select 1 from rules where id=? and active=1", args!(*id)).is_some())
+                .filter(|id| *id > 0 && active_ids.contains(id))
                 .collect();
             injected.sort_unstable();
             injected.dedup();

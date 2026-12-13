@@ -100,6 +100,13 @@ fn messaging_pending_or_unassigned_task_saves_followup_and_reopens_needs() {
     assert_eq!(t2["depends_on"], 0);
     assert!(t2["why"].is_null());
     assert!(t2["need"].is_null());
+
+    // Messaging an assigned worker clears `rechecked` alongside `nudges`.
+    hive.db.run("insert into agents(id,task_id,status) values(20,20,'needs')", &[]);
+    hive.db.run("insert into tasks(id,agent_id,status) values(20,20,'needs')", &[]);
+    hive.rechecked.lock().unwrap().insert(20);
+    hive.message_task(20, 0, "try again", "owner").unwrap();
+    assert!(!hive.rechecked.lock().unwrap().contains(&20));
 }
 
 #[test]
@@ -308,6 +315,22 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":format!("Updated db.rs safely [R{r_db}]"),"why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]), format!("Cited rules in outcome: [R{r_db}]"));
+
+    // Cumulative multi-commit diff exceeding bloat threshold triggers bloat_report_from in check_completion_gates.
+    let base_sha = String::from_utf8_lossy(&Command::new("git").args(["-C", &repo.to_string_lossy(), "rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
+    let big_body: String = (0..370).map(|i| format!("pub fn f_{i}() -> i32 {{ {i} }}\n")).collect();
+    std::fs::write(repo.join("cloud/server/bloat.rs"), big_body).unwrap();
+    git(&["add", "cloud/server/bloat.rs"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bloat"]);
+    {
+        let mut ev = hive.evidence.lock().unwrap();
+        let e = ev.entry(1).or_default();
+        e.edited = false;
+        e.last_failed = None;
+        e.base_head = Some(base_sha);
+    }
+    let gate_err = hive.check_completion_gates(1, 1, &json!({"done":true,"outcome":"ok","why":"","need":""})).unwrap_err();
+    assert_eq!(gate_err.0, "anti-bloat guard");
     std::fs::remove_dir_all(&root).ok();
 }
 

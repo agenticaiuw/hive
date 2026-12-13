@@ -8,8 +8,15 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn unique_tag() -> String {
+    format!("{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+type AgyEnvResult = Result<(Option<PathBuf>, Vec<(String, String)>), String>;
 
 #[derive(Debug, PartialEq)]
 pub enum Ev {
@@ -81,7 +88,7 @@ pub fn agy_env(
     env: &[(String, String)],
     token: &str,
     mcp_url: Option<&str>,
-) -> Result<(Option<PathBuf>, Vec<(String, String)>), String> {
+) -> AgyEnvResult {
     let Some(url) = mcp_url else { return Ok((None, env.to_vec())) };
     let real = env
         .iter()
@@ -311,59 +318,20 @@ fn plan_err(who: &str, out: &str, err: &str, e: String) -> String {
     }
 }
 
-pub fn plan(
-    eng: &Engine,
-    cwd: &Path,
-    state: &Path,
-    prompt: &str,
-    schema: &Value,
-    input: &str,
-    mcp_url: Option<&str>,
-    selection: (&str, &str),
-) -> Result<(Value, Option<Value>), String> {
-    plan_with_timeout(eng, cwd, state, prompt, schema, input, mcp_url, selection, 900)
+pub struct PlanOpts<'a> {
+    pub prompt: &'a str,
+    pub schema: &'a Value,
+    pub input: &'a str,
+    pub mcp_url: Option<&'a str>,
+    pub selection: (&'a str, &'a str),
+    pub timeout_secs: u64,
+    pub read_only: bool,
 }
 
-pub fn plan_with_timeout(
-    eng: &Engine,
-    cwd: &Path,
-    state: &Path,
-    prompt: &str,
-    schema: &Value,
-    input: &str,
-    mcp_url: Option<&str>,
-    selection: (&str, &str),
-    timeout_secs: u64,
-) -> Result<(Value, Option<Value>), String> {
-    plan_exec(eng, cwd, state, prompt, schema, input, mcp_url, selection, timeout_secs, false)
-}
-
-pub fn plan_read_only(
-    eng: &Engine,
-    cwd: &Path,
-    state: &Path,
-    prompt: &str,
-    schema: &Value,
-    input: &str,
-    selection: (&str, &str),
-    timeout_secs: u64,
-) -> Result<(Value, Option<Value>), String> {
-    plan_exec(eng, cwd, state, prompt, schema, input, None, selection, timeout_secs, true)
-}
-
-fn plan_exec(
-    eng: &Engine,
-    cwd: &Path,
-    state: &Path,
-    prompt: &str,
-    schema: &Value,
-    input: &str,
-    mcp_url: Option<&str>,
-    selection: (&str, &str),
-    timeout_secs: u64,
-    read_only: bool,
-) -> Result<(Value, Option<Value>), String> {
-    let sf = state.join(format!("plan-schema-{}.json", now()));
+pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(Value, Option<Value>), String> {
+    let (prompt, schema, input, mcp_url, selection, timeout_secs, read_only) =
+        (o.prompt, o.schema, o.input, o.mcp_url, o.selection, o.timeout_secs, o.read_only);
+    let sf = state.join(format!("plan-schema-{}.json", unique_tag()));
     match eng {
         Engine::Claude { cmd, env } => {
             let mut c = base_cmd(cmd, env, cwd);
@@ -476,6 +444,11 @@ fn plan_exec(
 }
 
 fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String), String> {
+    if input.is_empty() {
+        return hive_protocol::run_timed_cmd(c, secs)
+            .map(|(_, o, e)| (o, e))
+            .map_err(|e| if e.starts_with("timed out") { "the planner took too long".into() } else { format!("couldn't spawn planner: {e}") });
+    }
     let mut child = c.spawn().map_err(|e| format!("couldn't spawn planner: {e}"))?;
     let (mut stdin, mut stdout, mut stderr) =
         (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -618,7 +591,7 @@ impl Hive {
             .run("update agents set tools=?, status='working', updated=? where id=?", args!(want_tools, now(), agent));
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
-        let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", now()));
+        let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));
         let mut agy_home: Option<PathBuf> = None;
         let (mut cmd, prompt) = match &eng {
             Engine::Claude { cmd, env } => {

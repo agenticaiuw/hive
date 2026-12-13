@@ -2,6 +2,7 @@
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const SCHEMA: &str = "
@@ -24,9 +25,19 @@ create virtual table if not exists objects_fts using fts5(kind, ref_id unindexed
 create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
+create index if not exists log_task_who on log(task_id, who, id);
 create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
 create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
+create index if not exists tasks_status_upd on tasks(status, updated desc, id desc);
+create index if not exists tasks_agent_status on tasks(agent_id, status);
+create index if not exists tasks_every_status on tasks(every, status);
+create index if not exists tasks_project on tasks(project);
+create index if not exists rules_active_scope on rules(active, scope);
+create index if not exists requests_status_node on requests(status, node, id);
+create index if not exists agents_kind_name on agents(kind, name);
+create index if not exists agents_status on agents(status);
+create index if not exists nodes_kind_seen on nodes(kind, seen desc);
 create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
 create index if not exists memory_tier_key on memory(tier, key);
@@ -34,13 +45,14 @@ create index if not exists approvals_status on approvals(status, at);
 create index if not exists calls_agent_status on calls(agent_id, status);
 create index if not exists calls_node_status on calls(node, status, id);
 create index if not exists objects_kind_scope on objects(kind, scope, status, updated desc);
+create index if not exists objects_status_kind_upd on objects(status, kind, updated desc);
 ";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-pub struct Db(Mutex<Connection>);
+pub struct Db(Mutex<Connection>, AtomicU64);
 
 fn to_sql(v: &Value) -> Sql {
     match v {
@@ -105,7 +117,7 @@ impl Db {
             "update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0",
         )
         .expect("repair message authors");
-        let db = Db(Mutex::new(c));
+        let db = Db(Mutex::new(c), AtomicU64::new(0));
         crate::memory::sync_fts(&db);
         db
     }
@@ -143,10 +155,14 @@ impl Db {
         Some(json!({ "total": sum("total"), "input": sum("input"), "output": sum("output"), "cached": sum("cached") }))
     }
 
+    pub fn tokens_rev(&self) -> u64 {
+        self.1.load(Ordering::Acquire)
+    }
+
     pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {
         let c = self.0.lock().unwrap();
-        let Ok(mut st) = c.prepare(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return vec![] };
-        let names: Vec<String> = st.column_names().into_iter().map(String::from).collect();
+        let Ok(mut st) = c.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return vec![] };
+        let names: Vec<String> = st.column_names().map(String::from).collect();
         let out = match st.query_map(params_from_iter(args.iter().map(to_sql)), |r| {
             let mut m = Map::new();
             for (i, n) in names.iter().enumerate() {
@@ -169,8 +185,14 @@ impl Db {
 
     pub fn run(&self, sql: &str, args: &[Value]) -> i64 {
         let c = self.0.lock().unwrap();
-        match c.execute(sql, params_from_iter(args.iter().map(to_sql))) {
-            Ok(_) => c.last_insert_rowid(),
+        let Ok(mut st) = c.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return 0 };
+        match st.execute(params_from_iter(args.iter().map(to_sql))) {
+            Ok(_) => {
+                if sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"tokens")) {
+                    self.1.fetch_add(1, Ordering::Release);
+                }
+                c.last_insert_rowid()
+            }
             Err(e) => {
                 eprintln!("sql {sql}: {e}");
                 0

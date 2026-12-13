@@ -39,12 +39,11 @@ pub fn type_card_field(label: &str, field: &str) -> Result<String, String> {
 }
 
 fn run_cmd(prog: &str, args: &[&str], dir: &Path, envs: &[(&str, &str)]) -> (bool, String) {
-    match Command::new(prog).args(args).envs(envs.iter().copied()).current_dir(dir).output() {
-        Ok(o) => (
-            o.status.success(),
-            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        ),
-        Err(e) => (false, e.to_string()),
+    let mut c = Command::new(prog);
+    c.args(args).envs(envs.iter().copied()).current_dir(dir);
+    match hive_protocol::run_timed_cmd(c, 300) {
+        Ok((ok, out, err)) => (ok, format!("{out}{err}")),
+        Err(e) => (false, e),
     }
 }
 
@@ -230,9 +229,7 @@ pub mod cred {
     }
 
     fn host(url: &str) -> String {
-        let t = url.trim().to_lowercase();
-        let h = t.split_once("://").map(|(_, r)| r).unwrap_or(&t).split(['/', '?', '#']).next().unwrap_or("");
-        h.rsplit('@').next().unwrap_or(h).split(':').next().unwrap_or("").into()
+        crate::memory::normalize_host(url)
     }
 
     fn load() -> Result<Vec<Value>, String> {
@@ -893,7 +890,7 @@ pub mod setup {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         if probe_account(state, id).1 {
             Ok(())
         } else {
@@ -904,6 +901,9 @@ pub mod setup {
     pub struct Terminal {
         pasted: Mutex<Option<mpsc::Receiver<String>>>,
         last: Mutex<String>,
+    }
+    impl Default for Terminal {
+        fn default() -> Self { Self::new() }
     }
     impl Terminal {
         pub fn new() -> Terminal {
@@ -1114,83 +1114,92 @@ pub mod setup {
         info: Arc<Mutex<Value>>,
         stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     }
-    fn cache() -> &'static Mutex<std::collections::HashMap<String, (bool, String, Instant)>> {
-        static C: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (bool, String, Instant)>>> =
-            std::sync::OnceLock::new();
+    #[derive(Clone)]
+    struct ProbeEntry { installed: bool, ok: bool, detail: String, at: Instant, refreshing: bool }
+    type ProbeCache = Mutex<std::collections::HashMap<(PathBuf, String), ProbeEntry>>;
+    const PROBE_TTL: Duration = Duration::from_secs(60);
+
+    fn cache() -> &'static ProbeCache {
+        static C: std::sync::OnceLock<ProbeCache> = std::sync::OnceLock::new();
         C.get_or_init(|| Mutex::new(Default::default()))
     }
     fn logins() -> &'static Mutex<std::collections::HashMap<String, PendingLogin>> {
-        static L: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingLogin>>> =
-            std::sync::OnceLock::new();
+        static L: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingLogin>>> = std::sync::OnceLock::new();
         L.get_or_init(|| Mutex::new(Default::default()))
     }
-
     pub fn label(id: &str) -> &'static str {
-        match id {
-            "claude" => "Claude Code",
-            "antigravity" => "Antigravity",
-            _ => "Codex",
-        }
+        match id { "claude" => "Claude Code", "antigravity" => "Antigravity", _ => "Codex" }
+    }
+
+    fn probe_account_sync(state: &Path, id: &str) -> (bool, bool, String) {
+        let res = if let Some(bin) = find_bin(state, id) {
+            let (ok, det) = match id {
+                "codex" => { let s = codex_signed_in(state); (s, if s { "Signed in on server".into() } else { "Not signed in".into() }) }
+                "claude" => {
+                    let o = no_window(Command::new(&bin).args(["auth", "status", "--json"]).envs(engine_env(state, "claude"))).stdin(Stdio::null()).output().ok();
+                    let v = o.as_ref().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+                    if v.as_ref().is_some_and(|v| v["loggedIn"] == true) {
+                        (true, format!("Signed in on server ({})", v.as_ref().and_then(|v| v["subscriptionType"].as_str()).unwrap_or("active")))
+                    } else { (false, "Not signed in".into()) }
+                }
+                "antigravity" => {
+                    let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
+                    let s = o.as_ref().is_some_and(|o| {
+                        let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase();
+                        o.status.success() && !t.contains("please sign in") && !t.contains("authentication required")
+                    });
+                    (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
+                }
+                _ => (false, "Unknown provider".into()),
+            };
+            (true, ok, det)
+        } else {
+            (false, false, "Not installed on server".into())
+        };
+        cache().lock().unwrap().insert((state.to_path_buf(), id.into()), ProbeEntry { installed: res.0, ok: res.1, detail: res.2.clone(), at: Instant::now(), refreshing: false });
+        res
     }
 
     pub fn probe_account(state: &Path, id: &str) -> (bool, bool, String) {
-        let Some(bin) = find_bin(state, id) else { return (false, false, "Not installed on server".into()) };
-        if let Some((ok, det, at)) = cache().lock().unwrap().get(id).cloned() {
-            if at.elapsed() < Duration::from_secs(12) {
-                return (true, ok, det);
-            }
+        if let Some(e) = cache().lock().unwrap().get(&(state.to_path_buf(), id.into())).cloned() {
+            if e.at.elapsed() < PROBE_TTL { return (e.installed, e.ok, e.detail); }
         }
-        let (ok, det) = match id {
-            "codex" => {
-                let s = codex_signed_in(state);
-                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
-            }
-            "claude" => {
-                let o =
-                    no_window(Command::new(&bin).args(["auth", "status", "--json"]).envs(engine_env(state, "claude")))
-                        .stdin(Stdio::null())
-                        .output()
-                        .ok();
-                let v = o.as_ref().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-                if v.as_ref().is_some_and(|v| v["loggedIn"] == true) {
-                    (
-                        true,
-                        format!(
-                            "Signed in on server ({})",
-                            v.as_ref().and_then(|v| v["subscriptionType"].as_str()).unwrap_or("active")
-                        ),
-                    )
-                } else {
-                    (false, "Not signed in".into())
-                }
-            }
-            "antigravity" => {
-                let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
-                let s = o.as_ref().is_some_and(|o| {
-                    let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-                        .to_ascii_lowercase();
-                    o.status.success() && !t.contains("please sign in") && !t.contains("authentication required")
-                });
-                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
-            }
-            _ => (false, "Unknown provider".into()),
+        probe_account_sync(state, id)
+    }
+
+    fn probe_account_swr(state: &Path, id: &str) -> (bool, bool, String) {
+        let cached = {
+            let mut g = cache().lock().unwrap();
+            g.get_mut(&(state.to_path_buf(), id.into())).map(|e| {
+                let spawn = e.at.elapsed() >= PROBE_TTL && !e.refreshing;
+                if spawn { e.refreshing = true; }
+                (e.installed, e.ok, e.detail.clone(), spawn)
+            })
         };
-        cache().lock().unwrap().insert(id.into(), (ok, det.clone(), Instant::now()));
-        (true, ok, det)
+        if let Some((inst, ok, det, spawn)) = cached {
+            if spawn {
+                let (st_c, id_c) = (state.to_path_buf(), id.to_string());
+                std::thread::spawn(move || { let _ = probe_account_sync(&st_c, &id_c); });
+            }
+            return (inst, ok, det);
+        }
+        probe_account_sync(state, id)
     }
 
     pub fn accounts_status(state: &Path) -> Value {
         let def = engine(state);
-        let accounts: Vec<Value> = ["codex", "claude", "antigravity"].iter().map(|id| {
-            let (installed, signed_in, detail) = probe_account(state, id);
-            let (default_model, default_effort) = crate::hive::provider_default(id).unwrap_or(("", ""));
-            let login = logins().lock().unwrap().get(*id).map(|s| s.info.lock().unwrap().clone())
-                .filter(|l| !(signed_in && l["state"] == "pending"));
-            json!({
-                "id": id, "label": label(id), "installed": installed, "signed_in": signed_in,
-                "default": def == *id, "default_model": default_model, "default_effort": default_effort,
-                "detail": detail, "login": login,
-            })
+        let probed: Vec<(&str, (bool, bool, String))> = std::thread::scope(|sc| {
+            ["codex", "claude", "antigravity"].into_iter()
+                .map(|id| (id, sc.spawn(move || probe_account_swr(state, id))))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(id, j)| (id, j.join().unwrap_or((false, false, "Probe failed".into()))))
+                .collect()
+        });
+        let accounts: Vec<Value> = probed.into_iter().map(|(id, (installed, signed_in, detail))| {
+            let (dm, de) = crate::hive::provider_default(id).unwrap_or(("", ""));
+            let login = logins().lock().unwrap().get(id).map(|s| s.info.lock().unwrap().clone()).filter(|l| !(signed_in && l["state"] == "pending"));
+            json!({"id": id, "label": label(id), "installed": installed, "signed_in": signed_in, "default": def == id, "default_model": dm, "default_effort": de, "detail": detail, "login": login})
         }).collect();
         json!({"default": def, "accounts": accounts})
     }
@@ -1218,7 +1227,7 @@ pub mod setup {
     pub fn start_account_login(state: &Path, raw: &str) -> Result<Value, String> {
         let id = normalize_engine(raw).ok_or_else(|| format!("Unknown provider '{raw}'"))?;
         let bin = find_bin(state, id).ok_or_else(|| format!("{} is not installed on this Hive Server.", label(id)))?;
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         if probe_account(state, id).1 {
             return Ok(accounts_status(state));
         }
@@ -1245,7 +1254,7 @@ pub mod setup {
             }
             let _ = child.wait();
             in_c.lock().unwrap().take();
-            cache().lock().unwrap().remove(&id_c);
+            cache().lock().unwrap().remove(&(st_c.clone(), id_c.clone()));
             let ok = probe_account(&st_c, &id_c).1;
             let mut g = info_c.lock().unwrap();
             g["state"] = json!(if ok { "signed_in" } else { "failed" });
@@ -1282,17 +1291,17 @@ pub mod setup {
             return Err("Sign-in session ended; click Sign in again.".into());
         }
         std::thread::sleep(Duration::from_secs(2));
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         Ok(accounts_status(state))
     }
 }
 
 pub mod migrate {
-    use crate::db::{now, Db};
+    use crate::db::Db;
     use std::path::Path;
 
     pub fn export(db: &Db) -> Result<Vec<u8>, String> {
-        let snap = std::env::temp_dir().join(format!("hive-snap-{}-{}.db", std::process::id(), now()));
+        let snap = std::env::temp_dir().join(format!("hive-snap-{}.db", crate::hive::runner::unique_tag()));
         std::fs::remove_file(&snap).ok();
         db.vacuum_into(&snap)?;
         let bytes = std::fs::read(&snap).map_err(|e| format!("Couldn't read DB snapshot: {e}"));
@@ -1320,7 +1329,12 @@ pub mod migrate {
             return Err(format!("No Hive database in {}.", state.display()));
         }
         let bytes = export(&Db::open(&db_path.to_string_lossy()))?;
-        crate::private(dest, &bytes);
+        let target = if dest.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+            std::path::Path::new(".").join(dest)
+        } else {
+            dest.to_path_buf()
+        };
+        hive_protocol::write_private_atomic(&target, &bytes).map_err(|e| e.to_string())?;
         Ok(())
     }
 

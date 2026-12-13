@@ -3,7 +3,8 @@ pub mod api;
 pub mod db;
 pub mod hive;
 mod vm;
-pub use api::{random, tools};
+pub use api::random;
+pub use hive::tools_schema as tools;
 pub use db::{memory, ops};
 pub use hive::planner;
 pub use vm::{cred, migrate, setup};
@@ -15,15 +16,6 @@ pub struct Config {
     pub state: PathBuf,
     pub addr: String,
     pub repo: Option<PathBuf>,
-}
-
-pub(crate) fn private(file: &Path, text: impl AsRef<[u8]>) {
-    std::fs::write(file, text).ok();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).ok();
-    }
 }
 
 pub fn setup(state: &Path, _say: &dyn Fn(&str)) -> Result<PathBuf, String> {
@@ -209,6 +201,7 @@ pub mod http {
             202 => "Accepted",
             204 => "No Content",
             302 => "Found",
+            304 => "Not Modified",
             400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
@@ -287,7 +280,7 @@ pub mod http {
             std::thread::spawn(move || {
                 let mut stream = stream;
                 let Some(line) = read_preamble(&mut stream) else { return };
-                let mut parts = line.trim().split_whitespace();
+                let mut parts = line.split_whitespace();
                 let (Some("IROH"), Some(got_secret), Some(remote_id), None) =
                     (parts.next(), parts.next(), parts.next(), parts.next())
                 else {
@@ -344,7 +337,7 @@ pub mod p2p {
     }
 
     fn note(state: &Path, v: &Value) {
-        crate::private(&state.join("p2p.json"), v.to_string());
+        let _ = hive_protocol::write_private_atomic(&state.join("p2p.json"), v.to_string().as_bytes());
     }
 
     pub fn direct_hints() -> (Vec<String>, Vec<String>) {
@@ -371,7 +364,7 @@ pub mod p2p {
         };
         let entry = existing.unwrap_or_else(|| {
             let v = json!({ "code": crate::api::random(10), "at": now, "expires": now + TICKET_TTL_MS });
-            crate::private(&path, v.to_string());
+            let _ = hive_protocol::write_private_atomic(&path, v.to_string().as_bytes());
             v
         });
         let code = entry["code"].as_str().unwrap_or_default();
