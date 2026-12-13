@@ -11,6 +11,14 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words, `data`: `{why, action: calendar_block|reminder|focus_rule|task|collapse_notes}`) — zero long essays, zero streak guilt. Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness and creative exploration in off-peak troughs; cut social jetlag. Prefer `focus_rule` (`page_code` feed-strip + 10s pause) and Calendar blocks over nag timers; archive originals on `collapse_notes`.\n";
+
+pub(super) fn life_kernel_for(text: &str) -> &'static str {
+    let low = text.to_ascii_lowercase();
+    const CUES: &[&str] = &["reflect", "diary", "diaries", "habit", "sleep", "screen time", "screentime", "nudge", "circadian", "life_pulse", "calendar_sync", "time block", "focus_rule", "distract", "tiktok", "instagram", "shorts", "my notes"];
+    if CUES.iter().any(|c| low.contains(c)) { LIFE_KERNEL } else { "" }
+}
+
 pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, String)> {
     if end["done"] != true {
         return None;
@@ -133,23 +141,13 @@ impl Hive {
         } else {
             String::new()
         };
-        let matched_rules: Vec<Value> = ops::rules_for(self, &nodes, &site, &app, &folder, &proj)
-            .into_iter()
-            .filter(|r| {
-                s(&r["code"]).trim().is_empty()
-                    && s(&r["check_cmd"]).trim().is_empty()
-                    && hive_protocol::rules::when_matches(r, "task_start", &target_path, &prompt_low)
-            })
-            .collect();
-        let rule_ids: Vec<i64> = matched_rules.iter().filter_map(|r| r["id"].as_i64()).collect();
+        let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
+        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 900);
         if !rule_ids.is_empty() {
             ops::record_rule_telemetry(self, &rule_ids, true);
         }
-        t += "\nRules (most-specific first; cite `[R<id>]` and original quote when enforcing or justifying a tradeoff for an injected rule or memory):\n";
-        let rules = ops::format_rules_organized(&matched_rules);
         if !rules.is_empty() {
-            t += &rules;
-            t.push('\n');
+            t += &format!("\nRules (cite `[R<id>]` when enforcing):\n{rules}\n");
         }
         let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
         if !mem_hits.is_empty() {
@@ -207,9 +205,10 @@ impl Hive {
         }
         if nodes.iter().any(|n| n == "hive") {
             if let Some(repo) = &self.repo {
-                t += &format!("\n- Hive repo at {}; lock files before editing, then reinstall. Push a feature branch `hive/<slug>` and open a draft PR (`gh pr create --draft`).", repo.display());
+                t += &format!("\n- Hive repo at {}; lock files before editing, verify tests, then reinstall.", repo.display());
             }
         }
+        t += life_kernel_for(&prompt_low);
         for n in self.db.all("select kind, notes from nodes order by seen desc", &[]) {
             if nodes.contains(&s(&n["kind"])) && !s(&n["notes"]).is_empty() {
                 t += &format!("\n- {}", s(&n["notes"]));

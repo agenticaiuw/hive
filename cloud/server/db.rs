@@ -1009,6 +1009,9 @@ pub mod ops {
         if !(sc.is_empty() || ["project:", "node:", "site:", "app:", "folder:"].iter().any(|p| sc.starts_with(p))) {
             return Err("scope is project:<slug>, node:<kind>, site:<host>, app:<name>, folder:<path>, or empty".into());
         }
+        if let Some(p) = sc.strip_prefix("project:") {
+            return Ok(format!("project:{}", p.trim().to_ascii_lowercase()));
+        }
         Ok(sc
             .strip_prefix("folder:")
             .map(|f| format!("folder:{}", f.trim().trim_end_matches(&['/', '\\'][..])))

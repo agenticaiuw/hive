@@ -382,7 +382,7 @@ fn three_tier_memory_and_card_confirmation_gate() {
     assert!(
         prompt.contains("Verified site playbook(s)")
             && prompt.contains("Open /grades")
-            && prompt.contains("gh pr create --draft")
+            && prompt.contains("lock files before editing, verify tests, then reinstall")
     );
 }
 

@@ -412,7 +412,12 @@ impl Hive {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
             if outbound_send {
-                effects.push("Send an outbound email or message. It may not be possible to recall it.".into());
+                effects.push("Send an outbound email or message (must clearly attribute the agent on the owner's behalf, never impersonate the owner). It may not be possible to recall it.".into());
+            }
+            if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
+                if !outbound_send || !why.starts_with("outbound email") {
+                    effects.push(format!("{why}."));
+                }
             }
             if !effects.is_empty() {
                 return Some(("destructive_shell", effects.join(" ")));

@@ -77,7 +77,7 @@ pub fn hive_icons() -> Value {
 }
 
 pub fn tool_with_meta(name: &str, description: &str, props: Value, required: &[&str], meta: Option<Value>) -> Value {
-    let mut t = json!({"name":name,"description":description,"icons":hive_icons(),"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
+    let mut t = json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
     if let Some(m) = meta {
         t["_meta"] = m;
     }
@@ -562,7 +562,7 @@ pub mod mcp {
                 (&json!("2025-06-18"), &json!("use it well"))
             );
             assert_eq!(init["result"]["serverInfo"]["icons"][0]["mimeType"], "image/svg+xml");
-            assert_eq!(crate::tool("add_task", "d", json!({}), &[])["icons"][1]["mimeType"], "image/png");
+            assert!(crate::tool("add_task", "d", json!({}), &[])["icons"].is_null());
             assert_eq!(
                 a(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}})).unwrap()["result"]
                     ["protocolVersion"],
@@ -654,7 +654,7 @@ pub mod rules {
         groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
     }
 
-    pub fn glob_matches(glob: &str, path: &str) -> bool {
+    fn glob_atom(glob: &str, path: &str) -> bool {
         let (g, p) = (glob.trim().replace('\\', "/"), path.trim().replace('\\', "/"));
         if g.is_empty() || g == "*" { return true; }
         if p.is_empty() { return false; }
@@ -674,6 +674,22 @@ pub mod rules {
         gi == gb.len()
     }
 
+    pub fn glob_matches(glob: &str, path: &str) -> bool {
+        let g = glob.trim();
+        if g.is_empty() || g == "*" { return true; }
+        if path.trim().is_empty() { return false; }
+        g.split('|').any(|part| {
+            let part = part.trim();
+            if let (Some(l), Some(r)) = (part.find('{'), part.find('}')) {
+                if l < r {
+                    let (pre, inner, suf) = (&part[..l], &part[l + 1..r], &part[r + 1..]);
+                    return inner.split(',').any(|opt| glob_matches(&format!("{pre}{}{suf}", opt.trim()), path));
+                }
+            }
+            glob_atom(part, path)
+        })
+    }
+
     fn rule_glob_matches(glob: &str, folder: &str, rel: &str) -> bool {
         if glob_matches(glob, rel) { return true; }
         if let Some(stripped) = glob.strip_prefix("**/") {
@@ -683,20 +699,167 @@ pub mod rules {
         glob_matches(glob, &abs)
     }
 
+    fn norm_event_eq(rule_ev: &str, cur_ev: &str) -> bool {
+        let (a, b) = (rule_ev.trim().to_ascii_lowercase(), cur_ev.trim().to_ascii_lowercase());
+        if a == b || a == "*" { return true; }
+        fn canon(x: &str) -> &str {
+            match x {
+                "task_start" | "session_start" => "session_start",
+                "pre_tool" | "pretooluse" | "before_edit" | "before_tool" => "before_edit",
+                "user_prompt" | "on_prompt" => "on_prompt",
+                _ => x,
+            }
+        }
+        canon(&a) == canon(&b)
+    }
+
+    fn words_of(s: &str) -> Vec<String> {
+        s.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|w| !w.is_empty()).map(String::from).collect()
+    }
+
+    fn keyword_matches(prompt_low: &str, kw: &str) -> bool {
+        let k = kw.trim().to_ascii_lowercase();
+        if k.is_empty() || prompt_low.is_empty() { return false; }
+        if k.contains(' ') { return prompt_low.contains(&k); }
+        prompt_low.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').any(|w| w == k || (k.len() >= 5 && w.starts_with(&k)))
+    }
+
+    pub fn is_jit_rule(r: &Value) -> bool {
+        let Some(obj) = rule_when_obj(r) else { return false };
+        let non_star = |k: &str| obj.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty() && v.trim() != "*");
+        if non_star("path_glob") || non_star("tool_glob") || non_star("cmd_prefix") || non_star("domain") {
+            return true;
+        }
+        obj.get("event").and_then(Value::as_str).is_some_and(|ev| {
+            let parts: Vec<&str> = ev.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+            !parts.is_empty() && parts.iter().all(|e| matches!(e.to_ascii_lowercase().as_str(), "pre_tool" | "pretooluse" | "before_edit" | "before_tool" | "stop"))
+        })
+    }
+
     pub fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str) -> bool {
         let Some(obj) = rule_when_obj(r) else { return true };
         if let Some(ev) = obj.get("event").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
-            if !ev.split('|').any(|e| e.trim().eq_ignore_ascii_case(event)) { return false; }
+            if !ev.split('|').any(|e| norm_event_eq(e, event)) { return false; }
         }
         if let Some(glob) = obj.get("path_glob").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
             if !glob_matches(glob, target_path) { return false; }
         }
         if let Some(kws) = obj.get("keywords").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-            if !prompt_low.is_empty() && !kws.iter().filter_map(Value::as_str).any(|k| !k.is_empty() && prompt_low.contains(&k.to_lowercase())) {
+            if prompt_low.is_empty() || !kws.iter().filter_map(Value::as_str).any(|k| keyword_matches(prompt_low, k)) {
                 return false;
             }
         }
         true
+    }
+
+    pub fn match_jit_rules<'a>(rows: &'a [Value], target_path: &str, tool_name: &str, cmd: &str, domain: &str) -> Vec<&'a Value> {
+        let (cmd_low, dom_low) = (cmd.trim().to_ascii_lowercase(), domain.trim().trim_start_matches("www.").to_ascii_lowercase());
+        rows.iter().filter(|r| {
+            if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() { return false; }
+            if !crate::str_val(&r["check_cmd"]).trim().is_empty() { return false; }
+            let Some(obj) = rule_when_obj(r) else { return false };
+            let get = |k: &str| obj.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "*");
+            let (pg, tg, cp, dm) = (get("path_glob"), get("tool_glob"), get("cmd_prefix"), get("domain"));
+            let has_ev = obj.get("event").and_then(Value::as_str).is_some_and(|ev| ev.split('|').any(|e| norm_event_eq(e, "before_edit")));
+            if pg.is_none() && tg.is_none() && cp.is_none() && dm.is_none() && !has_ev { return false; }
+            if let Some(g) = pg { if target_path.is_empty() || !glob_matches(g, target_path) { return false; } }
+            if let Some(g) = tg { if tool_name.is_empty() || !glob_matches(g, tool_name) { return false; } }
+            if let Some(p) = cp { if cmd_low.is_empty() || !p.split('|').any(|pre| !pre.trim().is_empty() && cmd_low.contains(&pre.trim().to_ascii_lowercase())) { return false; } }
+            if let Some(d) = dm { if dom_low.is_empty() || !d.split('|').any(|h| { let h = h.trim().trim_start_matches("www.").to_ascii_lowercase(); !h.is_empty() && (dom_low == h || dom_low.ends_with(&format!(".{h}"))) }) { return false; } }
+            true
+        }).take(4).collect()
+    }
+
+    pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prompt: &str, full: bool, max_chars: usize) -> (String, Vec<i64>) {
+        const STOP: &[&str] = &[
+            "about", "after", "again", "agent", "agents", "also", "always", "another", "back", "because", "been", "before",
+            "being", "better", "build", "built", "change", "check", "code", "codebase", "could", "create", "current", "data",
+            "delete", "doing", "done", "dont", "edit", "even", "every", "everything", "file", "files", "first", "from",
+            "good", "have", "help", "here", "hive", "into", "issue", "just", "keep", "know", "like", "lines", "list",
+            "local", "look", "make", "many", "maybe", "more", "most", "much", "must", "need", "needs", "never", "next",
+            "only", "open", "other", "over", "owner", "page", "part", "please", "point", "problem", "project", "prompt",
+            "prompts", "really", "remember", "remove", "right", "rule", "rules", "running", "same", "save", "saved",
+            "send", "session", "should", "show", "since", "some", "something", "start", "still", "stop", "sure", "system",
+            "take", "task", "tasks", "tell", "than", "that", "their", "them", "then", "there", "these", "they", "thing",
+            "things", "think", "this", "those", "time", "today", "tool", "tools", "turn", "update", "used", "user", "using",
+            "very", "want", "well", "were", "what", "when", "where", "which", "while", "will", "with", "work", "working",
+            "would", "write", "your",
+        ];
+        let prompt_low = prompt.to_ascii_lowercase();
+        let prose: Vec<&Value> = rows.iter().filter(|x| {
+            (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
+                && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
+                && !is_jit_rule(x)
+        }).collect();
+        let jit_hidden = rows.iter().filter(|x| {
+            (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
+                && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
+                && is_jit_rule(x)
+        }).count();
+        let fmt = |r: &Value| {
+            let sc = r["scope"].as_str().unwrap_or("").trim();
+            if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) }
+        };
+        let rid = |r: &Value| r["id"].as_i64().unwrap_or(0);
+        if !full {
+            let pwords: Vec<String> = words_of(&prompt_low).into_iter().filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str())).collect();
+            let rule_words: Vec<(&Value, Vec<String>)> = prose.iter().copied()
+                .filter(|r| when_matches(r, event, target_path, &prompt_low))
+                .map(|r| {
+                    let hay = format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""));
+                    let ws: Vec<String> = words_of(&hay).into_iter().filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str())).collect();
+                    (r, ws)
+                }).collect();
+            let mut hits: Vec<(usize, i64, &Value)> = Vec::new();
+            for (r, rws) in &rule_words {
+                let explicit_kw = rule_when_obj(r).and_then(|o| o.get("keywords").and_then(Value::as_array).cloned()).is_some_and(|a| !a.is_empty());
+                if explicit_kw {
+                    hits.push((100, rid(r), *r));
+                    continue;
+                }
+                let mut matched: Vec<&str> = Vec::new();
+                for pw in &pwords {
+                    if !matched.contains(&pw.as_str()) && rws.iter().any(|rw| rw == pw || (pw.len() >= 6 && rw.len() >= 6 && (rw.starts_with(pw.as_str()) || pw.starts_with(rw.as_str())))) {
+                        matched.push(pw.as_str());
+                    }
+                }
+                let rare_single = matched.len() == 1 && matched[0].len() >= 6 && rule_words.iter().filter(|(_, ws)| ws.iter().any(|w| w == matched[0])).count() <= 2;
+                if matched.len() >= 2 || rare_single {
+                    hits.push((matched.len() * 10 + usize::from(rare_single), rid(r), *r));
+                }
+            }
+            hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let cap = max_chars.min(450);
+            let (mut lines, mut ids, mut used) = (Vec::new(), Vec::new(), 0usize);
+            for (_, id, r) in hits.into_iter().take(2) {
+                let line = fmt(r);
+                if used + line.len() + 1 > cap && !lines.is_empty() { break; }
+                used += line.len() + 1;
+                if id > 0 { ids.push(id); }
+                lines.push(line);
+            }
+            return (lines.join("\n"), ids);
+        }
+        let standing: Vec<&Value> = prose.into_iter().filter(|r| when_matches(r, event, target_path, &prompt_low)).collect();
+        let (mut scoped, mut global): (Vec<&Value>, Vec<&Value>) = standing.into_iter().partition(|r| !r["scope"].as_str().unwrap_or("").trim().is_empty());
+        scoped.sort_by_key(|r| rid(r));
+        global.sort_by_key(|r| rid(r));
+        let (mut lines, mut ids, mut omitted) = (Vec::new(), Vec::new(), jit_hidden);
+        let (sc_cap, gl_cap) = (max_chars * 3 / 5, max_chars - max_chars * 3 / 5);
+        let mut pack = |items: Vec<&Value>, max_n: usize, cap: usize| {
+            let (mut used, mut n) = (0usize, 0usize);
+            for r in items {
+                let line = fmt(r);
+                if n >= max_n || (used + line.len() + 1 > cap && used > 0) { omitted += 1; continue; }
+                used += line.len() + 1; n += 1;
+                if rid(r) > 0 { ids.push(rid(r)); }
+                lines.push(line);
+            }
+        };
+        pack(scoped, 6, sc_cap);
+        pack(global, 4, gl_cap);
+        if omitted > 0 { lines.push(format!("(+{omitted} JIT/extra rules fire on matching files/tools or via get_rules)")); }
+        (lines.join("\n"), ids)
     }
 
     pub fn is_protected_path(path: &str) -> bool {
@@ -728,6 +891,16 @@ pub mod rules {
         }
         if ["oci compute instance launch", "aws ec2 run-instances", "gcloud compute instances create"].iter().any(|k| low.contains(k)) {
             return Some("paid cloud VM creation (requires explicit owner approval)");
+        }
+        let kills_hive = (low.contains("killall ") || low.contains("pkill ")) && (low.contains("hiveide") || low.contains(" hive"))
+            || (low.contains("osascript") && low.contains("quit") && low.contains("hive"));
+        let relaunches_hive = low.contains("/applications/hive.app") && low.contains("open ");
+        if kills_hive && !relaunches_hive {
+            return Some("killing Hive.app without an approved swap/relaunch (ask owner first, or swap + reopen /Applications/Hive.app in one flow)");
+        }
+        if (low.contains("osascript") && (low.contains("messages") || low.contains("mail")) && low.contains("send"))
+            || low.contains("sendmail ") || low.contains("msmtp ") || low.contains("mailx ") {
+            return Some("outbound email/message send (requires owner confirmation and must clearly attribute the agent, never impersonate the owner)");
         }
         None
     }
@@ -1109,6 +1282,47 @@ pub mod rules {
             assert_eq!(findings.iter().filter(|f| f["kind"] == "suppression_hack").count(), 2);
             assert_eq!(extract_rule_citations("Applied [R1] and verified [R42] ([R1] again)"), vec![1, 42]);
             std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn precision_globs_jit_triggers_stopword_filtering_and_one_way_guards() {
+            // Brace & pipe globs match real multi-extension and multi-filename rules (R165, R5).
+            assert!(glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "product-design/web/index.html"));
+            assert!(glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "automation/desktop/mac/Pages.swift"));
+            assert!(!glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "cloud/server/db.rs"));
+            assert!(glob_matches("*Pages.swift|*index.html|*HiveIDE.cs", "automation/desktop/mac/Pages.swift"));
+            assert!(!glob_matches("*Pages.swift|*index.html|*HiveIDE.cs", "automation/desktop/mac/VoiceEngine.swift"));
+
+            let rules = vec![
+                json!({"id":1,"scope":"","text":"Always use CLI subscription logins"}),
+                json!({"id":2,"scope":"","text":"Pointing hand cursor","when_json":r#"{"path_glob":"**/*.{html,css,swift}"}"#}),
+                json!({"id":3,"scope":"","text":"Use Opus 5.5 for UI design","when_json":r#"{"event":"on_prompt|session_start","keywords":["ui","design"]}"#}),
+                json!({"id":4,"scope":"","text":"Attribute agent on outreach emails","when_json":r#"{"tool_glob":"*send_email*|*reply*"}"#}),
+                json!({"id":5,"scope":"","text":"Block reels on instagram","when_json":r#"{"domain":"instagram.com|tiktok.com"}"#}),
+                json!({"id":6,"scope":"","text":"Build exactly what owner said (hey hive wake word)"}),
+            ];
+            // SessionStart (empty prompt): excludes JIT rules (R2,R4,R5) AND keyword-only rules (R3)!
+            let (s_out, s_ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 900);
+            assert!(s_ids.contains(&1) && !s_ids.contains(&2) && !s_ids.contains(&3) && !s_ids.contains(&4) && !s_ids.contains(&5));
+            assert!(s_out.contains("JIT/extra rules"));
+
+            // Follow-up prompt with generic words ("what is this hive task rule") must NOT fire R6 ("hey hive")!
+            let (_, junk_ids) = select_context_rules(&rules, "on_prompt", "/repo", "what is this hive task rule?", false, 400);
+            assert!(junk_ids.is_empty(), "generic prompt falsely matched rules: {junk_ids:?}");
+
+            // Follow-up prompt with explicit keyword "design" fires R3 cleanly.
+            let (_, ui_ids) = select_context_rules(&rules, "on_prompt", "/repo", "redesign the UI layout", false, 400);
+            assert_eq!(ui_ids, vec![3]);
+
+            // Action-chokepoint JIT triggers catch exact file, tool, and domain with 100% precision.
+            assert_eq!(match_jit_rules(&rules, "web/index.html", "edit_file", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2]);
+            assert_eq!(match_jit_rules(&rules, "", "send_email", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![4]);
+            assert_eq!(match_jit_rules(&rules, "", "browser_open", "", "www.instagram.com").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![5]);
+
+            // One-way shell guards block unexpected Hive kills and outbound email sends, allow atomic swap+reopen.
+            assert!(is_one_way_shell("killall HiveIDE").is_some());
+            assert!(is_one_way_shell("killall HiveIDE && open -g -a /Applications/Hive.app --args --background").is_none());
+            assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to send msg'").is_some());
         }
     }
 }

@@ -84,7 +84,7 @@ impl Hive {
         };
         let matching =
             ops::rules_for(self, &rns, &site_ctx, &s(&ctx["app"]), &s(&ctx["folder"]), &s(&ctx["project"]));
-        let fmt = ops::format_rules_organized(&matching);
+        let (fmt, _) = hive_protocol::rules::select_context_rules(&matching, "session_start", &s(&ctx["folder"]), &s(&req["text"]), true, 900);
         let hidden = total.saturating_sub(
             matching.iter().filter(|r| r["code"].is_null() || s(&r["code"]).trim().is_empty()).count(),
         );
@@ -96,6 +96,7 @@ impl Hive {
         if hidden > 0 {
             t += &format!("(+{hidden} scoped rules loaded per worker; call inspect(kind=\"rules\") if needed)\n");
         }
+        t += gates::life_kernel_for(&s(&req["text"]));
         t += if self.repo.is_some() { "\nNodes: vm, hive" } else { "\nNodes: vm" };
         for n in
             self.db.all("select id,kind,coalesce(display_name,name) as name,seen from nodes order by kind", &[])

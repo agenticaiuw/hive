@@ -407,7 +407,7 @@ pub mod connect {
 
 pub mod hook {
     use super::{canonical_folder, infer_project, ledger, mcp::{call, rules, Hive}, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT};
-    use hive_protocol::rules::{bloat_report, bloat_report_staged, glob_matches, is_destructive_shell, is_one_way_shell, is_protected_path, run_check_cmd, when_matches};
+    use hive_protocol::rules::{bloat_report, bloat_report_staged, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::Path;
@@ -432,6 +432,9 @@ pub mod hook {
             .chain(["cwd", "workspace", "project_dir"].iter().filter_map(|k| e[*k].as_str()))
             .map(canonical_folder).find(|s| !s.is_empty()).unwrap_or_default()
     }
+    fn has_seen(path: &Path, key: &str) -> bool {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).is_some_and(|list| list.iter().any(|k| k == key))
+    }
     fn already_seen(path: &Path, key: &str) -> bool {
         let mut list: Vec<String> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if list.iter().any(|k| k == key) { return true; }
@@ -444,9 +447,9 @@ pub mod hook {
         if session.is_empty() { return; }
         let Ok(b) = std::fs::read(path) else { return };
         let Ok(mut list) = serde_json::from_slice::<Vec<String>>(&b) else { return };
-        let (rk, tp, mp) = (format!("rules:{session}"), format!("toolrule:{session}:"), format!("mem:{session}:"));
+        let (rk, tp, pp, mp) = (format!("rules:{session}"), format!("toolrule:{session}:"), format!("promptrule:{session}:"), format!("mem:{session}:"));
         let before = list.len();
-        list.retain(|k| k != &rk && !k.starts_with(&tp) && !k.starts_with(&mp));
+        list.retain(|k| k != &rk && !k.starts_with(&tp) && !k.starts_with(&pp) && !k.starts_with(&mp));
         if list.len() != before {
             if let Ok(nb) = serde_json::to_vec(&list) { write_atomic(path, &nb); }
         }
@@ -518,61 +521,22 @@ pub mod hook {
     fn shell_cmd(e: &Value) -> Option<&str> {
         tool_roots(e).into_iter().flat_map(|obj| ["command", "CommandLine"].into_iter().filter_map(|k| obj[k].as_str())).find(|s| !s.trim().is_empty())
     }
-    fn select_rules(rows: &Value, event: &str, folder: &str, prompt: &str, full: bool) -> (String, Vec<i64>) {
-        let prompt_low = prompt.to_lowercase();
-        let prose: Vec<&Value> = rows.as_array().into_iter().flatten().filter(|x| {
-            (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
-                && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
-                && when_matches(x, event, folder, &prompt_low)
-        }).collect();
-        if prose.is_empty() { return (String::new(), vec![]); }
-        let words: Vec<String> = prompt_low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).map(String::from).collect();
-        let score = |r: &&Value| -> usize {
-            let has_when = !r["when_json"].as_str().unwrap_or("").trim().is_empty() || r["when"].is_object();
-            let hay = format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or("")).to_lowercase();
-            words.iter().filter(|w| hay.contains(w.as_str())).count() + if has_when { 2 } else { 0 }
-        };
-        let rid = |r: &&Value| r["id"].as_i64().unwrap_or(0);
-        let fmt = |r: &Value| {
-            let sc = r["scope"].as_str().unwrap_or("").trim();
-            if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) }
-        };
-        if !full {
-            let mut hits: Vec<(usize, i64, &Value)> = prose.iter().copied().filter_map(|r| {
-                let sc = score(&r);
-                (sc > 0).then_some((sc, rid(&r), r))
-            }).collect();
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            let (mut lines, mut ids, mut used) = (Vec::new(), Vec::new(), 0usize);
-            for (_, id, r) in hits.into_iter().take(4) {
-                let line = fmt(r);
-                if used + line.len() + 1 > 600 && !lines.is_empty() { break; }
-                used += line.len() + 1;
-                if id > 0 { ids.push(id); }
-                lines.push(line);
+    fn tool_domain(e: &Value) -> String {
+        for obj in tool_roots(e) {
+            for k in ["url", "Url", "site", "host", "target_url"] {
+                if let Some(u) = obj[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let rest = u.split("://").nth(1).unwrap_or(u);
+                    if let Some(h) = rest.split(['/', '?', '#', ':']).next().filter(|s| s.contains('.')) {
+                        return h.trim_start_matches("www.").to_ascii_lowercase();
+                    }
+                }
             }
-            return (lines.join("\n"), ids);
         }
-        // Full compact kernel (SessionStart / post-compaction): balance newest project/scoped rules (~800 chars) + newest global rules (~600 chars), prioritizing prompt matches.
-        let (mut scoped, mut global): (Vec<&Value>, Vec<&Value>) = prose.into_iter().partition(|r| !r["scope"].as_str().unwrap_or("").trim().is_empty());
-        let ord = |a: &&Value, b: &&Value| score(b).cmp(&score(a)).then_with(|| rid(b).cmp(&rid(a)));
-        scoped.sort_by(ord);
-        global.sort_by(ord);
-        let (mut lines, mut ids, mut omitted) = (Vec::new(), Vec::new(), 0usize);
-        let mut pack = |items: Vec<&Value>, cap: usize| {
-            let mut used = 0usize;
-            for r in items {
-                let line = fmt(r);
-                if used + line.len() + 1 > cap && used > 0 { omitted += 1; continue; }
-                used += line.len() + 1;
-                if rid(&r) > 0 { ids.push(rid(&r)); }
-                lines.push(line);
-            }
-        };
-        pack(scoped, 800);
-        pack(global, 600);
-        if omitted > 0 { lines.push(format!("(+{omitted} more rules via get_rules)")); }
-        (lines.join("\n"), ids)
+        String::new()
+    }
+    fn select_rules(rows: &Value, event: &str, folder: &str, prompt: &str, full: bool) -> (String, Vec<i64>) {
+        let slice = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        select_context_rules(slice, event, folder, prompt, full, if full { 900 } else { 400 })
     }
     fn stop_bucket() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0)
@@ -621,10 +585,24 @@ pub mod hook {
         if ids.is_empty() { return; }
         let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": ids, "passed": passed, "trigger": trigger, "session": session, "note": note})));
     }
-    fn inject_rules(out: &mut String, raw_rs: &Value, trigger: &str, folder: &str, prompt: &str, full: bool, reachable: bool, hive: Hive, session: &str) {
-        let (compact, rids) = select_rules(raw_rs, trigger, folder, prompt, full);
+    fn inject_rules(out: &mut String, raw_rs: &Value, trigger: &str, folder: &str, prompt: &str, full: bool, reachable: bool, hive: Hive, session: &str, seen_file: Option<&Path>) {
+        let filtered: Value = if !full && seen_file.is_some() && !session.is_empty() {
+            let arr = raw_rs.as_array().into_iter().flatten().filter(|r| {
+                let rid = r["id"].as_i64().unwrap_or(0);
+                rid <= 0 || !seen_file.is_some_and(|p| has_seen(p, &format!("promptrule:{session}:{rid}")))
+            }).cloned().collect::<Vec<_>>();
+            Value::Array(arr)
+        } else { raw_rs.clone() };
+        let (compact, rids) = select_rules(&filtered, trigger, folder, prompt, full);
         if !compact.is_empty() {
-            *out += &format!("The owner's Hive rules here (follow every one; cite `[R<id>]` and original quote when enforcing or justifying a tradeoff for an injected rule or memory):\n{compact}\n");
+            if !full {
+                if let Some(p) = seen_file {
+                    if !session.is_empty() {
+                        for id in &rids { let _ = already_seen(p, &format!("promptrule:{session}:{id}")); }
+                    }
+                }
+            }
+            *out += &format!("The owner's Hive rules here (follow every one; cite `[R<id>]` when enforcing):\n{compact}\n");
             if reachable { send_telemetry(hive, &rids, trigger, session, folder, true); }
         }
     }
@@ -748,27 +726,24 @@ pub mod hook {
                     return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard before adding {write_lines} more lines: {msg}")));
                 }
             }
-            if !target.is_empty() {
-                let raw_rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None).unwrap_or(Value::Null);
-                let (mut hits, mut rids) = (Vec::new(), Vec::new());
-                for r in raw_rs.as_array().into_iter().flatten() {
-                    if !r["code"].is_null() && !r["code"].as_str().unwrap_or("").is_empty() { continue; }
-                    let raw_w = r["when_json"].as_str().unwrap_or("").trim();
-                    let w = if !raw_w.is_empty() { serde_json::from_str::<Value>(raw_w).unwrap_or(Value::Null) } else { r["when"].clone() };
-                    let Some(obj) = w.as_object() else { continue };
-                    let has_glob = obj.get("path_glob").and_then(Value::as_str).is_some_and(|g| !g.is_empty() && g != "*");
-                    let has_tool_ev = obj.get("event").and_then(Value::as_str).is_some_and(|ev| ev.split('|').any(|x| matches!(x.trim().to_ascii_lowercase().as_str(), "pre_tool" | "before_edit")));
-                    if !(has_glob || has_tool_ev) { continue; }
-                    if has_glob && !glob_matches(obj["path_glob"].as_str().unwrap_or(""), &target) { continue; }
-                    let rid = r["id"].as_i64().unwrap_or(0);
-                    if seen_file.is_some_and(|p| !session.is_empty() && already_seen(p, &format!("toolrule:{session}:{rid}"))) { continue; }
-                    if rid > 0 { rids.push(rid); }
-                    hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
-                    if hits.len() >= 4 { break; }
-                }
-                if !hits.is_empty() {
-                    send_telemetry(hive, &rids, "before_edit", session, &target, true);
-                    notes.push(format!("Path-matched Hive rule(s) for `{target}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
+            if !agy {
+                let cmd_s = shell_cmd(e).unwrap_or("");
+                let dom_s = tool_domain(e);
+                if !target.is_empty() || !tname.is_empty() || !cmd_s.is_empty() || !dom_s.is_empty() {
+                    let raw_rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None).unwrap_or(Value::Null);
+                    let rows = raw_rs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    let (mut hits, mut rids) = (Vec::new(), Vec::new());
+                    for r in match_jit_rules(rows, &target, &tname, cmd_s, &dom_s) {
+                        let rid = r["id"].as_i64().unwrap_or(0);
+                        if seen_file.is_some_and(|p| !session.is_empty() && already_seen(p, &format!("toolrule:{session}:{rid}"))) { continue; }
+                        if rid > 0 { rids.push(rid); }
+                        hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
+                    }
+                    if !hits.is_empty() {
+                        let ctx_lbl = if !target.is_empty() { target.as_str() } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
+                        send_telemetry(hive, &rids, "before_edit", session, ctx_lbl, true);
+                        notes.push(format!("Matched JIT Hive rule(s) for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
+                    }
                 }
             }
             if notes.is_empty() || agy { return None; }
@@ -828,7 +803,7 @@ pub mod hook {
         let mut out = String::new();
         if event == "SessionStart" {
             let (raw_rs, rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
-            inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session);
+            inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, seen_file);
             if let Some(p) = seen_file { if !session.is_empty() { let _ = already_seen(p, &format!("rules:{session}")); } }
             out += &format!("Hive built-in defaults: answer the owner's questions directly first; write the minimum code necessary, reuse/consolidate existing helpers instead of duplicating, delete replaced/legacy code in the same commit, and verify all tests before stopping. {DONE_INVARIANT}\n");
             if !agy {
@@ -863,7 +838,7 @@ pub mod hook {
         if prompt.starts_with("<CONTEXT_SUMMARY>") {
             if let Some(p) = seen_file { clear_compacted(p, session); }
             let (raw_rs, _, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
-            inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session);
+            inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, seen_file);
             if let Some(p) = seen_file { if !session.is_empty() { let _ = already_seen(p, &format!("rules:{session}")); } }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let tl = if reachable { open_task_lines(&tasks) } else { ledger::offline_open(&folder, session) };
@@ -880,7 +855,7 @@ pub mod hook {
             let (raw_rs, rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
             let need_full = seen_file.is_none_or(|p| session.is_empty() || !already_seen(p, &format!("rules:{session}")));
             let ev_tag = if need_full { "after_compact" } else { "on_prompt" };
-            inject_rules(&mut out, &raw_rs, ev_tag, &folder, prompt, need_full, reachable, hive, session);
+            inject_rules(&mut out, &raw_rs, ev_tag, &folder, prompt, need_full, reachable, hive, session, seen_file);
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let (prev_prompts, constraints) = ledger::session_state(&folder, session);
             if need_full {
@@ -1252,7 +1227,7 @@ pub mod mcp {
     const MCP_TASKS_URI: &str = "ui://hive/tasks.html";
     const MCP_TASKS_HTML: &str = include_str!("../../product-design/web/mcp-tasks.html");
 
-    const INSTRUCTIONS: &str = "Use Hive MCP tools: device(action='list'|'call') to directly inspect/control the owner's live Safari/Chrome browser, Mac desktop/Calendar, iPhone, and Windows devices (returns screenshots inline) instead of asking the owner to check manually; add_task (single {title,quote} or batch tasks:[{title,quote},...] for multi-task prompts) and end_task as the single unified Task tracker for this session; hand_off to delegate to another agent (pass provider='codex'|'claude'|'antigravity' + optional model/effort/folder to spawn GPT/Claude/Antigravity directly and visibly in Hive; when the owner is closing their laptop or wants work moved to their always-on Hive Server, pass remote=true, sync_workspace=true, folder=..., and optional delay_minutes — NEVER hunt for SSH keys, manually clone, or SCP files); add_rule/get_rules for scoped rules; objects for structured JSON collections & core feedback; memory for facts/contacts/playbooks (never secrets); sessions for A2A coordination (when waiting on another agent across projects, run `hive wait --task <your_task_id>` in the background so incoming `sessions(action='message')` wakes you automatically with zero human typing 'continue'); task_status to inspect tasks; reinstall to test/build/restart Hive Server.";
+    const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; add_task & end_task as the unified session task tracker; hand_off (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); add_rule/get_rules for narrow personal/project rules; memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
 
     pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -1284,7 +1259,7 @@ pub mod mcp {
             tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
             tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks side panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
             tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add) for this agent's Hive Tasks.", json!({"action":s("list|done|add"),"task":n("Task id"),"title":s("Task title"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
-            tool("add_rule", "Save a deterministic personal/project standing rule (scope: project:/folder:/node:/site:/app: or \"\" ONLY for personal global preferences; NEVER save universal Hive agent behaviors or Hive bugs as personal rules — fix Hive core or log objects(action='feedback') instead; optional `when` trigger JSON {event,path_glob,keywords} and executable `check_cmd` verified by Stop hooks).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON {event, path_glob, keywords}"}}), &["scope", "rule", "quote"]),
+            tool("add_rule", "Save a personal/project rule (scope: project:/folder:/node:/site:/app: or \"\" rarely; NEVER save universal Hive behaviors, one-time task specs, or facts as rules; attach deterministic `when` {event,path_glob,tool_glob,cmd_prefix,domain,keywords} or `check_cmd`).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Deterministic trigger JSON {event, path_glob, tool_glob, cmd_prefix, domain, keywords}"}}), &["scope", "rule", "quote"]),
             tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
             tool("memory", "Proactively save & search durable, concise facts about the owner (`save_profile`: orgs, roles, handles, devices, stable preferences — never secrets or one-off task logs), people (`save_contact`), and verified site workflows (`save_playbook`). Search here first before asking the owner.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
             tool("objects", "Generalized structured JSON collections in Hive Data (custom durable kinds with FTS5 search, scoping, optional HTML views — never task/instruction ledgers, which belong in Tasks) and privacy-scrubbed core feedback (action='feedback').", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("Id"),"kind":s("Kind slug"),"scope":s("Scope"),"status":s("Status"),"title":s("Title"),"query":s("Query"),"data":{"type":"object"},"when":{"type":"object"},"check_cmd":s("Command"),"view_html":s("HTML view"),"category":s("bug|ux|gap|perf|harness"),"component":s("Component"),"detail":s("Details")}), &["action"]),
