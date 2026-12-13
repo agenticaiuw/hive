@@ -42,7 +42,7 @@ EOF
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())
 m.pop('minimum_chrome_version', None)
-m['permissions'] = [p for p in m['permissions'] if p not in ('offscreen', 'userScripts')]
+m['permissions'] = [p for p in m['permissions'] if p not in ('contextMenus', 'offscreen', 'userScripts')]
 m['background'] = {'scripts': ['worker.js'], 'type': 'module', 'persistent': False}
 Path(sys.argv[1], 'manifest.json').write_text(json.dumps(m, indent=2))
 MANIFEST

@@ -72,6 +72,14 @@ async function show() {
     } catch (err) { $('reply').textContent = err.message; }
     finally { sending = false; $('send').disabled = false; }
   };
+  $('clip').onclick = async () => {
+    $('clip').disabled = true; $('reply').textContent = 'Saving to Ideas…';
+    try {
+      const r = await chrome.runtime.sendMessage({ saveIdea: true, tabId: tab.id });
+      $('reply').textContent = r?.error ? r.error : r?.queued ? 'Saved offline — will sync to Ideas.' : 'Saved to Ideas.';
+    } catch (err) { $('reply').textContent = err.message; }
+    finally { $('clip').disabled = false; }
+  };
   work(c); setInterval(() => work(c), 3000);
   $('text').onkeydown = (e) => { if (sendsOnEnter(e)) { e.preventDefault(); $('ask').requestSubmit(); } };
   if (site) {

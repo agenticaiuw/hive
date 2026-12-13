@@ -5,7 +5,9 @@ const vm = require('node:vm');
 
 const code = f => readFileSync(`${__dirname}/${f}`, 'utf8');
 const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
+const clipSrc = 'function clipPage(' + code('worker.js').split('function clipPage(')[1].split('try { chrome.contextMenus')[0];
 const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout });
+const clipCtx = (chrome, api) => vm.runInNewContext(`const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;\nconst conf = async () => (await chrome.storage.local.get('hive')).hive;\n${clipSrc}\n({ clipPage, saveIdeaClip, flushIdeaQueue })`, { chrome, api, URL });
 const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
@@ -246,4 +248,73 @@ test('browser_verify inspects a specified background tab without switching focus
   assert.equal(res.screenshot, null);
   assert.equal(res.images, undefined);
   assert.deepEqual(plain(res.dom_checks), [{ selector: '.ok', ok: false, detail: 'not found' }]);
+});
+
+test('clipPage & saveIdeaClip generalize across feeds, video timestamps, selections, offline queue, and have zero site hardcoding', async () => {
+  const src = code('worker.js') + code('popup.js');
+  for (const forbidden of ['x.com', 'twitter.com', 'youtube.com', 'youtu.be', 'reddit.com', 'tiktok.com', 'instagram.com', 'tweetText', 'ytd-']) {
+    assert.ok(!src.toLowerCase().includes(forbidden.toLowerCase()), `clipper must never hardcode platform identifier: ${forbidden}`);
+  }
+  // Feed item (<article> + <time> permalink + author) with tracking params stripped
+  const timeAnchor = { href: 'https://social.example/alice/status/99?utm_source=share&fbclid=1&id=7#frag' };
+  const article = {
+    tagName: 'ARTICLE',
+    innerText: 'Agents need formal proofs, not markdown bloat.',
+    closest: (sel) => (sel.includes('article') ? article : null),
+    querySelector: (sel) => sel === 'time' ? { closest: () => timeAnchor } : sel.includes('author') ? { textContent: '@alice' } : null,
+    cloneNode: () => ({ innerText: 'Agents need formal proofs, not markdown bloat.', querySelectorAll: () => [] }),
+  };
+  const posted = [];
+  const store = { hive: { server: 'http://127.0.0.1:8790', token: 'tok', id: 'b1', name: 'Chrome' } };
+  const ctx = clipCtx({
+    tabs: { get: async (id) => ({ id, title: 'Feed', url: 'https://social.example/home' }) },
+    storage: { local: { get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : { ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} } },
+    scripting: {
+      executeScript: async ({ func, args }) => [{
+        result: vm.runInNewContext(`(${func.toString()})`, {
+          URL,
+          location: { href: 'https://social.example/home' },
+          window: { getSelection: () => ({ toString: () => '' }) },
+          document: { title: 'Feed', querySelector: (s) => (s.includes('article') ? article : null), querySelectorAll: (s) => (s === ':hover' ? [{ closest: () => article }] : []) },
+        })(...args),
+      }],
+    },
+  }, async (_c, p, body) => { posted.push({ p, body }); return { id: 101 }; });
+  const saved = await ctx.saveIdeaClip(7, '');
+  assert.equal(saved.id, 101);
+  assert.equal(posted[0].p, '/api/objects');
+  assert.equal(posted[0].body.kind, 'note');
+  assert.equal(posted[0].body.data.clip_kind, 'post');
+  assert.equal(posted[0].body.data.author, '@alice');
+  assert.equal(posted[0].body.data.url, 'https://social.example/alice/status/99?id=7');
+
+  // Video timestamp extraction (<video currentTime=142>) + offline queue when API fails
+  let failApi = true;
+  const ctx2 = clipCtx({
+    tabs: { get: async (id) => ({ id, title: 'Talk', url: 'https://video.example/watch?v=abc&si=track' }) },
+    storage: { local: { get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : { ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} } },
+    scripting: {
+      executeScript: async ({ func, args }) => [{
+        result: vm.runInNewContext(`(${func.toString()})`, {
+          URL,
+          location: { href: 'https://video.example/watch?v=abc&si=track' },
+          window: { getSelection: () => ({ toString: () => '' }) },
+          document: {
+            title: 'Systems Talk',
+            querySelector: (s) => s === 'video,audio' ? { currentTime: 142.8 } : s.includes('og:title') ? { getAttribute: () => 'Systems Talk' } : null,
+            querySelectorAll: () => [],
+          },
+        })(...args),
+      }],
+    },
+  }, async (_c, p, body) => { if (failApi) throw new Error('offline'); posted.push({ p, body }); return { id: 102 }; });
+  const queued = await ctx2.saveIdeaClip(8, '');
+  assert.equal(queued.queued, true);
+  assert.equal(store.ideaClipQueue.length, 1);
+  assert.equal(store.ideaClipQueue[0].data.media_time, '2:22');
+  assert.equal(store.ideaClipQueue[0].data.url, 'https://video.example/watch?v=abc');
+  failApi = false;
+  await ctx2.flushIdeaQueue();
+  assert.equal(store.ideaClipQueue.length, 0);
+  assert.equal(posted.length, 2);
 });
