@@ -372,6 +372,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 "rules": enrich_rules(hive, all_active_rules(hive), "", ""),
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
                 "notes": ops::list_objects(hive, "note", "", "", "", 120),
+                "nudges": ops::list_objects(hive, "nudge", "", "open", "", 6),
                 "object_kinds": ops::object_kinds_summary(hive),
                 "apps": ops::list_apps(hive),
                 "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
@@ -619,6 +620,65 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
+        ("POST", ["api", "life", "sync"]) => {
+            let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
+            if kind == "calendar_sync" {
+                let existing = hive.db.get("select id from objects where kind='calendar_sync' order by updated desc limit 1", &[]).and_then(|r| r["id"].as_i64());
+                let payload = json!({"kind": "calendar_sync", "scope": "apple", "status": "open", "title": "Apple Calendar & Reminders", "data": b["data"]});
+                ok_or(match existing { Some(eid) => ops::update_object(hive, eid, &payload), None => ops::put_object(hive, &payload) }, 400)
+            } else {
+                let ev = s(&b["event"]);
+                if ev.is_empty() { return Res::err(400, "Missing life_pulse event."); }
+                let existing = hive.db.get("select id, data_json from objects where kind='life_pulse' order by updated desc limit 1", &[]);
+                let mut events = existing.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).and_then(|v| v["events"].as_array().cloned()).unwrap_or_default();
+                events.push(json!({"event": ev, "at": b["at"].as_i64().unwrap_or_else(now)}));
+                if events.len() > 200 { let cut = events.len() - 200; events.drain(0..cut); }
+                let payload = json!({"kind": "life_pulse", "scope": "local", "status": "open", "title": "Passive Sleep & Wake Pulse", "data": {"events": events}});
+                ok_or(match existing.and_then(|r| r["id"].as_i64()) { Some(eid) => ops::update_object(hive, eid, &payload), None => ops::put_object(hive, &payload) }, 400)
+            }
+        }
+        ("POST", ["api", "life", "act"]) => {
+            let nid = b["id"].as_i64().unwrap_or(0);
+            let mode = s(&b["mode"]);
+            let Some(row) = hive.db.get("select * from objects where id=? and kind='nudge'", args!(nid)) else { return Res::err(404, "No such nudge."); };
+            if mode == "dismiss" || mode == "done" {
+                return ok_or(ops::update_object(hive, nid, &json!({"status": if mode == "dismiss" { "dismissed" } else { "done" }})), 400);
+            }
+            let data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
+            let act = s(&data["action"]);
+            let mut result = json!({"ok": true, "action": act});
+            match act.as_str() {
+                "focus_rule" => {
+                    let site = s(&data["site"]).trim().trim_start_matches("site:").to_string();
+                    if site.is_empty() { return Res::err(400, "focus_rule nudge needs site."); }
+                    let secs = data["pause_seconds"].as_i64().unwrap_or(10).clamp(3, 30);
+                    let (css, js) = focus_page_code(&site, secs);
+                    let rtext = format!("Focus mode on {site}: strip infinite feed/reels + {secs}s breath pause");
+                    match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) {
+                        Ok(rid) => { let _ = ops::set_page_code(hive, rid, &css, &js); result["rule_id"] = json!(rid); }
+                        Err(e) => return Res::err(400, &e),
+                    }
+                }
+                "task" => {
+                    let txt = { let t = s(&data["prompt"]); if t.is_empty() { s(&row["title"]) } else { t } };
+                    let req_id = hive.owner_request(&s(&b["node"]), &txt, &json!({}));
+                    result["request_id"] = json!(req_id);
+                }
+                "collapse_notes" => {
+                    let merged = s(&data["merged_text"]);
+                    let ids: Vec<i64> = data["note_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+                    if merged.trim().is_empty() || ids.is_empty() { return Res::err(400, "collapse_notes needs merged_text and note_ids."); }
+                    let title = merged.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Merged note").chars().take(240).collect::<String>();
+                    if let Ok(created) = ops::put_object(hive, &json!({"kind": "note", "scope": "", "status": "open", "title": title, "data": {"text": merged, "merged_from": ids}})) {
+                        result["note_id"] = created["id"].clone();
+                        for old_id in ids { let _ = ops::update_object(hive, old_id, &json!({"status": "done"})); }
+                    }
+                }
+                _ => {}
+            }
+            let _ = ops::update_object(hive, nid, &json!({"status": "done"}));
+            Res::json(&result)
+        }
         ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
         ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b), 400),
         ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) {
@@ -737,6 +797,25 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         },
         _ => Res::err(404, "no such route"),
     }
+}
+
+fn focus_page_code(site: &str, secs: i64) -> (String, String) {
+    let low = site.to_ascii_lowercase();
+    let css = if low.contains("youtube") {
+        "ytd-browse[page-subtype='home'] #contents, ytd-reel-shelf-renderer, a[title='Shorts'], #related { display:none !important; }".into()
+    } else if low.contains("instagram") {
+        "a[href*='/reels'], a[href*='/explore'], main section main { visibility:hidden !important; }".into()
+    } else if low.contains("tiktok") {
+        "[data-e2e='recommend-list-item-container'], [data-e2e='nav-foryou'] { display:none !important; }".into()
+    } else if low.contains("x.com") || low.contains("twitter") {
+        "[aria-label='Timeline: Your Home Timeline'], [data-testid='sidebarColumn'] { display:none !important; }".into()
+    } else {
+        String::new()
+    };
+    let js = format!(
+        "(() => {{ if (sessionStorage.getItem('hive_focus_ok')) return; const d=document.createElement('div'); d.style='position:fixed;inset:0;z-index:2147483647;background:#14110f;color:#f6f1e6;display:grid;place-items:center;font:500 18px/1.5 -apple-system,sans-serif;text-align:center;padding:24px'; let n={secs}; const b=document.createElement('button'); b.disabled=true; b.style='margin-top:16px;padding:10px 18px;border-radius:99px;border:1px solid #48413a;background:#1c1916;color:#f6f1e6;font:600 14px -apple-system,sans-serif;cursor:pointer'; const t=document.createElement('div'); const wrap=document.createElement('div'); wrap.append(t,b); d.append(wrap); document.documentElement.append(d); const tick=()=>{{ t.textContent=n>0?`Take a breath (${{n}}s) — still want to open {site}?`:`Still want to open {site}?`; b.textContent=n>0?`Wait ${{n}}s`:'Continue intentionally'; b.disabled=n>0; if(n-->0) setTimeout(tick,1000); }}; b.onclick=()=>{{ sessionStorage.setItem('hive_focus_ok','1'); d.remove(); }}; tick(); }})();"
+    );
+    (css, js)
 }
 
 fn id_q(req: &Req, k: &str) -> i64 {
@@ -1400,6 +1479,13 @@ mod tests {
         assert!(String::from_utf8_lossy(&oview.body).contains("Anthropic SWE"));
         assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"note","title":"secret","data":{"key":"sk-1234567890abcdefghij"}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
         assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"instruction_ledger","title":"Task #1","data":{}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
+        // Passive life pulse + Apple calendar sync + 1-tap focus_rule & collapse_notes nudges.
+        assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"life_pulse","event":"wake","at":1000}).to_string().into_bytes(), "127.0.0.1")).status, 200);
+        assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"calendar_sync","data":{"events":[{"title":"Standup"}]}}).to_string().into_bytes(), "127.0.0.1")).status, 200);
+        let nd = handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"nudge","title":"Strip Instagram Reels + 10s pause","data":{"why":"CHI 2022 + PNAS 2023","action":"focus_rule","site":"instagram.com","pause_seconds":10}}).to_string().into_bytes(), "127.0.0.1"));
+        let nd_id = serde_json::from_slice::<Value>(&nd.body).unwrap()["id"].as_i64().unwrap();
+        let acted: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/life/act", &[], &[("authorization", &auth)], &json!({"id":nd_id,"mode":"do"}).to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+        assert!(acted["rule_id"].as_i64().unwrap_or(0) > 0, "focus_rule nudge must install a real site page_code rule");
         let fb = handle(&hive, req("POST", "/api/feedback", &[], &[("authorization", &auth)], &json!({"category":"bug","component":"hooks","summary":"Failed in /Users/you/repo for dev@example.com with sk-1234567890abcdefghij"}).to_string().into_bytes(), "127.0.0.1"));
         assert_eq!(fb.status, 200);
         let fbt = serde_json::from_slice::<Value>(&fb.body).unwrap()["title"].as_str().unwrap().to_string();
