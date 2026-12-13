@@ -764,4 +764,19 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let d2 = hive.start_direct_session(&json!({"prompt":"Fix app","folder":"/var/lib/hive/projects/pnp","node":"mac","workspace_transferred":true})).unwrap();
     let t2 = hive.db.get("select * from tasks where id=?", args!(d2["id"].clone())).unwrap();
     assert!(!s(&t2["nodes"]).contains("mac") && !hive.instructions(&t2).contains("mac_put_file"));
+
+    // Auto-update blocks while a non-external worker task is working, and allows when idle (even with external tasks).
+    assert!(!hive.can_auto_update());
+    hive.db.run("update tasks set status='done' where coalesce(mode,'')!='external'", &[]);
+    assert!(hive.can_auto_update());
+
+    // ActiveTurnOutputSchemaMismatch on a resumed Codex thread clears thread and spawns clean retry instead of marking needs.
+    let d3 = hive.start_direct_session(&json!({"prompt":"Resume test","folder":"/tmp","node":"vm"})).unwrap();
+    let tid3 = d3["id"].as_i64().unwrap();
+    hive.start_agent(tid3);
+    let aid3 = hive.db.get("select agent_id from tasks where id=?", args!(tid3)).unwrap()["agent_id"].as_i64().unwrap();
+    hive.db.run("update agents set thread='stale-thread-1' where id=?", args!(aid3));
+    hive.after_turn(aid3, tid3, "completed", Some("Error: turn/start: failed to submit turn input: ActiveTurnOutputSchemaMismatch (code -32603)"));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "working");
+    assert!(hive.db.get("select thread from agents where id=?", args!(aid3)).unwrap()["thread"].is_null());
 }

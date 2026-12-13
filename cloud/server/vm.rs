@@ -60,6 +60,15 @@ pub fn head_sha(repo: &Path) -> String {
     }
 }
 
+pub fn repo_behind_main(repo: &Path) -> bool {
+    let (ok_b, b) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
+    let (_, dirty) = run_cmd("git", &["status", "--porcelain"], repo, &[]);
+    if !ok_b || b.trim() != "main" || !dirty.trim().is_empty() { return false; }
+    let (ok_f, _) = run_cmd("git", &["fetch", "--quiet", "origin", "main"], repo, &[]);
+    let (ok_c, out) = run_cmd("git", &["rev-list", "--count", "HEAD..origin/main"], repo, &[]);
+    ok_f && ok_c && out.trim().parse::<u64>().unwrap_or(0) > 0
+}
+
 pub struct Reinstall {
     pub commit: String,
     pub previous: String,

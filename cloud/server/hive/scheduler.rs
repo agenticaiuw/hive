@@ -66,6 +66,18 @@ impl Hive {
                 std::thread::sleep(Duration::from_secs(12 * 3600));
             });
         }
+        if let Some(repo) = self.repo.clone() {
+            let me = self.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(600));
+                if !me.is_stub() && me.can_auto_update() && crate::vm::repo_behind_main(&repo)
+                    && crate::vm::reinstall_build(&repo, true).is_ok() && me.can_auto_update()
+                {
+                    me.restart_after_turn();
+                }
+                std::thread::sleep(Duration::from_secs(2 * 3600));
+            });
+        }
         loop {
             self.tick();
             let seen = *self.changed.0.lock().unwrap();
@@ -137,6 +149,12 @@ impl Hive {
 
     /// Restarts the server now, or right after the planning turn in flight has saved its reply: a restart that kills
     /// a turn makes it run again from the start. True when the restart is waiting for a turn.
+    pub(crate) fn can_auto_update(&self) -> bool {
+        !self.planning.load(Ordering::SeqCst)
+            && self.running.lock().unwrap().is_empty()
+            && self.db.get("select 1 from tasks where status='working' and coalesce(mode,'')!='external' limit 1", &[]).is_none()
+    }
+
     pub(crate) fn restart_after_turn(&self) -> bool {
         self.pending_restart.store(true, Ordering::SeqCst);
         if self.planning.load(Ordering::SeqCst) {

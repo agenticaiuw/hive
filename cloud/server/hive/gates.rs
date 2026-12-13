@@ -456,6 +456,12 @@ impl Hive {
             (Some(e), None) if self.finish(agent, task, &e) => {}
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
+                if why.contains("ActiveTurnOutputSchemaMismatch") && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()) {
+                    self.db.run("update agents set thread=NULL where id=?", args!(agent));
+                    self.log(agent, task, 0, "hive", "Codex thread schema mismatch after restart — resuming cleanly in a fresh thread.");
+                    self.spawn_turn(agent, "Hive restarted while your previous turn was in flight; continue from the current files on disk right where you left off.".into());
+                    self.bump(); return;
+                }
                 if is_goal {
                     if let Some(wait_secs) = Self::parse_quota_reset_secs(&why, now()) {
                         let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);

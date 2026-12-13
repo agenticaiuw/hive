@@ -656,24 +656,36 @@ struct DevicesPage: View {
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).padding(.vertical, 12)
                 Hair()
-                HStack(spacing: 12) {
-                    Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("24/7 Cloud VM (Free on Oracle)").font(inter(14, .medium))
-                        Text("Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.").font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    Spacer()
-                    Button("Deploy to Oracle") {
-                        s.copyPairTicket()
-                        if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
-                        s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
-                    }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
-                    Button("Copy retry script") {
-                        let cmd = "curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'"
-                        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(cmd, forType: .string)
-                        s.flash("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.")
-                    }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
-                }.padding(.horizontal, 14).padding(.vertical, 12)
+                if s.vmConnected {
+                    HStack(spacing: 12) {
+                        Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("24/7 Cloud VM").font(inter(14, .medium))
+                            Text("Agents run on your connected cloud server even when your laptop is asleep.").font(inter(12)).foregroundStyle(Ink.faint)
+                        }
+                        Spacer()
+                        Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg)
+                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                } else {
+                    HStack(spacing: 12) {
+                        Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("24/7 Cloud VM (Free on Oracle)").font(inter(14, .medium))
+                            Text("Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.").font(inter(12)).foregroundStyle(Ink.faint)
+                        }
+                        Spacer()
+                        Button("Deploy to Oracle") {
+                            s.copyPairTicket()
+                            if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
+                            s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
+                        }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
+                        Button("Copy retry script") {
+                            let cmd = "curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'"
+                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(cmd, forType: .string)
+                            s.flash("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.")
+                        }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                }
             }.onAppear { if s.pairTicket.isEmpty { s.loadPairTicket(rotate: false) } }
             SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
             Card {
@@ -735,20 +747,11 @@ struct DevicesPage: View {
                 HStack(spacing: 12) {
                     Image(systemName: "server.rack").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Update Hive Server").font(inter(14, .medium))
-                        Text("Updates and restarts Hive Server (not this desktop app).").font(inter(12)).foregroundStyle(Ink.faint)
-                        if !s.reinstalling && !s.reinstallResult.isEmpty {
-                            Text(s.reinstallResult).font(inter(12.5, .medium)).foregroundStyle(s.reinstallFailed ? Ink.alert : Ink.good)
-                                .lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.top, 4)
-                        }
+                        Text("Automatic server updates").font(inter(14, .medium))
+                        Text("Hive Server updates itself automatically when idle.").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                     Spacer()
-                    Button { s.reinstallServer() } label: {
-                        HStack(spacing: 6) {
-                            if s.reinstalling { Spinner() }
-                            Text(s.reinstalling ? "Updating…" : "Update Server")
-                        }
-                    }.buttonStyle(Pill()).disabled(s.reinstalling)
+                    Tag(text: "Auto", color: Ink.good, fill: Ink.goodBg)
                 }.padding(.horizontal, 14).padding(.vertical, 12)
                 if !s.buildChanges.isEmpty {
                     Hair()
@@ -763,12 +766,14 @@ struct DevicesPage: View {
                     }.padding(.horizontal, 14).padding(.vertical, 12)
                 }
             }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: "powerplug").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Ink.honey)
-                Text("Runs locally by default (Zero VM) — leave Hive on an old plugged-in laptop for 24/7 zero-block agents.").font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2)
+            if !s.vmConnected {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: "powerplug").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Ink.honey)
+                    Text("Runs locally by default (Zero VM) — leave Hive on an old plugged-in laptop for 24/7 zero-block agents.").font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
+                .background(Ink.honeyBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 14)).padding(.top, 10)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
-            .background(Ink.honeyBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 14)).padding(.top, 10)
             if !s.harnesses.isEmpty {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel(text: "Connected coding harnesses").padding(.leading, -6)

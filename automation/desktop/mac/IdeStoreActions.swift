@@ -406,33 +406,6 @@ extension IdeStore {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(pairTicket, forType: .string)
         flash("Copied pairing link to clipboard.")
     }
-    func reinstallServer() {
-        guard !reinstalling else { return }
-        reinstalling = true; reinstallResult = ""; reinstallFailed = false; statusNote = "Updating Hive Server…"
-        Task {
-            defer { reinstalling = false }
-            if let r = await api("POST", "/api/reinstall", body: ["pull": true], timeout: 600) as? [String: Any] {
-                let msg = (r["message"] as? String) ?? (r["text"] as? String) ?? ""
-                let from = r["previous"] as? String ?? "", to = r["commit"] as? String ?? ""
-                // One line for the card: the commit now running, and whether main moved (or why the server didn't pull).
-                let kept = msg.range(of: #"\(kept local branch [^)]*\)"#, options: .regularExpression).map { String(msg[$0]) }
-                let waits = msg.contains("restart right after")   // an Orchestrator reply is in flight; the server restarts after it
-                let how = kept ?? (from.isEmpty || to.isEmpty ? "" : from == to ? "(already on latest main)" : "(updated from \(from.prefix(7)))")
-                reinstallResult = [(waits ? "Updated server" : "Updated & restarted server") + (to.isEmpty ? "" : " at \(to.prefix(7))"), how,
-                                   waits ? "· restarts once the current reply is saved" : ""].filter { !$0.isEmpty }.joined(separator: " ")
-                flash(reinstallResult)   // the change list shows under the button
-                showBuild(!from.isEmpty && from != to ? "What changed · \(from) → \(to)" : "Latest in this build · \(to)", r)
-            } else {
-                // The server's own error; a long test or build log keeps its first line and the last few, where cargo says what broke.
-                let lines = lastFailure.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-                reinstallFailed = true
-                reinstallResult = lines.isEmpty ? "Server update failed or server unreachable."
-                    : lines.count == 1 ? "Server update failed: \(lines[0])"
-                    : (lines.count > 6 ? [lines[0], "…"] + lines.suffix(4) : lines).joined(separator: "\n")
-                if statusNote == "Updating Hive Server…" { flash("Server update failed or server unreachable.") }
-            }
-        }
-    }
     func loadChangelog() { Task { if let r = await api("GET", "/api/changelog") as? [String: Any] { showBuild("What’s in this build", r) } } }
     private func showBuild(_ note: String, _ r: [String: Any]) { buildNote = note; buildChanges = r["changes"] as? [String] ?? [] }
 
@@ -479,6 +452,9 @@ extension IdeStore {
     func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
     func enableSafariExtension() {
         Task {
+            if let appex = Bundle.main.builtInPlugInsURL?.appendingPathComponent("Safari.appex").path, FileManager.default.fileExists(atPath: appex) {
+                _ = await Task.detached { Self.runSync("/usr/bin/pluginkit", ["-a", appex], cwd: NSHomeDirectory(), pathEnv: "") }.value
+            }
             do { try await SFSafariApplication.showPreferencesForExtension(withIdentifier: "app.hive.mac.safari") }
             catch { flash("Open Safari → Settings → Extensions and turn on Hive.") }
         }

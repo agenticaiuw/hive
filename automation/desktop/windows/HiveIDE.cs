@@ -205,7 +205,7 @@ public sealed partial class MainWindow : Window {
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
     private string? _selectedChange, _selectedFile;
-    private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _reinstalling, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen;
+    private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen;
     private string _pairTicket = "";
     private readonly List<JsonNode> _rawRows = [];
     private Process? _daemon;
@@ -609,7 +609,7 @@ public sealed partial class MainWindow : Window {
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
             var auditSig = _auditFindings == null ? "none" : string.Join(",", _auditFindings.Select(f => f.Badge + f.Location + f.Detail));
-            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{_reinstalling}|{_pairTicket}|{_auditingIntent}|{auditSig}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{_auditingIntent}|{auditSig}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.RefsKey}"),
                 "knowledge" => _facts.Select(x => x.Key + x.Value).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}")),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
@@ -758,20 +758,6 @@ public sealed partial class MainWindow : Window {
             var t = Str(res, "ticket");
             if (t.Length > 0) { _pairTicket = t; if (rotate) SetStatus("Generated a new pairing code."); RenderPage(); }
         }
-    }
-
-    private async Task ReinstallServerAsync() {
-        if (_reinstalling) return;
-        _reinstalling = true; SetStatus("Updating Hive Server…"); RenderPage();
-        try {
-            var res = await ApiAsync("POST", "/api/reinstall", new { pull = true }, 600);
-            if (res != null) {
-                var msg = Str(res, "message"); if (msg.Length == 0) msg = Str(res, "text");
-                SetStatus(msg.Length > 0 ? msg.Split('\n')[0] : "Updated Hive Server. Restarting…");   // the change list shows under the button
-                var (from, to) = (Str(res, "previous"), Str(res, "commit"));
-                ShowBuild(from.Length > 0 && from != to ? $"What changed · {from} → {to}" : $"Latest in this build · {to}", res);
-            } else if (_statusNote == "Updating Hive Server…") SetStatus("Server update failed or server unreachable.");
-        } finally { _reinstalling = false; RenderPage(); }
     }
 
     private async Task LoadChangelogAsync() { if (await ApiAsync("GET", "/api/changelog") is JsonObject r) ShowBuild("What’s in this build", r); }

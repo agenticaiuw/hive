@@ -89,9 +89,6 @@ final class IdeStore: ObservableObject {
     @Published var loadingOlder = false
     @Published var latestRowId = 0
     @Published var ownerSendRevision = 0
-    @Published var reinstalling = false
-    @Published var reinstallResult = ""       // what the last Reinstall did, kept in its card until the next one
-    @Published var reinstallFailed = false
     @Published var connectingHarnesses = false
     @Published var connectResult = ""         // what the last Connect did, shown beside the button on Devices and Accounts
     @Published var connectFailed = false
