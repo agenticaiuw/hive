@@ -642,4 +642,33 @@ public sealed partial class MainWindow {
             share.Margin = new(0, 12, 0, 0); _pageStack.Children.Add(share);
         }
     }
+
+    private DateTime _exeMtimeUtc;
+    private readonly DispatcherTimer _updateTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+
+    internal static bool ShouldAutoRelaunch(DateTime launchedUtc, DateTime diskUtc, bool isActive) =>
+        launchedUtc > DateTime.MinValue && diskUtc > launchedUtc && !isActive;
+
+    private void StartIdleUpdateWatcher() {
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return;
+        _exeMtimeUtc = File.GetLastWriteTimeUtc(exe);
+        Deactivated += (_, _) => TrySilentIdleRelaunch();
+        _updateTimer.Tick += (_, _) => TrySilentIdleRelaunch();
+        _updateTimer.Start();
+    }
+
+    private void TrySilentIdleRelaunch() {
+        if (_quitting) return;
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return;
+        if (!ShouldAutoRelaunch(_exeMtimeUtc, File.GetLastWriteTimeUtc(exe), IsActive)) return;
+        _quitting = true;
+        _updateTimer.Stop();
+        try {
+            Process.Start(new ProcessStartInfo(exe, "--background") { UseShellExecute = false });
+            _tray?.Dispose();
+            Application.Current.Shutdown();
+        } catch { _quitting = false; _updateTimer.Start(); }
+    }
 }

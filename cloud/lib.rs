@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("HIVE_GIT");
 pub const DEVICES: &str = env!("HIVE_DEVICES");
+pub const BUILD_TS: &str = env!("HIVE_BUILD_TS");
 pub const RELEASES: &str = "https://github.com/agenticaiuw/hive/releases/download/latest";
 
 pub fn release(name: &str) -> Result<ureq::Response, String> {
@@ -140,7 +141,7 @@ pub fn call(c: &Conf, method: &str, path: &str, body: Option<&Value>, secs: u64)
     }
 }
 
-const HIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fad973"/><stop offset="100%" stop-color="#d4931d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#1b1713"/><polygon points="21,14 43,14 53,32 43,50 21,50 11,32" fill="url(#g)" stroke="url(#g)" stroke-width="4" stroke-linejoin="round"/><path d="M27 16h13" stroke="#fff7dc" stroke-width="2.2" stroke-linecap="round" opacity=".8"/></svg>"##;
+pub const HIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fad973"/><stop offset="100%" stop-color="#d4931d"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#1b1713"/><polygon points="21,14 43,14 53,32 43,50 21,50 11,32" fill="url(#g)" stroke="url(#g)" stroke-width="4" stroke-linejoin="round"/><path d="M27 16h13" stroke="#fff7dc" stroke-width="2.2" stroke-linecap="round" opacity=".8"/></svg>"##;
 
 pub fn hive_icons() -> Value {
     json!([
@@ -219,7 +220,7 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
     let (c, handle) = (Arc::new(c), Arc::new(handle));
     let hello =
         json!({"id":c.id,"kind":node.kind,"name":node.name,"version":DEVICES,"notes":node.notes,"tools":node.tools});
-    let (mut last_hello, mut tried) = (Instant::now() - Duration::from_secs(3600), (String::new(), Instant::now()));
+    let (mut last_hello, mut tried, mut last_rel) = (Instant::now() - Duration::from_secs(3600), (String::new(), Instant::now()), Instant::now() - Duration::from_secs(1800));
     loop {
         if last_hello.elapsed() > Duration::from_secs(60) {
             match call(&c, "POST", "/api/node/hello", Some(&hello), 20) {
@@ -236,7 +237,13 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                         };
                         p2p::save_hints(&conf_path("p2p-hints"), pid, &list("direct_addrs"), &list("direct_tls"));
                     }
-                    let want = v["version"].as_str().unwrap_or("").to_string();
+                    let mut want = v["version"].as_str().unwrap_or("").to_string();
+                    if !should_update(DEVICES, &want) && last_rel.elapsed() > Duration::from_secs(1800) {
+                        last_rel = Instant::now();
+                        if let Some(rel) = latest_release_update() {
+                            want = rel;
+                        }
+                    }
                     let again = tried.0 != want || tried.1.elapsed() > Duration::from_secs(600);
                     if should_update(DEVICES, &want) && again && !UPDATING.swap(true, SeqCst) {
                         tried = (want.clone(), Instant::now());
@@ -322,6 +329,45 @@ fn should_update(have: &str, want: &str) -> bool {
         && want != "dev"
         && !want.starts_with(have)
         && !have.starts_with(want)
+}
+
+fn parse_http_date(raw: &str) -> Option<u64> {
+    // RFC 2822 / IMF-fixdate: "Sun, 13 Dec 2026 03:43:22 GMT"
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    if toks.len() < 5 { return None; }
+    let d: i64 = toks[1].parse().ok()?;
+    let m: i64 = match toks[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let mut y: i64 = toks[3].parse().ok()?;
+    let mut t = toks[4].split(':');
+    let (hh, mm, ss): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
+    if !(1..=31).contains(&d) || !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..=60).contains(&ss) || y < 1970 {
+        return None;
+    }
+    if m <= 2 { y -= 1; }
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+fn should_update_from_release(have: &str, have_ts: u64, want: &str, rel_ts: u64) -> bool {
+    should_update(have, want) && (have_ts == 0 || rel_ts > have_ts.saturating_add(120))
+}
+
+fn latest_release_update() -> Option<String> {
+    if DEVICES == "dev" { return None; }
+    let resp = release("version").ok()?;
+    let rel_ts = resp.header("last-modified").and_then(parse_http_date)?;
+    let want = resp.into_string().ok()?.trim().to_string();
+    let have_ts = BUILD_TS.parse::<u64>().unwrap_or(0);
+    should_update_from_release(DEVICES, have_ts, &want, rel_ts).then_some(want)
 }
 
 fn is_installed_app_path(app: &Path) -> bool {
@@ -434,8 +480,15 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     std::fs::rename(app, &old).and_then(|_| std::fs::rename(&new, app)).map_err(|e| e.to_string())?;
     std::fs::remove_dir_all(&old).ok();
     std::fs::remove_dir_all(&dir).ok();
-    // Restart only the bundled daemon in place; never close or replace an open Hive desktop window
-    // without the owner's explicit action (matching Windows, the new UI loads on next launch).
+    // Restart bundled local server LaunchAgent too if active, then restart this daemon in place;
+    // HiveIDE's AppUpdateIndicator silently auto-relaunches in the background once idle.
+    #[cfg(target_os = "macos")]
+    if let Ok(uid_out) = std::process::Command::new("id").arg("-u").output() {
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+        if !uid.is_empty() {
+            let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/app.hive.server")]).status();
+        }
+    }
     restart(app.join("Contents/MacOS").join(package))
 }
 
@@ -451,6 +504,13 @@ mod update_tests {
         assert!(!should_update("980e1d512846", "980e1d5"));
         assert!(!should_update("980e1d5", "980e1d512846"));
         assert!(should_update("111111111111", "980e1d512846"));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Sun, 13 Dec 2026 03:43:22 GMT"), Some(1_797_133_402));
+        assert!(parse_http_date("bad date").is_none());
+        // Monotonic release check never downgrades a newer local build, and updates on newer published releases.
+        assert!(!should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_133_402));
+        assert!(!should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_200_060));
+        assert!(should_update_from_release("aaaaaaaaaaaa", 1_797_133_402, "bbbbbbbbbbbb", 1_797_134_000));
     }
 
     #[test]

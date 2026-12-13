@@ -24,8 +24,12 @@ namespace HiveIDE;
 
 public static class Program {
     [STAThread]
-    public static void Main(string[] args) =>
-        new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown }.Run(new MainWindow());
+    public static void Main(string[] args) {
+        var bg = args.Any(a => a.Equals("--background", StringComparison.OrdinalIgnoreCase));
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var win = new MainWindow(bg);
+        if (bg) app.Run(); else app.Run(win);
+    }
 }
 
 sealed record ProviderInfo(string Id, string Label, bool Installed, bool SignedIn, bool IsDefault, string Detail,
@@ -208,17 +212,17 @@ public sealed partial class MainWindow : Window {
     private System.Windows.Forms.NotifyIcon? _tray;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) }, _noteTimer = new() { Interval = TimeSpan.FromSeconds(6) };
 
-    public MainWindow() {
+    public MainWindow(bool startInBackground = false) {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
         SourceInitialized += (_, _) => DarkTitle(this);
-        Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); } };
+        Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); TrySilentIdleRelaunch(); } };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
-        LoadNotesCache(); BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon();
+        LoadNotesCache(); BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon(); StartIdleUpdateWatcher();
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _noteTimer.Tick += (_, _) => SetStatus("");
         _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
         _timer.Start();
-        Loaded += async (_, _) => { (OnBoard ? _ideaIn : _composer).Focus(); await RefreshAllAsync(); };
+        if (!startInBackground) Loaded += async (_, _) => { (OnBoard ? _ideaIn : _composer).Focus(); await RefreshAllAsync(); };
     }
 
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

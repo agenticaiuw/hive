@@ -274,14 +274,19 @@ pub mod connect {
     }
 
     pub fn detect_in(home: &Path) -> Vec<Value> {
-        let agy = read_json(&home.join(".gemini/config/hooks.json"));
+        let agy_p = home.join(".gemini/config/plugins/hive");
+        let agy_hooks = read_json(&agy_p.join("hooks.json"));
+        let agy_legacy = read_json(&home.join(".gemini/config/hooks.json"));
+        let agy_plugin_ok = agy_p.join("plugin.json").exists() && agy_p.join("assets/logo.svg").exists() && has_mcp(&agy_p.join("mcp_config.json"));
+        let agy_hooks_ok = (agy_hooks["hive"]["PreInvocation"].is_array() && agy_hooks["hive"]["Stop"].is_array())
+            || (agy_legacy["hive"]["PreInvocation"].is_array() && agy_legacy["hive"]["Stop"].is_array());
         let claude = read_json(&home.join(".claude/settings.json"));
         let codex_h = read_json(&home.join(".codex/hooks.json"));
         let cursor = read_json(&home.join(".cursor/hooks.json"));
         let gemini = read_json(&home.join(".gemini/settings.json"));
         let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default();
         vec![
-            json!({"id":"antigravity","name":"Antigravity","installed":home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists(),"mcp":has_mcp(&home.join(".gemini/config/mcp_config.json"))||has_mcp(&home.join(".gemini/antigravity/mcp_config.json")),"hooks":agy["hive"]["PreInvocation"].is_array()&&agy["hive"]["Stop"].is_array()}),
+            json!({"id":"antigravity","name":"Antigravity","installed":home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists(),"mcp":agy_plugin_ok,"hooks":agy_hooks_ok}),
             json!({"id":"claude","name":"Claude Code","installed":home.join(".claude").exists()||home.join(".claude.json").exists(),"mcp":has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")),"hooks":has_nested_hook(&claude,"UserPromptSubmit")&&has_nested_hook(&claude,"Stop")}),
             json!({"id":"codex","name":"Codex","installed":home.join(".codex").exists(),"mcp":codex.contains("[mcp_servers.hive]"),"hooks":has_nested_hook(&codex_h,"UserPromptSubmit")&&has_nested_hook(&codex_h,"Stop")}),
             json!({"id":"cursor","name":"Cursor","installed":home.join(".cursor").exists(),"mcp":has_mcp(&home.join(".cursor/mcp.json")),"hooks":cursor["hooks"]["beforeSubmitPrompt"].is_array()&&cursor["hooks"]["stop"].is_array()}),
@@ -314,15 +319,44 @@ pub mod connect {
                     lines.push("Gemini CLI: wired MCP + hooks".into());
                 }
                 "antigravity" => {
-                    wire_mcp(&home.join(".gemini/config/mcp_config.json"), bin, None)?;
-                    wire_mcp(&home.join(".gemini/antigravity/mcp_config.json"), bin, None)?;
-                    edit_json(&home.join(".gemini/config/hooks.json"), json!({}), |doc| {
+                    let pdir = home.join(".gemini/config/plugins/hive");
+                    std::fs::create_dir_all(pdir.join("assets")).map_err(|e| e.to_string())?;
+                    std::fs::write(pdir.join("assets/logo.svg"), hive_protocol::HIVE_SVG).map_err(|e| e.to_string())?;
+                    edit_json(&pdir.join("plugin.json"), json!({}), |doc| {
+                        *doc = json!({
+                            "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+                            "name": "hive",
+                            "displayName": "Hive",
+                            "version": "1.0.0",
+                            "description": "Control your live browser, Mac, Windows, and iPhone, hand off tasks to Claude/Codex/VM, and share tasks, rules, and memory across agents.",
+                            "logo": "assets/logo.svg",
+                            "homepage": "https://github.com/agenticaiuw/hive",
+                            "repository": "https://github.com/agenticaiuw/hive"
+                        });
+                    })?;
+                    wire_mcp(&pdir.join("mcp_config.json"), bin, None)?;
+                    edit_json(&pdir.join("hooks.json"), json!({}), |doc| {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
                         h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":15}]}]));
                         doc["hive"] = Value::Object(h);
                     })?;
-                    lines.push("Antigravity: wired MCP + hooks (SessionStart, PreInvocation, PreToolUse, Stop)".into());
+                    // Remove legacy loose entries so Antigravity loads Hive cleanly through the plugin (with logo, zero duplicates).
+                    for legacy in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
+                        let lp = home.join(legacy);
+                        if lp.exists() {
+                            let _ = edit_json(&lp, json!({}), |doc| {
+                                if let Some(m) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) { m.remove("hive"); }
+                            });
+                        }
+                    }
+                    let lh = home.join(".gemini/config/hooks.json");
+                    if lh.exists() {
+                        let _ = edit_json(&lh, json!({}), |doc| {
+                            if let Some(m) = doc.as_object_mut() { m.remove("hive"); }
+                        });
+                    }
+                    lines.push("Antigravity: installed Hive plugin (logo + MCP + SessionStart/PreInvocation/PreToolUse/Stop hooks)".into());
                 }
                 "cursor" => {
                     wire_mcp(&home.join(".cursor/mcp.json"), bin, None)?;
@@ -393,7 +427,8 @@ pub mod connect {
             std::fs::create_dir_all(dir.join(".claude")).unwrap();
             std::fs::write(dir.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
             std::fs::create_dir_all(dir.join(".gemini/config")).unwrap();
-            std::fs::write(dir.join(".gemini/config/hooks.json"), r#"{"other":{"Stop":[]}}"#).unwrap();
+            std::fs::write(dir.join(".gemini/config/hooks.json"), r#"{"other":{"Stop":[]},"hive":{"Stop":[]}}"#).unwrap();
+            std::fs::write(dir.join(".gemini/config/mcp_config.json"), r#"{"mcpServers":{"other":{"url":"https://x"},"hive":{"command":"old"}}}"#).unwrap();
             std::fs::create_dir_all(dir.join(".cursor")).unwrap();
             std::fs::create_dir_all(dir.join(".t3/userdata/providers/antigravity/example/config")).unwrap();
             std::fs::write(dir.join(".t3/userdata/providers/antigravity/example/config/mcp_config.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
@@ -408,8 +443,14 @@ pub mod connect {
             assert!(has_nested_hook(&codex_h, "Stop") && has_nested_hook(&codex_h, "PreToolUse"));
             let gemini = read_json(&dir.join(".gemini/settings.json"));
             assert!(has_nested_hook(&gemini, "BeforeAgent") && has_nested_hook(&gemini, "BeforeTool") && has_nested_hook(&gemini, "AfterAgent"));
-            let agy = read_json(&dir.join(".gemini/config/hooks.json"));
-            assert!(agy["other"].is_object() && agy["hive"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook antigravity PreInvocation"));
+            let agy_legacy = read_json(&dir.join(".gemini/config/hooks.json"));
+            assert!(agy_legacy["other"].is_object() && agy_legacy.get("hive").is_none());
+            assert!(read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"].get("hive").is_none());
+            assert!(read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"]["other"].is_object());
+            let agy_p = dir.join(".gemini/config/plugins/hive");
+            assert_eq!(read_json(&agy_p.join("plugin.json"))["logo"], json!("assets/logo.svg"));
+            assert!(std::fs::read_to_string(agy_p.join("assets/logo.svg")).unwrap().contains("<svg"));
+            assert!(read_json(&agy_p.join("hooks.json"))["hive"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook antigravity PreInvocation"));
             let det = detect_in(&dir);
             for id in ["antigravity", "claude", "codex", "cursor", "gemini"] {
                 let d = det.iter().find(|x| x["id"] == id).unwrap();
@@ -417,7 +458,7 @@ pub mod connect {
             }
             let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
             assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1);
-            for p in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json", ".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
+            for p in [".gemini/config/plugins/hive/mcp_config.json", ".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
                 assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"]));
             }
             std::fs::remove_dir_all(&dir).ok();
