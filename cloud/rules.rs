@@ -380,6 +380,8 @@ pub fn is_verify_command(cmd: &str) -> bool {
             return false;
         }
         VERIFY_CMDS.iter().any(|k| s == *k || s.starts_with(&format!("{k} ")) || s.contains(&format!("/{k}")) || s.starts_with(&format!("bash {k}")) || s.starts_with(&format!("sh {k}")))
+            || ((s.starts_with("python3 ") || s.starts_with("python "))
+                && (s.contains("-m unittest") || s.split_whitespace().any(|w| w.ends_with(".py") && (w.contains("test") || w.contains("check")))))
     })
 }
 

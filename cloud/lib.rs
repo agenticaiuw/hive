@@ -1039,3 +1039,154 @@ pub mod sync {
         }
     }
 }
+
+/// Compacts oversized `tool-item` JSON blobs in task log rows so full session histories transfer fast over P2P.
+pub fn compact_log_row(row: &mut Value) {
+    if row["who"].as_str() != Some("tool-item") { return; }
+    let Some(raw) = row["text"].as_str() else { return };
+    if raw.len() <= 2_400 { return; }
+    let Ok(mut v) = serde_json::from_str::<Value>(raw) else { return };
+    if let Some(args) = v.get_mut("arguments").and_then(Value::as_object_mut) {
+        for val in args.values_mut() {
+            if let Some(s) = val.as_str() {
+                if s.len() > 600 { *val = json!(short(s, 600)); }
+            } else {
+                let txt = val.to_string();
+                if txt.len() > 600 { *val = json!(short(&txt, 600)); }
+            }
+        }
+    }
+    if let Some(out) = v.get("output").and_then(Value::as_str).map(String::from) {
+        if out.len() > 1_200 { v["output"] = json!(short(&out, 1_200)); }
+    }
+    row["text"] = json!(v.to_string());
+}
+
+fn compact_tool_json(name: &str, args: &Value) -> String {
+    let small: serde_json::Map<String, Value> = args.as_object().into_iter().flatten().take(6)
+        .map(|(k, v)| (k.clone(), json!(short(v.as_str().unwrap_or(&v.to_string()).trim(), 160)))).collect();
+    json!({"tool": name, "arguments": small}).to_string()
+}
+
+pub fn find_local_transcript(home: &std::path::Path, agent_name: &str) -> Option<(&'static str, std::path::PathBuf)> {
+    let (kind, sid) = agent_name.split_once(':')?;
+    let sid = sid.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") { return None; }
+    match kind {
+        "antigravity" => ["transcript_full.jsonl", "transcript.jsonl"].into_iter()
+            .map(|f| home.join(".gemini/antigravity/brain").join(sid).join(".system_generated/logs").join(f))
+            .find(|p| p.is_file()).map(|p| ("antigravity", p)),
+        "claude" => std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten()
+            .map(|d| d.path().join(format!("{sid}.jsonl"))).find(|p| p.is_file()).map(|p| ("claude", p)),
+        "codex" => {
+            let (suf, mut st) = (format!("-{sid}.jsonl"), vec![home.join(".codex/sessions")]);
+            while let Some(d) = st.pop() {
+                for p in std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()) {
+                    if p.is_dir() { st.push(p); } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suf)) { return Some(("codex", p)); }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>) {
+    let push = |out: &mut Vec<(String, String)>, who: &str, t: &str, cap: usize| {
+        let s = t.trim();
+        if !s.is_empty() { out.push((who.into(), short(s, cap))); }
+    };
+    match kind {
+        "antigravity" if line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            match v["type"].as_str().unwrap_or("") {
+                "USER_INPUT" => {
+                    let raw = v["content"].as_str().unwrap_or("");
+                    let body = raw.split("<USER_REQUEST>").nth(1).map(|s| s.split("</USER_REQUEST>").next().unwrap_or(s))
+                        .unwrap_or_else(|| if raw.trim_start().starts_with("<CONTEXT_SUMMARY>") { "" } else { raw });
+                    push(out, "owner", body, 12_000);
+                }
+                "PLANNER_RESPONSE" => {
+                    push(out, "worker", v["content"].as_str().unwrap_or(""), 16_000);
+                    for tc in v["tool_calls"].as_array().into_iter().flatten() {
+                        if let Some(n) = tc["name"].as_str().filter(|s| !s.is_empty()) { out.push(("tool".into(), compact_tool_json(n, &tc["args"]))); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "claude" if line.contains("\"user\"") || line.contains("\"assistant\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            if v["isMeta"].as_bool() == Some(true) { return; }
+            let c = &v["message"]["content"];
+            if v["type"] == "user" {
+                let t = c.as_str().map(String::from).unwrap_or_else(|| c.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                push(out, "owner", &t, 12_000);
+            } else if v["type"] == "assistant" {
+                for b in c.as_array().into_iter().flatten() {
+                    if b["type"] == "text" { push(out, "worker", b["text"].as_str().unwrap_or(""), 16_000); }
+                    else if b["type"] == "tool_use" { if let Some(n) = b["name"].as_str() { out.push(("tool".into(), compact_tool_json(n, &b["input"]))); } }
+                }
+            }
+        }
+        "codex" if line.contains("\"message\"") || line.contains("\"function_call\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            let p = &v["payload"];
+            if v["type"] == "response_item" && p["type"] == "message" {
+                let t = p["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+                let role = p["role"].as_str().unwrap_or("");
+                if role == "user" && !t.trim_start().starts_with("# AGENTS.md") && !t.trim_start().starts_with("<environment_context>") { push(out, "owner", &t, 12_000); }
+                else if role == "assistant" { push(out, "worker", &t, 16_000); }
+            } else if v["type"] == "response_item" && p["type"] == "function_call" {
+                if let Some(n) = p["name"].as_str() {
+                    let a: Value = p["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
+                    out.push(("tool".into(), compact_tool_json(n, &a)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Incrementally reads new transcript rows from `byte_offset` with IDs starting at `start_id + 1`.
+pub fn read_local_transcript_delta(home: &std::path::Path, agent_name: &str, task_id: i64, start_id: i64, byte_offset: u64) -> Option<(u64, Vec<Value>)> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let (kind, path) = find_local_transcript(home, agent_name)?;
+    let len = std::fs::metadata(&path).ok()?.len();
+    let (mut off, mut next_id) = if len < byte_offset { (0, 0) } else { (byte_offset, start_id) };
+    let mut rows = Vec::new();
+    if len > off {
+        let mut f = std::fs::File::open(&path).ok()?;
+        let _ = f.seek(SeekFrom::Start(off));
+        let (mut r, mut line, mut parsed) = (BufReader::new(f), String::new(), Vec::new());
+        while r.read_line(&mut line).unwrap_or(0) > 0 && line.ends_with('\n') {
+            off += line.len() as u64;
+            parsed.clear();
+            parse_transcript_line(kind, &line, &mut parsed);
+            for (who, text) in parsed.drain(..) {
+                next_id += 1;
+                rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text}));
+            }
+            line.clear();
+        }
+    }
+    Some((off, rows))
+}
+
+pub fn local_session_transcript(home: &std::path::Path, agent_name: &str, task_id: i64, after: i64) -> Option<Vec<Value>> {
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, Vec<Value>)>>> = OnceLock::new();
+    let (_, path) = find_local_transcript(home, agent_name)?;
+    let len = std::fs::metadata(&path).ok()?.len();
+    let mut g = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let (prev, rows) = g.entry(path.clone()).or_insert_with(|| (0, Vec::new()));
+    if len < *prev { *prev = 0; rows.clear(); }
+    if len > *prev {
+        let (new_off, mut delta) = read_local_transcript_delta(home, agent_name, task_id, rows.len() as i64, *prev)?;
+        *prev = new_off;
+        rows.append(&mut delta);
+    }
+    let (has_rows, slice) = (!rows.is_empty(), rows.iter().filter(|r| r["id"].as_i64().unwrap_or(0) > after).cloned().collect::<Vec<_>>());
+    if g.len() > 16 { if let Some(k) = g.keys().find(|k| *k != &path).cloned() { g.remove(&k); } }
+    has_rows.then_some(slice)
+}

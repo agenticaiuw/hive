@@ -108,7 +108,6 @@ struct ChatHistoryDropHost: NSViewRepresentable {
         return view
     }
     func updateNSView(_ view: ChatHistoryHostingView, context: Context) {
-        view.rootView = ChatView(s: s, onQuote: onQuote)
         view.attach = attach; view.failed = failed
     }
 }
@@ -550,7 +549,6 @@ struct ChatView: View {
           .coordinateSpace(name: "chatScroll")
           .scrollPosition(id: $visibleRow, anchor: .top)
           .modifier(ChatScrollTracking(following: $following, loadOlder: { s.loadOlder() }))
-          .scrollIndicators(.never)
           .overlay(alignment: .bottom) {
               if !following && !list.isEmpty {
                   Button {
@@ -590,9 +588,17 @@ struct ChatView: View {
         .overlay {
             if list.isEmpty && !s.waiting {
                 VStack(spacing: 10) {
-                    Logo(size: 52)
-                    if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
-                    else if s.direct { Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint) }
+                    if s.loadingChat {
+                        Spinner()
+                        Text("Loading session history…").font(inter(13)).foregroundStyle(Ink.faint)
+                    } else if !s.chatError.isEmpty {
+                        Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
+                        Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
+                    } else {
+                        Logo(size: 52)
+                        if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
+                        else if s.direct { Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint) }
+                    }
                 }
             }
         }

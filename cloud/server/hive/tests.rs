@@ -237,6 +237,21 @@ fn completion_gate_enforces_verify_commands_outcome_and_circuit_breaker() {
     );
     hive.record_evidence(1, false, "cargo test -p hive-server", None);
     assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
+    // Same-tool recovery (e.g. mac_get_file offline -> online) and python check/test scripts clear stale failures.
+    hive.record_evidence(1, false, "mac_get_file", Some("mac_get_file: offline".into()));
+    hive.record_evidence(1, false, "ls", None);
+    assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_some());
+    hive.record_evidence(1, false, "mac_get_file", None);
+    assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
+    hive.record_evidence(1, true, "", None);
+    hive.record_evidence(1, false, "python3 -c 'print(1)'", None);
+    assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_some());
+    hive.record_evidence(1, false, "cd ~/pnp && python3 check_switches.py", None);
+    assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
+    // Oversized tool-item log blobs compact cleanly while preserving tool metadata.
+    let mut big_row = json!({"who":"tool-item","text":json!({"id":"t1","tool":"ui","arguments":{"html":"x".repeat(5000)},"output":"y".repeat(5000)}).to_string()});
+    hive_protocol::compact_log_row(&mut big_row);
+    assert!(s(&big_row["text"]).len() < 2400 && s(&big_row["text"]).contains("\"tool\":\"ui\""));
 
     // check_cmd execution + Attack-the-Premise on 2nd consecutive same-gate failure + 3-retry circuit breaker.
     let r_fail = ops::add_rule(&hive, "Run failing check", "fail check", "project:gatep").unwrap();

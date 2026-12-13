@@ -245,6 +245,8 @@ impl Hive {
         } else if hive_protocol::rules::is_verify_command(cmd) {
             ev.last_failed = None;
             ev.edited = false;
+        } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|e| e.starts_with(&format!("{cmd}:"))) {
+            ev.last_failed = None;
         }
     }
 

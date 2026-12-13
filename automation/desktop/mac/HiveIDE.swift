@@ -182,7 +182,7 @@ struct TopBar: View {
             if t != nil && !s.inFolder {
                 HStack(spacing: 2) {
                     tabButton("Workspace", on: s.dashboard) { s.dashboard = true }
-                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false }
+                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false; if s.log.isEmpty { s.refreshChat() } }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
             Menu {

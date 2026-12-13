@@ -218,6 +218,17 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("transcript") => {
+            let agent = args.get(1).map(String::as_str).unwrap_or("");
+            let start_id = args.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let tid = args.get(3).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let off = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+            match hive_protocol::read_local_transcript_delta(std::path::Path::new(&home), agent, tid, start_id, off) {
+                Some((offset, rows)) => println!("{}", serde_json::json!({"found": true, "offset": offset, "rows": rows})),
+                None => println!("{}", serde_json::json!({"found": false, "offset": 0, "rows": []})),
+            }
+        }
         Some("pull") => {
             let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             let slug = args.get(1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| hive_protocol::infer_project(&dir.to_string_lossy()));

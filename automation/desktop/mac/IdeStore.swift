@@ -83,6 +83,8 @@ final class IdeStore: ObservableObject {
     @Published var showRight = false
     @Published var showTerm = false
     @Published var log: [ChatEntry] = []
+    @Published var loadingChat = false
+    @Published var chatError = ""
     @Published var hasOlder = false
     @Published var loadingOlder = false
     @Published var latestRowId = 0
@@ -139,6 +141,8 @@ final class IdeStore: ObservableObject {
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
     private var rawActive = false
+    private var rawLocalActive = false
+    private var rawLocalOffset: UInt64 = 0
     struct PendingMessage { let id: Int; let target: Int?; let folder: String; let text: String; var sent = false }
     var pendingMessages: [PendingMessage] = []
     var nextPendingId = -1
@@ -276,8 +280,8 @@ final class IdeStore: ObservableObject {
         let data: Data, resp: URLResponse
         do { (data, resp) = try await URLSession.shared.data(for: req) } catch { lastFailure = error.localizedDescription; return nil }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let obj = try? JSONSerialization.jsonObject(with: data)
         if code == 200 { return data }
+        let obj = try? JSONSerialization.jsonObject(with: data)
         let err = (obj as? [String: Any])?["error"] as? String ?? ""
         lastFailure = err.isEmpty ? "Hive Server answered \(code)." : err
         if !err.isEmpty { flash(err) }
@@ -475,7 +479,8 @@ final class IdeStore: ObservableObject {
     }
 
     func resetRemoteChat() {
-        rawRows = []; rawActive = false; rawTarget = nil; hasOlder = false; loadingOlder = false; latestRowId = 0; direct = false
+        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0
+        hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false
         applyLog(target: selectedChat, folder: chatFolder)
     }
 
@@ -490,11 +495,33 @@ final class IdeStore: ObservableObject {
         if direct || local != nil { return }
         if let busy = pollingChat, busy == target { return }
         pollingChat = .some(target)
+        let isInitial = !rawActive || rawTarget != target || rawRows.isEmpty
+        if isInitial { loadingChat = true; chatError = "" }
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
+        let agentName = target.flatMap { id in tasks.first { $0.id == id }?.agentName } ?? ""
+        let tryLocal = target != nil && (after == 0 || rawLocalActive)
+            && ["antigravity:", "claude:", "codex:"].contains(where: { agentName.hasPrefix($0) })
+        let prevOffset = (rawLocalActive && rawTarget == target) ? rawLocalOffset : 0
         Task {
-            defer { if let busy = pollingChat, busy == target { pollingChat = nil } }
+            defer {
+                if let busy = pollingChat, busy == target { pollingChat = nil }
+                if selectedChat == target { loadingChat = false }
+            }
             var got: [[String: Any]]? = nil
-            if let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)") as? [String: Any] {
+            var usedLocal = false, nextOffset: UInt64 = prevOffset, resetLocal = false
+            if let tid = target, tryLocal {
+                let bin = Self.hiveBin
+                let rawOut = await Task.detached(priority: .userInitiated) {
+                    Self.runSync(bin, ["transcript", agentName, "\(after)", "\(tid)", "\(prevOffset)"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1
+                }.value
+                if let obj = (try? JSONSerialization.jsonObject(with: Data(rawOut.utf8))) as? [String: Any],
+                   obj["found"] as? Bool == true, let rows = obj["rows"] as? [[String: Any]] {
+                    let off = (obj["offset"] as? NSNumber)?.uint64Value ?? 0
+                    usedLocal = true; nextOffset = off; resetLocal = off < prevOffset || after == 0
+                    got = rows
+                }
+            }
+            if !usedLocal, let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
                 got = resp["log"] as? [[String: Any]]
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
                    let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
@@ -505,8 +532,11 @@ final class IdeStore: ObservableObject {
                     ? await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
                     : await api("GET", "/api/orchestrator?page=recent\(folderQuery)") as? [[String: Any]]
             }
-            if let rows = got, selectedChat == target && chatFolder == folder && !direct {
-                if !rawActive || rawTarget != target || after == 0 {
+            guard selectedChat == target && chatFolder == folder && !direct else { return }
+            if let rows = got {
+                chatError = ""
+                if usedLocal { rawLocalActive = true; rawLocalOffset = nextOffset }
+                if !rawActive || rawTarget != target || after == 0 || resetLocal {
                     rawRows = rows; rawTarget = target; rawActive = true
                     hasOlder = target == nil && rows.count >= 25
                 } else if !rows.isEmpty {
@@ -515,6 +545,8 @@ final class IdeStore: ObservableObject {
                 }
                 pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
                 applyLog(target: target, folder: folder)
+            } else if rawRows.isEmpty {
+                chatError = lastFailure.isEmpty ? "Couldn’t load session history." : lastFailure
             }
         }
     }
