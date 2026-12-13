@@ -495,6 +495,7 @@ mod common {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     pub fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
