@@ -40,6 +40,7 @@ fn auto_update_clis(state: &Path) {
             .stderr(Stdio::null())
             .status();
     }
+    crate::setup::update_managed_clis(state);
 }
 
 impl Hive {
@@ -483,6 +484,15 @@ impl Hive {
         if nodes.is_empty() {
             nodes.push("vm".into());
         }
+        let dev_node = s(&b["node"]);
+        let transferred = b["workspace_transferred"].as_bool().unwrap_or(false);
+        let on_device = !transferred
+            && !folder.is_empty()
+            && matches!(dev_node.as_str(), "mac" | "windows")
+            && (b["edit_on_device"].as_bool() == Some(true) || !std::path::Path::new(&folder).is_dir());
+        if on_device && !nodes.iter().any(|n| n == &dev_node) {
+            nodes.push(dev_node.clone());
+        }
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") {
             nodes.push("hive".into());
         }
@@ -493,6 +503,7 @@ impl Hive {
             "model": s(&b["model"]),
             "effort": s(&b["effort"]),
             "direct": true,
+            "edit_on_device": if on_device { dev_node.as_str() } else { "" },
         });
         let rid = self.db.run(
             "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",

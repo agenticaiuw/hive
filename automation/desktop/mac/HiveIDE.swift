@@ -193,6 +193,7 @@ struct TopBar: View {
                 if s.inFolder {
                     Button("Changes (\(s.gitChanges.count))") { s.toggleChanges() }
                     Button("Terminal") { s.showTerm.toggle() }
+                    if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
                 }
                 if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
                     Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }

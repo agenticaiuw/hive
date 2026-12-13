@@ -33,7 +33,7 @@ fn tools() -> Vec<Value> {
     vec![
         tool("device", "Control the owner's live connected devices directly from this session — Safari/Chrome browser (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), Mac desktop & Apple Calendar/Reminders (mac_ui, mac_screenshot, mac_input, mac_apple, mac_take_over), iPhone (phone_*), Windows (windows_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_ui, mac_apple, phone_screen"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
         tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] for multi-task prompts; ALWAYS pass session and folder from your Hive hook context so parallel conversations stay isolated; pass optional replaces=<task_id> to supersede an outdated task, and optional depends_on=[task_id, ...] so Hive auto-triggers this task into your context/inbox the moment all prerequisites complete).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs that must finish before this task auto-triggers","items":{"type":"integer"}},"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task"),"depends_on":{"type":"array","items":{"type":"integer"}}},"required":["title"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &[]),
-        tool("hand_off", "Hand work to another AI agent (set provider='codex'|'claude'|'antigravity' with optional model/effort/folder to spawn a live GPT/Claude/Antigravity agent visible on Hive's Board, locally in your repo or on Hive Server; set remote=true to move local coding work to your always-on Hive Server — automatically syncs branch, uncommitted diff, and untracked files over Iroh P2P when sync_workspace is not false, and optional delay_minutes schedules the start on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target agent: codex (or gpt) | claude | antigravity"),"model":s("Optional exact model, e.g. gpt-6.3-astra, claude-fable-5-2, claude-opus-5-5-high, gemini-4-neon"),"effort":s("Optional reasoning effort: low|medium|high|xhigh"),"folder":s("Optional local workspace folder for direct local execution or remote sync"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server instead of this local laptop (auto-syncs local workspace over Iroh P2P when folder is set)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, sync branch + uncommitted edits to Hive Server first (default true)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server (e.g. wait for quota reset while laptop sleeps)"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
+        tool("hand_off", "Hand work to another AI agent (set provider='codex'|'claude'|'antigravity' with optional model/effort/folder to spawn a live GPT/Claude/Antigravity agent visible on Hive's Board; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional delay_minutes schedules the start on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target agent: codex (or gpt) | claude | antigravity"),"model":s("Optional exact model, e.g. gpt-6.3-astra, claude-fable-5-2, claude-opus-5-5-high, gemini-4-neon"),"effort":s("Optional reasoning effort: low|medium|high|xhigh|max|ultra"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server (e.g. wait for quota reset while laptop sleeps)"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
         tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks side panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
@@ -198,17 +198,19 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 }
                 let mut target_folder = folder.clone();
                 let mut sync_note = String::new();
-                if remote && a["sync_workspace"].as_bool().unwrap_or(true) && !folder.is_empty() && !project.is_empty() && std::path::Path::new(&folder).is_dir() {
+                let transfer = remote && a["sync_workspace"].as_bool().unwrap_or(false) && !folder.is_empty() && !project.is_empty() && std::path::Path::new(&folder).is_dir();
+                if transfer {
                     if let Ok(snap) = hive_protocol::sync::pack(std::path::Path::new(&folder)) {
                         let sr = hive("POST", &format!("/api/projects/{}/sync", urlencode(&project)), Some(&snap))?;
                         if let Some(sp) = sr["path"].as_str().filter(|s| !s.is_empty()) {
                             target_folder = sp.to_string();
-                            sync_note = format!(" (workspace synced to `{sp}` over Iroh P2P)");
+                            sync_note = format!(" (workspace transferred to `{sp}` on VM)");
                         }
                     }
                 }
+                let on_device = remote && !transfer && !target_folder.is_empty();
                 let delay_mins = a["delay_minutes"].as_i64().unwrap_or(0).max(0);
-                let mut s_body = json!({"prompt":full_prompt,"title":title,"folder":target_folder,"project":project,"provider":prov,"model":model,"effort":effort,"node":crate::os::KIND});
+                let mut s_body = json!({"prompt":full_prompt,"title":title,"folder":target_folder,"project":project,"provider":prov,"model":model,"effort":effort,"node":crate::os::KIND,"edit_on_device":on_device,"workspace_transferred":transfer,"nodes":if on_device { json!(["vm", crate::os::KIND]) } else { json!(["vm"]) }});
                 if delay_mins > 0 { s_body["delay_minutes"] = json!(delay_mins); }
                 let s_res = hive("POST", "/api/sessions", Some(&s_body))?;
                 mark_recorded(&sess_id, true);
@@ -368,16 +370,18 @@ pub(crate) fn build_local_agent_cmd(provider: &str, model: &str, effort: &str, f
 
 #[cfg(not(test))]
 fn maybe_update_local_cli(provider: &str) {
-    let pkg = match provider {
-        "claude" => "@anthropic-ai/claude-code@latest",
-        "codex" => "@openai/codex@latest",
+    let cmds: &[(&str, &[&str])] = match provider {
+        "claude" => &[("claude", &["update"]), ("npm", &["install", "-g", "@anthropic-ai/claude-code@latest"])],
+        "codex" => &[("npm", &["install", "-g", "@openai/codex@latest"])],
+        "antigravity" => &[("agy", &["update"])],
         _ => return,
     };
     let stamp = hive_protocol::conf_path(&format!("cli-update-{provider}")).with_extension("stamp");
-    let recent = stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < std::time::Duration::from_secs(12 * 3600));
-    if recent { return; }
+    if stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < std::time::Duration::from_secs(12 * 3600)) { return; }
     let _ = std::fs::write(&stamp, "1");
-    let _ = std::process::Command::new("npm").args(["install", "-g", pkg]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    for (bin, args) in cmds {
+        let _ = std::process::Command::new(bin).args(*args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
 }
 
 #[cfg(not(test))]
@@ -560,16 +564,22 @@ mod tests {
         assert!(!ho_local.0 && ho_local.1.contains("Spawned local codex (gpt-6.3-astra, high) agent as Hive task #12"));
         let ho_remote = tool("hand_off", json!({"request":"Draft summary","provider":"claude","model":"claude-fable-5-2","remote":true}));
         assert!(!ho_remote.0 && ho_remote.1.contains("Spawned Hive direct claude agent"));
-        // When a VM node is online in /api/state, hand_off automatically defaults to remote VM execution.
-        let vm_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+        // When a VM node is online, hand_off runs on the VM and edits the owner's device directly by default (zero automatic /sync).
+        let vm_calls = RefCell::new(Vec::new());
+        let vm_hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            vm_calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null)));
             match (m, p) {
                 ("GET", "/api/state") => Ok(json!({"now":10000,"nodes":[{"id":"vm-1","kind":"vm","seen":9500}]})),
                 ("POST", "/api/sessions") => Ok(json!({"id":42,"mode":"direct"})),
                 _ => Ok(json!({"ok":true})),
             }
         };
-        let auto_vm = run("hand_off", &json!({"request":"Solve P vs NP","provider":"codex","model":"gpt-6.3-astra","effort":"max","folder":tmp,"sync_workspace":false}), &Session::new("codex", "/tmp".into()), &vm_hive).unwrap();
+        let auto_vm = run("hand_off", &json!({"request":"Solve P vs NP","provider":"codex","model":"gpt-6.3-astra","effort":"max","folder":tmp}), &Session::new("codex", "/tmp".into()), &vm_hive).unwrap();
         assert!(auto_vm.0.contains("Spawned Hive direct codex agent as task #42"));
+        let vc = vm_calls.into_inner();
+        assert!(!vc.iter().any(|c| c.0.contains("/sync")), "unexpected auto-sync: {vc:?}");
+        let sb = &vc.iter().find(|c| c.0 == "POST /api/sessions").unwrap().1;
+        assert_eq!((sb["edit_on_device"].as_bool(), sb["workspace_transferred"].as_bool(), &sb["nodes"]), (Some(true), Some(false), &json!(["vm", crate::os::KIND])));
         assert!(tool("task_status", json!({"request":8})).1.contains("Booked"));
         let ar = tool("add_rule", json!({"scope":"","rule":"r","quote":"q","check_cmd":"cargo test","when":{"event":"on_prompt","keywords":["rust"]}}));
         assert!(!ar.0 && ar.1.contains("R9"));

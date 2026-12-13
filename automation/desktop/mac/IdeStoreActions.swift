@@ -244,10 +244,9 @@ extension IdeStore {
             return runLocal(exe, previewText, folder: folder)
         }
         if local != nil { flash("Local CLI or folder unavailable."); return false }
-        if vmConnected && !folder.isEmpty && FileManager.default.fileExists(atPath: folder) {
-            let bin = Self.hiveBin
-            await Task.detached { _ = Self.runSync(bin, ["sync", folder], cwd: folder, pathEnv: "") }.value
-        }
+        let transferredPath = transferredWorkspaces[folder]
+        let sessionFolder = transferredPath ?? folder
+        let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
         let pid = nextPendingId; nextPendingId -= 1
         pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
         if selectedChat == tid && chatFolder == folder {
@@ -283,7 +282,7 @@ extension IdeStore {
             let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
             statusNote = ""
             let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                     else if fresh { await api("POST", "/api/sessions", body: ["prompt": bodyText, "folder": folder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": eff], timeout: 30) }
+                     else if fresh { await api("POST", "/api/sessions", body: ["prompt": bodyText, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": eff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"]], timeout: 30) }
                      else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
             if ok == nil {
                 pendingMessages.removeAll { $0.id == pid }
@@ -873,4 +872,24 @@ extension IdeStore {
     }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).
     func newAgent() { openSession(nil, direct: true) }
+    func transferWorkspaceToVm() {
+        let folder = activeCwd
+        guard vmConnected, !folder.isEmpty, FileManager.default.fileExists(atPath: folder) else { return }
+        let bin = Self.hiveBin, me = self
+        statusNote = "Transferring workspace to VM…"
+        Task.detached {
+            let (ok, out) = Self.runSync(bin, ["sync", folder], cwd: folder, pathEnv: "")
+            let vmPath = out.split(separator: "(").last?.split(separator: ")").first.map(String.init) ?? ""
+            await MainActor.run {
+                me.statusNote = ""
+                if ok {
+                    me.transferredWorkspaces[folder] = vmPath.isEmpty ? folder : vmPath
+                    me.flash("Transferred workspace to VM.")
+                    me.refreshState()
+                } else {
+                    me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90)))
+                }
+            }
+        }
+    }
 }

@@ -729,4 +729,12 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let msgs = hive.db.all("select text from messages where to_agent=? and kind='inbox'", args!(child_aid));
     assert_eq!(msgs.len(), 1);
     assert!(s(&msgs[0]["text"]).contains("UNBLOCKED") && s(&msgs[0]["text"]).contains("UI verified"));
+
+    // Direct VM sessions edit the owner's device directly by default unless workspace_transferred=true.
+    let d1 = hive.start_direct_session(&json!({"prompt":"Fix app","folder":"/Users/owner/pnp","node":"mac","edit_on_device":true})).unwrap();
+    let t1 = hive.db.get("select * from tasks where id=?", args!(d1["id"].clone())).unwrap();
+    assert!(s(&t1["nodes"]).contains("mac") && hive.instructions(&t1).contains("via `mac_shell`, `mac_get_file`, and `mac_put_file`"));
+    let d2 = hive.start_direct_session(&json!({"prompt":"Fix app","folder":"/var/lib/hive/projects/pnp","node":"mac","workspace_transferred":true})).unwrap();
+    let t2 = hive.db.get("select * from tasks where id=?", args!(d2["id"].clone())).unwrap();
+    assert!(!s(&t2["nodes"]).contains("mac") && !hive.instructions(&t2).contains("mac_put_file"));
 }

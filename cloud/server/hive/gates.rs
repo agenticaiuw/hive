@@ -118,6 +118,10 @@ impl Hive {
         if !ctx.as_object().is_none_or(|o| o.is_empty()) {
             t += &format!("Context: {ctx}\n");
         }
+        let dev_edit = s(&ctx["edit_on_device"]);
+        if !dev_edit.is_empty() && !folder.is_empty() {
+            t += &format!("Workspace on owner's {dev_edit}: edit files and run commands directly inside `{folder}` via `{dev_edit}_shell`, `{dev_edit}_get_file`, and `{dev_edit}_put_file` (workspace stays on the owner's device unless explicitly transferred to the VM).\n");
+        }
         if !proj.is_empty() {
             if let Some(sum) = self
                 .db

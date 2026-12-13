@@ -991,8 +991,9 @@ public sealed partial class MainWindow : Window {
             if (local) await SendLocalAsync(text);
             else {
                 var body = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
+                var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
                 var ok = tid is > 0 ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = body }, 30)
-                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = body, provider = _provider, effort = _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "" }, 30)
+                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = body, provider = _provider, effort = _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "", node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" } }, 30)
                     : await ApiAsync("POST", "/api/requests", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 30);
                 if (ok == null) throw new IOException("Can't reach Hive Server; your draft is saved.");
                 if (fresh && _direct && Num(ok, "id") is > 0 and var id) await OpenTaskAsync((int)id);

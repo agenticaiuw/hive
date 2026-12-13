@@ -34,6 +34,7 @@ final class IdeStore: ObservableObject {
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
     var attachedPath = ""
+    var transferredWorkspaces: [String: String] = [:]
     @Published var localSessions: [Int: LocalSession] = [:]
     var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
     var vmConnected: Bool { serverAddress.hasPrefix("iroh://") || nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 } }
