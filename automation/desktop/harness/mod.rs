@@ -515,11 +515,16 @@ pub mod hook {
         e["tool_name"].as_str().or(e["toolName"].as_str()).or(e["toolCall"]["name"].as_str()).or(e["name"].as_str()).unwrap_or("")
     }
     fn tool_roots(e: &Value) -> [&Value; 5] { [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"], e] }
+    fn is_abs_path(p: &str) -> bool {
+        Path::new(p).is_absolute()
+            || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' && matches!(p.as_bytes()[2], b'\\' | b'/'))
+            || p.starts_with("\\\\")
+    }
     fn touched_path(e: &Value, folder: &str) -> String {
         let raw = tool_roots(e).into_iter()
             .filter_map(|obj| ["file_path", "path", "Path", "TargetFile", "target_file", "AbsolutePath"].iter().find_map(|k| obj[*k].as_str()))
             .find(|s| !s.trim().is_empty()).unwrap_or("");
-        if raw.is_empty() { String::new() } else if raw.starts_with('/') || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
+        if raw.is_empty() { String::new() } else if is_abs_path(raw) || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
     }
     fn extract_commit_msg(seg: &str) -> String {
         let bytes = seg.as_bytes();
@@ -1100,6 +1105,8 @@ pub mod hook {
                 let tiny_add = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":dir.join("huge.ts").to_string_lossy(),"Edits":[{"Target":"let a = 1;","Replacement":"let a = 1;\nlet b = 2;\nlet c = 3;"}]}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
                 assert_eq!(tiny_add["decision"], "deny");
                 assert!(tiny_add["reason"].as_str().unwrap().contains("1,500"));
+                // Windows drive-letter absolute paths must NOT be double-prefixed with folder.
+                assert_eq!(touched_path(&json!({"toolCall":{"args":{"Path":r"C:\repo\huge.ts"}}}), r"C:\repo"), r"C:\repo\huge.ts");
                 // D1 regression: "file <path>" lock key blocks normalized edits from other agents.
                 let locked_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
                     if m == "GET" && p == "/api/locks" { return Ok(json!([{"lock":"file base.ts","agent":99}])); }
