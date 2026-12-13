@@ -1069,12 +1069,11 @@ mod tests {
         let (hive, state) = test_hive("specs-e2e", true);
         let auth = format!("Bearer {}", new_token(&hive, "test"));
         let real_dir = state.join("omni_codec");
-        let link_dir = state.join("image_compression");
         std::fs::create_dir_all(&real_dir).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let link_dir = { let p = state.join("image_compression"); std::os::unix::fs::symlink(&real_dir, &p).unwrap(); p };
         #[cfg(not(unix))]
-        std::fs::create_dir_all(&link_dir).unwrap();
+        let link_dir = real_dir.clone();
 
         // Rules scoped to symlink or project slug match both symlink and real directory.
         ops::add_rule(&hive, "Use A100 not L4", "never L4", &format!("folder:{}", link_dir.display())).unwrap();

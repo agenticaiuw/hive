@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "hive": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/hive-mcp.mjs"
+      ]
+    }
+  }
+}
