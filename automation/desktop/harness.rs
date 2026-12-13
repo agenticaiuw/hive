@@ -592,15 +592,30 @@ pub mod hook {
             .collect::<Vec<_>>().join("\n")
     }
     fn write_payload_lines(e: &Value) -> usize {
+        let mut net = 0usize;
         for root in tool_roots(e) {
+            if let Some(edits) = root["Edits"].as_array().or_else(|| root["edits"].as_array()) {
+                let mut sum = 0usize;
+                for ed in edits {
+                    let add = ed["Replacement"].as_str().or(ed["replacement"].as_str()).map(|s| s.lines().count()).unwrap_or(0);
+                    let rem = ed["Target"].as_str().or(ed["target"].as_str()).map(|s| s.lines().count()).unwrap_or(0);
+                    sum += add.saturating_sub(rem);
+                }
+                if sum > 0 { net = net.max(sum); }
+            }
             for k in ["Content", "content", "Replacement", "ReplacementContent", "CodeContent", "new_string", "file_text"] {
                 if let Some(s) = root[k].as_str() {
-                    let n = s.lines().count();
-                    if n > 0 { return n; }
+                    let add = s.lines().count();
+                    let rem = ["Target", "old_string", "TargetContent"].iter().find_map(|rk| root[*rk].as_str()).map(|t| t.lines().count()).unwrap_or(0);
+                    let diff = add.saturating_sub(rem);
+                    if diff > 0 { net = net.max(diff); }
                 }
             }
         }
-        0
+        net
+    }
+    fn deny_pretool(agy: bool, reason: String) -> Value {
+        json!({"decision": if agy { "deny" } else { "block" }, "reason": reason})
     }
     fn send_telemetry(hive: Hive, ids: &[i64], trigger: &str, session: &str, note: &str, passed: bool) {
         if ids.is_empty() { return; }
@@ -706,26 +721,31 @@ pub mod hook {
             let tname = tool_name(e).to_ascii_lowercase();
             let is_edit = write_lines > 0 || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
             if is_edit && !target.is_empty() && is_protected_path(&target) {
-                return Some(json!({"decision": "block", "reason": format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")}));
+                return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
             }
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = is_destructive_shell(cmd) {
-                    return Some(json!({"decision": "block", "reason": format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended.")}));
+                    return Some(deny_pretool(agy, format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended.")));
                 }
                 if let Some(why) = is_one_way_shell(cmd) {
-                    return Some(json!({"decision": "block", "reason": format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running.")}));
+                    return Some(deny_pretool(agy, format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running.")));
                 }
                 if let Some((dir, stages_all)) = git_commit_target(cmd, &folder) {
                     if !dir.is_empty() && Path::new(&dir).is_dir() {
                         if let Some(msg) = bloat_report_staged(&dir).or_else(|| stages_all.then(|| bloat_report(&dir)).flatten()) {
-                            return Some(json!({"decision": "block", "reason": msg}));
+                            return Some(deny_pretool(agy, msg));
                         }
                     }
                 }
             }
-            if write_lines > 250 && !target.is_empty() && !target.to_ascii_lowercase().ends_with(".lock") {
-                if seen_file.is_none_or(|p| session.is_empty() || !already_seen(p, &format!("prebloat:{session}:{target}:{write_lines}"))) {
-                    notes.push(format!("Anti-bloat guard: writing {write_lines} lines to `{target}` in one shot. Keep code minimal — reuse existing helpers and cut boilerplate before expanding."));
+            let target_low = target.to_ascii_lowercase();
+            let non_code = target_low.ends_with(".lock") || target_low.ends_with(".md") || target_low.contains("/.gemini/");
+            if write_lines > 250 && !target.is_empty() && !non_code {
+                return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard: adding {write_lines} net lines to `{target}` in one call (limit 250). Reuse existing code, cut boilerplate, or split into smaller verified edits.")));
+            }
+            if is_edit && write_lines > 40 && !folder.is_empty() && !non_code {
+                if let Some(msg) = bloat_report(&folder) {
+                    return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard before adding {write_lines} more lines: {msg}")));
                 }
             }
             if !target.is_empty() {
@@ -751,8 +771,8 @@ pub mod hook {
                     notes.push(format!("Path-matched Hive rule(s) for `{target}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
                 }
             }
-            if notes.is_empty() { return None; }
-            return emit(agy, out_event, &notes.join("\n"));
+            if notes.is_empty() || agy { return None; }
+            return emit(false, out_event, &notes.join("\n"));
         }
 
         if event == "Stop" {
@@ -946,11 +966,14 @@ pub mod hook {
             let blocked = handle_with_seen(&stop_exec, "antigravity", "Stop", &exec_hive, Some(&seen)).unwrap();
             assert_eq!(blocked["decision"], "continue");
             assert!(blocked["reason"].as_str().unwrap().contains("R99"));
-            // Anti-bloat guard catches large Antigravity PreToolUse writes, untracked bloat, AND mid-turn git commit bloat.
+            // Anti-bloat guard HARD-BLOCKS large Antigravity/Claude PreToolUse writes (incl. Edits[]), untracked bloat, AND mid-turn git commit bloat.
             let big = "const x = 1;\n".repeat(360);
-            let pre_big = json!({"hookEventName":"PreToolUse","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"tool_input":{"Path":dir.join("archive.ts").to_string_lossy(),"Content":big}});
+            let pre_big = json!({"hookEventName":"PreToolUse","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"write_file","args":{"Path":dir.join("archive.ts").to_string_lossy(),"Content":big}}});
             let pre_out = handle_with_seen(&pre_big, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
-            assert!(pre_out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Anti-bloat guard"));
+            assert_eq!(pre_out["decision"], "deny");
+            assert!(pre_out["reason"].as_str().unwrap().contains("anti-bloat guard"));
+            let pre_edits = json!({"hookEventName":"PreToolUse","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":dir.join("archive.ts").to_string_lossy(),"Edits":[{"Target":"a","Replacement":big}]}}});
+            assert_eq!(handle_with_seen(&pre_edits, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
             let git_ok = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "init", "-q"]).status().is_ok_and(|s| s.success());
             if git_ok {
                 std::fs::write(dir.join("base.ts"), "a\nb\nc\nd\ne\nf\n").unwrap();
@@ -1067,12 +1090,12 @@ pub mod hook {
             let t2 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Always run cargo test for stack auth","invocationNum":1}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let s2 = t2["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
             assert!(s2.contains("Hive: log new asks") && !s2.contains("Active Hive Tasks") && !s2.contains("stack: Rust + SQLite"));
-            // Antigravity PreToolUse injects path-matched rules & deduplicates until PreCompact clears toolrule:*.
-            let tool_ev = json!({"hookEventName":"PreToolUse","conversationId":"conv-c","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"TargetFile":dir.join("src/auth.rs").to_string_lossy()}}});
-            assert!(handle_with_seen(&tool_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("R2 Follow Rust style"));
-            assert!(handle_with_seen(&tool_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&json!({"hookEventName":"PreCompact","conversationId":"conv-c","workspacePaths":[&dir_s]}), "antigravity", "PreCompact", &hive, Some(&seen)).is_some());
-            assert!(handle_with_seen(&tool_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("R2 Follow Rust style"));
+            // Claude PreToolUse injects path-matched rules & deduplicates until PreCompact clears toolrule:*; Antigravity PreToolUse stays protojson-valid (no injectSteps).
+            let tool_ev = json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"Edit","tool_input":{"file_path":dir.join("src/auth.rs").to_string_lossy()}});
+            assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style"));
+            assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"conv-c","cwd":&dir_s}), "claude", "PreCompact", &hive, Some(&seen)).is_some());
+            assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style"));
             // <CONTEXT_SUMMARY> (>2500 chars) immediately emits rules, open tasks, unfinished prompts, and anchored constraints.
             let summary = format!("<CONTEXT_SUMMARY>\n{}", "summary ".repeat(400));
             let rec = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":summary,"invocationNum":3}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
@@ -1110,13 +1133,13 @@ pub mod hook {
                 }
                 Ok(json!({}))
             };
-            // Blocks editing SPECS.md & AGENTS.md (both Antigravity and Claude), allows reading SPECS.md.
-            for (cli, payload) in [
-                ("antigravity", json!({"hookEventName":"PreToolUse","conversationId":"g1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"TargetFile":dir.join("SPECS.md").to_string_lossy()}}})),
-                ("claude", json!({"hook_event_name":"PreToolUse","session_id":"g2","cwd":&dir_s,"tool_name":"Write","tool_input":{"file_path":dir.join("AGENTS.md").to_string_lossy(),"content":"x"}})),
+            // Blocks editing SPECS.md & AGENTS.md (Antigravity uses "deny", Claude uses "block"), allows reading SPECS.md.
+            for (cli, expected, payload) in [
+                ("antigravity", "deny", json!({"hookEventName":"PreToolUse","conversationId":"g1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"TargetFile":dir.join("SPECS.md").to_string_lossy()}}})),
+                ("claude", "block", json!({"hook_event_name":"PreToolUse","session_id":"g2","cwd":&dir_s,"tool_name":"Write","tool_input":{"file_path":dir.join("AGENTS.md").to_string_lossy(),"content":"x"}})),
             ] {
                 let b = handle_with_seen(&payload, cli, "PreToolUse", &hive, None).unwrap();
-                assert_eq!(b["decision"], "block");
+                assert_eq!(b["decision"], expected);
             }
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"g1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"AbsolutePath":dir.join("SPECS.md").to_string_lossy()}}}), "antigravity", "PreToolUse", &hive, None).is_none());
             // Blocks destructive shell commands, allows safe commands.
