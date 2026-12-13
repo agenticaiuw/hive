@@ -238,6 +238,8 @@ fn completion_gate_blocks_untested_bugfix_and_allows_tested_bugfix() {
     assert!(err.contains("bug-fix test gate"), "unexpected error: {err}");
 
     std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x.saturating_add(1) }\n#[test]\nfn reg() { assert_eq!(f(i32::MAX), i32::MAX); }\n").unwrap();
+    // Human-owned uncommitted edits to AGENTS.md/SPECS.md in the live repo must NOT block external end_task (PreToolUse guards agent edits directly).
+    std::fs::write(repo.join("AGENTS.md"), "# Human edit\n").unwrap();
     hive.end_task(tid, &json!({"done": true, "outcome": "Fixed overflow with regression test"})).unwrap();
     std::fs::remove_dir_all(&root).ok();
 }

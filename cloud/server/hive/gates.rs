@@ -329,11 +329,14 @@ impl Hive {
         } else {
             vec![]
         };
-        if let Some(prot) = diff_files.iter().find(|f| hive_protocol::rules::is_protected_path(f)) {
-            return Err((
-                "protected path modified",
-                format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again."),
-            ));
+        let is_external = s(&task_row["mode"]) == "external";
+        if !is_external {
+            if let Some(prot) = diff_files.iter().find(|f| hive_protocol::rules::is_protected_path(f)) {
+                return Err((
+                    "protected path modified",
+                    format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again."),
+                ));
+            }
         }
         let (nodes, site, app, folder, proj) = (
             self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]),
@@ -378,10 +381,11 @@ impl Hive {
             ) {
                 return Err(("bugfix missing test", msg));
             }
-            let (tier, stat, _) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
+            let (tier, stat, tier_files) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
             diff_stat = stat;
             risk_tier = tier;
-            let need_verifier = tier == 2 && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done);
+            let only_human_specs = is_external && tier_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
+            let need_verifier = tier == 2 && !only_human_specs && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done);
             if need_verifier {
                 match self.verify_diff_tier2(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
                     Ok((true, _)) => {
