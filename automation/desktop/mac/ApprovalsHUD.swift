@@ -293,6 +293,10 @@ final class AppUpdateIndicator {
         return (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) ?? ""
     }
 
+    nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool) -> Bool {
+        !appActive && !hasKeyWindow && !voiceBusy
+    }
+
     func start() {
         let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
         guard bundlePath == HiveInstance.installedApp else { return }
@@ -302,7 +306,12 @@ final class AppUpdateIndicator {
             guard let self else { return }
             let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
             if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
-                self.show(version: version)
+                let hasKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
+                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil) {
+                    self.relaunch()
+                } else {
+                    self.show(version: version)
+                }
             } else if disk == running {
                 self.hide()
             }
@@ -312,6 +321,9 @@ final class AppUpdateIndicator {
         ) { _ in Task { @MainActor in check() } })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { _ in Task { @MainActor in check() } })
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
             Task { @MainActor in check() }

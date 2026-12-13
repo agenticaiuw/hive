@@ -336,28 +336,14 @@ extension IdeStore {
         guard !auditingIntent else { return }; auditingIntent = true
         Task {
             defer { auditingIntent = false }
-            async let auditReq = api("POST", "/api/audit/intent", body: [:], timeout: 30)
-            async let orphansReq = api("GET", "/api/rules/orphans", timeout: 30)
-            let (auditRaw, orphansRaw) = await (auditReq, orphansReq)
-            if auditRaw == nil && orphansRaw == nil { return }
-            let folder = (auditRaw as? [String: Any])?["folder"] as? String ?? ""
+            guard let audit = await api("POST", "/api/audit/intent", body: [:], timeout: 30) as? [String: Any] else { return }
+            let folder = audit["folder"] as? String ?? ""
             let scope = folder.isEmpty ? "" : "folder:\(folder)"
-            var merged: [IntentAuditFinding] = [], seen = Set<String>()
-            let push: (IntentAuditFinding) -> Void = { f in
-                let k = "\(f.path)|\(f.line)|\(f.kind.lowercased().contains("orphan") ? "orphan" : f.detail)"
-                if seen.insert(k).inserted { merged.append(f) }
+            intentAuditFindings = (audit["findings"] as? [[String: Any]] ?? []).map { item in
+                IntentAuditFinding(kind: item["kind"] as? String ?? "finding", path: item["path"] as? String ?? "",
+                                   line: (item["line"] as? NSNumber)?.intValue ?? 0, detail: item["detail"] as? String ?? "",
+                                   ruleId: (item["rule_id"] as? NSNumber)?.intValue ?? 0, scope: scope)
             }
-            let orphanRows = (orphansRaw as? [[String: Any]]) ?? ((orphansRaw as? [String: Any])?["orphans"] as? [[String: Any]]) ?? []
-            for item in orphanRows {
-                let rid = (item["rule_id"] as? NSNumber)?.intValue ?? 0, reason = (item["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                push(IntentAuditFinding(kind: "orphan", path: item["path"] as? String ?? "", line: (item["line"] as? NSNumber)?.intValue ?? 0,
-                                        detail: reason.isEmpty ? (rid > 0 ? "Orphaned @hive-rule:R\(rid) tag" : "Orphaned rule tag") : reason, ruleId: rid, scope: scope))
-            }
-            for item in (auditRaw as? [String: Any])?["findings"] as? [[String: Any]] ?? [] {
-                push(IntentAuditFinding(kind: item["kind"] as? String ?? "finding", path: item["path"] as? String ?? "",
-                                        line: (item["line"] as? NSNumber)?.intValue ?? 0, detail: item["detail"] as? String ?? "", scope: scope))
-            }
-            intentAuditFindings = merged
         }
     }
     func resolveTargetPath(_ raw: String, scope: String = "") -> String? {

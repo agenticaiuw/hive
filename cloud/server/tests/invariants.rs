@@ -1,0 +1,243 @@
+//! Formal DAG, scope-isolation, citation panic-freedom, bugfix-gate, and HTTP latency invariants.
+
+use hive_protocol::rules::{extract_rule_citations, is_protected_path};
+use hive_server::{
+    api,
+    db::{self, ops, Db},
+    hive::{Engine, Hive},
+    http,
+};
+use proptest::prelude::*;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn mem_hive() -> Arc<Hive> {
+    Hive::new(
+        Db::open(":memory:"),
+        std::env::temp_dir(),
+        None,
+        Engine::Codex { cmd: String::new(), env: vec![] },
+        "inv".into(),
+        String::new(),
+    )
+}
+
+fn reaches(from: i64, target: i64, graph: &HashMap<i64, Vec<i64>>) -> bool {
+    let (mut seen, mut stack) = (HashSet::new(), vec![from]);
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if seen.insert(cur) {
+            if let Some(ds) = graph.get(&cur) {
+                stack.extend(ds);
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+enum DagStep {
+    Link(usize, usize),
+    Finish(usize),
+}
+
+fn dag_step_strategy() -> impl Strategy<Value = DagStep> {
+    prop_oneof![
+        (0usize..12, 0usize..12).prop_map(|(u, v)| DagStep::Link(u, v)),
+        (0usize..12).prop_map(DagStep::Finish),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, cases: 128, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_task_dag_acyclic_and_unblock_soundness(
+        init_masks in prop::collection::vec(0u16..64, 3..9),
+        steps in prop::collection::vec(dag_step_strategy(), 4..20),
+    ) {
+        let hive = mem_hive();
+        let sess = "claude:dag-fuzz";
+        let mut tids: Vec<i64> = Vec::new();
+        let mut deps_map: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut done: HashSet<i64> = HashSet::new();
+
+        for (idx, mask) in init_masks.iter().enumerate() {
+            let mut d = Vec::new();
+            for (bit, &prev) in tids.iter().enumerate() {
+                if (mask >> (bit % 6)) & 1 == 1 && !d.contains(&prev) {
+                    d.push(prev);
+                }
+            }
+            let tid = hive
+                .try_add_task(0, &json!({"title": format!("T{idx}"), "mode": "external", "agent": sess, "depends_on": d}))
+                .unwrap();
+            tids.push(tid);
+            deps_map.insert(tid, d);
+        }
+
+        // Self-cycle on try_add_task is always rejected.
+        let next_id = hive.db.get("select coalesce(max(id),0)+1 as n from tasks", &[]).unwrap()["n"].as_i64().unwrap();
+        let self_res = hive.try_add_task(0, &json!({"title":"Self","depends_on":next_id}));
+        prop_assert!(self_res.is_err());
+
+        for step in steps {
+            match step {
+                DagStep::Link(ui, vi) => {
+                    let (u, v) = (tids[ui % tids.len()], tids[vi % tids.len()]);
+                    let would_cycle = u == v || reaches(v, u, &deps_map);
+                    let res = hive.update_task_depends_on(u, &json!(v));
+                    if would_cycle {
+                        prop_assert!(res.is_err(), "cycle ({u} -> {v}) was accepted");
+                    } else {
+                        prop_assert!(res.is_ok(), "acyclic edge ({u} -> {v}) failed: {res:?}");
+                        deps_map.insert(u, vec![v]);
+                    }
+                }
+                DagStep::Finish(idx) => {
+                    let tid = tids[idx % tids.len()];
+                    if !done.contains(&tid) {
+                        let ok = hive.end_task(tid, &json!({"done": true, "outcome": "verified"}));
+                        prop_assert!(ok.is_ok(), "end_task({tid}) failed: {ok:?}");
+                        done.insert(tid);
+                    }
+                    let rows = ops::session_tasks(&hive, sess, false);
+                    for row in rows {
+                        let id = row["id"].as_i64().unwrap();
+                        let blocked: Vec<i64> = row["blocked_by"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
+                        prop_assert!(blocked.iter().all(|b| !done.contains(b)), "completed task remained in blocked_by: {blocked:?}");
+                        let expected: Vec<i64> = deps_map[&id].iter().copied().filter(|d| !done.contains(d)).collect();
+                        if expected.is_empty() {
+                            prop_assert!(blocked.is_empty(), "task #{id} still blocked after prerequisites finished: {blocked:?}");
+                        }
+                        prop_assert_eq!(blocked, expected);
+                    }
+                }
+            }
+        }
+        for &tid in &tids {
+            if !done.contains(&tid) {
+                hive.end_task(tid, &json!({"done": true, "outcome": "verified"})).unwrap();
+                done.insert(tid);
+            }
+        }
+        for row in ops::session_tasks(&hive, sess, false) {
+            prop_assert!(row["blocked_by"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn prop_scope_isolation_and_rule_citations(
+        slug_a in "[a-z][a-z0-9]{2,8}",
+        slug_b in "[a-z][a-z0-9]{2,8}",
+        kind in prop_oneof![Just("folder"), Just("project"), Just("node"), Just("site"), Just("app")],
+        arb_val in ".*",
+        arb_cite in ".*",
+    ) {
+        prop_assume!(slug_a != slug_b);
+        let hive = mem_hive();
+        let (fa, fb) = (format!("/tmp/hive-a/{slug_a}"), format!("/tmp/hive-b/{slug_b}"));
+        let (pa, pb) = (format!("pa_{slug_a}"), format!("pb_{slug_b}"));
+        let (sa, sb) = (format!("{slug_a}.example.com"), format!("{slug_b}.other.org"));
+        let (aa, ab) = (format!("AppA_{slug_a}"), format!("AppB_{slug_b}"));
+
+        let mut a_ids = Vec::new();
+        let mut b_ids = Vec::new();
+        for (i, (sc_a, sc_b)) in [
+            (format!("folder:{fa}"), format!("folder:{fb}")),
+            (format!("project:{pa}"), format!("project:{pb}")),
+            ("node:vm".into(), "node:mac".into()),
+            (format!("site:{sa}"), format!("site:{sb}")),
+            (format!("app:{aa}"), format!("app:{ab}")),
+        ].into_iter().enumerate() {
+            a_ids.push(ops::add_rule(&hive, &format!("Alpha unique rule {i} {slug_a}"), "q", &sc_a).unwrap());
+            b_ids.push(ops::add_rule(&hive, &format!("Beta distinct rule {i} {slug_b}"), "q", &sc_b).unwrap());
+        }
+        let g_id = ops::add_rule(&hive, "Global baseline rule", "q", "").unwrap();
+
+        let got: HashSet<i64> = ops::rules_for(&hive, &["vm".into()], &sa, &aa, &fa, &pa)
+            .into_iter()
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        for id in &a_ids { prop_assert!(got.contains(id), "missing A rule {id}"); }
+        prop_assert!(got.contains(&g_id));
+        for id in &b_ids { prop_assert!(!got.contains(id), "cross-scope leak of B rule {id}"); }
+
+        let _ = db::scope_applies(&format!("{kind}:{arb_val}"), &["vm".into()], &sa, &aa, &fa, &pa);
+        let cited = extract_rule_citations(&arb_cite);
+        let uniq: HashSet<i64> = cited.iter().copied().collect();
+        prop_assert!(cited.iter().all(|&id| id > 0) && uniq.len() == cited.len());
+        let _ = is_protected_path(&arb_val);
+    }
+}
+
+#[test]
+fn perf_api_state_and_rules_within_budget() {
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("hive-inv-perf-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Db::open(&dir.join("hive.db").to_string_lossy());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hive = Hive::new(db, dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "inv".into(), base.clone());
+    let h = hive.clone();
+    std::thread::spawn(move || http::serve_listener(listener, Arc::new(move |req| api::handle(&h, req))));
+    let tok = format!("inv-tok-{n}");
+    hive.db.run("insert into tokens(hash, node, at) values(?,?,?)", &[json!(api::hash(&tok)), json!("mac"), json!(db::now())]);
+    let auth = format!("Bearer {tok}");
+
+    for i in 0..100 {
+        hive.add_task(0, &json!({"title": format!("Seed task #{i}"), "quote": "bench", "project": "hive", "nodes": ["vm"]}));
+    }
+    for i in 0..50 {
+        let rid = ops::add_rule(&hive, &format!("Rule number {i} for perf"), "quote", if i % 2 == 0 { "project:hive" } else { "" }).unwrap();
+        if i % 3 == 0 { ops::set_rule_meta(&hive, rid, "", &json!({"path_glob": "**/*.rs"})); }
+    }
+
+    let t_200 = Instant::now();
+    let r200 = ureq::get(&format!("{base}/api/state")).set("Authorization", &auth).call().unwrap();
+    let d_200 = t_200.elapsed();
+    assert_eq!(r200.status(), 200);
+    let etag = r200.header("ETag").unwrap().to_string();
+    assert!(d_200 < Duration::from_millis(100), "/api/state 200 rebuild took {d_200:?}");
+
+    let _ = ureq::get(&format!("{base}/api/state")).set("Authorization", &auth).set("If-None-Match", &etag).call().unwrap();
+    let t_304 = Instant::now();
+    for _ in 0..20 {
+        let r304 = ureq::get(&format!("{base}/api/state")).set("Authorization", &auth).set("If-None-Match", &etag).call().unwrap();
+        assert_eq!(r304.status(), 304);
+    }
+    let avg_304 = t_304.elapsed() / 20;
+    assert!(avg_304 < Duration::from_millis(10), "warm /api/state 304 took {avg_304:?}");
+    eprintln!("PERF server: state_200={d_200:?} warm_304_avg={}us", avg_304.as_micros());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn completion_gate_blocks_untested_bugfix_and_allows_tested_bugfix() {
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("hive-inv-gate-{}-{n}", std::process::id()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x + 1 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    let hive = Hive::new(Db::open(":memory:"), root.join("state"), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "inv".into(), String::new());
+    let tid = hive.add_task(0, &json!({"title":"Fix integer overflow crash","quote":"fix crash","nodes":["hive"],"mode":"external","agent":"claude:inv"}));
+    std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x.saturating_add(1) }\n").unwrap();
+    let err = hive.end_task(tid, &json!({"done": true, "outcome": "Fixed overflow"})).unwrap_err();
+    assert!(err.contains("bug-fix test gate"), "unexpected error: {err}");
+
+    std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x.saturating_add(1) }\n#[test]\nfn reg() { assert_eq!(f(i32::MAX), i32::MAX); }\n").unwrap();
+    hive.end_task(tid, &json!({"done": true, "outcome": "Fixed overflow with regression test"})).unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}

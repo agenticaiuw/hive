@@ -195,11 +195,11 @@ fn main() {
             Err(e) => fail(e),
         },
         Some("addon") => match args.get(1).map(|s| s.as_str()) {
-            Some("install") => match harness::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
+            Some("install") => match hive_protocol::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
                 Ok(m) => println!("{m}"),
                 Err(e) => fail(e),
             },
-            Some("status") => println!("{}", harness::addon::status_json(args.get(2).map(|s| s.as_str()).unwrap_or("parakeet-voice"))),
+            Some("status") => println!("{}", hive_protocol::addon::status_json(args.get(2).map(|s| s.as_str()).unwrap_or("parakeet-voice"))),
             _ => fail("usage: hive addon <install|status> parakeet-voice".into()),
         },
         Some("join") => match args.get(1) {

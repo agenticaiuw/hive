@@ -1,4 +1,4 @@
-//! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic instruction ledger hooks, and stdio MCP.
+//! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
 
 const DONE_INVARIANT: &str = "Call `end_task(task=ID, done=true, outcome=...)` immediately once each task is verified — never wait until session end or pause just for the owner to try it (use `done=false, why, need` only if genuinely blocked). Refer to tasks and rules in plain language when replying to the owner — never expose raw internal IDs like `#88` or `R12`.";
@@ -50,32 +50,17 @@ pub fn lookup_session_at(path: &std::path::Path, client_name: &str, folder: &str
     Some((sid.into(), format!("{h}:{sid}"), if !f.is_empty() && lf.is_empty() { f } else { lf }))
 }
 
-pub mod ledger {
-    use super::{canonical_folder, write_atomic};
+pub mod hook_state {
+    use super::write_atomic;
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 
     const CUES: &[&str] = &["never ", "always ", "don't ", "stop doing", "minimum lines", "remember to", "instead of"];
 
-    fn prepare(folder: &str) -> Option<PathBuf> {
-        let c = canonical_folder(folder);
-        let root = Path::new(&c);
-        if c.is_empty() || !root.is_dir() { return None; }
-        let dir = root.join(".hive");
-        std::fs::create_dir_all(&dir).ok()?;
-        let info = root.join(".git/info");
-        if info.is_dir() {
-            let ex = info.join("exclude");
-            let cur = std::fs::read_to_string(&ex).unwrap_or_default();
-            if !cur.lines().any(|l| matches!(l.trim(), ".hive" | ".hive/")) {
-                std::fs::write(ex, format!("{cur}{}.hive/\n", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" })).ok();
-            }
-        }
-        Some(dir.join("ledger.json"))
-    }
-
+    pub fn default_path() -> PathBuf { hive_protocol::conf_path("hook-state") }
     fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "local" } else { s } }
-    fn read_doc(jp: &Path) -> Value { std::fs::read(jp).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
+    fn read_doc(p: &Path) -> Value { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
+    fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
     fn cap_chars(s: &str, max: usize) -> String {
         if s.chars().count() <= max { s.into() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" }
     }
@@ -92,154 +77,123 @@ pub mod ledger {
     }
     fn str_list(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
 
-    pub fn sync(folder: &str, project: &str, session: &str, rules: &str, tasks: &[Value], prune_prompts: bool) -> Option<PathBuf> {
-        let jp = prepare(folder)?;
-        let _ = std::fs::remove_file(jp.with_extension("md"));
-        let mut doc = read_doc(&jp);
-        let had_tasks = doc["tasks"].as_array().is_some_and(|a| !a.is_empty());
-        doc["project"] = json!(project);
-        doc["tasks"] = json!(tasks);
-        doc["rules"] = json!(rules.trim());
-        if (prune_prompts || had_tasks) && tasks.is_empty() && !session.trim().is_empty() {
-            if let Some(s) = doc.get_mut("sessions").and_then(|x| x.get_mut(sid_key(session))).and_then(Value::as_object_mut) {
-                s.insert("prompts".into(), json!([]));
-            }
+    fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>, u64)) {
+        let mut doc = read_doc(p);
+        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
+        let sid = sid_key(session).to_string();
+        let now = now_secs();
+        let map = doc["sessions"].as_object_mut().unwrap();
+        let entry = map.entry(sid).or_insert_with(|| json!({}));
+        if !entry.is_object() { *entry = json!({}); }
+        let s = entry.as_object_mut().unwrap();
+        s.insert("at".into(), json!(now));
+        f(s, now);
+        if map.len() > 48 {
+            let mut keys: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect();
+            keys.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in keys.into_iter().take(map.len() - 48) { map.remove(&k); }
         }
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
-        Some(jp)
+        if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(p, &jb); }
     }
 
-    pub fn record_prompt(folder: &str, session: &str, prompt: &str) {
+    pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
         let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean.is_empty() { return; }
-        let Some(jp) = prepare(folder) else { return };
-        let mut doc = read_doc(&jp);
-        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
-        let sid = sid_key(session);
-        if !doc["sessions"][sid].is_object() { doc["sessions"][sid] = json!({}); }
-        let mut prompts = str_list(&doc["sessions"][sid]["prompts"]);
-        push_capped(&mut prompts, clean.clone(), 6, 200, None);
-        let mut constraints = str_list(&doc["sessions"][sid]["constraints"]);
-        for line in prompt.lines() {
-            for seg in line.split(". ").flat_map(|s| s.split("! ")).flat_map(|s| s.split("? ")).flat_map(|s| s.split("; ")) {
-                let low = seg.replace('’', "'").to_ascii_lowercase();
-                if CUES.iter().any(|c| low.contains(c)) {
-                    push_capped(&mut constraints, seg.trim().into(), 8, 200, Some(800));
+        mutate(p, session, |s, _| {
+            let mut prompts = str_list(s.get("prompts").unwrap_or(&Value::Null));
+            push_capped(&mut prompts, clean, 6, 200, None);
+            let mut constraints = str_list(s.get("constraints").unwrap_or(&Value::Null));
+            for line in prompt.lines() {
+                for seg in line.split(". ").flat_map(|x| x.split("! ")).flat_map(|x| x.split("? ")).flat_map(|x| x.split("; ")) {
+                    let low = seg.replace('’', "'").to_ascii_lowercase();
+                    if CUES.iter().any(|c| low.contains(c)) {
+                        push_capped(&mut constraints, seg.trim().into(), 8, 200, Some(800));
+                    }
                 }
             }
-        }
-        doc["sessions"][sid]["prompts"] = json!(prompts);
-        doc["sessions"][sid]["constraints"] = json!(constraints);
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
+            s.insert("prompts".into(), json!(prompts));
+            s.insert("constraints".into(), json!(constraints));
+        });
     }
 
-    pub fn prune_prompts(folder: &str, session: &str) {
+    pub fn prune_prompts(p: &Path, session: &str) {
         if session.trim().is_empty() { return; }
-        let Some(jp) = prepare(folder) else { return };
-        let mut doc = read_doc(&jp);
-        if let Some(s) = doc.get_mut("sessions").and_then(|x| x.get_mut(sid_key(session))).and_then(Value::as_object_mut) {
-            if !s.get("prompts").and_then(Value::as_array).is_none_or(Vec::is_empty) {
-                s.insert("prompts".into(), json!([]));
-                if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
-            }
-        }
+        mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); });
     }
 
-    fn now_secs() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-    }
-
-    pub fn set_pending_prompt(folder: &str, session: &str, prompt: &str) {
+    pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
         let clean = cap_chars(&prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" "), 140);
         if clean.is_empty() || session.trim().is_empty() { return; }
-        let Some(jp) = prepare(folder) else { return };
-        let mut doc = read_doc(&jp);
-        let sid = sid_key(session);
-        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
-        if !doc["sessions"][sid].is_object() { doc["sessions"][sid] = json!({}); }
-        let now = now_secs();
-        let prepaid = doc["sessions"][sid]["prepaid_at"].as_u64().unwrap_or(0);
-        if prepaid > 0 && now.saturating_sub(prepaid) <= 15 {
-            if let Some(s) = doc["sessions"][sid].as_object_mut() { s.remove("prepaid_at"); s.remove("pending_prompt"); }
-        } else {
-            doc["sessions"][sid]["pending_prompt"] = json!({"preview": clean, "at": now});
-        }
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
+        mutate(p, session, |s, now| {
+            let prepaid = s.get("prepaid_at").and_then(Value::as_u64).unwrap_or(0);
+            if prepaid > 0 && now.saturating_sub(prepaid) <= 15 {
+                s.remove("prepaid_at");
+                s.remove("pending_prompt");
+            } else {
+                s.insert("pending_prompt".into(), json!({"preview": clean, "at": now}));
+            }
+        });
     }
 
-    pub fn pending_prompt(folder: &str, session: &str) -> Option<String> {
-        if folder.is_empty() || session.trim().is_empty() { return None; }
-        let doc = read_doc(&Path::new(&canonical_folder(folder)).join(".hive/ledger.json"));
-        let p = &doc["sessions"][sid_key(session)]["pending_prompt"];
-        let preview = p["preview"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        let at = p["at"].as_u64().unwrap_or(0);
+    pub fn pending_prompt(p: &Path, session: &str) -> Option<String> {
+        if session.trim().is_empty() { return None; }
+        let doc = read_doc(p);
+        let pp = &doc["sessions"][sid_key(session)]["pending_prompt"];
+        let preview = pp["preview"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        let at = pp["at"].as_u64().unwrap_or(0);
         (at == 0 || now_secs().saturating_sub(at) <= 1800).then(|| preview.into())
     }
 
-    pub fn mark_task_recorded(folder: &str, session: &str, allow_prepay: bool) {
-        if folder.is_empty() || session.trim().is_empty() { return; }
-        let Some(jp) = prepare(folder) else { return };
-        let mut doc = read_doc(&jp);
-        let sid = sid_key(session);
-        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
-        if !doc["sessions"][sid].is_object() { doc["sessions"][sid] = json!({}); }
-        let now = now_secs();
-        let s = doc["sessions"][sid].as_object_mut().unwrap();
-        let had = s.remove("pending_prompt").is_some();
-        if had {
-            s.insert("last_cleared_at".into(), json!(now));
-            s.remove("prepaid_at");
-        } else if allow_prepay {
-            let last_clr = s.get("last_cleared_at").and_then(Value::as_u64).unwrap_or(0);
-            if last_clr == 0 || now.saturating_sub(last_clr) > 30 {
-                s.insert("prepaid_at".into(), json!(now));
+    pub fn mark_task_recorded(p: &Path, session: &str, allow_prepay: bool) {
+        if session.trim().is_empty() { return; }
+        mutate(p, session, |s, now| {
+            if s.remove("pending_prompt").is_some() {
+                s.insert("last_cleared_at".into(), json!(now));
+                s.remove("prepaid_at");
+            } else if allow_prepay {
+                let last_clr = s.get("last_cleared_at").and_then(Value::as_u64).unwrap_or(0);
+                if last_clr == 0 || now.saturating_sub(last_clr) > 30 {
+                    s.insert("prepaid_at".into(), json!(now));
+                }
             }
-        }
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
+        });
     }
 
-    pub fn session_state(folder: &str, session: &str) -> (Vec<String>, Vec<String>) {
-        let Some(jp) = prepare(folder) else { return (vec![], vec![]) };
-        let doc = read_doc(&jp);
+    pub fn session_state(p: &Path, session: &str) -> (Vec<String>, Vec<String>) {
+        let doc = read_doc(p);
         let s = &doc["sessions"][sid_key(session)];
         (str_list(&s["prompts"]), str_list(&s["constraints"]))
     }
 
-    pub fn session_base_head(folder: &str, session: &str) -> String {
-        let Some(jp) = prepare(folder) else { return String::new() };
-        let mut doc = read_doc(&jp);
-        let sid = sid_key(session);
-        if let Some(h) = doc["sessions"][sid]["base_head"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    pub fn session_base_head(p: &Path, folder: &str, session: &str) -> String {
+        if folder.is_empty() || !Path::new(folder).is_dir() { return String::new(); }
+        let doc = read_doc(p);
+        let key = format!("bh:{}", super::canonical_folder(folder));
+        if let Some(h) = doc["sessions"][sid_key(session)][&key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return h.into();
         }
         let Ok(o) = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output() else { return String::new() };
         if !o.status.success() { return String::new(); }
         let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if head.is_empty() { return String::new(); }
-        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
-        if !doc["sessions"][sid].is_object() { doc["sessions"][sid] = json!({}); }
-        doc["sessions"][sid]["base_head"] = json!(head);
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
+        if !head.is_empty() {
+            let h = head.clone();
+            mutate(p, session, |s, _| { s.insert(key, json!(h)); });
+        }
         head
     }
 
-    pub fn record_offline(folder: &str, session: &str, prompt: &str) -> Option<PathBuf> {
-        let jp = prepare(folder)?;
-        record_prompt(folder, session, prompt);
-        let mut doc = read_doc(&jp);
-        if !doc["offline_open"].is_object() { doc["offline_open"] = json!({}); }
-        let sid = sid_key(session);
-        let mut items = str_list(&doc["offline_open"][sid]);
-        push_capped(&mut items, prompt.trim().replace('\n', " "), 10, 220, None);
-        doc["offline_open"][sid] = json!(items);
-        if let Ok(jb) = serde_json::to_vec_pretty(&doc) { write_atomic(&jp, &jb); }
-        Some(jp)
+    pub fn record_offline(p: &Path, session: &str, prompt: &str) {
+        record_prompt(p, session, prompt);
+        mutate(p, session, |s, _| {
+            let mut items = str_list(s.get("offline_open").unwrap_or(&Value::Null));
+            push_capped(&mut items, prompt.trim().replace('\n', " "), 10, 220, None);
+            s.insert("offline_open".into(), json!(items));
+        });
     }
 
-    pub fn offline_open(folder: &str, session: &str) -> String {
-        let jp = Path::new(folder).join(".hive/ledger.json");
-        let doc = read_doc(&jp);
-        str_list(&doc["offline_open"][sid_key(session)])
+    pub fn offline_open(p: &Path, session: &str) -> String {
+        let doc = read_doc(p);
+        str_list(&doc["sessions"][sid_key(session)]["offline_open"])
             .into_iter().take(10).map(|s| format!("- [ ] {s}")).collect::<Vec<_>>().join("\n")
     }
 }
@@ -472,8 +426,8 @@ pub mod connect {
 }
 
 pub mod hook {
-    use super::{canonical_folder, infer_project, ledger, mcp::{call, rules, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT};
-    use hive_protocol::rules::{bloat_report_from, bloat_report_staged, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
+    use super::{canonical_folder, hook_state, infer_project, mcp::{call, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT};
+    use hive_protocol::rules::{bloat_report_from, bloat_report_staged, bugfix_test_gate, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::{Path, PathBuf};
@@ -567,7 +521,37 @@ pub mod hook {
             .find(|s| !s.trim().is_empty()).unwrap_or("");
         if raw.is_empty() { String::new() } else if raw.starts_with('/') || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
     }
-    fn git_commit_target(cmd: &str, default_folder: &str) -> Option<(String, bool)> {
+    fn extract_commit_msg(seg: &str) -> String {
+        let bytes = seg.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if (seg[i..].starts_with("-m") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+                || (seg[i..].starts_with("-am") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+                || (seg[i..].starts_with("-qm") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+                || (seg[i..].starts_with("--message") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+            {
+                let mut j = i + if seg[i..].starts_with("--message") { 9 } else if seg[i..].starts_with("-m") { 2 } else { 3 };
+                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'=') { j += 1; }
+                if j >= bytes.len() { break; }
+                let q = bytes[j];
+                if q == b'"' || q == b'\'' {
+                    let start = j + 1;
+                    let mut k = start;
+                    while k < bytes.len() && bytes[k] != q {
+                        if q == b'"' && bytes[k] == b'\\' && k + 1 < bytes.len() { k += 2; continue; }
+                        k += 1;
+                    }
+                    return seg[start..k].trim().into();
+                }
+                let start = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() { j += 1; }
+                return seg[start..j].trim().into();
+            }
+            i += 1;
+        }
+        String::new()
+    }
+    fn git_commit_target(cmd: &str, default_folder: &str) -> Option<(String, bool, String)> {
         let (mut cur_dir, mut saw_add_all) = (default_folder.trim().to_string(), false);
         for seg in cmd.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
             let toks: Vec<&str> = seg.split_whitespace().collect();
@@ -595,7 +579,7 @@ pub mod hook {
             } else if sub == "commit" {
                 let all_flag = saw_add_all || toks[j + 1..].iter().any(|a| *a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a')));
                 let dir = if !c_dir.is_empty() { c_dir } else { cur_dir };
-                return Some((dir, all_flag));
+                return Some((dir, all_flag, extract_commit_msg(seg)));
             }
         }
         None
@@ -756,11 +740,10 @@ pub mod hook {
         let t = text.trim();
         (!t.is_empty()).then(|| if agy { json!({"injectSteps":[{"systemMessage":{"systemMessage":t}}]}) } else { json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":t}}) })
     }
-    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str) -> (Value, String, Vec<Value>, Vec<Value>, bool) {
+    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str) -> (Value, Vec<Value>, Vec<Value>, bool) {
         let rules_res = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None);
         let reachable = rules_res.is_ok();
         let raw_rules = rules_res.unwrap_or(Value::Null);
-        let rs = rules(&raw_rules);
         let mut tasks = if !session.is_empty() {
             hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
         } else { Vec::new() };
@@ -771,11 +754,12 @@ pub mod hook {
                 if tasks.is_empty() { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); }
             }
         }
-        (raw_rules, rs, tasks, msgs, reachable)
+        (raw_rules, tasks, msgs, reachable)
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         let mut seen = SeenCache::load(seen_file);
+        let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
         let (agy, session, folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
         if !session.is_empty() {
@@ -786,7 +770,7 @@ pub mod hook {
         let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
         let event = norm_event(raw_event);
         let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
-        let base_head = if !folder.is_empty() { ledger::session_base_head(&folder, session) } else { String::new() };
+        let base_head = if !folder.is_empty() { hook_state::session_base_head(&state_path, &folder, session) } else { String::new() };
 
         if event == "PreToolUse" {
             let mut notes = Vec::new();
@@ -804,7 +788,7 @@ pub mod hook {
             let tname = tool_name(e).to_ascii_lowercase();
             let is_edit = write_lines > 0 || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
             if let Some(allow_prepay) = task_tracking_call(e, &tname) {
-                ledger::mark_task_recorded(&folder, session, allow_prepay);
+                hook_state::mark_task_recorded(&state_path, session, allow_prepay);
             }
             if is_edit && !target.is_empty() && is_protected_path(&target) {
                 return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
@@ -831,10 +815,13 @@ pub mod hook {
                 if let Some(why) = is_one_way_shell(cmd) {
                     return Some(deny_pretool(agy, format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running.")));
                 }
-                if let Some((dir, stages_all)) = git_commit_target(cmd, &folder) {
+                if let Some((dir, stages_all, cmsg)) = git_commit_target(cmd, &folder) {
                     if !dir.is_empty() && Path::new(&dir).is_dir() {
-                        let bh = if dir == folder { base_head.clone() } else { ledger::session_base_head(&dir, session) };
+                        let bh = if dir == folder { base_head.clone() } else { hook_state::session_base_head(&state_path, &dir, session) };
                         if let Some(msg) = bloat_report_staged(&dir).or_else(|| bloat_report_from(&dir, &bh, 0, "")).or_else(|| stages_all.then(|| bloat_report_from(&dir, "", 0, "")).flatten()) {
+                            return Some(deny_pretool(agy, msg));
+                        }
+                        if let Some(msg) = bugfix_test_gate(&dir, &cmsg, !stages_all, &bh) {
                             return Some(deny_pretool(agy, msg));
                         }
                     }
@@ -852,7 +839,7 @@ pub mod hook {
                 }
             }
             if is_work_tool(e, &tname, is_edit) {
-                if let Some(preview) = ledger::pending_prompt(&folder, session) {
+                if let Some(preview) = hook_state::pending_prompt(&state_path, session) {
                     match hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None) {
                         Ok(open) => {
                             let open_ids: Vec<String> = open.as_array().into_iter().flatten().filter_map(|t| t["id"].as_i64().map(|id| format!("#{id}"))).take(6).collect();
@@ -863,7 +850,7 @@ pub mod hook {
                             };
                             return Some(deny_pretool(agy, format!("Hive task tracker: record the owner's latest request via `add_task(session=\"{session}\", folder=\"{folder}\")` before editing files or running commands (untracked prompt: \"{preview}\").{cont}")));
                         }
-                        Err(_) => ledger::mark_task_recorded(&folder, session, false),
+                        Err(_) => hook_state::mark_task_recorded(&state_path, session, false),
                     }
                 }
             }
@@ -904,8 +891,7 @@ pub mod hook {
                     }).collect();
                     open_task_lines(&actionable)
                 }
-                Err(_) if !folder.is_empty() => ledger::offline_open(&folder, session),
-                Err(_) => String::new(),
+                Err(_) => hook_state::offline_open(&state_path, session),
             };
             if !list.is_empty() {
                 if seen.mark_once(&format!("stop:{session}:{:016x}:{}", fnv1a(&list), stop_bucket())) {
@@ -935,10 +921,10 @@ pub mod hook {
                         return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
                     }
                 }
-                if open_res.is_ok() {
-                    ledger::prune_prompts(&folder, session);
-                    ledger::mark_task_recorded(&folder, session, false);
-                }
+            }
+            if open_res.is_ok() {
+                hook_state::prune_prompts(&state_path, session);
+                hook_state::mark_task_recorded(&state_path, session, false);
             }
             let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None);
             return None;
@@ -946,20 +932,20 @@ pub mod hook {
 
         let mut out = String::new();
         if event == "SessionStart" {
-            let (raw_rs, rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
+            let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
             if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
-            out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, and verify tests. {DONE_INVARIANT}\n");
+            out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n");
             if !agy {
                 out += "If this harness has a native checklist (`TaskCreate`/`TaskUpdate` or `update_plan`), mirror open Hive Tasks there.\n";
             }
             let tl = open_task_lines(&tasks);
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
             let is_compact = e["source"].as_str() == Some("compact");
-            let (prompts, constraints) = ledger::session_state(&folder, session);
+            let (prompts, constraints) = hook_state::session_state(&state_path, session);
             if is_compact { append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts); }
             append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
-            ledger::sync(&folder, &project, session, &rs, &tasks, !is_compact);
+            if !is_compact && tasks.is_empty() { hook_state::prune_prompts(&state_path, session); }
             if let Ok(m) = hive("GET", "/api/memory?tier=profile", None) {
                 let keys: Vec<&str> = m["profile"].as_array().into_iter().flatten().filter_map(|r| r["key"].as_str()).filter(|k| !k.starts_with("chat.")).take(25).collect();
                 if !keys.is_empty() { out += &format!("Hive profile keys via `memory`: {}.\n", keys.join(", ")); }
@@ -974,20 +960,20 @@ pub mod hook {
         }
         if event == "PreCompact" {
             seen.clear_compacted(session);
-            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`), structured data (`objects`/`memory`, never secrets), and check `.hive/ledger.json` so no open Tasks are lost.");
+            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`) and structured data (`objects`/`memory`, never secrets), and ensure all open asks are tracked in Hive Tasks via `add_task`.");
         }
 
         let inv = e["invocationNum"].as_i64().unwrap_or(0);
         let prompt = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim();
         if prompt.starts_with("<CONTEXT_SUMMARY>") {
             seen.clear_compacted(session);
-            let (raw_rs, _, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
+            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
             if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
-            let tl = if reachable { open_task_lines(&tasks) } else { ledger::offline_open(&folder, session) };
+            let tl = if reachable { open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
-            let (prompts, constraints) = ledger::session_state(&folder, session);
+            let (prompts, constraints) = hook_state::session_state(&state_path, session);
             append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts);
             append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
             out += &format!("Post-compaction recovery: finish all open tasks via `end_task`. {DONE_INVARIANT}\n");
@@ -996,12 +982,12 @@ pub mod hook {
         let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || prompt.len() > 2500;
         let from_owner = !prompt.is_empty() && !is_subagent && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.prompt_repeated(session, fnv1a(prompt)) {
-            let (raw_rs, rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
+            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
             let need_full = session.is_empty() || !seen.mark_once(&format!("rules:{session}"));
             let ev_tag = if need_full { "after_compact" } else { "on_prompt" };
             inject_rules(&mut out, &raw_rs, ev_tag, &folder, prompt, need_full, reachable, hive, session, &mut seen);
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
-            let (prev_prompts, constraints) = ledger::session_state(&folder, session);
+            let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full {
                 append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts);
                 append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
@@ -1009,24 +995,24 @@ pub mod hook {
             if reachable {
                 let mem = recall_memory(hive, &mut seen, session, prompt);
                 if !mem.is_empty() { out += &format!("Relevant Hive memory:\n{mem}\n"); }
-                ledger::sync(&folder, &project, session, &rs, &tasks, false);
-                ledger::record_prompt(&folder, session, prompt);
+                hook_state::record_prompt(&state_path, session, prompt);
                 if is_substantive_prompt(prompt) {
-                    ledger::set_pending_prompt(&folder, session, prompt);
+                    hook_state::set_pending_prompt(&state_path, session, prompt);
                 } else {
-                    ledger::mark_task_recorded(&folder, session, false);
+                    hook_state::mark_task_recorded(&state_path, session, false);
                 }
                 let tl = open_task_lines(&tasks);
                 if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
                 let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
                 if need_full {
-                    out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal and delete replaced code in the same commit.\n");
+                    out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
                 } else {
-                    out += &format!("Hive: log asks via `add_task{scope_arg}`; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal.\n");
+                    out += &format!("Hive: log asks via `add_task{scope_arg}`; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
                 }
-            } else if let Some(p) = ledger::record_offline(&folder, session, prompt) {
-                ledger::mark_task_recorded(&folder, session, false);
-                out += &format!("Hive offline; owner prompt logged locally to {}. Work through every open item until complete.\n", p.display());
+            } else {
+                hook_state::record_offline(&state_path, session, prompt);
+                hook_state::mark_task_recorded(&state_path, session, false);
+                out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n";
             }
             return emit(agy, out_event, &out);
         }
@@ -1060,8 +1046,8 @@ pub mod hook {
             let first = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let sys = first["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
             assert!(sys.contains("R113 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_task") && first.get("hookSpecificOutput").is_none());
-            let md = std::fs::read_to_string(dir.join(".hive/ledger.json")).unwrap();
-            assert!(md.contains("Fix color shift") && md.contains("R113 Answer first"));
+            // Zero repo pollution: no .hive/ledger.json created inside the user workspace!
+            assert!(!dir.join(".hive").exists());
             let mut ev2 = ev.clone(); ev2["invocationNum"] = json!(1);
             assert!(handle_with_seen(&ev2, "antigravity", "PreInvocation", &hive, Some(&seen)).is_none());
             assert_eq!((reqs.load(Ordering::SeqCst), rules_n.load(Ordering::SeqCst)), (0, 1));
@@ -1122,6 +1108,14 @@ pub mod hook {
                 let lock_hit = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":format!("{}/./base.ts", dir.to_string_lossy()),"Edits":[{"Target":"a","Replacement":"b"}]}}}), "antigravity", "PreToolUse", &locked_hive, Some(&seen)).unwrap();
                 assert_eq!(lock_hit["decision"], "deny");
                 assert!(lock_hit["reason"].as_str().unwrap().contains("locked file"));
+                // Bug-fix commit gate blocks source-only fix commit without a regression/property test.
+                let _ = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "reset", "-q", "HEAD", "archive.ts"]).status();
+                let _ = std::fs::remove_file(dir.join("archive.ts"));
+                let _ = std::fs::remove_file(dir.join("huge.ts"));
+                let _ = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "add", "base.ts"]).status();
+                let fix_blk = handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-1","cwd":&dir.to_string_lossy(),"tool_name":"Bash","tool_input":{"command":"git commit -m \"Fix crash on empty input\""}}), "claude", "PreToolUse", &hive, None).unwrap();
+                assert_eq!(fix_blk["decision"], "block");
+                assert!(fix_blk["reason"].as_str().unwrap().contains("bug-fix test gate"));
             }
             // Offline Stop hook still guards local .hive/ledger.md open items without looping.
             let off_dir = std::env::temp_dir().join(format!("hive-agy-off-{}", std::process::id()));
@@ -1239,13 +1233,14 @@ pub mod hook {
             let rs = rec["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
             assert!(rs.contains("R1 Answer first") && rs.contains("#55 [working] Ship auth fix") && rs.contains("Fix auth in src/auth.rs") && rs.contains("Never use mocks") && rs.contains("Always run cargo test"), "unexpected recovery: {rs}");
             // Clearing all open tasks prunes unfinished prompts while preserving standing constraints.
-            ledger::sync(&dir_s, "hive", "conv-c", "", &[], true);
-            let (ps, cs) = ledger::session_state(&dir_s, "conv-c");
+            let state_p = seen.with_file_name("hook-state.json");
+            hook_state::prune_prompts(&state_p, "conv-c");
+            let (ps, cs) = hook_state::session_state(&state_p, "conv-c");
             assert!(ps.is_empty() && cs.len() == 2);
             for i in 0..10 {
-                ledger::record_prompt(&dir_s, "conv-cap", &format!("Prompt {i} {} Always keep rule {i} {}", "x".repeat(220), "y".repeat(120)));
+                hook_state::record_prompt(&state_p, "conv-cap", &format!("Prompt {i} {} Always keep rule {i} {}", "x".repeat(220), "y".repeat(120)));
             }
-            let (cp, cc) = ledger::session_state(&dir_s, "conv-cap");
+            let (cp, cc) = hook_state::session_state(&state_p, "conv-cap");
             assert!(cp.len() == 6 && cp.iter().all(|p| p.chars().count() <= 200));
             assert!(cc.len() <= 8 && cc.iter().map(|c| c.chars().count() + 3).sum::<usize>() <= 800);
             let triggers: Vec<String> = telem.borrow().iter().filter_map(|v| v["trigger"].as_str().map(String::from)).collect();
@@ -1342,92 +1337,66 @@ pub mod hook {
             assert!(handle_with_seen(&ack, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
             let run_ack = json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}});
             assert!(handle_with_seen(&run_ack, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert!(!dir.join(".hive").exists());
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+            #[test]
+            fn prop_task_recording_gate_state_machine_invariants(ops in proptest::collection::vec(0u8..7, 1..20)) {
+                let dir = std::env::temp_dir().join(format!("hive-prop-gate-{}-{}", std::process::id(), ops.len()));
+                std::fs::remove_dir_all(&dir).ok();
+                std::fs::create_dir_all(&dir).unwrap();
+                let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+                let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+                    if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":9,"status":"working","title":"Open"}])); }
+                    if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([])); }
+                    Ok(json!({"messages":[],"tasks":[]}))
+                };
+                let (mut pending, mut prepaid, mut cleared_recently) = (false, false, false);
+                for (step, op) in ops.iter().enumerate() {
+                    match op {
+                        0 => {
+                            let ev = json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":format!("Build real streaming codec feature step {step}"),"invocationNum":step});
+                            let _ = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen));
+                            if prepaid { prepaid = false; pending = false; } else { pending = true; }
+                        }
+                        1 => {
+                            let ev = json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":"ok thanks","invocationNum":step});
+                            let _ = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen));
+                            if pending { pending = false; cleared_recently = true; prepaid = false; }
+                        }
+                        2 => {
+                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_task","Arguments":{"title":"t"}}}});
+                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+                            if pending { pending = false; cleared_recently = true; prepaid = false; } else if !cleared_recently { prepaid = true; }
+                        }
+                        3 => {
+                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{"task":9}}}});
+                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+                            if pending { pending = false; cleared_recently = true; prepaid = false; }
+                        }
+                        4 => {
+                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}});
+                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+                        }
+                        5 => {
+                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}});
+                            let out = handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen));
+                            proptest::prop_assert_eq!(out.is_some(), pending);
+                        }
+                        _ => {
+                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"peer","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}});
+                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+                        }
+                    }
+                }
+                proptest::prop_assert!(!dir.join(".hive").exists());
+                std::fs::remove_dir_all(&dir).ok();
+            }
         }
     }
 }
-
-pub mod addon {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-    const PARAKEET_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
-
-    fn conf_root() -> Result<PathBuf, String> {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| PathBuf::from(h).join(".config/hive")).ok_or("No home directory.".into())
-    }
-
-    pub fn write_parakeet_runner(root: &Path, py: &Path) -> Result<PathBuf, String> {
-        let model = root.join("addons/parakeet-voice").join(PARAKEET_DIR);
-        let cmd = root.join("stt-cmd");
-        let script = format!(
-            "#!/bin/sh\nexec \"{}\" -u - \"{}\" \"$1\" <<'PY'\nimport array, json, sys, wave, sherpa_onnx\nd, arg = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else \"\")\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\ndef decode(wav):\n    with wave.open(wav, \"rb\") as w:\n        sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\n    pcm = array.array(\"h\", raw)\n    s = r.create_stream()\n    s.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])\n    r.decode_stream(s)\n    return s.result.text.strip()\nif arg == \"--serve\":\n    print(\"READY\", flush=True)\n    for line in sys.stdin:\n        wav = line.strip()\n        if not wav:\n            continue\n        try:\n            print(json.dumps({{\"text\": decode(wav)}}), flush=True)\n        except Exception as e:\n            print(json.dumps({{\"error\": str(e)}}), flush=True)\nelse:\n    print(decode(arg))\nPY\n",
-            py.display(), model.display()
-        );
-        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-        std::fs::write(&cmd, script).map_err(|e| format!("write {}: {e}", cmd.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        }
-        Ok(cmd)
-    }
-
-    pub fn status_json(slug: &str) -> String {
-        let Ok(root) = conf_root() else { return r#"{"installed":false}"#.into() };
-        let cmd = root.join("stt-cmd");
-        let model = root.join("addons/parakeet-voice").join(PARAKEET_DIR).join("encoder.int8.onnx");
-        serde_json::json!({"slug": if slug.is_empty() { "parakeet-voice" } else { slug }, "installed": cmd.exists() && model.exists(), "model": PARAKEET_DIR, "size_mb": 640, "cmd": cmd.to_string_lossy()}).to_string()
-    }
-
-    pub fn install(slug: &str) -> Result<String, String> {
-        if !slug.trim().eq_ignore_ascii_case("parakeet-voice") {
-            return Err(format!("Unknown local add-on '{slug}'. Supported: parakeet-voice"));
-        }
-        let root = conf_root()?;
-        let base = root.join("addons/parakeet-voice");
-        let venv = base.join(".venv");
-        let py = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python3") };
-        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-        if !py.exists() {
-            let ok = Command::new("uv").args(["venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success())
-                || Command::new("python3").args(["-m", "venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success());
-            if !ok { return Err("Need python3 or uv installed to set up Parakeet local voice.".into()); }
-        }
-        let pip_ok = Command::new("uv").args(["pip", "install", "--python", &py.to_string_lossy(), "sherpa-onnx"]).status().is_ok_and(|s| s.success())
-            || Command::new(&py).args(["-m", "pip", "install", "-q", "sherpa-onnx"]).status().is_ok_and(|s| s.success());
-        if !pip_ok { return Err("Failed to install sherpa-onnx into ~/.config/hive/addons/parakeet-voice/.venv.".into()); }
-        let model_dir = base.join(PARAKEET_DIR);
-        if !model_dir.join("encoder.int8.onnx").exists() {
-            let tar = base.join("parakeet.tar.bz2");
-            let dl = Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tar.to_string_lossy(), PARAKEET_URL]).status().map_err(|e| format!("curl: {e}"))?;
-            if !dl.success() { return Err("Failed downloading NVIDIA Parakeet TDT 0.6B v3 INT8 (~465 MB).".into()); }
-            let ex = Command::new("tar").args(["-xjf", &tar.to_string_lossy(), "-C", &base.to_string_lossy()]).status().map_err(|e| format!("tar: {e}"))?;
-            let _ = std::fs::remove_file(&tar);
-            if !ex.success() || !model_dir.join("encoder.int8.onnx").exists() { return Err("Failed extracting Parakeet model archive.".into()); }
-        }
-        let cmd = write_parakeet_runner(&root, &py)?;
-        Ok(format!("Installed NVIDIA Parakeet TDT 0.6B v3 INT8 (~640 MB) at {}. Press fn and click mic to dictate locally.", cmd.display()))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn writes_executable_parakeet_v3_int8_runner() {
-            let dir = std::env::temp_dir().join(format!("hive-addon-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
-            let cmd = write_parakeet_runner(&dir, Path::new("/tmp/venv/bin/python3")).unwrap();
-            let body = std::fs::read_to_string(&cmd).unwrap();
-            assert!(body.contains("sherpa_onnx.OfflineRecognizer.from_transducer") && body.contains("nemo_transducer") && body.contains("encoder.int8.onnx") && body.contains("--serve") && body.contains("READY"));
-            assert!(install("unknown").is_err());
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-}
-
 
 pub mod mcp;

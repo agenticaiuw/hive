@@ -370,6 +370,14 @@ impl Hive {
             if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, 0, "") {
                 return Err(("anti-bloat guard", report));
             }
+            if let Some(msg) = hive_protocol::rules::bugfix_test_gate(
+                &cwd_str,
+                &format!("{} {}", s(&task_row["title"]), s(&task_row["quote"])),
+                false,
+                base_ref,
+            ) {
+                return Err(("bugfix missing test", msg));
+            }
             let (tier, stat, _) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
             diff_stat = stat;
             risk_tier = tier;
@@ -477,11 +485,7 @@ impl Hive {
                     } else {
                         "3 completion gate attempts failed; fix the failing check or reply to retry/drop."
                     };
-                    self.db.run(
-                        "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
-                        args!(why.clone(), need, format!("[needs] {}", short(&why, 220)), now(), task),
-                    );
-                    self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                    self.mark_needs(agent, task, &why, need);
                     self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
                     self.evidence.lock().unwrap().remove(&agent);
                 } else {
@@ -505,11 +509,7 @@ impl Hive {
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
                 let need = Self::needs_action_for(&why);
-                self.db.run(
-                    "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
-                    args!(why, need, format!("[needs] {}", short(&why, 220)), now(), task),
-                );
-                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                self.mark_needs(agent, task, &why, need);
             }
             _ => {
                 let n = {
@@ -540,15 +540,19 @@ impl Hive {
                         format!("Agent stopped 3 times without finishing: {}", short(words.trim(), 500))
                     };
                     let need = "Check provider sign-in/usage limits in Devices, or reply to retry, switch model, or drop.";
-                    self.db.run(
-                        "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
-                        args!(why, need, format!("[needs] {}", short(&why, 220)), now(), task),
-                    );
-                    self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                    self.mark_needs(agent, task, &why, need);
                 }
             }
         }
         self.bump();
+    }
+
+    fn mark_needs(&self, agent: i64, task: i64, why: &str, need: &str) {
+        self.db.run(
+            "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+            args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
+        );
+        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
     }
 
 }

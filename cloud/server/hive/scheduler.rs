@@ -768,6 +768,18 @@ impl Hive {
         }
     }
 
+    fn advance_or_set_agent_status(&self, agent: i64, fallback_status: &str) {
+        if let Some(next_id) = self
+            .db
+            .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
+            .and_then(|r| r["id"].as_i64())
+        {
+            self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
+        } else {
+            self.db.run("update agents set status=?, updated=? where id=?", args!(fallback_status, now(), agent));
+        }
+    }
+
     pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
         let info =
             self.db.get("select request_id, project, title from tasks where id=?", args!(task)).unwrap_or(json!({}));
@@ -779,15 +791,7 @@ impl Hive {
                 "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
                 args!(out, prog, now(), task),
             );
-            if let Some(next_id) = self
-                .db
-                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
-                .and_then(|r| r["id"].as_i64())
-            {
-                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
-            } else {
-                self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
-            }
+            self.advance_or_set_agent_status(agent, "done");
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
@@ -810,15 +814,7 @@ impl Hive {
                 "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
                 args!(why, need, prog, now(), task),
             );
-            if let Some(next_id) = self
-                .db
-                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
-                .and_then(|r| r["id"].as_i64())
-            {
-                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
-            } else {
-                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-            }
+            self.advance_or_set_agent_status(agent, "idle");
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
             if !self.local.is_empty() {

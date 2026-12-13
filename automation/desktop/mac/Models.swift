@@ -47,7 +47,6 @@ struct TaskItem: Identifiable, Equatable {
         return agentId > 0 ? "a\(agentId)" : mode == "direct" ? "t\(id)" : nil
     }
     var groupKey: String { sessionKey ?? "t\(id)" }
-    var receipt: String { toolCalls > 0 ? "\(toolCalls) tool\(toolCalls == 1 ? "" : "s") · \(toolErrors) error\(toolErrors == 1 ? "" : "s")" : "" }
     static func formatTokens(_ count: Int) -> String {
         guard count > 0 else { return "" }
         let posix = Locale(identifier: "en_US_POSIX")

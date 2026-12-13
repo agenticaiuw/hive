@@ -45,7 +45,7 @@ fn spawn_real_server(state: PathBuf, repo: Option<PathBuf>, engine: Engine) -> (
 }
 
 #[test]
-fn real_tcp_http_wal_db_approvals_eggbot_sync_and_websocket_upgrade() {
+fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
     let dir = tmp_dir("tcp");
     let (hive, base, auth) = spawn_real_server(dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] });
 
@@ -63,9 +63,7 @@ fn real_tcp_http_wal_db_approvals_eggbot_sync_and_websocket_upgrade() {
     let _ = bad.read_to_string(&mut resp);
     assert!(resp.contains("400 Bad Request"));
 
-    // 2. Real TCP task + Always-allow vs ASK_FIRST + EggBot + Peer Sync round-trip.
-    let egg = parse_json(ureq::get(&format!("{base}/api/audit/eggbot")).set("Authorization", &auth).call().unwrap());
-    assert_eq!(egg["ok"], true);
+    // 2. Real TCP task + Always-allow vs ASK_FIRST + Peer Sync round-trip.
     let card = ops::create_approval(&hive, (0, 0), ("type_password", "payment_card"), ("Card", "", "h1"), ("", ""));
     let dec_card = parse_json(
         ureq::post(&format!("{base}/api/approvals/{}/decide", card["id"].as_str().unwrap()))
@@ -400,7 +398,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     let td_row = hive.db.get("select status, depends_on, depends_on_json from tasks where id=?", &[json!(td)]).unwrap();
     assert_eq!((td_row["status"].as_str(), td_row["depends_on"].as_i64(), td_row["depends_on_json"].as_str()), (Some("open"), Some(0), Some("")));
 
-    // 3. File lock normalization + hand_back preserves file locks + total_agent_tokens + collapse_notes kind scoping.
+    // 3. File lock normalization + hand_back preserves file locks + usage_for token sum + collapse_notes kind scoping.
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-1','mac','Mac','[{\"name\":\"mac_hand_back\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]',?)", &[json!(db::now())]);
     let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:lock-s','idle',0,0)", &[]);
     hive.lock_files(&["./cloud/server/../server/api.rs".into()], ext_aid).unwrap();
@@ -414,7 +412,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
 
     hive.db.save_usage("thr-a", 50, &json!({"totalTokens": 1200, "inputTokens": 900, "outputTokens": 300}));
     hive.db.save_usage("thr-b", 50, &json!({"totalTokens": 800, "inputTokens": 600, "outputTokens": 200}));
-    assert!(ops::eggbot_report(&hive)["total_agent_tokens"].as_i64().unwrap() >= 2000);
+    assert!(hive.db.usage_for(50).unwrap()["total"].as_i64().unwrap() >= 2000);
 
     let n1 = ops::put_object(&hive, &json!({"kind":"note","title":"N1","data":{"text":"a"}})).unwrap()["id"].as_i64().unwrap();
     let ss = ops::put_object(&hive, &json!({"kind":"session_state","title":"Keep","data":{}})).unwrap()["id"].as_i64().unwrap();

@@ -1181,6 +1181,7 @@ dependencies = [
  "idevice",
  "objc2",
  "objc2-foundation",
+ "proptest",
  "serde_json",
  "tokio",
  "tracing",

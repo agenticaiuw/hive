@@ -299,13 +299,14 @@ impl Hive {
             return s(&plan["reply"]);
         }
         for p in plan["projects"].as_array().into_iter().flatten() {
-            if let Err(e) = ops::upsert_project(
+            if let Err(e) = ops::upsert_project_full(
                 self,
                 Actor::orchestrator(),
                 &s(&p["slug"]),
                 &s(&p["title"]),
                 &s(&p["summary"]),
                 None,
+                (None, None),
             ) {
                 self.log(0, 0, id, "hive", &format!("Couldn't update project: {e}"));
             }

@@ -465,7 +465,7 @@ final class VoiceEngine: ObservableObject {
             return snap
         }
         // Populate pasteboard first so macOS enables Edit -> Paste even if the clipboard started empty.
-        guard copy(words, temporary: false) else { return }
+        guard copy(words) else { return }
         guard Self.canPasteIntoFrontApp() else {
             finish("Copied to clipboard")
             return
@@ -495,31 +495,15 @@ final class VoiceEngine: ObservableObject {
     }
 
     func copyManually(_ words: String) {
-        if copy(words, temporary: false) {
+        if copy(words) {
             finish("Copied to clipboard")
         }
     }
 
-    private func copy(_ words: String, temporary: Bool) -> Bool {
+    private func copy(_ words: String) -> Bool {
         let board = NSPasteboard.general
-        // Auto-paste needs a temporary clipboard even when keeping a copy is off.
-        let saved: [NSPasteboardItem] = temporary ? (board.pasteboardItems ?? []).map { item in
-            let snapshot = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data(forType: type) { snapshot.setData(data, forType: type) }
-            }
-            return snapshot
-        } : []
         board.clearContents()
         let ok = board.setString(words, forType: .string)
-        if temporary {
-            let count = board.changeCount
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                guard board.changeCount == count else { return }
-                board.clearContents()
-                if !saved.isEmpty { board.writeObjects(saved) }
-            }
-        }
         if !ok { phase = .manual(words) }
         return ok
     }

@@ -44,7 +44,6 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     public bool External => AgentRole == "external" || Mode == "external" || (AgentRole != "worker" && AgentName.Contains(':') && Harness.Length > 0);
     public string Source => External ? (Harness.Length > 0 ? Harness : "External") : Mode == "direct" ? "Direct" : "Orchestrator";
     public string Badge => External ? Source : "Hive";
-    public string Receipt => ToolCalls > 0 ? $"{ToolCalls} tool{(ToolCalls == 1 ? "" : "s")} · {ToolErrors} error{(ToolErrors == 1 ? "" : "s")}" : "";
     private static string TriggerLabel(string raw) => raw.Trim().ToLowerInvariant() switch {
         "pre_tool" or "pretooluse" or "before_edit" => "before edit",
         "on_prompt" or "userpromptsubmit" or "prompt" => "on prompt",
@@ -1089,24 +1088,12 @@ public sealed partial class MainWindow : Window {
         if (_auditingIntent) return;
         _auditingIntent = true; if (_page == "rules") RenderPage();
         try {
-            var auditTask = ApiAsync("POST", "/api/audit/intent", new { }, 30);
-            var orphansTask = ApiAsync("GET", "/api/rules/orphans", null, 30);
-            await Task.WhenAll(auditTask, orphansTask);
-            var audit = auditTask.Result; var orphans = orphansTask.Result;
-            if (audit == null && orphans == null) return;
-            var merged = new List<AuditFinding>(); var seen = new HashSet<string>();
-            void push(AuditFinding f) {
-                var k = $"{f.Path}|{f.Line}|{(f.Kind.Contains("orphan", StringComparison.OrdinalIgnoreCase) ? "orphan" : f.Detail)}";
-                if (seen.Add(k)) merged.Add(f);
-            }
-            var orphanRows = orphans as JsonArray ?? orphans?["orphans"] as JsonArray;
-            if (orphanRows != null) foreach (var o in orphanRows) {
-                var rid = (int)Num(o, "rule_id"); var reason = Str(o, "reason").Trim();
-                push(new("orphan", Str(o, "path"), (int)Num(o, "line"), reason.Length > 0 ? reason : (rid > 0 ? $"Orphaned @hive-rule:R{rid} tag" : "Orphaned rule tag"), rid));
-            }
-            if (audit?["findings"] is JsonArray findings) foreach (var f in findings)
-                push(new(Str(f, "kind") is { Length: > 0 } fk ? fk : "finding", Str(f, "path"), (int)Num(f, "line"), Str(f, "detail")));
-            _auditFindings = merged;
+            var audit = await ApiAsync("POST", "/api/audit/intent", new { }, 30);
+            if (audit == null) return;
+            var list = new List<AuditFinding>();
+            if (audit["findings"] is JsonArray findings) foreach (var f in findings)
+                list.Add(new(Str(f, "kind") is { Length: > 0 } fk ? fk : "finding", Str(f, "path"), (int)Num(f, "line"), Str(f, "detail"), (int)Num(f, "rule_id")));
+            _auditFindings = list;
         } finally { _auditingIntent = false; if (_page == "rules") RenderPage(); }
     }
 

@@ -11,32 +11,16 @@ pub const MAX_HANDOFF_HOPS: i64 = 2;
 pub const MAX_HELP_PER_TASK: i64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Owner,
-    Orchestrator,
-    Worker,
-}
+pub enum Role { Owner, Orchestrator, Worker }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Actor {
-    pub role: Role,
-    pub agent_id: i64,
-    pub task_id: i64,
-}
+pub struct Actor { pub role: Role, pub agent_id: i64, pub task_id: i64 }
 
 impl Actor {
-    pub fn owner() -> Self {
-        Self { role: Role::Owner, agent_id: 0, task_id: 0 }
-    }
-    pub fn orchestrator() -> Self {
-        Self { role: Role::Orchestrator, agent_id: 0, task_id: 0 }
-    }
-    pub fn worker(agent_id: i64, task_id: i64) -> Self {
-        Self { role: Role::Worker, agent_id, task_id }
-    }
-    pub fn is_control_plane(self) -> bool {
-        matches!(self.role, Role::Owner | Role::Orchestrator)
-    }
+    pub fn owner() -> Self { Self { role: Role::Owner, agent_id: 0, task_id: 0 } }
+    pub fn orchestrator() -> Self { Self { role: Role::Orchestrator, agent_id: 0, task_id: 0 } }
+    pub fn worker(agent_id: i64, task_id: i64) -> Self { Self { role: Role::Worker, agent_id, task_id } }
+    pub fn is_control_plane(self) -> bool { matches!(self.role, Role::Owner | Role::Orchestrator) }
 }
 
 pub fn list_projects(hive: &Hive) -> Vec<Value> {
@@ -51,103 +35,47 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
     rows
 }
 
-pub fn upsert_project(
-    hive: &Hive,
-    actor: Actor,
-    slug: &str,
-    title: &str,
-    summary: &str,
-    default_nodes: Option<&Value>,
-) -> Result<Value, String> {
-    upsert_project_full(hive, actor, slug, title, summary, default_nodes, (None, None))
-}
-
 pub fn upsert_project_full(
-    hive: &Hive,
-    actor: Actor,
-    slug: &str,
-    title: &str,
-    summary: &str,
-    default_nodes: Option<&Value>,
-    loc: (Option<&str>, Option<&str>),
+    hive: &Hive, actor: Actor, slug: &str, title: &str, summary: &str,
+    default_nodes: Option<&Value>, loc: (Option<&str>, Option<&str>),
 ) -> Result<Value, String> {
     let (path, node) = loc;
-    if !actor.is_control_plane() {
-        return Err("Only the owner or orchestrator can manage projects.".into());
-    }
+    if !actor.is_control_plane() { return Err("Only the owner or orchestrator can manage projects.".into()); }
     let slug = slug.trim();
-    if slug.is_empty() {
-        return Err("Give a project slug.".into());
-    }
+    if slug.is_empty() { return Err("Give a project slug.".into()); }
     let ex = hive.db.get("select * from projects where slug=?", args!(slug));
     let get = |k: &str| ex.as_ref().map(|r| s(&r[k])).unwrap_or_default();
-    let title = if !title.trim().is_empty() {
-        title.trim().to_string()
-    } else {
+    let title = if !title.trim().is_empty() { title.trim().to_string() } else {
         let t = get("title");
-        if t.is_empty() {
-            slug.into()
-        } else {
-            t
-        }
+        if t.is_empty() { slug.into() } else { t }
     };
     let summary = if !summary.trim().is_empty() { short(summary.trim(), 500) } else { get("summary") };
-    let nodes = default_nodes
-        .filter(|v| v.is_array())
-        .cloned()
+    let nodes = default_nodes.filter(|v| v.is_array()).cloned()
         .unwrap_or_else(|| serde_json::from_str(&get("default_nodes")).unwrap_or(json!([])));
     let (path, node) = (
         path.map(|p| p.trim().to_string()).unwrap_or_else(|| get("path")),
         node.map(|n| n.trim().to_string()).unwrap_or_else(|| get("node")),
     );
     hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,updated=excluded.updated",
-        args!(slug, title, summary, nodes.to_string(), path.clone(), node, now()));
-    if !path.is_empty() && std::path::Path::new(&path).join(".git").exists() {
-        ensure_project_sweep(hive, slug, false);
-    }
+        args!(slug, title, summary, nodes.to_string(), path, node, now()));
     hive.bump();
     Ok(hive.db.get("select * from projects where slug=?", args!(slug)).unwrap_or(json!({"slug":slug})))
 }
 
-pub fn ensure_project_sweep(hive: &Hive, slug: &str, run_now: bool) -> i64 {
-    if let Some(ex) = hive.db.get("select id from tasks where lower(project)=lower(?) and every>0 and status!='dropped' and title like 'Weekly tech-debt%'", args!(slug)) {
-        return ex["id"].as_i64().unwrap_or(0);
-    }
-    let title = format!("Weekly tech-debt & dead-code sweep ({slug})");
-    let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules), active Hive rules with hits=0, noisy rules (overrides >= 2), and dangling @hive-rule:R<id> orphans for deletion, delete text restating code, and promote repeated gate/call_loops/denied/session_state failures into deterministic check_cmd / when_json rules (or types/lints/tests); (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
-    let t = now();
-    let st = if run_now { "open" } else { "done" };
-    hive.db.run(
-        "insert into tasks(request_id,project,title,quote,nodes,level,status,every,at,updated,mode) values(0,?,?,?,'[\"vm\"]','normal',?,168,?,?,'worker')",
-        args!(slug, title, quote, st, t, t),
-    )
-}
-
 pub fn touch_project(hive: &Hive, slug: &str, nodes: &Value) {
     let slug = slug.trim();
-    if slug.is_empty() {
-        return;
-    }
+    if slug.is_empty() { return; }
     let ns = if nodes.is_array() { nodes.to_string() } else { "[]".into() };
     hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,'',?,'active',?) on conflict(slug) do update set updated=excluded.updated", args!(slug, slug, ns, now()));
 }
 
 pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &str, outcome: &str) {
     let slug = project.trim();
-    if slug.is_empty() {
-        return;
-    }
-    let existing = hive
-        .db
-        .get("select summary from projects where slug=?", args!(slug))
-        .map(|r| s(&r["summary"]))
-        .unwrap_or_default();
-    let mut parts: Vec<String> =
-        existing.split(" | ").map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
+    if slug.is_empty() { return; }
+    let existing = hive.db.get("select summary from projects where slug=?", args!(slug)).map(|r| s(&r["summary"])).unwrap_or_default();
+    let mut parts: Vec<String> = existing.split(" | ").map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
     parts.push(format!("#{task_id} {}: {}", short(title.trim(), 60), short(outcome.trim(), 160)));
-    if parts.len() > 3 {
-        parts = parts.split_off(parts.len() - 3);
-    }
+    if parts.len() > 3 { parts = parts.split_off(parts.len() - 3); }
     hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,?,'[]','active',?) on conflict(slug) do update set summary=excluded.summary,updated=excluded.updated",
         args!(slug, slug, short(&parts.join(" | "), 480), now()));
 }
@@ -324,26 +252,11 @@ pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, rep
     Ok(rid)
 }
 
-pub fn update_rule(
-    hive: &Hive,
-    actor: Actor,
-    id: i64,
-    text: Option<&str>,
-    scope: Option<&str>,
-) -> Result<Value, String> {
-    if !actor.is_control_plane() {
-        return Err("Only the owner or orchestrator can edit rules.".into());
-    }
-    let ex = hive
-        .db
-        .get("select * from rules where id=? and active=1", args!(id))
-        .ok_or_else(|| format!("no active rule R{id}"))?;
-    let next_text =
-        text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&ex["text"]));
-    let next_scope = match scope {
-        Some(sc) => validate_scope(sc)?,
-        None => s(&ex["scope"]),
-    };
+pub fn update_rule(hive: &Hive, actor: Actor, id: i64, text: Option<&str>, scope: Option<&str>) -> Result<Value, String> {
+    if !actor.is_control_plane() { return Err("Only the owner or orchestrator can edit rules.".into()); }
+    let ex = hive.db.get("select * from rules where id=? and active=1", args!(id)).ok_or_else(|| format!("no active rule R{id}"))?;
+    let next_text = text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&ex["text"]));
+    let next_scope = match scope { Some(sc) => validate_scope(sc)?, None => s(&ex["scope"]) };
     hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
     hive.bump();
     Ok(hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex))
@@ -390,13 +303,7 @@ pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
     }).collect()
 }
 
-pub fn create_approval(
-    hive: &Hive,
-    ids: (i64, i64),
-    what: (&str, &str),
-    info: (&str, &str, &str),
-    target: (&str, &str),
-) -> Value {
+pub fn create_approval(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str)) -> Value {
     let ((task_id, agent_id), (tool, action), (summary, detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
     if let Some(mut ex) = hive.db.get(
         "select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1",
@@ -497,13 +404,7 @@ pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
 }
 
 pub fn record_context_inject(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {
-    hive.log(
-        agent_id,
-        task_id,
-        0,
-        "context",
-        &json!({"trigger": trigger, "rule_ids": rule_ids, "note": short(note.trim(), 400)}).to_string(),
-    );
+    hive.log(agent_id, task_id, 0, "context", &json!({"trigger": trigger, "rule_ids": rule_ids, "note": short(note.trim(), 400)}).to_string());
 }
 
 pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
@@ -571,13 +472,7 @@ pub fn summary_text(text: &str) -> &str {
     text.strip_prefix("[working] ").unwrap_or(text)
 }
 
-pub fn report_progress(
-    hive: &Hive,
-    actor: Actor,
-    phase: &str,
-    summary: &str,
-    blocker: &str,
-) -> Result<String, String> {
+pub fn report_progress(hive: &Hive, actor: Actor, phase: &str, summary: &str, blocker: &str) -> Result<String, String> {
     let (phase, summary, blocker) = (phase.trim(), summary_text(summary), summary_text(blocker));
     if summary.is_empty() && blocker.is_empty() {
         return Err("Give a progress summary or blocker.".into());
@@ -614,12 +509,7 @@ pub fn inspect(hive: &Hive, kind: &str, id: i64, name: &str) -> Result<Value, St
         }
         "task" => {
             let task = hive.db.get("select * from tasks where id=?", args!(id)).ok_or(format!("no task #{id}"))?;
-            let worker = task["agent_id"].as_i64().and_then(|aid| {
-                hive.db.get(
-                    "select id,role,kind,name,status,model,effort,task_id,updated from agents where id=?",
-                    args!(aid),
-                )
-            });
+            let worker = task["agent_id"].as_i64().and_then(|aid| hive.db.get("select id,role,kind,name,status,model,effort,task_id,updated from agents where id=?", args!(aid)));
             let log = hive.db.all("select id,at,who,substr(text,1,1200) as text from log where task_id=? and who not in ('session input','model input') order by id desc limit 20", args!(id));
             let messages = hive.db.all("select id,at,from_task,to_task,kind,hops,text from messages where from_task=? or to_task=? order by id desc limit 10", args!(id, id));
             let last_at =
@@ -654,13 +544,7 @@ pub fn inspect(hive: &Hive, kind: &str, id: i64, name: &str) -> Result<Value, St
             Ok(json!({"workers": workers, "locks": hive.locks()}))
         }
         "worker" => {
-            let w = hive
-                .db
-                .get(
-                    "select id,role,kind,name,status,task_id,model,effort,updated from agents where id=?",
-                    args!(id),
-                )
-                .ok_or(format!("no worker #{id}"))?;
+            let w = hive.db.get("select id,role,kind,name,status,task_id,model,effort,updated from agents where id=?", args!(id)).ok_or(format!("no worker #{id}"))?;
             let recent = hive.db.all("select id,at,who,substr(text,1,400) as text from log where task_id=? and who not in ('session input','model input') order by id desc limit 10", args!(w["task_id"].as_i64().unwrap_or(0)));
             Ok(json!({"worker": w, "recent_log": recent, "locks": hive.locks()}))
         }
@@ -717,31 +601,13 @@ pub fn handoff(hive: &Arc<Hive>, actor: Actor, to_task: i64, kind: &str, text: &
             return Err(format!("Handoff hop limit ({MAX_HANDOFF_HOPS}) reached; use request_help."));
         }
         let hop = hops + 1;
-        hive.db.run(
-            "insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,?,?,?,?)",
-            args!(now(), actor.agent_id, actor.task_id, to_task, kind, hop, text),
-        );
-        hive.log(
-            0,
-            to_task,
-            0,
-            "handoff",
-            &format!(
-                "#{} -> #{to_task} [{kind} hop {hop}/{MAX_HANDOFF_HOPS}]: {}",
-                actor.task_id,
-                short(text, 400)
-            ),
-        );
+        hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,?,?,?,?)", args!(now(), actor.agent_id, actor.task_id, to_task, kind, hop, text));
+        hive.log(0, to_task, 0, "handoff", &format!("#{} -> #{to_task} [{kind} hop {hop}/{MAX_HANDOFF_HOPS}]: {}", actor.task_id, short(text, 400)));
         if target["agent_id"].is_null() {
             hive.bump();
             return Ok(format!("Queued {kind} handoff for task #{to_task}."));
         }
-        hive.message_task(
-            to_task,
-            0,
-            &format!("[handoff:{kind} from worker #{}]: {text}", actor.task_id),
-            &format!("worker #{}", actor.task_id),
-        )?;
+        hive.message_task(to_task, 0, &format!("[handoff:{kind} from worker #{}]: {text}", actor.task_id), &format!("worker #{}", actor.task_id))?;
         return Ok(format!("Delivered {kind} handoff to task #{to_task}."));
     }
     hive.message_task(to_task, 0, text, "orchestrator")?;
@@ -750,9 +616,7 @@ pub fn handoff(hive: &Arc<Hive>, actor: Actor, to_task: i64, kind: &str, text: &
 
 pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &str) -> Result<String, String> {
     let (text, node) = (text.trim(), node.trim());
-    if text.is_empty() {
-        return Err("Explain what you need from the orchestrator.".into());
-    }
+    if text.is_empty() { return Err("Explain what you need from the orchestrator.".into()); }
     let kind = match kind.trim() {
         "" | "orchestrator" => "orchestrator",
         "capability" => "capability",
@@ -766,41 +630,14 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
         let row = create_approval(hive, (actor.task_id, actor.agent_id), ("human_rescue", "rescue"), (text, node, &ph), (app, url));
         return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
     }
-    if kind == "capability" && node.is_empty() {
-        return Err("Name the needed node kind.".into());
-    }
+    if kind == "capability" && node.is_empty() { return Err("Name the needed node kind.".into()); }
     if actor.task_id > 0 {
-        let count = hive
-            .db
-            .get(
-                "select count(*) as n from messages where from_task=? and to_task=0 and at>?",
-                args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id)),
-            )
-            .and_then(|r| r["n"].as_i64())
-            .unwrap_or(0);
-        if count >= MAX_HELP_PER_TASK {
-            return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached."));
-        }
+        let count = hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+        if count >= MAX_HELP_PER_TASK { return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached.")); }
     }
-    hive.db.run(
-        "insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,0,?,1,?)",
-        args!(now(), actor.agent_id, actor.task_id, format!("help:{kind}"), text),
-    );
-    let prompt = format!(
-        "Worker on task #{} ({kind}{}): {text}",
-        actor.task_id,
-        if node.is_empty() { String::new() } else { format!(" '{node}'") }
-    );
-    let rid = hive.db.run(
-        "insert into requests(at,node,agent,text,context) values(?,?,?,?,?)",
-        args!(
-            now(),
-            format!("worker:#{}", actor.task_id),
-            "",
-            prompt,
-            json!({"from_task":actor.task_id,"help_kind":kind,"requested_node":node})
-        ),
-    );
+    hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,0,?,1,?)", args!(now(), actor.agent_id, actor.task_id, format!("help:{kind}"), text));
+    let prompt = format!("Worker on task #{} ({kind}{}): {text}", actor.task_id, if node.is_empty() { String::new() } else { format!(" '{node}'") });
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,?,?,?)", args!(now(), format!("worker:#{}", actor.task_id), "", prompt, json!({"from_task":actor.task_id,"help_kind":kind,"requested_node":node})));
     hive.log(0, actor.task_id, rid, "worker", &format!("Escalated ({kind}): {}", short(text, 400)));
     hive.bump();
     Ok(format!("Escalated to orchestrator (request #{rid})."))
@@ -1061,9 +898,6 @@ pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
     ranked.into_iter().map(|r| r.2).collect()
 }
 
-const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-const PARAKEET_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
-
 fn parakeet_html() -> &'static str {
     r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style>
 body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.55 Inter,system-ui,sans-serif;max-width:680px}
@@ -1117,7 +951,7 @@ pub fn voice_settings(hive: &Hive) -> Value {
     if !st.is_object() { st = json!({}); }
     let o = st.as_object_mut().unwrap();
     o.entry("run_on").or_insert_with(|| json!("auto"));
-    o.entry("model").or_insert_with(|| json!(PARAKEET_DIR));
+    o.entry("model").or_insert_with(|| json!(hive_protocol::addon::PARAKEET_DIR));
     o.entry("auto_paste").or_insert_with(|| json!(true));
     o.entry("copy_clipboard").or_insert_with(|| json!(true));
     st
@@ -1143,59 +977,29 @@ pub fn save_voice_settings(hive: &Hive, patch: &Value) -> Result<Value, String> 
     Ok(voice_status(hive))
 }
 
+fn parakeet_addon_status() -> Value {
+    serde_json::from_str(&hive_protocol::addon::status_json("parakeet-voice")).unwrap_or_else(|_| json!({}))
+}
+
 fn vm_stt_cmd(hive: &Hive) -> Option<std::path::PathBuf> {
-    let in_state = hive.state.join("addons/parakeet-voice/stt-cmd");
-    if in_state.exists() { return Some(in_state); }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
-    let in_home = home.join(".config/hive/stt-cmd");
-    in_home.exists().then_some(in_home)
+    let st = parakeet_addon_status();
+    if st["installed"].as_bool().unwrap_or(false) {
+        return Some(std::path::PathBuf::from(s(&st["cmd"])));
+    }
+    let legacy = hive.state.join("addons/parakeet-voice/stt-cmd");
+    legacy.exists().then_some(legacy)
 }
 
 pub fn voice_status(hive: &Hive) -> Value {
-    json!({
-        "slug": "parakeet-voice",
-        "model": PARAKEET_DIR,
-        "size_mb": 640,
-        "vm_installed": vm_stt_cmd(hive).is_some(),
-        "settings": voice_settings(hive),
-    })
+    let st = parakeet_addon_status();
+    let vm_installed = st["installed"].as_bool().unwrap_or(false) || hive.state.join("addons/parakeet-voice/stt-cmd").exists();
+    json!({"slug": "parakeet-voice", "model": st["model"], "size_mb": st["size_mb"], "vm_installed": vm_installed, "settings": voice_settings(hive)})
 }
 
 pub fn install_vm_parakeet(hive: &Hive) -> Result<Value, String> {
-    let base = hive.state.join("addons/parakeet-voice");
-    let venv = base.join(".venv");
-    let py = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python3") };
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    if !py.exists() {
-        let ok = std::process::Command::new("uv").args(["venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success())
-            || std::process::Command::new("python3").args(["-m", "venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success());
-        if !ok { return Err("Need python3 or uv on Hive Server to install Parakeet.".into()); }
-    }
-    let pip_ok = std::process::Command::new("uv").args(["pip", "install", "--python", &py.to_string_lossy(), "sherpa-onnx"]).status().is_ok_and(|s| s.success())
-        || std::process::Command::new(&py).args(["-m", "pip", "install", "-q", "sherpa-onnx"]).status().is_ok_and(|s| s.success());
-    if !pip_ok { return Err("Failed installing sherpa-onnx on Hive Server.".into()); }
-    let model_dir = base.join(PARAKEET_DIR);
-    if !model_dir.join("encoder.int8.onnx").exists() {
-        let tar = base.join("parakeet.tar.bz2");
-        let dl = std::process::Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tar.to_string_lossy(), PARAKEET_URL]).status().map_err(|e| format!("curl: {e}"))?;
-        if !dl.success() { return Err("Failed downloading Parakeet TDT 0.6B v3 INT8 (~465 MB).".into()); }
-        let ex = std::process::Command::new("tar").args(["-xjf", &tar.to_string_lossy(), "-C", &base.to_string_lossy()]).status().map_err(|e| format!("tar: {e}"))?;
-        let _ = std::fs::remove_file(&tar);
-        if !ex.success() || !model_dir.join("encoder.int8.onnx").exists() { return Err("Failed extracting Parakeet archive on server.".into()); }
-    }
-    let cmd = base.join("stt-cmd");
-    let script = format!(
-        "#!/bin/sh\nexec \"{}\" - \"{}\" \"$1\" <<'PY'\nimport array, sys, wave, sherpa_onnx\nd, wav = sys.argv[1], sys.argv[2]\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\nwith wave.open(wav, \"rb\") as w:\n    sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\npcm = array.array(\"h\", raw)\ns = r.create_stream()\ns.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])\nr.decode_stream(s)\nprint(s.result.text.strip())\nPY\n",
-        py.display(), model_dir.display()
-    );
-    std::fs::write(&cmd, script).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
+    let message = hive_protocol::addon::install("parakeet-voice")?;
     let _ = save_parakeet(hive);
-    Ok(json!({"ok": true, "message": "Installed NVIDIA Parakeet TDT 0.6B v3 INT8 on Hive Server VM.", "status": voice_status(hive)}))
+    Ok(json!({"ok": true, "message": message, "status": voice_status(hive)}))
 }
 
 pub fn transcribe_voice(hive: &Hive, wav: &[u8]) -> Result<Value, String> {
@@ -1211,7 +1015,7 @@ pub fn transcribe_voice(hive: &Hive, wav: &[u8]) -> Result<Value, String> {
     if !out.status.success() {
         return Err(format!("Parakeet transcription failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(json!({"text": String::from_utf8_lossy(&out.stdout).trim(), "engine": PARAKEET_DIR}))
+    Ok(json!({"text": String::from_utf8_lossy(&out.stdout).trim(), "engine": hive_protocol::addon::PARAKEET_DIR}))
 }
 
 pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
@@ -1280,28 +1084,16 @@ fn index_object_fts(db: &crate::db::Db, id: i64, kind: &str, scope: &str, title:
 }
 
 fn hydrate_object(mut row: Value) -> Value {
-    let raw_data = s(&row["data_json"]);
     let raw_when = s(&row["when_json"]);
-    row["data"] = serde_json::from_str::<Value>(&raw_data).unwrap_or_else(|_| json!({}));
-    row["when"] = if raw_when.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str::<Value>(&raw_when).unwrap_or(Value::Null)
-    };
+    row["data"] = serde_json::from_str::<Value>(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
+    row["when"] = if raw_when.trim().is_empty() { Value::Null } else { serde_json::from_str::<Value>(&raw_when).unwrap_or(Value::Null) };
     row["has_view"] = json!(!s(&row["view_html"]).trim().is_empty());
-    if let Some(m) = row.as_object_mut() {
-        m.remove("view_html");
-    }
+    if let Some(m) = row.as_object_mut() { m.remove("view_html"); }
     row
 }
 
-pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> {
-    save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b, false, None)
-}
-
-pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> {
-    save_object(hive, Some(id), b, false, None)
-}
+pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> { save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b, false, None) }
+pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> { save_object(hive, Some(id), b, false, None) }
 
 fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, fixed_updated: Option<i64>) -> Result<Value, String> {
     let cur = match existing_id {
@@ -1482,36 +1274,6 @@ pub fn report_feedback(hive: &Hive, category: &str, summary: &str, detail: &str,
     Ok(obj)
 }
 
-pub fn eggbot_report(hive: &Hive) -> Value {
-    let gate_fails = hive.db.all(
-        "select text, count(*) as n from log where who='gate' group by text order by n desc limit 10",
-        &[],
-    );
-    let denied = hive.db.all(
-        "select tool, action, count(*) as n from approvals where status='denied' group by tool, action order by n desc limit 10",
-        &[],
-    );
-    let mut dead_rules = Vec::new();
-    let mut noisy_rules = Vec::new();
-    for r in hive.db.all("select id, scope, text, coalesce(hits,0) as hits, coalesce(overrides,0) as overrides from rules where active=1", &[]) {
-        let (h, o) = (r["hits"].as_i64().unwrap_or(0), r["overrides"].as_i64().unwrap_or(0));
-        if rule_is_noisy(h, o) { noisy_rules.push(r); } else if h == 0 { dead_rules.push(r["id"].clone()); }
-    }
-    let total_tokens: i64 = hive.db.all("select usage from agents where coalesce(usage,'')!=''", &[]).into_iter()
-        .filter_map(|r| serde_json::from_str::<serde_json::Map<String, Value>>(&s(&r["usage"])).ok())
-        .map(|m| m.get("total").and_then(Value::as_i64).unwrap_or_else(|| m.values().filter_map(|v| v["total"].as_i64()).sum()))
-        .sum();
-    json!({
-        "ok": true,
-        "total_agent_tokens": total_tokens,
-        "top_gate_failures": gate_fails,
-        "denied_approvals": denied,
-        "noisy_rules": noisy_rules,
-        "zero_hit_rule_count": dead_rules.len(),
-        "zero_hit_rule_ids": dead_rules.into_iter().take(50).collect::<Vec<_>>(),
-    })
-}
-
 pub fn sync_peer_export(hive: &Hive, since: i64) -> Value {
     let rules = hive.db.all(
         "select text, quote, scope, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, at from rules where active=1 and at>=? order by id",
@@ -1582,28 +1344,14 @@ mod tests {
     use crate::{db::Db, hive::Engine};
     #[test]
     fn dedups_replaces_rescopes_and_organizes_rules() {
-        let hive = Hive::new(
-            Db::open(":memory:"),
-            std::env::temp_dir(),
-            None,
-            Engine::Codex { cmd: "true".into(), env: vec![] },
-            "t".into(),
-            String::new(),
-        );
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
         let r1 = add_rule(&hive, "Keep Hive harness lean and clean", "keep it lean", "folder:/repo/hive/").unwrap();
-        assert_eq!(
-            r1,
-            add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap()
-        );
+        assert_eq!(r1, add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap());
         let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
-        let r3 =
-            add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
+        let r3 = add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
         assert_ne!(r2, r3);
         assert_eq!(hive.db.get("select active from rules where id=?", args!(r2)).unwrap()["active"], 0);
-        assert_eq!(
-            update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap()["scope"],
-            "project:hive"
-        );
+        assert_eq!(update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap()["scope"], "project:hive");
         let text = format_rules_organized(&rules_for(&hive, &[], "", "", "", "hive"));
         assert!(text.find("[project:hive]").unwrap() < text.find("[global]").unwrap());
         // Noise budget: overrides >= 2 and >= 15% of (hits.max(1) + overrides) marks noisy.
@@ -1614,7 +1362,7 @@ mod tests {
         assert!(!rule_is_noisy(20, 2) && rule_is_noisy(10, 2));
         assert!(override_rule(&hive, 99999).is_err());
 
-        // ASK_FIRST precedence + Always allow + EggBot + Peer sync.
+        // ASK_FIRST precedence + Always allow + Peer sync.
         let card = create_approval(&hive, (0, 0), ("type_password", "payment_card"), ("Card", "", "h1"), ("", ""));
         let dec_card = decide_approval(&hive, &s(&card["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
         assert_eq!(dec_card["always_allow_saved"], false);
@@ -1623,7 +1371,6 @@ mod tests {
         let dec_del = decide_approval(&hive, &s(&del["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
         assert_eq!(dec_del["always_allow_saved"], true);
         assert!(is_always_allowed(&hive, "mac_apple", "delete_apple"));
-        assert!(eggbot_report(&hive)["ok"] == true);
         let exp = sync_peer_export(&hive, 0);
         let hive2 = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
         let imp = sync_peer_import(&hive2, &exp);

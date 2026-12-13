@@ -1,4 +1,4 @@
-use super::{canonical_folder, infer_project, ledger, urlencode, DONE_INVARIANT};
+use super::{canonical_folder, hook_state, infer_project, urlencode, DONE_INVARIANT};
 use hive_protocol::{mcp::{CallResult, Resource}, n, s, tool, tool_with_meta};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -95,13 +95,10 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         let p = { let p = text("project"); if !p.trim().is_empty() { p.trim().into() } else { infer_project(&f) } };
         (f, p, bare, agent)
     };
-    let sync_ledger = |folder: &str, project: &str, sess_id: &str, prune: bool| {
-        if folder.is_empty() || sess_id.is_empty() { return; }
-        let tasks_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(sess_id)), None);
-        let tasks_ok = tasks_res.is_ok();
-        let tasks = tasks_res.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        let rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None).map(|r| rules(&r)).unwrap_or_default();
-        ledger::sync(folder, project, sess_id, &rs, &tasks, prune && tasks_ok);
+    let mark_recorded = |sess_id: &str, allow_prepay: bool| {
+        if !sess_id.is_empty() {
+            hook_state::mark_task_recorded(&hook_state::default_path(), sess_id, allow_prepay);
+        }
     };
     let panel_state = |folder: &str, project: &str, sess_id: &str| -> Value {
         let rows = if !sess_id.is_empty() {
@@ -141,8 +138,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     None => hive("POST", "/api/requests", Some(&json!({"text":summary,"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
                 };
                 let res = hive("POST", "/api/tasks", Some(&json!({"request":req,"agent":agent_name,"project":project,"mode":"external","nodes":[crate::os::KIND],"tasks":items})))?;
-                ledger::mark_task_recorded(&folder, &sess_id, true);
-                sync_ledger(&folder, &project, &sess_id, false);
+                mark_recorded(&sess_id, true);
                 let list: Vec<String> = res["tasks"].as_array().into_iter().flatten().map(|t| format!("#{} {}", t["id"], t["title"].as_str().unwrap_or(""))).collect();
                 let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
                 return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task immediately as soon as each deliverable is completed, rendered/delivered, and verified (never wait for session end).", items.len()));
@@ -158,8 +154,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             if let Some(rep) = a["replaces"].as_i64().filter(|&n| n > 0) { body["replaces"] = json!(rep); }
             if !a["depends_on"].is_null() { body["depends_on"] = a["depends_on"].clone(); }
             let t = hive("POST", "/api/tasks", Some(&body))?;
-            ledger::mark_task_recorded(&folder, &sess_id, true);
-            sync_ledger(&folder, &project, &sess_id, false);
+            mark_recorded(&sess_id, true);
             ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.", t["id"]))
         }
         "hand_off" => {
@@ -191,7 +186,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who":"progress","progress":format!("Running local {spec} in {folder}…"),"text":format!("Handed off from {} to local {spec} in `{folder}`.", me.name)})));
                     #[cfg(not(test))]
                     spawn_local_agent(tid, prov.to_string(), model, effort, folder.clone(), full_prompt);
-                    ledger::mark_task_recorded(&folder, &sess_id, true);
+                    mark_recorded(&sess_id, true);
                     return ok(format!("Spawned local {spec} agent as Hive task #{tid} in `{folder}` — visible live on Hive's Board. Check progress/result with task_status(task={tid})."));
                 }
                 let mut target_folder = folder.clone();
@@ -209,7 +204,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 let mut s_body = json!({"prompt":full_prompt,"title":title,"folder":target_folder,"project":project,"provider":prov,"model":model,"effort":effort,"node":crate::os::KIND});
                 if delay_mins > 0 { s_body["delay_minutes"] = json!(delay_mins); }
                 let s_res = hive("POST", "/api/sessions", Some(&s_body))?;
-                ledger::mark_task_recorded(&folder, &sess_id, true);
+                mark_recorded(&sess_id, true);
                 let tid = s_res["id"].as_i64().unwrap_or(0);
                 let delay_note = if delay_mins > 0 { format!(", scheduled to start in {delay_mins}m on the always-on server") } else { String::new() };
                 return ok(format!("Spawned Hive direct {prov} agent as task #{tid}{sync_note}{delay_note} — visible live on Hive's Board. Follow it with task_status(task={tid}) or message via sessions(action=\"message\", task={tid})."));
@@ -219,7 +214,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 None => String::new(),
             };
             let r = hive("POST", "/api/requests?wait=1", Some(&json!({"text":format!("External agent {} sends on the owner's behalf: {target}{words}", me.name),"node":crate::os::KIND,"context":{"folder":folder,"external_agent":me.name,"target_task":a["task"],"handoff":handoff}})))?;
-            ledger::mark_task_recorded(&folder, &sess_id, true);
+            mark_recorded(&sess_id, true);
             let tasks: Vec<String> = r["tasks"].as_array().into_iter().flatten().map(|t| format!("- #{} [{}] {}", t["id"], t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""))).collect();
             let mut out = format!("Hive has it as request #{}. Its orchestrator says: {}", r["id"], r["reply"].as_str().unwrap_or("(still planning)"));
             if !tasks.is_empty() { out += &format!("\nTasks:\n{}", tasks.join("\n")); }
@@ -232,9 +227,8 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 return Err("Cannot mark done without a concrete `outcome` describing what has ALREADY been delivered, rendered, or verified.".into());
             }
             hive("POST", &format!("/api/tasks/{}/end", id("task")?), Some(&json!({"done":done,"outcome":outcome,"why":text("why"),"need":text("need")})))?;
-            let (folder, project, sess_id, _) = resolve_ctx();
-            ledger::mark_task_recorded(&folder, &sess_id, false);
-            sync_ledger(&folder, &project, &sess_id, true);
+            let (_, _, sess_id, _) = resolve_ctx();
+            mark_recorded(&sess_id, false);
             ok("Recorded in Hive.".into())
         }
         "task_status" => {
@@ -251,7 +245,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             let r = hive("GET", &format!("/api/tasks/{task}"), None)?;
             let t = &r["task"];
             if t.is_null() { return Err(format!("There's no task #{task}.")); }
-            ledger::mark_task_recorded(&folder, &sess_id, false);
+            mark_recorded(&sess_id, false);
             let mut out = line(t);
             for (k, lbl) in [("outcome", "Outcome"), ("why", "Why it stopped"), ("need", "Needs from the owner")] {
                 if let Some(v) = t[k].as_str().filter(|v| !v.is_empty()) { out += &format!("\n{lbl}: {v}"); }
@@ -266,8 +260,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 "list" | "" => ok_panel("Refreshed session tasks.".into(), panel_state(&folder, &project, &sess_id)),
                 "done" => {
                     hive("POST", &format!("/api/tasks/{}/end", id("task")?), Some(&json!({"done":true,"outcome":"Completed from side panel"})))?;
-                    ledger::mark_task_recorded(&folder, &sess_id, false);
-                    sync_ledger(&folder, &project, &sess_id, true);
+                    mark_recorded(&sess_id, false);
                     ok_panel("Marked done.".into(), panel_state(&folder, &project, &sess_id))
                 }
                 "add" => {
@@ -275,8 +268,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     if title.trim().is_empty() { return Err("Give a task title.".into()); }
                     let req = hive("POST", "/api/requests", Some(&json!({"text":title,"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?;
                     let _ = hive("POST", "/api/tasks", Some(&json!({"request":req,"agent":agent_name,"project":project,"mode":"external","title":title,"quote":title,"nodes":[crate::os::KIND]})))?;
-                    ledger::mark_task_recorded(&folder, &sess_id, true);
-                    sync_ledger(&folder, &project, &sess_id, false);
+                    mark_recorded(&sess_id, true);
                     ok_panel("Added task.".into(), panel_state(&folder, &project, &sess_id))
                 }
                 other => Err(format!("Unknown panel action '{other}' (use list|done|add).")),

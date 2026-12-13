@@ -74,11 +74,6 @@ pub fn parse_ticket(raw: &str) -> Option<Ticket> {
     Some(Ticket { endpoint_id: id, code, direct })
 }
 
-pub fn is_p2p_url(s: &str) -> bool {
-    let t = s.trim();
-    t.starts_with("iroh://") || t.starts_with("hive://") || parse_ticket(t).is_some()
-}
-
 pub fn format_ticket(endpoint_id: &str, code: &str) -> String {
     format!("hive://{endpoint_id}#{code}")
 }
@@ -945,33 +940,42 @@ mod tests {
     }
 
     #[cfg(feature = "p2p")]
-    #[test]
-    fn bridges_tcp_streams_over_iroh_quic_with_authenticated_peer_header() {
+    fn start_test_bridge(
+        tag: &str,
+        secret: &str,
+        payload: &'static [u8],
+        reply_prefix: &'static str,
+    ) -> (PathBuf, SocketAddr, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        let tmp = std::env::temp_dir().join(format!("hive-p2p-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("hive-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bridge_addr = bridge.local_addr().unwrap();
-        let secret = "bridge-test-secret".to_string();
-        let expected_secret = secret.clone();
+        let expected_secret = secret.to_string();
         let srv_thread = std::thread::spawn(move || {
-            let (stream, _) = bridge.accept().unwrap();
+            let (mut stream, _) = bridge.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut header = String::new();
             reader.read_line(&mut header).unwrap();
-            let mut body = [0u8; 5];
+            let mut body = vec![0u8; payload.len()];
             reader.read_exact(&mut body).unwrap();
             assert!(header.starts_with(&format!("IROH {expected_secret} ")), "bad header: {header}");
             let peer_id = header.split_whitespace().nth(2).unwrap().to_string();
             assert_eq!(peer_id.len(), 64);
-            assert_eq!(&body, b"hello");
-            let mut w = stream;
-            w.write_all(format!("pong:{peer_id}").as_bytes()).unwrap();
-            w.flush().unwrap();
+            assert_eq!(body.as_slice(), payload);
+            stream.write_all(format!("{reply_prefix}:{peer_id}").as_bytes()).unwrap();
+            stream.flush().unwrap();
         });
-        let srv = start_server(tmp.join("server.key"), bridge_addr, secret).unwrap();
+        (tmp, bridge_addr, srv_thread)
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn bridges_tcp_streams_over_iroh_quic_with_authenticated_peer_header() {
+        use std::io::{Read, Write};
+        let (tmp, bridge_addr, srv_thread) = start_test_bridge("p2p-test", "bridge-test-secret", b"hello", "pong");
+        let srv = start_server(tmp.join("server.key"), bridge_addr, "bridge-test-secret".into()).unwrap();
         let proxy = start_proxy_addr(Some(tmp.join("client.key")), srv.addr.clone(), "127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
         client.write_all(b"hello").unwrap();
@@ -979,74 +983,34 @@ mod tests {
         let _ = client.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("pong:"), "unexpected resp: {resp}");
-        assert_eq!(resp.len(), 5 + 64);
+        assert!(resp.starts_with("pong:") && resp.len() == 5 + 64, "unexpected resp: {resp}");
         srv_thread.join().unwrap();
-        drop(proxy);
-        drop(srv);
+        drop((proxy, srv));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(feature = "p2p")]
     #[test]
     fn direct_tls_fallback_bridges_with_ed25519_pinning_without_iroh_relay() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-        let tmp = std::env::temp_dir().join(format!("hive-tls-fallback-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
-        let bridge_addr = bridge.local_addr().unwrap();
-        let secret = "tls-fallback-secret".to_string();
-        let expected_secret = secret.clone();
-        let srv_thread = std::thread::spawn(move || {
-            let (stream, _) = bridge.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            let mut body = [0u8; 4];
-            reader.read_exact(&mut body).unwrap();
-            assert!(header.starts_with(&format!("IROH {expected_secret} ")), "bad header: {header}");
-            let peer_id = header.split_whitespace().nth(2).unwrap().to_string();
-            assert_eq!(peer_id.len(), 64);
-            assert_eq!(&body, b"ping");
-            let mut w = stream;
-            w.write_all(format!("tls:{peer_id}").as_bytes()).unwrap();
-            w.flush().unwrap();
-        });
-        let srv = start_server_with_tls(tmp.join("server.key"), bridge_addr, secret, Some("127.0.0.1:0")).unwrap();
+        use std::io::{Read, Write};
+        let (tmp, bridge_addr, srv_thread) = start_test_bridge("tls-fallback", "tls-fallback-secret", b"ping", "tls");
+        let srv = start_server_with_tls(tmp.join("server.key"), bridge_addr, "tls-fallback-secret".into(), Some("127.0.0.1:0")).unwrap();
         let tls_port = srv.tls_port.expect("direct TLS listener must bind");
-        // Dial with ONLY the EndpointId (no Iroh UDP addr and unreachable dummy relay) + direct TLS socket:
-        // verifies Ed25519-pinned direct TLS-443 fallback works with zero relay or company dependency!
+        // Dial with ONLY the EndpointId + direct TLS socket: verifies Ed25519-pinned direct TLS-443 fallback without relay.
         let tls_addr: SocketAddr = format!("127.0.0.1:{tls_port}").parse().unwrap();
-        let proxy = start_proxy_with_hints(
-            Some(tmp.join("client.key")),
-            iroh::EndpointAddr::new(srv.addr.id),
-            None,
-            vec![tls_addr],
-            "127.0.0.1:0",
-        )
-        .unwrap();
+        let proxy = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(srv.addr.id), None, vec![tls_addr], "127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
         client.write_all(b"ping").unwrap();
         client.flush().unwrap();
         let _ = client.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("tls:"), "unexpected tls fallback resp: {resp}");
-        assert_eq!(resp.len(), 4 + 64);
+        assert!(resp.starts_with("tls:") && resp.len() == 4 + 64, "unexpected tls fallback resp: {resp}");
         srv_thread.join().unwrap();
 
         // Wrong pinned EndpointId MUST be rejected by Ed25519 TLS pinning!
         let wrong_id = load_or_create_key(&tmp.join("wrong.key")).unwrap().public();
-        let bad_proxy = start_proxy_with_hints(
-            Some(tmp.join("client.key")),
-            iroh::EndpointAddr::new(wrong_id),
-            None,
-            vec![tls_addr],
-            "127.0.0.1:0",
-        )
-        .unwrap();
+        let bad_proxy = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(wrong_id), None, vec![tls_addr], "127.0.0.1:0").unwrap();
         let mut bad_client = std::net::TcpStream::connect(("127.0.0.1", bad_proxy.port)).unwrap();
         bad_client.write_all(b"ping").unwrap();
         let _ = bad_client.shutdown(std::net::Shutdown::Write);
@@ -1054,9 +1018,7 @@ mod tests {
         let _ = bad_client.read_to_string(&mut bad_resp);
         assert!(bad_resp.is_empty(), "wrong EndpointId must be rejected, got: {bad_resp}");
 
-        drop(bad_proxy);
-        drop(proxy);
-        drop(srv);
+        drop((bad_proxy, proxy, srv));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1111,22 +1111,10 @@ async function runIntentAudit() {
   if (auditingIntent) return;
   auditingIntent = true; viewSig = null; if (extra && view === 'rules') renderExtra();
   try {
-    const [auditOut, orphanOut] = await Promise.allSettled([api('/api/audit/intent', {}), api('/api/rules/orphans')]);
-    if (auditOut.status === 'rejected' && orphanOut.status === 'rejected') throw auditOut.reason;
-    const merged = [], seen = new Set();
-    const push = f => {
-      const k = `${f.path || ''}|${Number(f.line || 0)}|${String(f.kind || '').toLowerCase().includes('orphan') ? 'orphan' : String(f.detail || '')}`;
-      if (!seen.has(k)) { seen.add(k); merged.push(f); }
-    };
-    const orphans = orphanOut.status === 'fulfilled' ? (Array.isArray(orphanOut.value) ? orphanOut.value : (orphanOut.value?.orphans || [])) : [];
-    for (const o of orphans) {
-      const rid = Number(o.rule_id || 0);
-      push({ kind: 'orphan', rule_id: rid, path: o.path || '', line: Number(o.line || 0), detail: String(o.reason || '').trim() || (rid > 0 ? `Orphaned @hive-rule:R${rid} tag` : 'Orphaned rule tag') });
-    }
-    for (const f of (auditOut.status === 'fulfilled' && Array.isArray(auditOut.value?.findings) ? auditOut.value.findings : [])) {
-      push({ kind: f.kind || 'finding', path: f.path || '', line: Number(f.line || 0), detail: f.detail || '' });
-    }
-    intentAudit = merged;
+    const audit = await api('/api/audit/intent', {});
+    intentAudit = (Array.isArray(audit?.findings) ? audit.findings : []).map(f => ({
+      kind: f.kind || 'finding', rule_id: Number(f.rule_id || 0), path: f.path || '', line: Number(f.line || 0), detail: f.detail || '',
+    }));
   } catch (e) { alert(e.message); }
   finally { auditingIntent = false; viewSig = null; if (extra && view === 'rules') renderExtra(); }
 }
