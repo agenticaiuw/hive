@@ -1,0 +1,35 @@
+schemaVersion: 1.1.0
+version: "20261213"
+locale: "en"
+title: "Hive 24/7 Cloud VM (Always Free)"
+description: "Provisions an Always-Free Ubuntu VM on Oracle Cloud that installs Hive and pairs peer-to-peer over Iroh with zero SSH or firewall setup."
+variableGroups:
+  - title: "Quick setup"
+    visible: true
+    variables: [hive_pairing_link, vm_shape]
+  - title: "Advanced (Always-Free limits)"
+    visible: true
+    variables: [ocpus, memory_in_gbs, boot_volume_size_in_gbs, availability_domain_index, ssh_public_key]
+  - title: "Hidden"
+    visible: false
+    variables: [tenancy_ocid, compartment_ocid, region]
+variables:
+  hive_pairing_link:
+    type: string
+    title: "Hive pairing link"
+    description: "Paste the hive://... link copied from Hive -> Devices (leave blank for a standalone Hive Server)."
+    required: false
+  vm_shape:
+    type: enum
+    title: "VM shape (Always Free)"
+    description: "VM.Standard.A1.Flex (ARM, fast) or VM.Standard.E2.1.Micro (x86, always in stock)."
+    default: "VM.Standard.A1.Flex"
+    enum: ["VM.Standard.A1.Flex", "VM.Standard.E2.1.Micro"]
+  ocpus: { type: integer, title: "ARM OCPUs (Always Free: 1-4)", default: 2, minimum: 1, maximum: 4 }
+  memory_in_gbs: { type: integer, title: "ARM Memory GB (Always Free: 6-24)", default: 12, minimum: 6, maximum: 24 }
+  boot_volume_size_in_gbs: { type: integer, title: "Disk GB (Always Free: 50-200)", default: 100, minimum: 50, maximum: 200 }
+  availability_domain_index: { type: integer, title: "Availability domain index (0, 1, or 2)", default: 0, minimum: 0, maximum: 2 }
+  ssh_public_key: { type: "oci:core:ssh:publickey", title: "Optional SSH public key (not needed for Hive)", required: false }
+  tenancy_ocid: { type: string }
+  compartment_ocid: { type: "oci:identity:compartment:id" }
+  region: { type: "oci:identity:region:name" }

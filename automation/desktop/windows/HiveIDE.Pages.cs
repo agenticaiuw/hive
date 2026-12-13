@@ -557,7 +557,18 @@ public sealed partial class MainWindow {
             var pairText = new StackPanel { Margin = new(0, 10, 12, 10) };
             AddChildren(pairText, Lbl("Peer-to-peer pairing link", Fg, 14, true), Lbl(_pairTicket.Length > 0 ? _pairTicket : "Starting P2P endpoint…", Faint, 11.5, m: new(0, 2, 0, 0)));
             var ext = Listing("Browser extension", "Hive-Browser.zip for Chrome, Edge or Brave: unzip it, then Load unpacked.", Pill("Download", () => { OpenUrl(ExtensionUrl); return Task.CompletedTask; }));
-            var pairCard = new StackPanel(); AddChildren(pairCard, new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(pairBtns, Dock.Right), pairText } }, Hair(), ext);
+            var ociBtn = Pill("Deploy to Oracle", () => {
+                if (_pairTicket.Length > 0) Clipboard.SetText(_pairTicket);
+                OpenUrl("https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip");
+                SetStatus("Pairing link copied — paste it in Oracle Resource Manager and click Create."); return Task.CompletedTask;
+            }, primary: true); ociBtn.IsEnabled = _pairTicket.Length > 0;
+            var retryBtn = Pill("Copy retry script", () => {
+                Clipboard.SetText($"curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '{_pairTicket}'");
+                SetStatus("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens."); return Task.CompletedTask;
+            }); retryBtn.IsEnabled = _pairTicket.Length > 0; retryBtn.Margin = new(8, 0, 0, 0);
+            var ociBtns = Row(0, 0, 0, 0); ociBtns.Children.Add(ociBtn); ociBtns.Children.Add(retryBtn);
+            var ociRow = Listing("24/7 Cloud VM (Free on Oracle)", "Zero SSH or firewall setup — auto-pairs over P2P. Use retry script in Oracle Cloud Shell if Free ARM is full.", ociBtns);
+            var pairCard = new StackPanel(); AddChildren(pairCard, new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(pairBtns, Dock.Right), pairText } }, Hair(), ociRow, Hair(), ext);
             _pageStack.Children.Add(CardBox(pairCard));
             _pageStack.Children.Add(new TextBlock { Text = "Tip: an old laptop left plugged in with Hive running keeps your agents working 24/7.", Foreground = Faint, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(10, 8, 10, 0) });
             _pageStack.Children.Add(Section("Hive Server"));

@@ -663,7 +663,7 @@ pub mod hook {
             })
             .collect::<Vec<_>>().join("\n")
     }
-    fn write_payload_lines(e: &Value) -> usize {
+    fn write_payload_lines(e: &Value, target: &str) -> usize {
         let mut net = 0usize;
         for root in tool_roots(e) {
             if let Some(edits) = root["Edits"].as_array().or_else(|| root["edits"].as_array()) {
@@ -678,7 +678,10 @@ pub mod hook {
             for k in ["Content", "content", "Replacement", "ReplacementContent", "CodeContent", "new_string", "file_text"] {
                 if let Some(s) = root[k].as_str() {
                     let add = s.lines().count();
-                    let rem = ["Target", "old_string", "TargetContent"].iter().find_map(|rk| root[*rk].as_str()).map(|t| t.lines().count()).unwrap_or(0);
+                    let rem = ["Target", "old_string", "TargetContent"].iter().find_map(|rk| root[*rk].as_str()).map(|t| t.lines().count())
+                        .unwrap_or_else(|| if matches!(k, "Content" | "content" | "CodeContent" | "file_text") && root["Append"].as_bool() != Some(true) && !target.is_empty() {
+                            std::fs::read_to_string(target).map(|old| old.lines().count()).unwrap_or(0)
+                        } else { 0 });
                     let diff = add.saturating_sub(rem);
                     if diff > 0 { net = net.max(diff); }
                 }
@@ -832,7 +835,7 @@ pub mod hook {
                 }
             }
             let target = touched_path(e, &folder);
-            let write_lines = write_payload_lines(e);
+            let write_lines = write_payload_lines(e, &target);
             let tname = tool_name(e).to_ascii_lowercase();
             let is_edit = write_lines > 0 || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
             if let Some(allow_prepay) = task_tracking_call(e, &tname) {
@@ -1238,6 +1241,10 @@ pub mod hook {
             let g1 = handle_with_seen(&json!({"hook_event_name":"BeforeAgent","session_id":"g-1","cwd":"/repo","prompt":"hello"}), "gemini", "UserPromptSubmit", &hive, Some(&seen)).unwrap();
             assert!(g1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_task"));
             assert!(is_abs_path("/other/foo.rs") && is_abs_path("C:\\repo\\a.rs") && !is_abs_path("src/lib.rs"));
+            let shrink_f = std::env::temp_dir().join(format!("hive-shrink-{}.rs", std::process::id()));
+            std::fs::write(&shrink_f, "a\nb\nc\nd\ne\n").unwrap();
+            assert_eq!(write_payload_lines(&json!({"Content":"a\nb\n","Overwrite":true}), &shrink_f.to_string_lossy()), 0);
+            std::fs::remove_file(&shrink_f).ok();
             let gtool = handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).unwrap();
             assert!(gtool["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R4 Only inside"));
             assert!(handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).is_none());

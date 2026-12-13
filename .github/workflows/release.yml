@@ -154,6 +154,7 @@ jobs:
           log=$([ -n "$prev" ] && git log --oneline "${prev}..HEAD" -n 15 2>/dev/null || git log --oneline -n 10)
           git tag -f "$TAG" && git push -f origin "$TAG" || echo "::warning::tag $TAG stays where it was"
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" $PRE --title "Hive ($TAG)" --notes "Automated release."
+          (cd cloud/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml)
           gh release upload "$TAG" out/* --clobber
           echo "${GITHUB_SHA::12}" > version && gh release upload "$TAG" version --clobber
           gh release edit "$TAG" $PRE --title "Hive ($TAG), built $(date -u '+%b %-d %H:%M UTC') from ${GITHUB_SHA::7}" --notes "$(printf 'Built from %s at %s.\n\n### Changes\n%s' "${GITHUB_REF_NAME}" "${GITHUB_SHA::12}" "$log")"

@@ -655,6 +655,25 @@ struct DevicesPage: View {
                     Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).padding(.vertical, 12)
+                Hair()
+                HStack(spacing: 12) {
+                    Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("24/7 Cloud VM (Free on Oracle)").font(inter(14, .medium))
+                        Text("Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.").font(inter(12)).foregroundStyle(Ink.faint)
+                    }
+                    Spacer()
+                    Button("Deploy to Oracle") {
+                        s.copyPairTicket()
+                        if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
+                        s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
+                    }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
+                    Button("Copy retry script") {
+                        let cmd = "curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'"
+                        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(cmd, forType: .string)
+                        s.flash("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.")
+                    }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                }.padding(.horizontal, 14).padding(.vertical, 12)
             }.onAppear { if s.pairTicket.isEmpty { s.loadPairTicket(rotate: false) } }
             SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
             Card {
