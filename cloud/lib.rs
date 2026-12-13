@@ -49,6 +49,68 @@ pub fn load(name: &str) -> Option<Conf> {
     })
 }
 
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)
+}
+
+pub fn normalize_host(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+    let host = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if host.starts_with('[') { host.split(']').next().unwrap_or(host).trim_start_matches('[') } else { host.split(':').next().unwrap_or(host) };
+    host.trim_start_matches("www.").trim().into()
+}
+
+pub fn normalize_rel_path(raw: &str) -> String {
+    let stripped = raw.trim().strip_prefix("file ").unwrap_or(raw.trim()).replace('\\', "/");
+    let abs = stripped.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { if parts.last().is_some_and(|p| *p != "..") { parts.pop(); } else if !abs { parts.push(".."); } }
+            other => parts.push(other),
+        }
+    }
+    if abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
+}
+
+pub fn run_timed_cmd(mut cmd: std::process::Command, timeout_secs: u64) -> Result<(bool, String, String), String> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_t = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = out_pipe.take() { let _ = r.read_to_end(&mut b); } b });
+    let err_t = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = err_pipe.take() { let _ = r.read_to_end(&mut b); } b });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill(); let _ = child.wait();
+                return Err(format!("timed out after {timeout_secs}s"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
+    let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    Ok((status.success(), out, err))
+}
+
 pub fn call(c: &Conf, method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result<(u16, Value), String> {
     let req = ureq::request(method, &format!("{}{path}", c.server))
         .timeout(Duration::from_secs(secs))
@@ -621,9 +683,8 @@ pub mod mcp {
 pub mod rules {
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     const RULE_TAG: &str = concat!("@hive-rule", ":R");
 
@@ -655,39 +716,80 @@ pub mod rules {
     }
 
     fn glob_atom(glob: &str, path: &str) -> bool {
-        let (g, p) = (glob.trim().replace('\\', "/"), path.trim().replace('\\', "/"));
-        if g.is_empty() || g == "*" { return true; }
+        let g: Vec<char> = glob.trim().replace('\\', "/").chars().collect();
+        let p: Vec<char> = path.trim().replace('\\', "/").chars().collect();
+        if g.is_empty() || (g.len() == 1 && g[0] == '*') { return true; }
         if p.is_empty() { return false; }
-        let (gb, pb) = (g.as_bytes(), p.as_bytes());
         let (mut gi, mut pi, mut star_g, mut star_p) = (0usize, 0usize, None, 0usize);
-        while pi < pb.len() {
-            if gi < gb.len() && (gb[gi] == b'?' || gb[gi].eq_ignore_ascii_case(&pb[pi])) {
+        while pi < p.len() {
+            if gi < g.len() && (g[gi] == '?' || g[gi].eq_ignore_ascii_case(&p[pi])) {
                 gi += 1; pi += 1;
-            } else if gi < gb.len() && gb[gi] == b'*' {
-                while gi < gb.len() && gb[gi] == b'*' { gi += 1; }
+            } else if gi < g.len() && g[gi] == '*' {
+                while gi < g.len() && g[gi] == '*' { gi += 1; }
                 star_g = Some(gi); star_p = pi;
             } else if let Some(sg) = star_g {
                 star_p += 1; pi = star_p; gi = sg;
             } else { return false; }
         }
-        while gi < gb.len() && gb[gi] == b'*' { gi += 1; }
-        gi == gb.len()
+        while gi < g.len() && g[gi] == '*' { gi += 1; }
+        gi == g.len()
     }
 
-    pub fn glob_matches(glob: &str, path: &str) -> bool {
+    fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+        let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                c if c == sep && depth == 0 => { out.push(&s[start..i]); start = i + c.len_utf8(); }
+                _ => {}
+            }
+        }
+        out.push(&s[start..]);
+        out
+    }
+
+    fn find_balanced_brace(s: &str) -> Option<(usize, usize)> {
+        let (mut open, mut depth) = (None, 0usize);
+        for (i, ch) in s.char_indices() {
+            if ch == '{' {
+                if depth == 0 { open = Some(i); }
+                depth += 1;
+            } else if ch == '}' && depth > 0 {
+                depth -= 1;
+                if depth == 0 { return open.map(|l| (l, i)); }
+            }
+        }
+        None
+    }
+
+    fn glob_matches_bounded(glob: &str, path: &str, budget: &mut usize) -> bool {
+        if *budget == 0 { return false; }
         let g = glob.trim();
         if g.is_empty() || g == "*" { return true; }
         if path.trim().is_empty() { return false; }
-        g.split('|').any(|part| {
+        for part in split_top_level(g, '|') {
+            if *budget == 0 { return false; }
             let part = part.trim();
-            if let (Some(l), Some(r)) = (part.find('{'), part.find('}')) {
-                if l < r {
-                    let (pre, inner, suf) = (&part[..l], &part[l + 1..r], &part[r + 1..]);
-                    return inner.split(',').any(|opt| glob_matches(&format!("{pre}{}{suf}", opt.trim()), path));
+            if let Some((l, r)) = find_balanced_brace(part) {
+                let (pre, inner, suf) = (&part[..l], &part[l + 1..r], &part[r + 1..]);
+                for opt in split_top_level(inner, ',') {
+                    for alt in split_top_level(opt, '|') {
+                        if *budget == 0 { return false; }
+                        *budget -= 1;
+                        if glob_matches_bounded(&format!("{pre}{}{suf}", alt.trim()), path, budget) { return true; }
+                    }
                 }
+            } else if glob_atom(part, path) {
+                return true;
             }
-            glob_atom(part, path)
-        })
+        }
+        false
+    }
+
+    pub fn glob_matches(glob: &str, path: &str) -> bool {
+        let mut budget = 64usize;
+        glob_matches_bounded(glob, path, &mut budget)
     }
 
     fn rule_glob_matches(glob: &str, folder: &str, rel: &str) -> bool {
@@ -928,28 +1030,11 @@ pub mod rules {
         } else {
             let mut p = Command::new("sh"); p.args(["-c", cmd]); p
         };
-        let mut child = c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().map_err(|e| format!("spawn failed: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-        loop {
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    let out = child.wait_with_output().ok();
-                    if st.success() { return Ok(()); }
-                    let err = out.map(|o| {
-                        let se = String::from_utf8_lossy(&o.stderr);
-                        if !se.trim().is_empty() { se.into_owned() } else { String::from_utf8_lossy(&o.stdout).into_owned() }
-                    }).unwrap_or_default();
-                    return Err(err.trim().chars().take(400).collect());
-                }
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill(); let _ = child.wait();
-                    return Err(format!("check_cmd timed out after {timeout_secs}s"));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        c.current_dir(cwd);
+        let (ok, out, err) = crate::run_timed_cmd(c, timeout_secs).map_err(|e| format!("check_cmd {e}"))?;
+        if ok { return Ok(()); }
+        let msg = if !err.trim().is_empty() { err } else { out };
+        Err(msg.trim().chars().take(400).collect())
     }
 
     fn is_skipped_rel(rel: &str) -> bool {
@@ -985,17 +1070,6 @@ pub mod rules {
         code.contains("#[") && code.contains("allow(") && code.contains(concat!("dead_", "code"))
     }
 
-    fn parse_shortstat(stdout: &[u8]) -> (usize, usize) {
-        let s = String::from_utf8_lossy(stdout);
-        let num = |kw: &str| s.split(',').find(|p| p.contains(kw)).and_then(|p| p.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-        (num("insertion"), num("deletion"))
-    }
-
-    fn git_shortstat(folder: &str, args: &[&str]) -> Option<(usize, usize)> {
-        let o = Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
-        o.status.success().then(|| parse_shortstat(&o.stdout))
-    }
-
     fn diff_dead_code_file(folder: &str, diff_args: &[&str]) -> Option<String> {
         let o = Command::new("git").args(["-C", folder, "diff", "-U0"]).args(diff_args).args(["--", "*.rs"]).output().ok()?;
         if !o.status.success() { return None; }
@@ -1012,46 +1086,95 @@ pub mod rules {
         None
     }
 
+    fn git_numstat_source(folder: &str, args: &[&str]) -> Option<(usize, usize)> {
+        let o = Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
+        if !o.status.success() { return None; }
+        let (mut add, mut del) = (0usize, 0usize);
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut cols = line.split('\t');
+            let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
+            if is_skipped_rel(path) { continue; }
+            add += a.parse::<usize>().unwrap_or(0);
+            del += d.parse::<usize>().unwrap_or(0);
+        }
+        Some((add, del))
+    }
+
+    fn is_established_repo(folder: &str) -> bool {
+        let Ok(o) = Command::new("git").args(["-C", folder, "rev-list", "--count", "HEAD"]).output() else { return false };
+        o.status.success() && String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().unwrap_or(0) >= 3
+    }
+
+    fn is_over_budget(added: usize, deleted: usize, established: bool) -> bool {
+        if established { added > 250 && added > deleted.saturating_mul(3) } else { added > 350 && added > deleted.saturating_mul(4) }
+    }
+
     pub fn bloat_report_staged(folder: &str) -> Option<String> {
         if folder.trim().is_empty() { return None; }
         if let Some(file) = diff_dead_code_file(folder, &["--cached"]) {
             return Some(format!("Anti-bloat guard: staged Rust diff in `{file}` introduces a dead-code suppression attribute. Delete unused items instead of suppressing warnings."));
         }
-        let (added, deleted) = git_shortstat(folder, &["diff", "--cached", "--shortstat"]).unwrap_or((0, 0));
-        if added > 350 && added > deleted.saturating_mul(4) {
-            return Some(format!("Anti-bloat guard: +{added} / -{deleted} staged lines. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests before committing."));
+        let (added, deleted) = git_numstat_source(folder, &["diff", "--cached", "--numstat"]).unwrap_or((0, 0));
+        if is_over_budget(added, deleted, is_established_repo(folder)) {
+            return Some(format!("Anti-bloat guard: +{added} / -{deleted} staged source lines. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests before committing."));
         }
         None
     }
 
-    pub fn bloat_report(folder: &str) -> Option<String> {
+    pub fn bloat_report_from(folder: &str, base_ref: &str, incoming_net: usize, target_file: &str) -> Option<String> {
         if folder.trim().is_empty() { return None; }
-        let has_head = git_shortstat(folder, &["diff", "HEAD", "--shortstat"]);
+        // Hard monolith ceiling: refuse adding net lines to any source file that would exceed 1,500 LOC.
+        if incoming_net > 0 && !target_file.trim().is_empty() && !is_skipped_rel(target_file) && !target_file.to_ascii_lowercase().ends_with(".md") {
+            let p = if Path::new(target_file).is_absolute() { PathBuf::from(target_file) } else { Path::new(folder).join(target_file) };
+            if let Some(txt) = read_text_file(&p) {
+                let cur = txt.lines().count();
+                if cur + incoming_net > 1500 {
+                    return Some(format!("Anti-bloat guard: `{target_file}` would grow to {} lines (limit 1,500). Split along a natural module seam or delete code first.", cur + incoming_net));
+                }
+            }
+        }
+        let has_head = git_numstat_source(folder, &["diff", "HEAD", "--numstat"]);
         let (mut added, deleted) = has_head
-            .or_else(|| git_shortstat(folder, &["diff", "--cached", "--shortstat"]))
+            .or_else(|| git_numstat_source(folder, &["diff", "--cached", "--numstat"]))
             .unwrap_or((0, 0));
         let mut dead_file = diff_dead_code_file(folder, if has_head.is_some() { &["HEAD"] } else { &["--cached"] });
+        let mut untracked_lines = 0usize;
         let mut biggest: Option<(String, usize)> = None;
         if let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
             for rel in String::from_utf8_lossy(&o.stdout).lines().take(200) {
                 if is_skipped_rel(rel) { continue; }
                 let Some(txt) = read_text_file(&Path::new(folder).join(rel)) else { continue };
                 let lines = txt.lines().count();
-                added += lines;
+                untracked_lines += lines;
                 if biggest.as_ref().is_none_or(|(_, n)| lines > *n) { biggest = Some((rel.into(), lines)); }
                 if dead_file.is_none() && rel.to_ascii_lowercase().ends_with(".rs") && txt.lines().any(has_dead_code_allow) {
                     dead_file = Some(rel.into());
                 }
             }
         }
+        added += untracked_lines + incoming_net;
         if let Some(file) = dead_file {
             return Some(format!("Anti-bloat guard: `{file}` introduces a dead-code suppression attribute. Delete unused items instead of suppressing warnings."));
         }
-        if added > 350 && added > deleted.saturating_mul(4) {
+        let established = is_established_repo(folder);
+        if is_over_budget(added, deleted, established) {
             let extra = biggest.filter(|(_, n)| *n > 200).map(|(f, n)| format!(" (largest new file `{f}`: {n} lines)")).unwrap_or_default();
-            return Some(format!("Anti-bloat guard: +{added} / -{deleted} uncommitted lines{extra}. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests."));
+            return Some(format!("Anti-bloat guard: +{added} / -{deleted} uncommitted source lines{extra}. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests."));
+        }
+        let br = base_ref.trim();
+        if !br.is_empty() && !br.starts_with('-') {
+            if let Some((b_add, b_del)) = git_numstat_source(folder, &["diff", br, "--numstat"]) {
+                let tot_add = b_add + untracked_lines + incoming_net;
+                if is_over_budget(tot_add, b_del, established) {
+                    return Some(format!("Anti-bloat guard: cumulative session delta since {br} is +{tot_add} / -{b_del} source lines (splitting commits does not reset the budget). Delete/consolidate code before adding more."));
+                }
+            }
         }
         None
+    }
+
+    pub fn bloat_report(folder: &str) -> Option<String> {
+        bloat_report_from(folder, "", 0, "")
     }
 
     fn extract_rule_tags(line: &str) -> Vec<i64> {
@@ -1439,14 +1562,29 @@ pub mod sync {
         Ok(json!({"is_git": is_git, "remote": remote, "branch": branch, "commit": commit, "patch": patch, "files": files}))
     }
 
+    fn is_safe_git_ref(r: &str) -> bool {
+        let s = r.trim();
+        !s.is_empty() && !s.starts_with('-') && !s.contains("..") && !s.contains("@{")
+            && s.bytes().all(|b| b > 0x20 && b < 0x7f && !b"~^:?*[\\".contains(&b))
+    }
+
     pub fn apply(dir: &Path, snap: &Value) -> Result<Value, String> {
         let remote = snap["remote"].as_str().unwrap_or("").trim();
         let branch = snap["branch"].as_str().unwrap_or("").trim();
         let commit = snap["commit"].as_str().unwrap_or("").trim();
+        if !remote.is_empty() && (remote.starts_with('-') || remote.bytes().any(|b| b < 0x20)) {
+            return Err("Invalid git remote URL.".into());
+        }
+        if !branch.is_empty() && branch != "HEAD" && !is_safe_git_ref(branch) {
+            return Err("Invalid git branch ref.".into());
+        }
+        if !commit.is_empty() && !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid git commit SHA.".into());
+        }
         if !dir.exists() {
             if !remote.is_empty() {
                 if let Some(parent) = dir.parent() { std::fs::create_dir_all(parent).ok(); }
-                let st = Command::new("git").args(["clone", remote]).arg(dir).status().map_err(|e| format!("git clone failed: {e}"))?;
+                let st = Command::new("git").args(["clone", "--", remote]).arg(dir).status().map_err(|e| format!("git clone failed: {e}"))?;
                 if !st.success() { return Err(format!("git clone {remote} failed")); }
             } else {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -1458,7 +1596,8 @@ pub mod sync {
             }
             let target = if !branch.is_empty() && branch != "HEAD" { branch } else { commit };
             if !target.is_empty() {
-                let ok = Command::new("git").arg("-C").arg(dir).args(["checkout", target]).status().is_ok_and(|s| s.success());
+                let ok = Command::new("git").arg("-C").arg(dir).args(["checkout", target, "--"]).status().is_ok_and(|s| s.success())
+                    || Command::new("git").arg("-C").arg(dir).args(["checkout", target]).status().is_ok_and(|s| s.success());
                 if !ok && !branch.is_empty() && branch != "HEAD" {
                     let _ = Command::new("git").arg("-C").arg(dir).args(["checkout", "-B", branch, &format!("origin/{branch}")]).status();
                 }
@@ -1541,6 +1680,20 @@ pub mod sync {
                     proptest::prop_assert!(crate::rules::glob_matches(&path, &path));
                 }
             }
+        }
+
+        #[test]
+        fn glob_handles_nested_braces_pipes_utf8_and_exponential_cap() {
+            assert!(crate::rules::glob_matches("{a,{b,c}}", "a"));
+            assert!(crate::rules::glob_matches("{a,{b,c}}", "c"));
+            assert!(crate::rules::glob_matches("{a|b,c}", "a"));
+            assert!(crate::rules::glob_matches("{a|b,c}", "b"));
+            assert!(crate::rules::glob_matches("?", "é"));
+            assert!(!crate::rules::glob_matches("{a,b}".repeat(20).as_str(), "z"));
+            assert_eq!(crate::normalize_rel_path("file cloud//../cloud/./lib.rs"), "cloud/lib.rs");
+            assert_eq!(crate::normalize_host("https://WWW.Example.com:8443/a?b=1"), "example.com");
+            assert!(apply(Path::new("/tmp"), &json!({"branch": "--upload-pack=evil"})).is_err());
+            assert!(apply(Path::new("/tmp"), &json!({"commit": "--hard"})).is_err());
         }
     }
 }

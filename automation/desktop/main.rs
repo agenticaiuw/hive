@@ -67,15 +67,8 @@ mod os {
 use harness::{connect, hook, mcp};
 
 fn save(server: &str, token: &str, id: &str) -> Result<(), String> {
-    let path = hive_protocol::conf_path("node");
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).ok();
-    }
-    std::fs::write(
-        path,
-        serde_json::json!({ "server": server.trim_end_matches('/'), "token": token, "id": id }).to_string(),
-    )
-    .map_err(|e| e.to_string())
+    let body = serde_json::json!({ "server": server.trim_end_matches('/'), "token": token, "id": id }).to_string();
+    hive_protocol::write_private_atomic(&hive_protocol::conf_path("node"), body.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn open(url: &str) {
@@ -334,9 +327,7 @@ mod common {
     use crate::os;
     use hive_protocol::{b64, n, s, tool};
     use serde_json::{json, Value};
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     pub fn tools() -> Vec<Value> {
         let (k, on) = (os::KIND, os::NAME);
@@ -464,7 +455,12 @@ mod common {
                         "Hand back Mac control before running shell commands: mac_input(action=\"hand_back\").".into(),
                     );
                 }
-                shell(os::shell(st("command")), a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800))
+                let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
+                let (ok, out, err) = hive_protocol::run_timed_cmd(os::shell(st("command")), secs)?;
+                let text = format!("{out}{err}");
+                let n = text.chars().count();
+                let tail: String = if n > 20000 { text.chars().skip(n - 20000).collect() } else { text };
+                Ok(json!({ "text": format!("exit {}\n{tail}", if ok { 0 } else { 1 }) }))
             }
             "get_file" => {
                 let p = st("path");
@@ -490,48 +486,6 @@ mod common {
 
     pub fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
-    }
-
-    fn shell(mut cmd: std::process::Command, secs: u64) -> Result<Value, String> {
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        let o = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            out.read_to_end(&mut b).ok();
-            b
-        });
-        let e = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            err.read_to_end(&mut b).ok();
-            b
-        });
-        let end = Instant::now() + Duration::from_secs(secs);
-        let st = loop {
-            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                break Some(s);
-            }
-            if Instant::now() > end {
-                child.kill().ok();
-                child.wait().ok();
-                break None;
-            }
-            pause(100);
-        };
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.join().unwrap_or_default()),
-            String::from_utf8_lossy(&e.join().unwrap_or_default())
-        );
-        let tail: String =
-            if text.chars().count() > 20000 { text.chars().skip(text.chars().count() - 20000).collect() } else { text };
-        Ok(
-            json!({ "text": match st { Some(s) => format!("exit {}\n{tail}", s.code().unwrap_or(-1)), None => format!("timed out after {secs}s\n{tail}") } }),
-        )
     }
 }
 
@@ -730,9 +684,6 @@ mod status {
 
     pub fn write(online: bool, server: &str, error: &str) {
         let p = hive_protocol::conf_path("status");
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).ok();
-        }
         let (tcc_ax, tcc_screen) = crate::os::tcc_status();
         let prev_mtime = std::fs::read_to_string(&p)
             .ok()
@@ -754,10 +705,7 @@ mod status {
             "app_mtime": cur_mtime,
             "updated": now_ms(),
         });
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, payload.to_string()).is_ok() {
-            std::fs::rename(&tmp, &p).ok();
-        }
+        let _ = hive_protocol::write_private_atomic(&p, payload.to_string().as_bytes());
     }
 
     pub fn doctor_json() -> String {
@@ -1172,7 +1120,7 @@ mod phone_setup {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn should_self_install(app: &std::path::Path, home: &str) -> bool {
-    if !app.extension().is_some_and(|e| e == "app") || app == std::path::Path::new("/Applications/Hive.app") {
+    if app.extension().is_none_or(|e| e != "app") || app == std::path::Path::new("/Applications/Hive.app") {
         return false;
     }
     let s = app.to_string_lossy();
@@ -1243,7 +1191,7 @@ mod daemon_guard {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).ok();
         }
-        let mut file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
         if !try_lock(&file) && !wait_for_lock(&file, Duration::from_millis(400)) {
             let me = std::process::id() as i32;
             let old = read_pid(&mut file).filter(|&p| p != me)?;

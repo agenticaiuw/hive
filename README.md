@@ -1,47 +1,24 @@
 # Hive
 
-Open-source personal agents that use your computer, phone, and browser the way you do—self-hosted on your own devices over encrypted peer-to-peer Iroh QUIC.
+Open-source personal agents across your computer, phone, and browser—local-first by default (`127.0.0.1:8790`), pairing devices directly over encrypted peer-to-peer Iroh QUIC with zero cloud accounts or VPNs.
 
-## Download & Start
+## Download
 
-- **Mac:** Download [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg), open it, and double-click **Hive**. Sign in with your Claude or ChatGPT account, allow Accessibility when prompted, tap **fn** for Parakeet dictation anywhere, or press **fn+Shift** for the Floating Quick Bar with 1-click Screenshot.
-- **Windows:** Download [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe), open it to run your local Hive or connect over encrypted peer-to-peer Iroh QUIC.
-- **Browser extension:** Download [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip), unzip, and load unpacked in Chrome, Edge, or Brave (`Safari` comes inside the Mac app — enable it in **Safari → Settings → Extensions**).
-- **Android (11+):** Download [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk) and paste your pairing link from **Devices**.
-- **iPhone:** Self-sign [Hive-Unsigned.ipa](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa) with your free Apple ID via [SideStore](https://sidestore.io/) (`https://agenticaiuw.github.io/hive/source.json`) — no device registration required, and the mobile Safari extension is bundled inside.
-
-Everything runs locally on your computer by default—no cloud hosting, third-party VPN accounts, or router setup. Pair additional devices anytime using the `hive://…` link under **Devices**.
+- **Mac:** [Hive-Mac.dmg](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.dmg) — drag to Applications and open (**fn** for Parakeet dictation, **fn+Shift** for Quick Bar & 1-click Screenshot; Safari extension bundled).
+- **Windows:** [hive-windows.exe](https://github.com/agenticaiuw/hive/releases/download/latest/hive-windows.exe)
+- **Browser (Chrome/Edge/Brave):** [Hive-Browser.zip](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip) (unzip → Load unpacked)
+- **Android (11+):** [Hive-Android.apk](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Android.apk)
+- **iPhone:** [Hive-Unsigned.ipa](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa) via [SideStore](https://sidestore.io/) (`https://agenticaiuw.github.io/hive/source.json`)
 
 ## Optional
 
-**Connect your coding agents** (Claude Code, Codex, Gemini CLI, Antigravity) so they share your Hive rules, memory, and tasks:
+- **Connect coding agents** (Claude Code, Codex, Gemini CLI, Antigravity): `/Applications/Hive.app/Contents/MacOS/hive connect`
+- **24/7 always-on server** (spare laptop or Linux VM): `curl -fLo hive-server https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server` (or `sudo cloud/vm/install.sh`; standalone [Mac](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) / [Windows](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe))
+
+## Verify
 
 ```bash
-/Applications/Hive.app/Contents/MacOS/hive connect
-```
-
-**Run 24/7 on an always-on machine** (an old laptop plugged into home Wi-Fi gives you 24/7 background agents on your real residential IP without datacenter anti-bot blocks):
-
-```bash
-curl -fLo hive-server https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server
-```
-
-Standalone server installers are also available for [Mac](https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Server.dmg) and [Windows](https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-windows.exe). Move your Hive to another computer anytime via **Devices → Backup**.
-
-## Repo Layout & Contributing
-
-| Folder | What it is | Team |
-|---|---|---|
-| `cloud/` | Server (`hive-server`), prompts, shared `hive-protocol`, Iroh P2P (`p2p.rs`), browser WASM (`p2p-wasm/`), Linux installer (`vm/`) | Cloud |
-| `automation/desktop/` | macOS/Windows desktop node (`hive`), Accessibility/input drivers, `hive mcp`/`hive hook`, native SwiftUI & WPF UIs | Automation + Product Design |
-| `automation/browser/` | Chrome/Edge/Brave/Safari WebExtension (`browser_*` tools, Iroh WASM client, popup UI) | Automation + Product Design |
-| `automation/phone/` | iPhone driver (`hive-phone`) + XCUITest/Swift UI (`ios/`) and Android Kotlin AccessibilityService node (`android/`) | Automation + Product Design |
-| `product-design/` | Shared web dashboard/setup UI (`web/`) and brand assets | Product Design |
-
-Research works on experiment branches and benchmarks, merging validated improvements into `main`.
-
-```bash
+cargo clippy --workspace --all-targets -- -D dead_code
 cargo test --workspace
-node --test .github/privacy.test.mjs
-node --test automation/browser/browser.test.cjs
+node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs
 ```

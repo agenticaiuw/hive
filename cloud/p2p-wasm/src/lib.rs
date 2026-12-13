@@ -21,7 +21,7 @@ thread_local! {
 
 fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     let s = s.trim();
-    if s.len() != 64 {
+    if !s.is_ascii() || s.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];

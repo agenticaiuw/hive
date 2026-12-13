@@ -7,8 +7,11 @@
 //! port (`127.0.0.1:8791` on desktop, ephemeral on iOS) that forwards over QUIC or direct Ed25519-pinned TLS.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub const ALPN: &[u8] = b"hive/http/1";
 
@@ -137,17 +140,28 @@ pub fn hints_path_for(key_path: Option<&Path>) -> PathBuf {
     crate::conf_path("p2p-hints")
 }
 
+type HintsMap = HashMap<PathBuf, (Option<SystemTime>, u64, Value)>;
+static HINTS_CACHE: OnceLock<Mutex<HintsMap>> = OnceLock::new();
+fn hints_cache() -> &'static Mutex<HintsMap> { HINTS_CACHE.get_or_init(Default::default) }
+
+fn hints_doc(path: &Path) -> Option<Value> {
+    let Ok(meta) = std::fs::metadata(path) else { hints_cache().lock().unwrap().remove(path); return None; };
+    let key = (meta.modified().ok(), meta.len());
+    if let Some((m, l, doc)) = hints_cache().lock().unwrap().get(path) {
+        if (*m, *l) == key { return Some(doc.clone()); }
+    }
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    hints_cache().lock().unwrap().insert(path.to_path_buf(), (key.0, key.1, doc.clone()));
+    Some(doc)
+}
+
 /// Persists cached direct UDP and Ed25519-pinned TLS socket addresses for `endpoint_id`.
 pub fn save_hints(path: &Path, endpoint_id: &str, udp: &[String], tls: &[String]) {
     let id = endpoint_id.trim().to_ascii_lowercase();
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return;
     }
-    let mut root: Value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let mut root = hints_doc(path).filter(Value::is_object).unwrap_or_else(|| json!({}));
     let prev = root.get(&id).cloned().unwrap_or_else(|| json!({}));
     let mut all_udp = udp.to_vec();
     if let Some(arr) = prev["udp"].as_array() {
@@ -162,19 +176,17 @@ pub fn save_hints(path: &Path, endpoint_id: &str, udp: &[String], tls: &[String]
         return;
     }
     root[id] = json!({ "udp": u, "tls": t });
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, root.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if crate::write_private_atomic(path, root.to_string().as_bytes()).is_ok() {
+        if let Ok(m) = std::fs::metadata(path) {
+            hints_cache().lock().unwrap().insert(path.to_path_buf(), (m.modified().ok(), m.len(), root));
+        }
     }
 }
 
 /// Loads cached `(udp_addrs, tls_addrs)` for `endpoint_id` (empty if none cached yet).
 pub fn load_hints(path: &Path, endpoint_id: &str) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
     let id = endpoint_id.trim().to_ascii_lowercase();
-    let Some(root) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+    let Some(root) = hints_doc(path) else {
         return (Vec::new(), Vec::new());
     };
     let parse = |k: &str| {
@@ -411,17 +423,8 @@ mod runtime {
                 }
             }
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let key = SecretKey::generate();
-        let raw = key.to_bytes();
-        std::fs::write(path, raw).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok();
-        }
+        crate::write_private_atomic(path, &key.to_bytes()).map_err(|e| e.to_string())?;
         Ok(key)
     }
 
@@ -922,6 +925,25 @@ mod tests {
         assert_eq!(parse_ticket("hive://short#code"), None);
     }
 
+    #[test]
+    fn hints_are_saved_privately_and_reloaded_when_updated() {
+        let dir = std::env::temp_dir().join(format!("hive-p2p-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("p2p-hints.json");
+        let id = "b".repeat(64);
+        save_hints(&path, &id, &["1.2.3.4:443".into()], &["1.2.3.4:8443".into()]);
+        assert_eq!(load_hints(&path, &id), (vec!["1.2.3.4:443".parse().unwrap()], vec!["1.2.3.4:8443".parse().unwrap()]));
+        save_hints(&path, &id, &["5.6.7.8:443".into()], &[]);
+        let (udp, tls) = load_hints(&path, &id);
+        assert!(udp.contains(&"5.6.7.8:443".parse().unwrap()) && tls.contains(&"1.2.3.4:8443".parse().unwrap()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "p2p")]
     #[test]
     fn bridges_tcp_streams_over_iroh_quic_with_authenticated_peer_header() {
@@ -942,7 +964,7 @@ mod tests {
             let mut body = [0u8; 5];
             reader.read_exact(&mut body).unwrap();
             assert!(header.starts_with(&format!("IROH {expected_secret} ")), "bad header: {header}");
-            let peer_id = header.trim().split_whitespace().nth(2).unwrap().to_string();
+            let peer_id = header.split_whitespace().nth(2).unwrap().to_string();
             assert_eq!(peer_id.len(), 64);
             assert_eq!(&body, b"hello");
             let mut w = stream;
@@ -985,7 +1007,7 @@ mod tests {
             let mut body = [0u8; 4];
             reader.read_exact(&mut body).unwrap();
             assert!(header.starts_with(&format!("IROH {expected_secret} ")), "bad header: {header}");
-            let peer_id = header.trim().split_whitespace().nth(2).unwrap().to_string();
+            let peer_id = header.split_whitespace().nth(2).unwrap().to_string();
             assert_eq!(peer_id.len(), 64);
             assert_eq!(&body, b"ping");
             let mut w = stream;
