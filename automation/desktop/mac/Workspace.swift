@@ -349,6 +349,8 @@ struct Composer: View {
         case "medium": return "Medium"
         case "high": return "High"
         case "xhigh": return "Extra high"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
         default: return "Effort"
         }
     }
@@ -511,7 +513,7 @@ struct Composer: View {
         Menu {
             Picker("Effort", selection: Binding(get: { s.activeEffort.isEmpty ? "default" : s.activeEffort }, set: { s.effort = ($0 == s.defaultEffort ? "default" : $0) })) {
                 if s.defaultEffort.isEmpty { Text("Default").tag("default") }
-                ForEach(["low", "medium", "high", "xhigh"], id: \.self) { id in
+                ForEach(["low", "medium", "high", "xhigh", "max", "ultra"], id: \.self) { id in
                     Text(Self.effortOptionLabel(id, defaultEffort: s.defaultEffort)).tag(id)
                 }
             }.pickerStyle(.inline)

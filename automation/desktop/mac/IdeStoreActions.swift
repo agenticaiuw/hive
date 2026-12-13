@@ -239,11 +239,15 @@ extension IdeStore {
         for url in files { previewParts.append("Attachment: \(url.path)") }
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
-        if !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
+        if (!vmConnected || local != nil), !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
            let exe = localExecutable(local?.provider ?? prov) {
             return runLocal(exe, previewText, folder: folder)
         }
         if local != nil { flash("Local CLI or folder unavailable."); return false }
+        if vmConnected && !folder.isEmpty && FileManager.default.fileExists(atPath: folder) {
+            let bin = Self.hiveBin
+            await Task.detached { _ = Self.runSync(bin, ["sync", folder], cwd: folder, pathEnv: "") }.value
+        }
         let pid = nextPendingId; nextPendingId -= 1
         pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
         if selectedChat == tid && chatFolder == folder {

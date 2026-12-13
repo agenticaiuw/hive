@@ -194,7 +194,11 @@ fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<
     if raw_models.iter().any(|m| m == &exact) {
         return Some(exact);
     }
-    if effort == "xhigh" {
+    if matches!(effort, "xhigh" | "ultra" | "max") {
+        let xh = format!("{base}-xhigh");
+        if raw_models.iter().any(|m| m == &xh) {
+            return Some(xh);
+        }
         let high = format!("{base}-high");
         if raw_models.iter().any(|m| m == &high) {
             return Some(high);
@@ -220,7 +224,7 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
         "default" | "" => default.1,
         "fast" => "low",
         "deep" => "high",
-        e @ ("low" | "medium" | "high" | "xhigh") => e,
+        e @ ("low" | "medium" | "high" | "xhigh" | "ultra" | "max") => e,
         _ => return Err("Unknown reasoning effort.".into()),
     };
     if matches!(eng, Engine::Antigravity { .. }) {

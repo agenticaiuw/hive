@@ -228,6 +228,7 @@ public sealed partial class MainWindow : Window {
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string ActiveCwd => _projects.FirstOrDefault(x => x.Slug == _selectedProject && !string.IsNullOrWhiteSpace(x.Path) && Directory.Exists(x.Path))?.Path ?? (Directory.Exists(Path.Combine(HomeDir, "hive")) ? Path.Combine(HomeDir, "hive") : HomeDir);
     private bool InFolder => _page == "chat" && (_runTarget == "local" || _selectedChat is < 0);
+    private bool VmConnected => _serverAddress.StartsWith("iroh://", StringComparison.OrdinalIgnoreCase) || _nodes.Any(n => n.Kind == "vm" && _now - n.Seen < 90_000);
     private bool Waiting => _selectedChat is { } id
         ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Running ?? false : _tasks.FirstOrDefault(x => x.Id == id)?.Status == "working")
         : !_direct && _runTarget == "all" && _planning;
@@ -972,7 +973,7 @@ public sealed partial class MainWindow : Window {
     private async Task SendAsync() {
         var draft = _composer.Text; var batch = _attachments.ToArray(); var tid = _selectedChat;
         var canLocal = _runTarget == "local" && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null;
-        var local = tid is < 0 || (tid == null && canLocal);
+        var local = tid is < 0 || (!VmConnected && tid == null && canLocal);
         var fresh = !local && _direct && tid == null;   // attached local folders run the chosen CLI directly (zero Orchestrator); remote/non-CLI falls back to Hive Server
         if (_sending || (string.IsNullOrWhiteSpace(draft) && batch.Length == 0)) return;
         _sending = true; UpdateSend();

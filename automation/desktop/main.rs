@@ -759,6 +759,11 @@ mod p2p {
         std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(250)).is_ok()
     }
 
+    #[cfg(not(test))]
+    pub fn is_remote_server() -> bool {
+        hive_protocol::load("node").is_some_and(|c| !crate::local::is(&c.server))
+    }
+
     pub fn load() -> Option<hive_protocol::Conf> {
         let mut c = hive_protocol::load("node")?;
         if crate::local::is(&c.server) {

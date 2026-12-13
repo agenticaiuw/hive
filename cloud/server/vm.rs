@@ -456,11 +456,25 @@ pub mod setup {
         None
     }
 
+    pub fn pick_newer_cli(managed: Option<PathBuf>, system: Option<PathBuf>) -> Option<PathBuf> {
+        match (managed, system) {
+            (Some(m), Some(s)) => {
+                let mt = |p: &Path| std::fs::metadata(p).and_then(|x| x.modified()).ok();
+                if mt(&s) > mt(&m) { Some(s) } else { Some(m) }
+            }
+            (Some(m), None) => Some(m),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
+
     pub fn find_bin(state: &Path, name: &str) -> Option<PathBuf> {
         let cli = if name == "antigravity" { "agy" } else { name };
         let b = exe(&state.join("bin"), cli);
-        if b.is_file() {
-            return Some(b);
+        let managed = b.is_file().then_some(b);
+        let sys = installed(cli);
+        if let Some(p) = pick_newer_cli(managed, sys) {
+            return Some(p);
         }
         if name == engine(state) {
             if let Some(p) = std::fs::read_to_string(state.join("engine-bin"))
@@ -471,7 +485,7 @@ pub mod setup {
                 return Some(p);
             }
         }
-        installed(cli)
+        None
     }
 
     pub fn engine_bin(state: &Path, name: &str) -> PathBuf {
@@ -1356,6 +1370,12 @@ pub mod migrate {
             restore(&dir, &bytes).unwrap();
             let restored = Db::open(&dir.join("hive.db").to_string_lossy());
             assert_eq!(restored.get("select text from rules", &[]).unwrap()["text"], "Stay lean");
+            let (old_bin, new_bin) = (dir.join("old-codex"), dir.join("new-codex"));
+            std::fs::write(&old_bin, b"old").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&new_bin, b"new").unwrap();
+            assert_eq!(crate::setup::pick_newer_cli(Some(old_bin.clone()), Some(new_bin.clone())), Some(new_bin));
+            assert_eq!(crate::setup::pick_newer_cli(Some(old_bin.clone()), None), Some(old_bin));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

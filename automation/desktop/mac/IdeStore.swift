@@ -36,6 +36,7 @@ final class IdeStore: ObservableObject {
     var attachedPath = ""
     @Published var localSessions: [Int: LocalSession] = [:]
     var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
+    var vmConnected: Bool { serverAddress.hasPrefix("iroh://") || nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 } }
     @Published var direct = false      // writing the first message of a new Direct Session
     @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
     @Published var page = Page.chat

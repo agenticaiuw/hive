@@ -175,7 +175,14 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     let v = text(k);
                     if !v.trim().is_empty() { full_prompt.push_str(&format!("\n{}: {}", k, v.trim())); }
                 }
-                let remote = a["remote"].as_bool().unwrap_or(false);
+                let remote = a["remote"].as_bool().unwrap_or_else(|| {
+                    #[cfg(not(test))]
+                    if crate::p2p::is_remote_server() { return true; }
+                    hive("GET", "/api/state", None).ok().and_then(|st| {
+                        let now = st["now"].as_i64().unwrap_or(0);
+                        st["nodes"].as_array().map(|ns| ns.iter().any(|n| n["kind"] == "vm" && (now == 0 || now - n["seen"].as_i64().unwrap_or(0) < 90_000)))
+                    }).unwrap_or(false)
+                });
                 let local_dir = !remote && !folder.is_empty() && std::path::Path::new(&folder).is_dir();
                 if local_dir {
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -553,6 +560,16 @@ mod tests {
         assert!(!ho_local.0 && ho_local.1.contains("Spawned local codex (gpt-6.3-astra, high) agent as Hive task #12"));
         let ho_remote = tool("hand_off", json!({"request":"Draft summary","provider":"claude","model":"claude-fable-5-2","remote":true}));
         assert!(!ho_remote.0 && ho_remote.1.contains("Spawned Hive direct claude agent"));
+        // When a VM node is online in /api/state, hand_off automatically defaults to remote VM execution.
+        let vm_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+            match (m, p) {
+                ("GET", "/api/state") => Ok(json!({"now":10000,"nodes":[{"id":"vm-1","kind":"vm","seen":9500}]})),
+                ("POST", "/api/sessions") => Ok(json!({"id":42,"mode":"direct"})),
+                _ => Ok(json!({"ok":true})),
+            }
+        };
+        let auto_vm = run("hand_off", &json!({"request":"Solve P vs NP","provider":"codex","model":"gpt-6.3-astra","effort":"max","folder":tmp,"sync_workspace":false}), &Session::new("codex", "/tmp".into()), &vm_hive).unwrap();
+        assert!(auto_vm.0.contains("Spawned Hive direct codex agent as task #42"));
         assert!(tool("task_status", json!({"request":8})).1.contains("Booked"));
         let ar = tool("add_rule", json!({"scope":"","rule":"r","quote":"q","check_cmd":"cargo test","when":{"event":"on_prompt","keywords":["rust"]}}));
         assert!(!ar.0 && ar.1.contains("R9"));

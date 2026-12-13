@@ -32,12 +32,14 @@ fn auto_update_clis(state: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Command::new("agy")
-        .arg("update")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for (bin, arg) in [("claude", "update"), ("agy", "update")] {
+        let _ = Command::new(bin)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 impl Hive {
