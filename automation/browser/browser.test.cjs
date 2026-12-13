@@ -5,7 +5,9 @@ const vm = require('node:vm');
 
 const code = f => readFileSync(`${__dirname}/${f}`, 'utf8');
 const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
-const handlers = (tabs, windows) => vm.runInNewContext(`${workerSrc}\nRUN`, { chrome: { tabs, windows }, setTimeout });
+const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout });
+const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
+const plain = (v) => JSON.parse(JSON.stringify(v));
 
 const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ answers = {}, fetch } = {}) {
@@ -102,4 +104,146 @@ test('410 moved_to switches the extension to join the new Hive Server', async ()
   const { lib, stored } = hive({ fetch });
   await assert.rejects(() => lib.api({ server: 'http://127.0.0.1:8790', token: 'tok' }, '/api/node/next?id=b1'), /moved/);
   assert.equal(stored.joining, next);
+});
+
+test('browser_verify exposes schema, hooks console/network errors without mutating behavior, checks DOM, and captures screenshot', async () => {
+  const listeners = {}, origCalls = [], dom = {
+    h1: [{ innerText: '  Owner   Dashboard  ' }],
+    '#save-btn': [{ textContent: 'Save changes' }],
+    '.present-badge': [{ innerText: 'Live' }],
+    'input[type=password]': [{ type: 'password', value: 'super-secret-pw' }],
+  };
+  const pageWin = {
+    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+  };
+  const pageConsole = { error: (...a) => { origCalls.push(a); return 'orig-ret'; } };
+  const okRes = { ok: true, status: 200, url: 'https://app.example/ok' };
+  const errRes = { ok: false, status: 500, statusText: 'Server Error', url: 'https://app.example/api/save' };
+  const pageFetch = async (url) => {
+    if (url.endsWith('/ok')) return okRes;
+    if (url.endsWith('/save')) return errRes;
+    throw new Error('ECONNREFUSED');
+  };
+  const pageCtx = {
+    window: pageWin,
+    document: {
+      title: 'Dashboard',
+      querySelectorAll: (sel) => {
+        if (sel === '[[invalid') throw new SyntaxError('invalid selector');
+        return dom[sel] || [];
+      },
+    },
+    location: { href: 'https://app.example/dash' },
+    console: pageConsole,
+    fetch: pageFetch,
+    setTimeout,
+  };
+  pageCtx.globalThis = pageCtx;
+
+  const shot = 'data:image/jpeg;base64,/9j/verifyshot';
+  let execCalls = 0;
+  const { TOOLS, RUN } = workerCtx({
+    tabs: {
+      query: async () => [{ id: 9, active: true, windowId: 3, title: 'Dashboard', url: 'https://app.example/dash' }],
+      captureVisibleTab: async (wid, opts) => { assert.equal(wid, 3); assert.equal(opts.format, 'jpeg'); return shot; },
+    },
+    windows: { get: async () => ({ id: 3, state: 'normal', focused: true }) },
+    scripting: {
+      executeScript: async ({ target, world, func, args }) => {
+        assert.equal(target.tabId, 9);
+        assert.equal(world, 'MAIN');
+        execCalls += 1;
+        const fn = vm.runInNewContext(`(${func.toString()})`, pageCtx);
+        return [{ result: await fn(...args) }];
+      },
+    },
+  });
+
+  const schema = TOOLS.find((t) => t.name === 'browser_verify');
+  assert.ok(schema, 'browser_verify must be registered in TOOLS');
+  assert.deepEqual(plain(schema.inputSchema.required), []);
+  assert.ok(schema.inputSchema.properties.tab && schema.inputSchema.properties.checks && schema.inputSchema.properties.wait_ms);
+
+  // First call attaches hooks cleanly (and waits wait_ms) without mutating page behavior.
+  const first = await RUN.browser_verify({ wait_ms: 5, checks: [{ selector: 'h1', text: 'Owner Dashboard' }] });
+  assert.equal(first.url, 'https://app.example/dash');
+  assert.equal(first.title, 'Dashboard');
+  assert.equal(first.screenshot, shot);
+  assert.deepEqual(plain(first.images), [shot]);
+  assert.equal(JSON.parse(first.text).screenshot, 'attached');
+  assert.deepEqual(plain(first.dom_checks), [{ selector: 'h1', ok: true, detail: 'matched (Owner Dashboard)' }]);
+
+  // Trigger page runtime errors, console.error, and failed fetches; confirm original behavior is untouched.
+  assert.equal(pageConsole.error('Boom', { code: 500 }, undefined), 'orig-ret');
+  assert.deepEqual(origCalls, [['Boom', { code: 500 }, undefined]]);
+  listeners.error[0]({ message: 'Uncaught ReferenceError: x', filename: 'app.js', lineno: 42 });
+  listeners.error[0]({ target: { tagName: 'SCRIPT', src: 'https://app.example/bad.js' } });
+  listeners.unhandledrejection[0]({ reason: new Error('Promise failed') });
+  assert.equal(await pageCtx.fetch('https://app.example/ok'), okRes);
+  assert.equal(await pageCtx.fetch('https://app.example/api/save', { method: 'POST' }), errRes);
+  await assert.rejects(() => pageCtx.fetch('https://app.example/down'), /ECONNREFUSED/);
+
+  // Second call reuses existing hooks (idempotent) and reports all collected errors + DOM pass/fail matrix.
+  const wrappedFetch = pageCtx.fetch;
+  const second = await RUN.browser_verify({
+    checks: [
+      { selector: 'h1', text: 'Owner Dashboard' },
+      { selector: 'h1', text: 'Missing' },
+      { selector: '#save-btn' },
+      { selector: '.missing' },
+      { selector: '.error-banner', exists: false },
+      { selector: '.present-badge', exists: false },
+      { selector: 'input[type=password]' },
+      { selector: '[[invalid' },
+    ],
+  });
+  assert.equal(execCalls, 2);
+  assert.equal(pageCtx.fetch, wrappedFetch, 'hook attachment must be idempotent');
+  assert.equal(second.console_errors.length, 3);
+  assert.deepEqual(plain(second.console_errors).map((e) => e.type), ['console.error', 'error', 'unhandledrejection']);
+  assert.ok(second.console_errors[0].message.includes('Boom {"code":500} undefined'));
+  assert.equal(second.console_errors[1].source, 'app.js:42');
+  assert.equal(second.failed_requests.length, 3);
+  assert.equal(second.failed_requests[0].url, 'https://app.example/bad.js');
+  assert.deepEqual(plain(second.failed_requests[1]), { url: 'https://app.example/api/save', method: 'POST', status: 500, statusText: 'Server Error' });
+  assert.equal(second.failed_requests[2].status, 0);
+
+  assert.deepEqual(
+    plain(second.dom_checks).map((c) => [c.selector, c.ok]),
+    [
+      ['h1', true],
+      ['h1', false],
+      ['#save-btn', true],
+      ['.missing', false],
+      ['.error-banner', true],
+      ['.present-badge', false],
+      ['input[type=password]', true],
+      ['[[invalid', false],
+    ],
+  );
+  assert.ok(!second.dom_checks[6].detail.includes('super-secret-pw'), 'must never leak password field value');
+});
+
+test('browser_verify inspects a specified background tab without switching focus or capturing a screenshot', async () => {
+  let captured = false;
+  const pageCtx = {
+    window: { addEventListener: () => {} },
+    document: { title: 'BG Tab', querySelectorAll: () => [] },
+    location: { href: 'https://bg.example' },
+    setTimeout,
+  };
+  pageCtx.globalThis = pageCtx;
+  const res = await workerCtx({
+    tabs: {
+      get: async (id) => ({ id, active: false, windowId: 1, title: 'BG Tab', url: 'https://bg.example' }),
+      captureVisibleTab: async () => { captured = true; return 'data:image/jpeg;base64,x'; },
+    },
+    scripting: {
+      executeScript: async ({ func, args }) => [{ result: await vm.runInNewContext(`(${func.toString()})`, pageCtx)(...args) }],
+    },
+  }).RUN.browser_verify({ tab: 42, checks: [{ selector: '.ok' }] });
+  assert.equal(captured, false);
+  assert.equal(res.screenshot, null);
+  assert.equal(res.images, undefined);
+  assert.deepEqual(plain(res.dom_checks), [{ selector: '.ok', ok: false, detail: 'not found' }]);
 });

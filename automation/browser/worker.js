@@ -12,6 +12,29 @@ const TOOLS = [
   tool('browser_type', 'Type into field i of a tab, replacing what it held; enter presses Enter after.', { tab: TAB, i: EL, text: str('What to type.'), enter: { type: 'boolean', description: 'Press Enter after.' } }, ['tab', 'i', 'text', 'enter']),
   tool('browser_js', "Run JavaScript in a tab's page and get the value of its last expression (a promise is awaited).", { tab: TAB, code: str('JavaScript.') }, ['tab', 'code']),
   tool('browser_screenshot', 'See an already visible tab without switching tabs. For background tabs, use browser_read or browser_js.', { tab: TAB }, ['tab'], { lock: 'screen' }),
+  tool(
+    'browser_verify',
+    'Verify a tab in one shot: attaches/reads runtime error & failed fetch hooks, evaluates DOM checks, and captures a screenshot.',
+    {
+      tab: num('Optional tab id; defaults to the active tab.'),
+      checks: {
+        type: 'array',
+        description: 'Optional DOM assertions to evaluate.',
+        items: {
+          type: 'object',
+          properties: {
+            selector: str('CSS selector to query.'),
+            text: str('Optional substring expected in matched element text.'),
+            exists: { type: 'boolean', description: 'Set false to assert the selector matches nothing (default true).' },
+          },
+          required: ['selector'],
+        },
+      },
+      wait_ms: num('Optional milliseconds to wait before reading errors and evaluating checks.'),
+    },
+    [],
+    { lock: 'screen' },
+  ),
   tool('browser_close', 'Close a tab.', { tab: TAB }, ['tab']),
 ];
 const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Tabs stay in the background; never call window.focus(), location.reload() on pages with unsaved state, or native OS dialogs/file pickers, and close tabs you open when done.";
@@ -57,6 +80,97 @@ async function runJs(tab, code) {
   return r?.result;
 }
 
+async function verifyInPage(checks, waitMs) {
+  const KEY = Symbol.for('hive.verify');
+  const push = (arr, item) => { if (arr.length >= 50) arr.shift(); arr.push(item); };
+  let state = globalThis[KEY];
+  if (!state) {
+    state = { console_errors: [], failed_requests: [] };
+    try { Object.defineProperty(globalThis, KEY, { value: state, configurable: true }); }
+    catch { globalThis[KEY] = state; }
+    window.addEventListener('error', (e) => {
+      if (e?.target && e.target !== window) {
+        const url = e.target.src || e.target.href;
+        if (url) push(state.failed_requests, { url: String(url).slice(0, 300), status: 0, error: `${(e.target.tagName || 'resource').toLowerCase()} load error` });
+        return;
+      }
+      push(state.console_errors, { type: 'error', message: String(e?.message || e?.error?.message || 'Script error').slice(0, 500), ...(e?.filename ? { source: `${e.filename}:${e.lineno || 0}` } : {}) });
+    }, true);
+    window.addEventListener('unhandledrejection', (e) => {
+      const r = e?.reason;
+      push(state.console_errors, { type: 'unhandledrejection', message: String(r?.message || r || 'Unhandled promise rejection').slice(0, 500) });
+    });
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      const origErr = console.error;
+      try {
+        console.error = function (...args) {
+          try {
+            const msg = args.map((a) => (a instanceof Error ? a.message || String(a) : typeof a === 'string' ? a : (() => { try { return JSON.stringify(a) ?? String(a); } catch { return String(a); } })())).join(' ').slice(0, 500);
+            push(state.console_errors, { type: 'console.error', message: msg });
+          } catch {}
+          return Reflect.apply(origErr, this, args);
+        };
+      } catch {}
+    }
+    if (typeof globalThis.fetch === 'function') {
+      const origFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = function (...args) {
+          const req = args[0];
+          const url = typeof req === 'string' ? req : (req && typeof req === 'object' && 'url' in req ? String(req.url) : String(req || ''));
+          const method = String((args[1]?.method) || (req && typeof req === 'object' && req.method) || 'GET').toUpperCase();
+          return Reflect.apply(origFetch, this, args).then(
+            (res) => { try { if (res && !res.ok && res.status >= 400) push(state.failed_requests, { url: String(res.url || url).slice(0, 300), method, status: res.status, statusText: String(res.statusText || '') }); } catch {} return res; },
+            (err) => { try { push(state.failed_requests, { url: url.slice(0, 300), method, status: 0, error: String(err?.message || err || 'Network error').slice(0, 200) }); } catch {} throw err; },
+          );
+        };
+      } catch {}
+    }
+  }
+  if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+  const txt = (el) => String((el.innerText ?? el.textContent ?? '') || ('value' in el && el.type !== 'password' ? el.value || '' : '')).trim().replace(/\s+/g, ' ');
+  const dom_checks = (Array.isArray(checks) ? checks : []).map((chk) => {
+    const selector = String(chk?.selector || '');
+    if (!selector) return { selector, ok: false, detail: 'missing selector' };
+    let matches;
+    try { matches = Array.from(document.querySelectorAll(selector)); }
+    catch (e) { return { selector, ok: false, detail: `invalid selector: ${e?.message || e}` }; }
+    const wantExists = chk.exists !== false;
+    const wantText = chk.text !== undefined && chk.text !== null ? String(chk.text) : null;
+    if (!wantExists) {
+      if (wantText !== null && wantText !== '') {
+        const hit = matches.find((el) => txt(el).includes(wantText));
+        return hit ? { selector, ok: false, detail: `expected absent with text ${JSON.stringify(wantText)}` } : { selector, ok: true, detail: 'absent' };
+      }
+      return matches.length === 0 ? { selector, ok: true, detail: 'absent (0 matches)' } : { selector, ok: false, detail: `expected absent, found ${matches.length}` };
+    }
+    if (!matches.length) return { selector, ok: false, detail: 'not found' };
+    if (wantText !== null) {
+      const hit = matches.find((el) => txt(el).includes(wantText));
+      const sample = txt(hit || matches[0]).slice(0, 120);
+      return hit ? { selector, ok: true, detail: `matched (${sample})` } : { selector, ok: false, detail: `found ${matches.length}, text mismatch (got ${JSON.stringify(sample)})` };
+    }
+    const sample = txt(matches[0]).slice(0, 120);
+    return { selector, ok: true, detail: sample ? `found ${matches.length} (${sample})` : `found ${matches.length}` };
+  });
+  return { url: String(location.href || ''), title: String(document.title || ''), console_errors: state.console_errors.slice(), failed_requests: state.failed_requests.slice(), dom_checks };
+}
+
+async function captureVisible(t, required) {
+  if (!t.active) {
+    if (required) throw new Error('This tab is in the background. Use browser_read or browser_js; screenshots never switch the owner’s tabs.');
+    return null;
+  }
+  const w = await chrome.windows?.get?.(t.windowId).catch(() => null);
+  if (w && w.state === 'fullscreen' && !w.focused) {
+    if (required) throw new Error('This window is fullscreen in another Space. Use browser_read or browser_js so screenshots never switch the owner’s screen.');
+    return null;
+  }
+  return required
+    ? chrome.tabs.captureVisibleTab(t.windowId, { format: 'jpeg', quality: 80 })
+    : (chrome.tabs.captureVisibleTab?.(t.windowId, { format: 'jpeg', quality: 80 }).catch(() => null) ?? null);
+}
+
 const RUN = {
   browser_tabs: async () => (await chrome.tabs.query({})).map((t) => `${t.id}${t.active ? ' (front)' : ''}: ${t.title} — ${t.url}`).join('\n'),
   browser_open: async ({ url, tab }) => {
@@ -73,6 +187,7 @@ const RUN = {
       } catch { t = await bgCreate(); }
     } else t = await bgCreate();
     const x = await loaded(t.id);
+    if (chrome.scripting?.executeScript) Promise.resolve(chrome.scripting.executeScript({ target: { tabId: x.id }, world: 'MAIN', func: verifyInPage, args: [[], 0] })).catch(() => {});
     return `Tab ${x.id}: ${x.title}\n${x.url}`;
   },
   browser_read: ({ tab }) => inTab(tab, () => {
@@ -135,10 +250,27 @@ const RUN = {
   browser_js: async ({ tab, code }) => { const v = await runJs(tab, code); return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1); },
   browser_screenshot: async ({ tab }) => {
     const t = await chrome.tabs.get(tab);
-    if (!t.active) throw new Error('This tab is in the background. Use browser_read or browser_js; screenshots never switch the owner’s tabs.');
-    const w = await chrome.windows?.get?.(t.windowId).catch(() => null);
-    if (w && w.state === 'fullscreen' && !w.focused) throw new Error('This window is fullscreen in another Space. Use browser_read or browser_js so screenshots never switch the owner’s screen.');
-    return { text: `${t.title}\n${t.url}`, images: [await chrome.tabs.captureVisibleTab(t.windowId, { format: 'jpeg', quality: 80 })] };
+    return { text: `${t.title}\n${t.url}`, images: [await captureVisible(t, true)] };
+  },
+  browser_verify: async ({ tab, checks, wait_ms } = {}) => {
+    const t = tab
+      ? await chrome.tabs.get(tab)
+      : ((await chrome.tabs.query({ active: true, currentWindow: true })) || [])[0] || ((await chrome.tabs.query({ active: true })) || [])[0];
+    if (!t) throw new Error('No active tab to verify.');
+    const waitMs = Math.min(Math.max(0, Number(wait_ms) || 0), 30_000);
+    const list = Array.isArray(checks) ? checks : [];
+    const [res] = (await chrome.scripting.executeScript({ target: { tabId: t.id }, world: 'MAIN', func: verifyInPage, args: [list, waitMs] })) || [];
+    const page = res?.result || { url: t.url || '', title: t.title || '', console_errors: [], failed_requests: [], dom_checks: [] };
+    const screenshot = await captureVisible(t, false);
+    const summary = {
+      url: page.url || t.url || '',
+      title: page.title || t.title || '',
+      console_errors: page.console_errors || [],
+      failed_requests: page.failed_requests || [],
+      dom_checks: page.dom_checks || [],
+      screenshot: screenshot ? 'attached' : null,
+    };
+    return { ...summary, screenshot, text: JSON.stringify(summary), ...(screenshot ? { images: [screenshot] } : {}) };
   },
   browser_close: async ({ tab }) => { await chrome.tabs.remove(tab); return 'Closed.'; },
 };
