@@ -290,10 +290,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!(catalog))
         }
         ("GET", ["api", "orchestrator"]) if req.q("page") == "recent" => {
-            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX), req.q("folder")));
+            let mut rows = hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id<?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and l.who not in ('context','check','diff') and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id desc limit 25", args!(req.q("before").parse::<i64>().unwrap_or(i64::MAX), req.q("folder")));
             rows.reverse(); Res::json(&json!(rows))
         }
-        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
+        ("GET", ["api", "orchestrator"]) => Res::json(&json!(hive.db.all("select l.*, t.title as task_title from log l left join tasks t on t.id=l.task_id where l.id>?1 and (?2='' or l.request_id in (select id from requests where json_extract(context,'$.folder')=?2)) and l.agent_id=0 and l.who not in ('context','check','diff') and (l.task_id=0 or l.who in ('hive','worker','handoff')) and (l.task_id>0 or l.request_id=0 or coalesce((select agent from requests where id=l.request_id),'')='') order by l.id limit 2000", args!(id_q(&req, "after"), req.q("folder"))))),
         ("GET", ["api", "state"]) => {
             let planning_folders = hive.planning_folders();
             let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
@@ -303,6 +303,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors,
+                (select count(*) from log where task_id=t.id and who='check' and lower(text) like 'pass%') as checks_passed,
+                (select count(*) from log where task_id=t.id and who='check' and lower(text) not like 'pass%') as checks_failed,
+                coalesce((select text from log where task_id=t.id and who='diff' order by id desc limit 1),'') as diff_stat,
+                (select text from log where task_id=t.id and who='context' order by id desc limit 1) as context_inject,
                 (select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,
                 substr(l.text,1,240) as last_log, l.who as last_log_who
                 from tasks t left join agents a on a.id=t.agent_id
@@ -317,6 +321,10 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                         task[key] = json!(ops::summary_text(text));
                     }
                 }
+                task["context_inject"] = task["context_inject"]
+                    .as_str()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or(Value::Null);
             }
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
@@ -490,6 +498,31 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
         ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).map(|r| { if b.get("check_cmd").is_some() || b.get("when").is_some() { ops::set_rule_meta(hive, id(2), &s(&b["check_cmd"]), &b["when"]); } r }), 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
+        ("POST", ["api", "rules", "telemetry"]) => {
+            let ids: Vec<i64> = b["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            let passed = b["passed"].as_bool().unwrap_or(true);
+            let trigger = { let t = s(&b["trigger"]); if t.trim().is_empty() { "on_prompt".into() } else { t } };
+            let (mut tid, mut aid) = (b["task_id"].as_i64().unwrap_or(0), 0i64);
+            if tid > 0 {
+                aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+            } else {
+                let raw = s(&b["session"]);
+                let raw = raw.trim();
+                if !raw.is_empty() {
+                    let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
+                    if let Some(row) = hive.db.get(
+                        "select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)) and t.status='working' order by t.updated desc, t.id desc limit 1",
+                        args!(raw, bare),
+                    ) {
+                        tid = row["id"].as_i64().unwrap_or(0);
+                        aid = row["agent_id"].as_i64().unwrap_or(0);
+                    }
+                }
+            }
+            ops::record_rule_telemetry(hive, &ids, passed);
+            ops::record_context_inject(hive, tid, aid, &trigger, &ids, &s(&b["note"]));
+            Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len()}))
+        }
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),
@@ -1055,18 +1088,6 @@ mod tests {
         assert!(rules.iter().any(|r| r["text"] == "Use A100 not L4"));
         assert!(rules.iter().any(|r| r["text"] == "Use 50% budget"));
 
-        // Immediate instruction ledger: create, dedup, list, mark done.
-        let ibody = json!({"text":"Fix color shift","folder":link_dir.to_string_lossy(),"session":"s1","harness":"antigravity"}).to_string().into_bytes();
-        let i1: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/instructions", &[], &[("authorization", &auth)], &ibody, "127.0.0.1")).body).unwrap();
-        let i2: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/instructions", &[], &[("authorization", &auth)], &ibody, "127.0.0.1")).body).unwrap();
-        assert_eq!(i1["id"], i2["id"]);
-        let iid = i1["id"].as_i64().unwrap();
-        let listed: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/instructions", &[("folder", &real_dir.to_string_lossy()), ("status", "open")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(handle(&hive, req("PATCH", &format!("/api/instructions/{iid}"), &[], &[("authorization", &auth)], br#"{"status":"done","note":"verified"}"#, "127.0.0.1")).status, 200);
-        let after: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/instructions", &[("session", "s1"), ("status", "open")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
-        assert!(after.is_empty());
-
         // Direct session bypasses orchestrator planning and supports per-task HTML dashboard.
         let sbody = json!({"prompt":"Build neural codec","folder":real_dir.to_string_lossy(),"title":"Codec Direct"}).to_string().into_bytes();
         let sres = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &sbody, "127.0.0.1"));
@@ -1340,6 +1361,28 @@ mod tests {
         assert_eq!(st_row["model"], "claude-fable-5-2");
         assert_eq!(st_row["effort"], "high");
         assert!(s(&st_row["progress"]).contains("15m"));
+        // Rule telemetry, context injection, and proof fields flow from POST /api/rules/telemetry -> GET /api/state & task_receipt.
+        let trule = ops::add_rule(&hive, "Run checks before stop", "always check", "").unwrap();
+        let tel_tid = hive.add_task(0, &json!({"title":"Verify proof","mode":"external","agent":"claude:tel-sess"}));
+        hive.log(0, tel_tid, 0, "check", "pass: cargo test");
+        hive.log(0, tel_tid, 0, "check", "fail: clippy");
+        hive.log(0, tel_tid, 0, "diff", "+12 -3 across 1 file");
+        let tel_res = handle(&hive, req("POST", "/api/rules/telemetry", &[], &[("authorization", &auth)], &json!({"rule_ids":[trule],"passed":false,"trigger":"on_prompt","task_id":0,"session":"tel-sess","note":"matched prompt"}).to_string().into_bytes(), "127.0.0.1"));
+        assert_eq!(tel_res.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&tel_res.body).unwrap()["task_id"], tel_tid);
+        let rrow = hive.db.get("select hits, fails, last_hit from rules where id=?", args!(trule)).unwrap();
+        assert_eq!((rrow["hits"].as_i64(), rrow["fails"].as_i64()), (Some(1), Some(1)));
+        assert!(rrow["last_hit"].as_i64().unwrap_or(0) > 0);
+        let state_after: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        let t_entry = state_after["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tel_tid).unwrap();
+        assert_eq!((&t_entry["checks_passed"], &t_entry["checks_failed"], &t_entry["diff_stat"]), (&json!(1), &json!(1), &json!("+12 -3 across 1 file")));
+        assert_eq!(t_entry["context_inject"]["trigger"], "on_prompt");
+        assert_eq!(t_entry["context_inject"]["rule_ids"], json!([trule]));
+        let rec_v = ops::task_receipt(&hive, tel_tid);
+        assert_eq!((&rec_v["checks_passed"], &rec_v["checks_failed"], &rec_v["diff_stat"]), (&json!(1), &json!(1), &json!("+12 -3 across 1 file")));
+        assert_eq!(rec_v["context_inject"]["note"], "matched prompt");
+        let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
+        assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
         std::fs::remove_dir_all(state).ok();
     }
 }
@@ -1404,8 +1447,8 @@ pub mod tools {
             ),
             tool(
                 "rule",
-                "Add, update, replace, or delete scoped owner rules.",
-                json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id")}),
+                "Add, update, replace, or delete scoped owner rules (optional `when` JSON trigger and executable `check_cmd`).",
+                json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}),
                 &["action"],
             ),
             tool(

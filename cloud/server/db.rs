@@ -8,7 +8,7 @@ pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
-create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', at integer, active integer default 1);
+create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, at integer, active integer default 1);
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
@@ -69,6 +69,9 @@ macro_rules! args { ($($x:expr),* $(,)?) => { &[$(serde_json::json!($x)),*][..] 
 
 impl Db {
     pub fn open(path: &str) -> Db {
+        if let Some(p) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).ok();
+        }
         let c = Connection::open(path).expect("open database");
         c.execute_batch("pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
@@ -90,6 +93,9 @@ impl Db {
             "alter table tokens add column node_id text default ''",
             "alter table rules add column check_cmd text default ''",
             "alter table rules add column when_json text default ''",
+            "alter table rules add column hits integer default 0",
+            "alter table rules add column fails integer default 0",
+            "alter table rules add column last_hit integer default 0",
         ] {
             c.execute_batch(sql).ok();
         }
@@ -360,15 +366,28 @@ pub mod memory {
     }
 
     pub fn sync_fts(db: &Db) {
-        let n = |q| db.get(q, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-        if n("select count(*) as n from memory") == n("select count(*) as n from memory_fts") {
+        let mut want: Vec<(String, String, String, String)> = db
+            .all("select * from memory", &[])
+            .into_iter()
+            .map(|r| {
+                let t = s(&r["tier"]);
+                let rid = if t == "profile" { s(&r["key"]) } else { r["id"].as_i64().unwrap_or(0).to_string() };
+                (t, rid, s(&r["key"]), fts_body(&r))
+            })
+            .collect();
+        let mut have: Vec<(String, String, String, String)> = db
+            .all("select tier, ref_id, key_or_host, body from memory_fts", &[])
+            .into_iter()
+            .map(|r| (s(&r["tier"]), s(&r["ref_id"]), s(&r["key_or_host"]), s(&r["body"])))
+            .collect();
+        want.sort();
+        have.sort();
+        if want == have {
             return;
         }
         db.run("delete from memory_fts", &[]);
-        for r in db.all("select * from memory", &[]) {
-            let t = s(&r["tier"]);
-            let rid = if t == "profile" { s(&r["key"]) } else { r["id"].as_i64().unwrap_or(0).to_string() };
-            index_row(db, &t, &rid, &s(&r["key"]), &fts_body(&r));
+        for (t, rid, k, b) in want {
+            db.run("insert into memory_fts(tier, ref_id, key_or_host, body) values(?,?,?,?)", args!(t, rid, k, b));
         }
     }
 
@@ -547,42 +566,38 @@ pub mod memory {
         if fq.is_empty() {
             return vec![];
         }
+        let scan = (limit * 3).min(100);
         let hits = if tier.is_empty() {
-            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? order by score limit ?", args!(fq, limit))
+            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? order by score limit ?", args!(fq, scan))
         } else {
-            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? and tier=? order by score limit ?", args!(fq, tier, limit))
+            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? and tier=? order by score limit ?", args!(fq, tier, scan))
         };
         hits.into_iter()
-            .map(|h| {
+            .filter_map(|h| {
                 let rid = s(&h["ref_id"]);
                 match s(&h["tier"]).as_str() {
-                    "profile" => json!({"tier":"profile","key":h["key_or_host"],"value":h["body"]}),
+                    "profile" => Some(json!({"tier":"profile","key":h["key_or_host"],"value":h["body"]})),
                     "contact" => db
-                        .get(
-                            "select * from memory where id=? and tier='contact'",
-                            args!(rid.parse::<i64>().unwrap_or(0)),
-                        )
+                        .get("select * from memory where id=? and tier='contact'", args!(rid.parse::<i64>().unwrap_or(0)))
                         .map(|r| {
                             let mut c = contact_json(&r);
                             c["tier"] = json!("contact");
                             c
-                        })
-                        .unwrap_or(h),
+                        }),
                     "playbook" => db
                         .get(
-                            "select * from memory where id=? and tier='playbook'",
-                            args!(rid.parse::<i64>().unwrap_or(0)),
+                            "select * from memory where id=? and tier='playbook' and fails < ?",
+                            args!(rid.parse::<i64>().unwrap_or(0), STALE_FAILS),
                         )
                         .map(|r| {
                             let mut p = playbook_json(&r);
                             p["tier"] = json!("playbook");
-                            p["stale"] = json!(p["fails"].as_i64().unwrap_or(0) >= STALE_FAILS);
                             p
-                        })
-                        .unwrap_or(h),
-                    _ => h,
+                        }),
+                    _ => Some(h),
                 }
             })
+            .take(limit as usize)
             .collect()
     }
 
@@ -729,8 +744,14 @@ pub mod memory {
             assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 1);
             report_playbook(&db, pid, false).unwrap();
             assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 0);
+            assert_eq!(search(&db, "assignments canvas", "playbook", 10).len(), 0);
             report_playbook(&db, pid, true).unwrap();
             assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 1);
+            assert_eq!(search(&db, "assignments canvas", "playbook", 10).len(), 1);
+            // Count-preserving drift in memory_fts must be detected and repaired by sync_fts.
+            db.run("update memory set value='999 Oak Rd, Madison WI' where tier='profile' and key='home_address'", &[]);
+            sync_fts(&db);
+            assert!(search(&db, "999 Oak", "profile", 5).iter().any(|h| h["key"] == "home_address"));
         }
     }
 }
@@ -852,7 +873,7 @@ pub mod ops {
             return ex["id"].as_i64().unwrap_or(0);
         }
         let title = format!("Weekly tech-debt & dead-code sweep ({slug})");
-        let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules), delete text restating code, and convert mechanically enforceable rules into types, lints, tests, or executable Hive rule check_cmd predicates; (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
+        let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules) and active Hive rules with hits=0 for /no-prose deletion, delete text restating code, and promote repeated gate/call_loops/denied/session_state failures into deterministic check_cmd / when_json rules (or types/lints/tests); (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
         let t = now();
         let st = if run_now { "open" } else { "done" };
         hive.db.run(
@@ -943,7 +964,7 @@ pub mod ops {
         let eff_proj = resolve_project(hive, folder, project);
         let mut rows: Vec<Value> = hive
             .db
-            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json from rules where active=1 order by id", &[])
+            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit from rules where active=1 order by id", &[])
             .into_iter()
             .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
             .collect();
@@ -1153,12 +1174,44 @@ pub mod ops {
         used
     }
 
+    pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
+        let ts = now();
+        let mut changed = false;
+        for &id in ids {
+            if id > 0 {
+                hive.db.run(
+                    "update rules set hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?",
+                    args!(i64::from(!passed), ts, id),
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            hive.bump();
+        }
+    }
+
+    pub fn record_context_inject(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {
+        hive.log(
+            agent_id,
+            task_id,
+            0,
+            "context",
+            &json!({"trigger": trigger, "rule_ids": rule_ids, "note": short(note.trim(), 400)}).to_string(),
+        );
+    }
+
     pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
         let aid = hive.db.get("select agent_id, at, updated, status from tasks where id=?", args!(task_id)).unwrap_or(json!({}));
         let agent_id = aid["agent_id"].as_i64().unwrap_or(0);
         let calls = hive.db.get("select count(*) as total, sum(case when status='failed' then 1 else 0 end) as errors from calls where agent_id=? and ?>0", args!(agent_id, agent_id)).unwrap_or(json!({}));
         let tool_logs = hive.db.get("select count(*) as total from log where task_id=? and who in ('tool-item','command')", args!(task_id)).unwrap_or(json!({}));
         let aprs = hive.db.get("select sum(case when status='used' then 1 else 0 end) as used, sum(case when status='pending' then 1 else 0 end) as pending from approvals where task_id=?", args!(task_id)).unwrap_or(json!({}));
+        let checks = hive.db.get("select sum(case when lower(text) like 'pass%' then 1 else 0 end) as passed, sum(case when lower(text) like 'pass%' then 0 else 1 end) as failed from log where task_id=? and who='check'", args!(task_id)).unwrap_or(json!({}));
+        let diff_stat = hive.db.get("select text from log where task_id=? and who='diff' order by id desc limit 1", args!(task_id)).map(|r| s(&r["text"])).unwrap_or_default();
+        let context_inject = hive.db.get("select text from log where task_id=? and who='context' order by id desc limit 1", args!(task_id))
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok())
+            .unwrap_or(Value::Null);
         let elapsed_s = ((aid["updated"].as_i64().unwrap_or(0) - aid["at"].as_i64().unwrap_or(0)).max(0)) / 1000;
         json!({
             "task_id": task_id,
@@ -1167,6 +1220,10 @@ pub mod ops {
             "tool_errors": calls["errors"].as_i64().unwrap_or(0),
             "approvals_used": aprs["used"].as_i64().unwrap_or(0),
             "approvals_pending": aprs["pending"].as_i64().unwrap_or(0),
+            "checks_passed": checks["passed"].as_i64().unwrap_or(0),
+            "checks_failed": checks["failed"].as_i64().unwrap_or(0),
+            "diff_stat": diff_stat,
+            "context_inject": context_inject,
             "elapsed_sec": elapsed_s,
         })
     }
@@ -1776,13 +1833,13 @@ button.alt{background:#25211d;color:#f6f1e6;border:1px solid #3a342e}button:disa
 .badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#25211d;color:#b5ada0}.ok{background:#193124;color:#57d18c}
 #msg{margin-top:10px;color:#f0b43a;font-size:13px;min-height:18px}
 </style><h2>Voice Dictation · NVIDIA Parakeet</h2>
-<p>Fast, private speech-to-text anywhere — inside Hive, in the <b>fn</b> floating bar, on your phone, or with <b>fn+Shift</b> in any Mac app. Changes save automatically across all your devices.</p>
+<p>Fast, private speech-to-text anywhere — inside Hive, in the <b>fn+Shift</b> floating bar, on your phone, or with a single <b>fn</b> tap in any Mac app. Changes save automatically across all your devices.</p>
 <div class=card><b>Where should voice run?</b>
 <label class=opt><input type=radio name=run_on value=auto><span><b>Automatic (Recommended)</b><small>Fast on this computer when installed, or on your Hive server from your phone and browser</small></span></label>
 <label class=opt><input type=radio name=run_on value=vm><span><b>Hive Server (Shared across Desktop &amp; Phone)</b><small>One setup serves your Mac, PC, browser, and phone with zero extra space on your devices</small></span></label>
 <label class=opt><input type=radio name=run_on value=local><span><b>This Computer Only</b><small>Runs completely offline right on your Mac or PC</small></span></label>
 <label class=opt><input type=radio name=run_on value=mobile><span><b>Phone First</b><small>Uses on-device voice on mobile when available, otherwise falls back to your Hive server</small></span></label></div>
-<div class=card><b>Dictate in any app (fn + Shift on Mac)</b>
+<div class=card><b>Dictate in any app (fn key on Mac)</b>
 <label class=opt><input type=checkbox id=auto_paste><span><b>Paste automatically where your cursor is</b><small>Switch windows freely while speaking and while it finishes transcribing</small></span></label>
 <label class=opt><input type=checkbox id=copy_clipboard><span><b>Keep a copy on your clipboard</b><small>Lets you paste again anytime with ⌘V</small></span></label></div>
 <div class=card><div class=row><div><b>Shared Server Voice Model</b><div><small style=color:#9a9285>Powers dictation on your phone, browser, and any connected computer</small></div></div><span id=vm-badge class=badge>Checking…</span></div>
@@ -1805,7 +1862,7 @@ load();
     }
 
     fn save_parakeet(hive: &Hive) -> Result<Value, String> {
-        save_app(hive, &json!({"slug": "parakeet-voice", "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "description": "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn bar, mobile & fn+Shift dictation.", "html": parakeet_html()}))
+        save_app(hive, &json!({"slug": "parakeet-voice", "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "description": "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn+Shift bar, mobile & fn-key dictation.", "html": parakeet_html()}))
     }
 
     pub fn voice_settings(hive: &Hive) -> Value {

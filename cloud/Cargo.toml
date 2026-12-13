@@ -6,10 +6,6 @@ version.workspace = true
 [lib]
 path = "lib.rs"
 
-[[test]]
-name = "harness"
-path = "harness.rs"
-
 [features]
 default = []
 p2p = ["dep:iroh", "dep:iroh-mainline-address-lookup", "dep:tokio", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls"]

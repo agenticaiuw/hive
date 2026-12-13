@@ -618,6 +618,150 @@ pub mod mcp {
     }
 }
 
+pub mod rules {
+    use serde_json::Value;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub fn glob_matches(glob: &str, path: &str) -> bool {
+        let (g, p) = (glob.trim().replace('\\', "/"), path.trim().replace('\\', "/"));
+        if g.is_empty() || g == "*" { return true; }
+        if p.is_empty() { return false; }
+        let (gb, pb) = (g.as_bytes(), p.as_bytes());
+        let (mut gi, mut pi, mut star_g, mut star_p) = (0usize, 0usize, None, 0usize);
+        while pi < pb.len() {
+            if gi < gb.len() && (gb[gi] == b'?' || gb[gi].eq_ignore_ascii_case(&pb[pi])) {
+                gi += 1; pi += 1;
+            } else if gi < gb.len() && gb[gi] == b'*' {
+                while gi < gb.len() && gb[gi] == b'*' { gi += 1; }
+                star_g = Some(gi); star_p = pi;
+            } else if let Some(sg) = star_g {
+                star_p += 1; pi = star_p; gi = sg;
+            } else { return false; }
+        }
+        while gi < gb.len() && gb[gi] == b'*' { gi += 1; }
+        gi == gb.len()
+    }
+
+    pub fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str) -> bool {
+        let raw = r["when_json"].as_str().unwrap_or("").trim();
+        let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
+        let Some(obj) = w.as_object() else { return true };
+        if let Some(ev) = obj.get("event").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
+            if !ev.split('|').any(|e| e.trim().eq_ignore_ascii_case(event)) { return false; }
+        }
+        if let Some(glob) = obj.get("path_glob").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
+            if !glob_matches(glob, target_path) { return false; }
+        }
+        if let Some(kws) = obj.get("keywords").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            if !prompt_low.is_empty() && !kws.iter().filter_map(Value::as_str).any(|k| !k.is_empty() && prompt_low.contains(&k.to_lowercase())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_protected_path(path: &str) -> bool {
+        let base = Path::new(path.trim()).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        matches!(base, "SPECS.md" | "AGENTS.md")
+    }
+
+    pub fn is_destructive_shell(cmd: &str) -> Option<&'static str> {
+        let low = cmd.to_ascii_lowercase();
+        if low.contains("rm -rf /") || low.contains("rm -rf ~") || low.contains("rm -rf ..") { return Some("destructive rm -rf"); }
+        if low.contains("git push") && (low.contains(" --force") || low.contains(" -f ")) { return Some("force git push"); }
+        if low.contains("drop table") || low.contains("drop database") { return Some("destructive SQL drop"); }
+        None
+    }
+
+    pub fn is_verify_command(cmd: &str) -> bool {
+        let low = cmd.to_ascii_lowercase();
+        ["cargo test", "cargo check", "cargo clippy", "cargo build", "swiftc", "chat.test.sh", "node --test", "npm test", "pytest", "go test", "dotnet build", "dotnet test", "jest", "vitest", "privacy.test.mjs", "browser.test.cjs", "browser_read", "browser_screenshot", "mac_screenshot"]
+            .iter().any(|k| low.contains(k))
+    }
+
+    pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), String> {
+        let mut c = if cfg!(windows) {
+            let mut p = Command::new("cmd"); p.args(["/C", cmd]); p
+        } else {
+            let mut p = Command::new("sh"); p.args(["-c", cmd]); p
+        };
+        let mut child = c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    let out = child.wait_with_output().ok();
+                    if st.success() { return Ok(()); }
+                    let err = out.map(|o| {
+                        let se = String::from_utf8_lossy(&o.stderr);
+                        if !se.trim().is_empty() { se.into_owned() } else { String::from_utf8_lossy(&o.stdout).into_owned() }
+                    }).unwrap_or_default();
+                    return Err(err.trim().chars().take(400).collect());
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill(); let _ = child.wait();
+                    return Err(format!("check_cmd timed out after {timeout_secs}s"));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    pub fn bloat_report(folder: &str) -> Option<String> {
+        let (mut added, mut deleted, mut biggest) = (0usize, 0usize, None::<(String, usize)>);
+        if let Ok(o) = Command::new("git").args(["-C", folder, "diff", "HEAD", "--shortstat"]).output() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let num = |kw: &str| s.split(',').find(|p| p.contains(kw)).and_then(|p| p.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            added += num("insertion"); deleted += num("deletion");
+        }
+        if let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
+            for rel in String::from_utf8_lossy(&o.stdout).lines().take(200) {
+                let low = rel.to_ascii_lowercase();
+                if low.ends_with(".lock") || low.ends_with("-lock.json") || low.contains(".min.") || low.starts_with(".hive/") { continue; }
+                let path = Path::new(folder).join(rel);
+                if std::fs::metadata(&path).is_ok_and(|m| !m.is_file() || m.len() > 512 * 1024) { continue; }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if bytes.iter().take(1024).any(|&b| b == 0) { continue; }
+                    let lines = bytes.iter().filter(|&&b| b == b'\n').count() + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
+                    added += lines;
+                    if biggest.as_ref().is_none_or(|(_, n)| lines > *n) { biggest = Some((rel.into(), lines)); }
+                }
+            }
+        }
+        let max_new = biggest.as_ref().map(|(_, n)| *n).unwrap_or(0);
+        if (added > 250 && added > deleted.saturating_mul(4)) || max_new > 300 {
+            let extra = biggest.filter(|(_, n)| *n > 200).map(|(f, n)| format!(" (largest new file `{f}`: {n} lines)")).unwrap_or_default();
+            return Some(format!("Anti-bloat guard: +{added} / -{deleted} uncommitted lines{extra}. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests."));
+        }
+        None
+    }
+
+    pub fn diff_risk_tier(folder: &str) -> (u8, String, Vec<String>) {
+        let Ok(o) = Command::new("git").args(["-C", folder, "diff", "HEAD", "--numstat"]).output() else { return (0, String::new(), vec![]); };
+        let (mut added, mut deleted, mut files, mut sensitive) = (0usize, 0usize, Vec::new(), false);
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut cols = line.split('\t');
+            let a = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let d = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let Some(f) = cols.next().filter(|s| !s.is_empty()) else { continue };
+            added += a; deleted += d;
+            let low = f.to_ascii_lowercase();
+            if is_protected_path(f) || ["db.rs", "p2p", "auth", "cred", "vm.rs", "migration", ".github/workflows"].iter().any(|k| low.contains(k)) {
+                sensitive = true;
+            }
+            files.push(f.to_string());
+        }
+        if files.is_empty() { return (0, String::new(), files); }
+        let stat = format!("+{} -{} across {} file{}", added, deleted, files.len(), if files.len() == 1 { "" } else { "s" });
+        let tier = if sensitive || (added + deleted > 250 && files.len() >= 5) { 2 } else if added + deleted <= 80 && files.len() <= 3 && files.iter().all(|f| f.ends_with(".md") || f.ends_with(".txt")) { 0 } else { 1 };
+        (tier, stat, files)
+    }
+}
+
 pub mod sync {
     use serde_json::{json, Value};
     use std::path::Path;

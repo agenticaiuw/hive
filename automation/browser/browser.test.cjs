@@ -5,7 +5,7 @@ const vm = require('node:vm');
 
 const code = f => readFileSync(`${__dirname}/${f}`, 'utf8');
 const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
-const handlers = (tabs) => vm.runInNewContext(`${workerSrc}\nRUN`, { chrome: { tabs }, setTimeout });
+const handlers = (tabs, windows) => vm.runInNewContext(`${workerSrc}\nRUN`, { chrome: { tabs, windows }, setTimeout });
 
 const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ answers = {}, fetch } = {}) {
@@ -28,15 +28,34 @@ function hive({ answers = {}, fetch } = {}) {
   return { lib, seen, stored };
 }
 
-test('background screenshots never select or capture another tab', async () => {
+test('background screenshots never select or capture another tab or fullscreen Space', async () => {
   await assert.rejects(handlers({ get: async () => ({ active: false }) }).browser_screenshot({ tab: 12 }), /background/);
+  await assert.rejects(
+    handlers({ get: async () => ({ active: true, windowId: 7 }) }, { get: async () => ({ state: 'fullscreen', focused: false }) }).browser_screenshot({ tab: 12 }),
+    /Space/,
+  );
 });
 
-test('new agent tabs open in the background', async () => {
+test('new agent tabs open in the background and prefer non-fullscreen windows', async () => {
+  await handlers(
+    {
+      create: async (o) => { assert.equal(o.active, false); assert.equal(o.windowId, 2); return { id: 12 }; },
+      get: async () => ({ id: 12, status: 'complete', active: false }),
+    },
+    { getAll: async () => [{ id: 1, state: 'fullscreen' }, { id: 2, state: 'normal' }] },
+  ).browser_open({ tab: 0, url: 'https://example.com' });
   await handlers({
-    create: async (o) => { assert.equal(o.active, false); return { id: 12 }; },
-    get: async () => ({ id: 12, status: 'complete' }),
-  }).browser_open({ tab: 0, url: 'https://example.com' });
+    get: async () => ({ id: 12, status: 'complete', active: false }),
+    update: async (id, o) => { assert.equal(id, 12); assert.equal(o.active, false); return { id: 12 }; },
+  }).browser_open({ tab: 12, url: 'https://example.com/2' });
+});
+
+test('background browser_type, browser_type_password, and iframe runJs never steal OS focus', () => {
+  const src = code('worker.js');
+  const pw = src.slice(src.indexOf('browser_type_password:'), src.indexOf('browser_js:'));
+  assert.ok(!pw.includes('.focus('), 'browser_type_password must not call focus()');
+  assert.ok(src.includes('w.focus = () => {}') && src.includes("querySelectorAll('iframe')"), 'runJs must suppress focus/dialogs in top window and iframes');
+  assert.ok(src.includes('if (document.hasFocus()) el.scrollIntoView'), 'browser_click must skip scrollIntoView in background tabs');
 });
 
 test('P2P pairing ticket pairs over Iroh WASM and saves canonical iroh:// server', async () => {

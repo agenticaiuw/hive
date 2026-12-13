@@ -14,7 +14,7 @@ const TOOLS = [
   tool('browser_screenshot', 'See an already visible tab without switching tabs. For background tabs, use browser_read or browser_js.', { tab: TAB }, ['tab'], { lock: 'screen' }),
   tool('browser_close', 'Close a tab.', { tab: TAB }, ['tab']),
 ];
-const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Tabs you open stay in the background; close them when done.";
+const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Tabs stay in the background; never call window.focus(), location.reload() on pages with unsaved state, or native OS dialogs/file pickers, and close tabs you open when done.";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;
 const withTimeout = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms))]);
@@ -29,14 +29,30 @@ async function loaded(tab) {
 }
 
 async function runJs(tab, code) {
+  // Never let agent scripts (including inside same-origin iframes) steal OS focus or pop native dialogs in background tabs.
+  const runGuarded = async (c) => {
+    const saved = [];
+    if (!document.hasFocus()) {
+      const wins = [window, ...Array.from(document.querySelectorAll('iframe'), (f) => { try { return f.contentWindow; } catch { return null; } }).filter(Boolean)];
+      for (const w of wins) try {
+        const ef = w.HTMLElement.prototype.focus;
+        saved.push([w, w.focus, ef, w.alert, w.confirm, w.prompt]);
+        w.focus = () => {}; w.alert = () => {}; w.confirm = () => false; w.prompt = () => null;
+        w.HTMLElement.prototype.focus = function(o) { return ef.call(this, Object.assign({ preventScroll: true }, o || {})); };
+      } catch {}
+    }
+    try { return { value: await (0, eval)(c) }; }
+    catch (e) { return { error: String(e?.message || e) }; }
+    finally { for (const [w, wf, ef, a, cf, p] of saved) try { w.focus = wf; w.HTMLElement.prototype.focus = ef; w.alert = a; w.confirm = cf; w.prompt = p; } catch {} }
+  };
   try { await chrome.userScripts.getScripts(); } catch {
-    const [r] = await chrome.scripting.executeScript({ target: { tabId: tab }, world: 'ISOLATED', func: async (c) => { try { return { value: await (0, eval)(c) }; } catch (e) { return { error: String(e?.message || e) }; } }, args: [code] })
+    const [r] = await chrome.scripting.executeScript({ target: { tabId: tab }, world: 'ISOLATED', func: runGuarded, args: [code] })
       .catch((e) => { throw new Error(`${e.message}. Turning on "Allow user scripts" for Hive in chrome://extensions lets it run here.`); });
     if (r?.error || r?.result?.error) throw new Error(String(r.error || r.result.error));
     if (!r?.result) throw new Error('The browser returned no JavaScript execution result.');
     return r.result.value;
   }
-  const [r] = await chrome.userScripts.execute({ target: { tabId: tab }, js: [{ code }], world: 'USER_SCRIPT' });
+  const [r] = await chrome.userScripts.execute({ target: { tabId: tab }, js: [{ code: `return (${runGuarded})(${JSON.stringify(code)}).then(r => { if (r.error) throw new Error(r.error); return r.value; });` }], world: 'USER_SCRIPT' });
   if (r?.error) throw new Error(r.error);
   return r?.result;
 }
@@ -44,9 +60,18 @@ async function runJs(tab, code) {
 const RUN = {
   browser_tabs: async () => (await chrome.tabs.query({})).map((t) => `${t.id}${t.active ? ' (front)' : ''}: ${t.title} — ${t.url}`).join('\n'),
   browser_open: async ({ url, tab }) => {
+    const bgCreate = async () => {
+      const wins = await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null);
+      const normal = wins?.find((w) => w.state !== 'fullscreen');
+      return chrome.tabs.create(normal ? { url, active: false, windowId: normal.id } : { url, active: false });
+    };
     let t;
-    if (tab) { try { t = await chrome.tabs.update(tab, { url }); } catch { t = await chrome.tabs.create({ url, active: false }); } }
-    else t = await chrome.tabs.create({ url, active: false });
+    if (tab) {
+      try {
+        const cur = await chrome.tabs.get(tab).catch(() => null);
+        t = await chrome.tabs.update(tab, cur?.active ? { url } : { url, active: false });
+      } catch { t = await bgCreate(); }
+    } else t = await bgCreate();
     const x = await loaded(t.id);
     return `Tab ${x.id}: ${x.title}\n${x.url}`;
   },
@@ -68,7 +93,7 @@ const RUN = {
   browser_click: ({ tab, i }) => inTab(tab, (i) => {
     const el = document.querySelector(`[data-hive="${i}"]`);
     if (!el) return `There's no element ${i} now: read the page again.`;
-    el.scrollIntoView({ block: 'center' });
+    if (document.hasFocus()) el.scrollIntoView({ block: 'center' });
     for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
     el.click(); return 'Clicked.';
   }, [i]),
@@ -79,10 +104,11 @@ const RUN = {
     const el = hit.matches(field) ? hit : hit.querySelector(field);
     if (!el) return `Element ${i} isn't a text field.`;
     const shown = () => (el.isContentEditable ? el.innerText : el.value);
-    el.focus();
-    if (el.isContentEditable) document.execCommand('selectAll'); else el.select();
-    document.execCommand(text ? 'insertText' : 'delete', false, text);
-    if (shown() !== text && !el.isContentEditable) {
+    if (el.isContentEditable) {
+      el.focus({ preventScroll: true });
+      document.execCommand('selectAll');
+      document.execCommand(text ? 'insertText' : 'delete', false, text);
+    } else {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, text);
       el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -101,7 +127,7 @@ const RUN = {
       if (!['https:', 'http:'].includes(location.protocol) || location.hostname.toLowerCase() !== exp) throw new Error('The tab is not on the requested login site.');
       const el = document.querySelector(`[data-hive="${i}"]`);
       if (!(el instanceof HTMLInputElement) || el.type !== 'password') throw new Error('Read the page again and select a password field.');
-      el.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, password);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, password);
       el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'Filled the saved password.';
     }, [i, site, password]);
@@ -110,6 +136,8 @@ const RUN = {
   browser_screenshot: async ({ tab }) => {
     const t = await chrome.tabs.get(tab);
     if (!t.active) throw new Error('This tab is in the background. Use browser_read or browser_js; screenshots never switch the owner’s tabs.');
+    const w = await chrome.windows?.get?.(t.windowId).catch(() => null);
+    if (w && w.state === 'fullscreen' && !w.focused) throw new Error('This window is fullscreen in another Space. Use browser_read or browser_js so screenshots never switch the owner’s screen.');
     return { text: `${t.title}\n${t.url}`, images: [await chrome.tabs.captureVisibleTab(t.windowId, { format: 'jpeg', quality: 80 })] };
   },
   browser_close: async ({ tab }) => { await chrome.tabs.remove(tab); return 'Closed.'; },
@@ -192,7 +220,11 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => 
   if (frameId) return; loop();
   for (const { css, js } of await pageCode(url)) {
     const red = js?.match(/^\/\/ hive-redirect: (\/\S*|\/) (\/\S*)$/m);
-    if (red && new URL(url).pathname === red[1]) { await chrome.tabs.update(tabId, { url: new URL(red[2], url).href }).catch(() => {}); return; }
+    if (red && new URL(url).pathname === red[1]) {
+      const cur = await chrome.tabs.get(tabId).catch(() => null);
+      await chrome.tabs.update(tabId, cur?.active ? { url: new URL(red[2], url).href } : { url: new URL(red[2], url).href, active: false }).catch(() => {});
+      return;
+    }
     if (css) chrome.scripting.insertCSS({ target: { tabId }, css }).catch(() => {});
   }
 });

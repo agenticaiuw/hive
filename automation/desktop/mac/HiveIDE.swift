@@ -98,12 +98,23 @@ struct ProviderInfo: Identifiable {
 }
 struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
+private func hiveTriggerLabel(_ raw: String) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "pre_tool", "pretooluse", "before_edit": return "before edit"
+    case "on_prompt", "userpromptsubmit", "prompt": return "on prompt"
+    case "before_commit", "pre_commit": return "before commit"
+    case "after_compact", "precompact": return "after compact"
+    case "session_start", "sessionstart": return "session start"
+    case let s: return s.replacingOccurrences(of: "_", with: " ")
+    }
+}
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
     var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0
+    var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = []
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = parts.first else { return "" }
@@ -125,6 +136,45 @@ struct TaskItem: Identifiable, Equatable {
     }
     var groupKey: String { sessionKey ?? "t\(id)" }
     var receipt: String { toolCalls > 0 ? "\(toolCalls) tool\(toolCalls == 1 ? "" : "s") · \(toolErrors) error\(toolErrors == 1 ? "" : "s")" : "" }
+    var proofStrip: (line: String, help: String) {
+        var parts: [String] = [], help: [String] = []
+        if toolCalls > 0 {
+            let err = toolErrors > 0 ? " (\(toolErrors) error\(toolErrors == 1 ? "" : "s"))" : ""
+            let s = "\(toolCalls) tool\(toolCalls == 1 ? "" : "s")\(err)"
+            parts.append(s); help.append(s)
+        }
+        if checksPassed > 0 || checksFailed > 0 {
+            if checksPassed > 0 && checksFailed > 0 {
+                parts.append("\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed · \(checksFailed) failed")
+                help.append("Checks: \(checksPassed) passed, \(checksFailed) failed")
+            } else if checksPassed > 0 {
+                let s = "\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed"
+                parts.append(s); help.append("Checks: \(checksPassed) passed")
+            } else {
+                let s = "\(checksFailed) check\(checksFailed == 1 ? "" : "s") failed"
+                parts.append(s); help.append("Checks: \(checksFailed) failed")
+            }
+        }
+        let diff = diffStat.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !diff.isEmpty {
+            parts.append(diff.components(separatedBy: " across ").first ?? diff)
+            help.append("Diff: \(diff)")
+        }
+        let trig = hiveTriggerLabel(contextInjectTrigger)
+        let note = contextInjectNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !contextInjectRules.isEmpty {
+            parts.append("\(contextInjectRules.count) rule\(contextInjectRules.count == 1 ? "" : "s") injected" + (trig.isEmpty ? "" : " (\(trig))"))
+            let ids = contextInjectRules.map { "R\($0)" }.joined(separator: ", ")
+            help.append("Injected rules: \(ids)" + (trig.isEmpty ? "" : " (\(trig))"))
+        } else if !trig.isEmpty {
+            parts.append("context injected (\(trig))")
+            help.append("Trigger: \(trig)")
+        } else if !note.isEmpty {
+            parts.append(note)
+        }
+        if !note.isEmpty { help.append(note) }
+        return (parts.joined(separator: " · "), help.joined(separator: "\n"))
+    }
 }
 struct ApprovalItem: Identifiable, Equatable {
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
@@ -144,7 +194,40 @@ struct ObjectItem: Identifiable, Equatable {
     }
 }
 struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
-struct RuleItem: Identifiable, Equatable { let id: Int; let text, scope, code: String; var checkCmd = "", whenJson = ""; var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
+struct RuleItem: Identifiable, Equatable {
+    let id: Int; let text, scope, code: String
+    var checkCmd = "", whenJson = ""; var hits = 0, fails = 0
+    var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var triggers: [String] {
+        var out: [String] = []
+        let add: (String) -> Void = { s in if !s.isEmpty && !out.contains(s) { out.append(s) } }
+        if !checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { add("check script") }
+        let raw = whenJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty {
+            let before = out.count
+            if let data = raw.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let ev = obj["event"] as? String {
+                    for p in ev.split(separator: "|") {
+                        let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty && t != "*" { add(hiveTriggerLabel(t)) }
+                    }
+                }
+                if let g = (obj["path_glob"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty && g != "*" {
+                    add("path: \(g)")
+                }
+                if let kws = obj["keywords"] as? [String] {
+                    let clean = kws.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !clean.isEmpty { add("kw: " + clean.prefix(2).joined(separator: ", ") + (clean.count > 2 ? " +\(clean.count - 2)" : "")) }
+                }
+                if out.count == before && obj.keys.contains(where: { !["event", "path_glob", "keywords"].contains($0) }) { add("triggered") }
+            } else {
+                add("triggered")
+            }
+        }
+        if out.isEmpty && !isExtension { add("always") }
+        return out
+    }
+}
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
 // An installed app or a Marketplace entry: the server gives both the same shape.
@@ -471,6 +554,10 @@ final class IdeStore: ObservableObject {
                 if let ts = v["tasks"] as? [[String: Any]] {
                     let next = ts.map { r in
                         func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
+                        let ci = (r["context_inject"] as? [String: Any])
+                            ?? ((r["context_inject"] as? String).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                            ?? [:]
+                        let ciRules = (ci["rule_ids"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
                         return TaskItem(
                             id: r["id"] as? Int ?? 0, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
@@ -481,7 +568,10 @@ final class IdeStore: ObservableObject {
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                             agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0
+                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0,
+                            checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
+                            diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                            contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "", contextInjectRules: ciRules
                         )
                     }
                     if next != tasks { tasks = next }
@@ -523,7 +613,7 @@ final class IdeStore: ObservableObject {
                 now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
             }
             if page == .rules || searching, let rs = await api("GET", "/api/rules") as? [[String: Any]] {
-                let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "", code: $0["code"] as? String ?? "", checkCmd: $0["check_cmd"] as? String ?? "", whenJson: $0["when_json"] as? String ?? "") }
+                let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map { RuleItem(id: $0["id"] as? Int ?? 0, text: $0["text"] as? String ?? "", scope: $0["scope"] as? String ?? "", code: $0["code"] as? String ?? "", checkCmd: $0["check_cmd"] as? String ?? "", whenJson: $0["when_json"] as? String ?? "", hits: ($0["hits"] as? NSNumber)?.intValue ?? 0, fails: ($0["fails"] as? NSNumber)?.intValue ?? 0) }
                 if next != rules { rules = next }
             }
             if page == .knowledge || searching, let m = await api("GET", "/api/memory") as? [String: Any] {
@@ -2920,18 +3010,41 @@ struct RulesPage: View {
     }
 
     private func ruleCard(_ r: RuleItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let trigs = r.triggers, hasCheck = !r.checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("R\(r.id)").font(mono(11)).foregroundStyle(Ink.faint)
                 Text(IdeStore.scopeName(r.scope)).font(mono(11)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
-                if !r.checkCmd.isEmpty { Tag(text: "Executable", color: Ink.good, fill: Ink.goodBg).help(r.checkCmd) }
-                if !r.whenJson.isEmpty { Tag(text: "Triggered").help(r.whenJson) }
                 Spacer(minLength: 4)
                 DeleteButton(armed: confirm == r.id) { if confirm == r.id { s.deleteRule(r.id); confirm = nil } else { confirm = r.id } }
             }
             Text(r.text).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
+            if !trigs.isEmpty || r.hits > 0 || r.fails > 0 || (!r.isExtension && !hasCheck) {
+                HStack(spacing: 5) {
+                    ForEach(trigs, id: \.self) { t in
+                        let isCheck = t == "check script"
+                        let help = isCheck ? r.checkCmd : (t == "always" ? "Applies on every prompt in scope" : r.whenJson)
+                        let tag = Tag(text: t, color: isCheck ? Ink.good : Ink.muted, fill: isCheck ? Ink.goodBg : Ink.hover)
+                            .truncationMode(.middle).help(help)
+                        if t.hasPrefix("path: ") || t.hasPrefix("kw: ") { tag } else { tag.fixedSize() }
+                    }
+                    Spacer(minLength: 4)
+                    if r.hits > 0 {
+                        Tag(text: "\(r.hits) hit\(r.hits == 1 ? "" : "s")", color: Ink.faint, fill: Ink.hover).fixedSize()
+                            .help("Matched \(r.hits) time\(r.hits == 1 ? "" : "s")")
+                    } else if !r.isExtension && !hasCheck && r.fails == 0 {
+                        Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint)
+                            .padding(.horizontal, 7).padding(.vertical, 2).overlay(Capsule().strokeBorder(Ink.line))
+                            .fixedSize().help("No recorded rule hits yet")
+                    }
+                    if r.fails > 0 {
+                        Tag(text: "\(r.fails) fail\(r.fails == 1 ? "" : "s")", color: Ink.alert, fill: Ink.alertBg).fixedSize()
+                            .help("Failed \(r.fails) time\(r.fails == 1 ? "" : "s")")
+                    }
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -3171,6 +3284,7 @@ struct ObjectiveDashboardView: View {
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
         let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
+        let proof = t.proofStrip
         PageColumn(maxWidth: t.hasView ? 1180 : 840) {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -3192,10 +3306,19 @@ struct ObjectiveDashboardView: View {
                                     if !Task.isCancelled { showSpinner = true }
                                 }
                             }
-                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - 110) }
+                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - (proof.line.isEmpty ? 110 : 140)) }
                     } else {
                         Text(t.quote.isEmpty ? t.title : t.quote).font(inter(14.5)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
                         if !latest.isEmpty { Text(latest).font(inter(13.5, .medium)).foregroundStyle(Ink.honey).lineLimit(4) }
+                    }
+                    if !proof.line.isEmpty {
+                        Hair().padding(.top, 2)
+                        HStack(spacing: 6) {
+                            Text(proof.line).font(inter(12).monospacedDigit())
+                                .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.muted)
+                                .lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }.help(proof.help)
                     }
                 }.padding(18)
             }
@@ -3908,9 +4031,6 @@ final class VoiceEngine: ObservableObject {
     private var process: Process?
     private var pill: VoicePillPanel?
     private var installing = false
-    private var escTap: CFMachPort?
-    private var escTapSource: CFRunLoopSource?
-    private var localEscMonitor: Any?
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
 
     private init() {}
@@ -3939,79 +4059,18 @@ final class VoiceEngine: ObservableObject {
         if destination == .superwhisper {
             if pill == nil { pill = VoicePillPanel() }
             pill?.show(for: .starting)
-            installEscMonitor()
         }
         work = Task { await start() }
     }
 
     private func stopListeningAndTranscribe(_ destination: Target) {
         guard case .listening = phase else { return }
-        removeEscMonitor()
         recorder?.stop()
         phase = .transcribing
         work = Task { await transcribe(destination) }
     }
 
-    private func installEscMonitor() {
-        removeEscMonitor()
-        let mask: CGEventMask = 1 << CGEventType.keyDown.rawValue
-        if let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, _ in
-                MainActor.assumeIsolated {
-                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                        if let t = VoiceEngine.shared.escTap { CGEvent.tapEnable(tap: t, enable: true) }
-                        return Unmanaged.passUnretained(event)
-                    }
-                    if event.getIntegerValueField(.keyboardEventKeycode) == 53,
-                       VoiceEngine.shared.handleEscape() {
-                        // Swallow Esc so the focused textbox in the underlying app never loses cursor focus.
-                        return nil
-                    }
-                    return Unmanaged.passUnretained(event)
-                }
-            },
-            userInfo: nil
-        ) {
-            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            escTap = tap
-            escTapSource = source
-            return
-        }
-        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return event }
-            return VoiceEngine.shared.handleEscape() ? nil : event
-        }
-    }
-
-    private func removeEscMonitor() {
-        if let tap = escTap { CFMachPortInvalidate(tap); escTap = nil }
-        if let src = escTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes); escTapSource = nil }
-        if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
-    }
-
-    @discardableResult
-    func handleEscape() -> Bool {
-        guard target == .superwhisper else { return false }
-        switch phase {
-        case .listening:
-            stopListeningAndTranscribe(.superwhisper)
-            return true
-        case .starting:
-            cancel()
-            return true
-        default:
-            return false
-        }
-    }
-
     func cancel() {
-        removeEscMonitor()
         work?.cancel()
         work = nil
         if let process, process.isRunning { process.terminate() }
@@ -4174,8 +4233,23 @@ final class VoiceEngine: ObservableObject {
         }
     }
 
+    private static func hasEditableFocus() -> Bool {
+        let sys = AXUIElementCreateSystemWide()
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        let el = raw as! AXUIElement
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil) ?? ""
+        if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role) { return true }
+        var settable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue { return true }
+        var editableRef: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &editableRef) == .success && editableRef != nil
+    }
+
     private func deliver(_ words: String) {
-        if settings.autoPaste, AXIsProcessTrusted() {
+        if settings.autoPaste, AXIsProcessTrusted(), Self.hasEditableFocus() {
             guard copy(words, temporary: !settings.copyClipboard) else { return }
             let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
             finish(label)
@@ -4227,7 +4301,6 @@ final class VoiceEngine: ObservableObject {
     }
 
     private func finish(_ label: String) {
-        removeEscMonitor()
         phase = .done(label)
         work = Task {
             try? await Task.sleep(for: .seconds(2.0))
@@ -4277,7 +4350,7 @@ private struct VoiceStatus: View {
                         let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
                         Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
                     }
-                    Text(pill ? "Listening · Esc to finish" : "Listening")
+                    Text(pill ? "Listening · fn to finish" : "Listening")
                 case .transcribing:
                     Spinner()
                     Text("Transcribing…")
@@ -4433,11 +4506,12 @@ private final class VoicePillPanel: QuickBarPanel {
     }
 }
 
-// MARK: - Floating Quick Bar (`fn` key)
+// MARK: - Floating Quick Bar (`fn+Shift` chord; `fn` tap dictates anywhere)
 
 class QuickBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func noResponder(for eventSelector: Selector) {} // never trigger macOS alert beeps on floating panels
 }
 
 struct QuickTask: Identifiable { let id: Int; let title, status: String }
@@ -4527,6 +4601,8 @@ final class QuickBar: ObservableObject {
     private var fnShiftChord = false
     private var globalMon: Any?
     private var localMon: Any?
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
     private var axTimer: Timer?
 
     func start() {
@@ -4534,7 +4610,11 @@ final class QuickBar: ObservableObject {
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localMon = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
             let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
-            let swallow = MainActor.assumeIsolated { self?.handle(type: t, keyCode: k, flags: m, local: true) == true }
+            let swallow = MainActor.assumeIsolated {
+                guard let self else { return false }
+                if t == .flagsChanged, let tap = self.eventTap, CGEvent.tapIsEnabled(tap: tap) { return false }
+                return self.handle(type: t, keyCode: k, flags: m, local: true)
+            }
             return swallow ? nil : e
         }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -4551,7 +4631,37 @@ final class QuickBar: ObservableObject {
     }
 
     private func attachGlobal() {
-        guard globalMon == nil else { return }
+        guard eventTap == nil, globalMon == nil else { return }
+        let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+        if let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in
+                MainActor.assumeIsolated {
+                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        if let t = QuickBar.shared.eventTap { CGEvent.tapEnable(tap: t, enable: true) }
+                        return Unmanaged.passUnretained(event)
+                    }
+                    guard type == .flagsChanged || type == .keyDown else { return Unmanaged.passUnretained(event) }
+                    let evType: NSEvent.EventType = type == .flagsChanged ? .flagsChanged : .keyDown
+                    let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                    let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+                    // Swallow bare fn tap release so macOS (AppleFnUsageType = 3) never plays the Dictation chime.
+                    if QuickBar.shared.handle(type: evType, keyCode: keyCode, flags: flags, local: false) { return nil }
+                    return Unmanaged.passUnretained(event)
+                }
+            },
+            userInfo: nil
+        ) {
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            eventTap = tap
+            eventTapSource = source
+            return
+        }
         globalMon = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
             let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
             guard let me = self else { return }
@@ -4569,11 +4679,15 @@ final class QuickBar: ObservableObject {
             } else if fnShiftChord {
                 // Fire on the first release, in either order. Always pass modifier events through.
                 fnShiftChord = false
-                VoiceEngine.shared.toggle(.superwhisper)
+                toggle()
             } else if fn && flags.contains(.function) {
                 fnDown = Date()
             } else {
-                if fn, let start = fnDown, Date().timeIntervalSince(start) < 0.6 { toggle() }
+                if fn, let start = fnDown, Date().timeIntervalSince(start) < 0.6 {
+                    VoiceEngine.shared.toggle(.superwhisper)
+                    fnDown = nil
+                    return true
+                }
                 fnDown = nil
             }
             return false
@@ -5353,8 +5467,8 @@ struct HiveIDEApp: App {
                 }
             }
         MenuBarExtra {
-            Button("Quick Bar (fn)") { QuickBar.shared.toggle() }
-            Button("Dictate Everywhere (fn+Shift)") { VoiceEngine.shared.toggle(.superwhisper) }
+            Button("Dictate Everywhere (fn)") { VoiceEngine.shared.toggle(.superwhisper) }
+            Button("Quick Bar (fn+Shift)") { QuickBar.shared.toggle() }
             Button("Open Hive") {
                 delegate.openMainWindowAction = { openWindow(id: "main") }
                 delegate.showDesktopWindow()

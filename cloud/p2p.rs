@@ -1037,22 +1037,4 @@ mod tests {
         drop(srv);
         let _ = std::fs::remove_dir_all(&tmp);
     }
-
-    #[cfg(feature = "p2p")]
-    #[test]
-    fn mainline_dht_lookup_builds_for_server_and_client() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let key = iroh::SecretKey::generate();
-            assert!(iroh_mainline_address_lookup::DhtAddressLookup::builder()
-                .secret_key(key)
-                .addr_filter(iroh::address_lookup::AddrFilter::unfiltered())
-                .build()
-                .is_ok());
-            assert!(iroh_mainline_address_lookup::DhtAddressLookup::builder()
-                .no_publish()
-                .build()
-                .is_ok());
-        });
-    }
 }

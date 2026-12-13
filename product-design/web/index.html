@@ -134,9 +134,13 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
 .rule-card p { margin:0; font-size:13.5px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; white-space:pre-wrap; }
 .rule-card:hover .x, .note:hover .x { opacity:1; }
+.rule-meta { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:auto; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide, #bar.wide { max-width:1180px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
+.badge.good { color:var(--good); background:var(--good-surface); border-color:transparent; }
+.badge.fail { color:var(--alert); background:var(--alert-surface); border-color:var(--alert-border); }
+.badge.unused { color:var(--faint); border-color:var(--line); }
 .end { margin-left:auto; }
 #panes { margin:0; padding:3px; gap:2px; border-radius:999px; background:var(--surface); border:1px solid var(--line); } #panes .tab { height:26px; }
 #canvas { background:var(--bg); margin:12px 24px; height:calc(100% - 24px); min-height:240px; }
@@ -167,6 +171,9 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); }
 .obj-hero-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:12.5px; color:var(--faint); }
 .obj-hero p { margin:0; font-size:14.5px; line-height:1.55; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; }
+.proof { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:12.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+.proof.card { margin:0 0 10px; padding:9px 14px; border-radius:14px; }
+.proof.warn { color:var(--alert); }
 .obj-kv { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:6px; font-size:12.5px; color:var(--muted); }
 .obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
@@ -567,6 +574,48 @@ async function reinstallServer() {
   finally { reinstalling = false; if (view === 'devices') renderDevices(); }
 }
 const ruleTab = r => String(r.code || '').trim() ? 'tweaks' : 'agent';
+const TRIG_MAP = { pre_tool: 'before edit', pretooluse: 'before edit', before_edit: 'before edit', on_prompt: 'on prompt', userpromptsubmit: 'on prompt', prompt: 'on prompt', before_commit: 'before commit', pre_commit: 'before commit', after_compact: 'after compact', precompact: 'after compact', session_start: 'session start', sessionstart: 'session start' };
+const trigLabel = s => { const k = String(s || '').trim().toLowerCase(); return TRIG_MAP[k] || k.replace(/_/g, ' '); };
+const parseObj = v => { if (v && typeof v === 'object' && !Array.isArray(v)) return v; try { const s = String(v || '').trim(); const p = s ? JSON.parse(s) : null; return p && typeof p === 'object' && !Array.isArray(p) ? p : null; } catch { return null; } };
+function ruleTriggers(r) {
+  const out = [], add = s => { if (s && !out.includes(s)) out.push(s); };
+  if (String(r.check_cmd || '').trim()) add('check script');
+  const raw = String(r.when_json || '').trim();
+  if (raw) {
+    const before = out.length, w = parseObj(raw);
+    if (w) {
+      if (typeof w.event === 'string') w.event.split('|').forEach(p => { const t = p.trim(); if (t && t !== '*') add(trigLabel(t)); });
+      if (typeof w.path_glob === 'string' && w.path_glob.trim() && w.path_glob.trim() !== '*') add(`path: ${w.path_glob.trim()}`);
+      if (Array.isArray(w.keywords)) {
+        const clean = w.keywords.map(k => String(k || '').trim()).filter(Boolean);
+        if (clean.length) add(`kw: ${clean.slice(0, 2).join(', ')}${clean.length > 2 ? ` +${clean.length - 2}` : ''}`);
+      }
+      if (out.length === before && Object.keys(w).some(k => !['event', 'path_glob', 'keywords'].includes(k))) add('triggered');
+    } else add('triggered');
+  }
+  if (!out.length && ruleTab(r) !== 'tweaks') add('always');
+  return out;
+}
+function taskProof(t) {
+  const parts = [], help = [], tools = Number(t.tool_calls || 0), errs = Number(t.tool_errors || 0);
+  const passed = Number(t.checks_passed || 0), failed = Number(t.checks_failed || 0), diff = String(t.diff_stat || '').trim();
+  if (tools > 0) { const s = plural(tools, 'tool') + (errs > 0 ? ` (${plural(errs, 'error')})` : ''); parts.push(s); help.push(s); }
+  if (passed > 0 || failed > 0) {
+    if (passed > 0 && failed > 0) { parts.push(`${plural(passed, 'check')} passed · ${failed} failed`); help.push(`Checks: ${passed} passed, ${failed} failed`); }
+    else if (passed > 0) { const s = `${plural(passed, 'check')} passed`; parts.push(s); help.push(`Checks: ${passed} passed`); }
+    else { const s = `${plural(failed, 'check')} failed`; parts.push(s); help.push(`Checks: ${failed} failed`); }
+  }
+  if (diff) { parts.push(diff.split(' across ')[0]); help.push(`Diff: ${diff}`); }
+  const ci = parseObj(t.context_inject) || {}, trig = trigLabel(ci.trigger || ''), note = String(ci.note || '').trim();
+  const ids = Array.isArray(ci.rule_ids) ? ci.rule_ids.map(Number).filter(n => n > 0) : [];
+  if (ids.length) {
+    parts.push(`${plural(ids.length, 'rule')} injected` + (trig ? ` (${trig})` : ''));
+    help.push(`Injected rules: ${ids.map(id => `R${id}`).join(', ')}` + (trig ? ` (${trig})` : ''));
+  } else if (trig) { parts.push(`context injected (${trig})`); help.push(`Trigger: ${trig}`); }
+  else if (note) parts.push(note);
+  if (note) help.push(note);
+  return { line: parts.join(' · '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
+}
 const groupRules = list => list.reduce((g,r) => ((g[r.scope || ''] ??= []).push(r), g), Object.create(null));
 const scopeOrder = g => Object.keys(g).sort((a,b) => !!a - !!b || g[b].length - g[a].length || scopeName(a).localeCompare(scopeName(b)));
 function ruleListHtml() {
@@ -575,7 +624,18 @@ function ruleListHtml() {
   const scopes = scopeOrder(groups);
   if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser Meta-extensions yet.')}</div>`;
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
-    + groups[s].map(r => `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small>${String(r.check_cmd || '').trim() ? `<i class="badge" title="${esc(r.check_cmd)}">Executable</i>` : ''}${String(r.when_json || '').trim() ? `<i class="badge" title="${esc(r.when_json)}">Triggered</i>` : ''}<button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p></div>`).join('')
+    + groups[s].map(r => {
+      const trigs = ruleTriggers(r), hits = Number(r.hits || 0), fails = Number(r.fails || 0), isTweak = ruleTab(r) === 'tweaks', hasCheck = !!String(r.check_cmd || '').trim();
+      const trigHtml = trigs.map(t => {
+        const isCheck = t === 'check script', tip = isCheck ? r.check_cmd : (t === 'always' ? 'Applies on every prompt in scope' : r.when_json);
+        return `<i class="badge${isCheck ? ' good' : ''}" title="${esc(tip)}">${esc(t)}</i>`;
+      }).join('');
+      const telHtml = (hits > 0 ? `<i class="badge end" title="Matched ${plural(hits, 'time')}">${esc(plural(hits, 'hit'))}</i>`
+        : (!isTweak && !hasCheck && !fails ? `<i class="badge unused end" title="No recorded rule hits yet">unused</i>` : ''))
+        + (fails > 0 ? `<i class="badge fail${hits > 0 ? '' : ' end'}" title="Failed ${plural(fails, 'time')}">${esc(plural(fails, 'fail'))}</i>` : '');
+      const meta = trigHtml || telHtml ? `<div class="rule-meta">${trigHtml}${telHtml}</div>` : '';
+      return `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p>${meta}</div>`;
+    }).join('')
     + '</div>').join('');
 }
 const dataRows = m => ({
@@ -706,14 +766,15 @@ function renderObjectiveDash() {
     const detail = x.id === chat && !t.has_view ? '' : x.outcome || x.progress;
     return `<div class="row session"><input type="checkbox" aria-label="Mark task #${x.id} done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id})"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><small>#${x.id}</small><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
   };
-  const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`;
-  if (t.has_view) return paint(checklist);
+  const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
+  const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
+  if (t.has_view) return paint(proofBar + checklist);
   const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done','hive'].includes(r.who))
     .map(r => clean(r.text)).filter(Boolean))];
   const latest = (t.status === 'needs' ? needsText(t) : '') || t.outcome || t.progress || updates[0] || t.last_log;
   const recent = updates.filter(x => x !== latest && x !== t.quote).slice(0,5);
   paint(`<div class="obj-hero"><div class="obj-hero-meta">${badge(t)}<i class="pill ${t.status}">${esc(STATUS[t.status] || t.status)}</i><span class="end">Updated ${ago(now, t.updated || t.at || now)}</span></div>
-    <p>${esc((t.quote || t.title).slice(0,480))}</p>${latest ? `<p class="latest">${esc(latest.slice(0,320))}</p>` : ''}</div>`
+    <p>${esc((t.quote || t.title).slice(0,480))}</p>${latest ? `<p class="latest">${esc(latest.slice(0,320))}</p>` : ''}${proofBar}</div>`
     + checklist + `<div class="label">Recent updates<button class="tab end" onclick="setPane('chat')">View full activity</button></div>`
     + (recent.length ? `<ul class="card updates">${recent.map(x => `<li>${esc(x.slice(0,240))}</li>`).join('')}</ul>` : ''));
 }

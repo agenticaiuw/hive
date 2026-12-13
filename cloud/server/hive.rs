@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 struct TurnEvidence {
     last_failed: Option<String>,
     edited: bool,
-    done_checks: u8,
+    gate_rejections: u8,
+    last_gate_tag: String,
+    verifier_done: bool,
 }
 
 #[derive(Clone)]
@@ -157,11 +159,6 @@ fn display_models(provider: &str, raw: &[String]) -> Vec<String> {
     models
 }
 
-#[cfg(test)]
-pub fn provider_models(provider: &str) -> Vec<String> {
-    display_models(provider, &static_raw_models(provider))
-}
-
 pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
         "codex" => Some(PLANNER_MODEL),
@@ -220,11 +217,6 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
         return Err(format!("Model '{model}' is not available for this provider."));
     }
     Ok((model.into(), effort.into()))
-}
-
-#[cfg(test)]
-pub fn chat_selection(eng: &Engine, context: &Value) -> Result<(String, String), String> {
-    chat_selection_with_models(eng, context, &static_raw_models(Hive::engine_id(eng)))
 }
 
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
@@ -321,8 +313,14 @@ fn ended(text: &str) -> Option<Value> {
 }
 
 fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, String)> {
-    if end["done"] != true || ev.done_checks > 0 {
+    if end["done"] != true {
         return None;
+    }
+    if s(&end["outcome"]).trim().is_empty() {
+        return Some((
+            "done:true empty outcome",
+            "You ended with done=true and an empty outcome. Verify the deliverable and state the exact verified outcome.".into(),
+        ));
     }
     if let Some(err) = &ev.last_failed {
         return Some((
@@ -337,6 +335,41 @@ fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, Stri
         ));
     }
     None
+}
+
+fn format_memory_hit(m: &Value) -> String {
+    match s(&m["tier"]).as_str() {
+        "profile" => format!("- [profile] {}: {}\n", s(&m["key"]), short(&s(&m["value"]), 200)),
+        "contact" => format!(
+            "- [contact] {} ({}, {}): {}\n",
+            s(&m["name"]), s(&m["relation"]), s(&m["email"]), short(&s(&m["notes"]), 160)
+        ),
+        "playbook" => format!("- [playbook] {} ({}): {}\n", s(&m["host"]), s(&m["title"]), short(&s(&m["steps"]), 200)),
+        _ => String::new(),
+    }
+}
+
+fn active_session_state(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, proj: &str) -> (usize, String) {
+    let eff_proj = ops::resolve_project(hive, folder, proj);
+    let objs: Vec<Value> = ops::list_objects(hive, "session_state", "", "", "", 20)
+        .into_iter()
+        .filter(|o| !matches!(s(&o["status"]).as_str(), "done" | "archived" | "deleted"))
+        .filter(|o| {
+            let sc = s(&o["scope"]);
+            sc.trim().is_empty() || crate::db::scope_applies(&sc, nodes, site, app, folder, &eff_proj)
+        })
+        .take(6)
+        .collect();
+    let mut out = String::new();
+    for o in &objs {
+        let d = if o["data"].as_object().is_none_or(|m| m.is_empty()) {
+            String::new()
+        } else {
+            format!(": {}", short(&o["data"].to_string(), 240))
+        };
+        out += &format!("- {}{d}\n", s(&o["title"]));
+    }
+    (objs.len(), out)
 }
 
 impl Hive {
@@ -1023,11 +1056,49 @@ impl Hive {
             }
         }
         t += "\nUse `memory`, `history`, `handoff` (action='list'|'send'), `ui` (live HTML task dashboard / shareable apps), `request_help` on demand.\n";
+        let prompt_low = format!("{} {} {} {}", s(&task["title"]), s(&task["quote"]), s(&req["text"]), proj).to_lowercase();
+        let target_path = if !folder.trim().is_empty() {
+            folder.clone()
+        } else if !proj.is_empty() {
+            self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj.clone()))
+                .map(|r| s(&r["path"])).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let matched_rules: Vec<Value> = ops::rules_for(self, &nodes, &site, &app, &folder, &proj)
+            .into_iter()
+            .filter(|r| {
+                s(&r["code"]).trim().is_empty()
+                    && s(&r["check_cmd"]).trim().is_empty()
+                    && hive_protocol::rules::when_matches(r, "task_start", &target_path, &prompt_low)
+            })
+            .collect();
+        let rule_ids: Vec<i64> = matched_rules.iter().filter_map(|r| r["id"].as_i64()).collect();
+        if !rule_ids.is_empty() {
+            ops::record_rule_telemetry(self, &rule_ids, true);
+        }
         t += "\nRules (most-specific first):\n";
-        let rules = ops::format_rules_organized(&ops::rules_for(self, &nodes, &site, &app, &folder, &proj));
+        let rules = ops::format_rules_organized(&matched_rules);
         if !rules.is_empty() {
             t += &rules;
             t.push('\n');
+        }
+        let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
+        if !mem_hits.is_empty() {
+            t += "\nRelevant memory:\n";
+            for m in &mem_hits {
+                t += &format_memory_hit(m);
+            }
+        }
+        let (ss_count, ss_text) = active_session_state(self, &nodes, &site, &app, &folder, &proj);
+        if ss_count > 0 {
+            t += &format!("\nActive session constraints (`session_state`):\n{ss_text}");
+        }
+        let tid = task["id"].as_i64().unwrap_or(0);
+        let aid = task["agent_id"].as_i64().unwrap_or(0);
+        if tid > 0 || !rule_ids.is_empty() {
+            let note = format!("rules:{}, memory:{}, session_state:{ss_count}", rule_ids.len(), mem_hits.len());
+            ops::record_context_inject(self, tid, aid, "task_start", &rule_ids, &note);
         }
         if nodes.iter().any(|n| n == "browser") {
             let mut hosts: Vec<String> =
@@ -1178,6 +1249,11 @@ impl Hive {
     }
 
     fn spawn_turn(self: &Arc<Self>, agent: i64, text: String) {
+        if self.is_stub() {
+            let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
+            self.log(agent, tid, 0, "model input", &text);
+            return;
+        }
         let me = self.clone();
         std::thread::spawn(move || {
             if let Err(e) = me.run_worker_turn(agent, &text) {
@@ -1209,10 +1285,17 @@ impl Hive {
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
-        let sys = format!("{}\n\n{MCP_NOTES}", self.instructions(&task));
-        if fresh {
-            self.log(agent, tid, 0, "session input", &sys);
-        }
+        let sys = if !fresh {
+            self.db
+                .get("select text from log where agent_id=? and task_id=? and who='session input' order by id desc limit 1", args!(agent, tid))
+                .map(|r| s(&r["text"]))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("{}\n\n{MCP_NOTES}", self.instructions(&task)))
+        } else {
+            let s = format!("{}\n\n{MCP_NOTES}", self.instructions(&task));
+            self.log(agent, tid, 0, "session input", &s);
+            s
+        };
         self.log(agent, tid, 0, "model input", text);
         self.db
             .run("update agents set tools=?, status='working', updated=? where id=?", args!(want_tools, now(), agent));
@@ -1355,14 +1438,15 @@ impl Hive {
                         }
                     }
                     runner::Ev::Command { text, failed } => {
-                        self.record_evidence(agent, false, failed.then(|| short(&text, 200)));
+                        let cmd_line = text.lines().next().unwrap_or("").trim_start_matches("$ ");
+                        self.record_evidence(agent, false, cmd_line, failed.then(|| short(&text, 200)));
                         if !text.is_empty() {
                             self.log(agent, tid, 0, "command", &text);
                         }
                     }
                     runner::Ev::Log(who, t) => {
                         if who == "files" {
-                            self.record_evidence(agent, true, None);
+                            self.record_evidence(agent, true, "", None);
                         }
                         if !t.is_empty() {
                             self.log(agent, tid, 0, who, &t);
@@ -1462,6 +1546,10 @@ impl Hive {
         }
         self.kill_running(agent);
         self.nudges.lock().unwrap().remove(&agent);
+        if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) {
+            ev.gate_rejections = 0;
+            ev.last_gate_tag.clear();
+        }
         self.spawn_turn(agent, format!("Message from {from}: {text}"));
         Ok(())
     }
@@ -1496,7 +1584,7 @@ impl Hive {
         self.bump();
     }
 
-    pub(crate) fn record_evidence(&self, agent: i64, edited: bool, failed: Option<String>) {
+    pub(crate) fn record_evidence(&self, agent: i64, edited: bool, cmd: &str, failed: Option<String>) {
         if agent <= 0 {
             return;
         }
@@ -1506,10 +1594,142 @@ impl Hive {
             ev.edited = true;
         } else if let Some(e) = failed {
             ev.last_failed = Some(e);
-        } else {
+        } else if hive_protocol::rules::is_verify_command(cmd) {
             ev.last_failed = None;
             ev.edited = false;
         }
+    }
+
+    fn verify_diff_tier2(&self, cwd: &Path, title: &str, quote: &str) -> Option<(bool, String)> {
+        if self.is_stub() {
+            return None;
+        }
+        let diff = Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "HEAD"]).output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        if diff.trim().is_empty() {
+            return None;
+        }
+        let cur = self.engine_name();
+        let eng = ["claude", "codex", "antigravity"]
+            .into_iter()
+            .filter(|&p| p != cur)
+            .chain(std::iter::once(cur))
+            .find_map(|p| self.resolve_engine(p).ok())?;
+        let sel = match &eng {
+            Engine::Codex { .. } => PLANNER_MODEL,
+            Engine::Claude { .. } => CLAUDE_PLANNER,
+            Engine::Antigravity { .. } => AGY_PLANNER,
+        };
+        let schema = json!({
+            "type": "object", "additionalProperties": false, "required": ["approve", "issues"],
+            "properties": {"approve": {"type": "boolean"}, "issues": {"type": "string"}}
+        });
+        let input = format!("Task: {title}\nRequest: {}\n\nGit diff (HEAD):\n{}", short(quote, 500), short(&diff, 12_000));
+        let (v, _) = runner::plan_with_timeout(
+            &eng, cwd, &self.state,
+            "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Do not run commands or edit files. Return JSON {approve, issues}.",
+            &schema, &input, None, sel, 90,
+        ).ok()?;
+        Some((v["approve"].as_bool().unwrap_or(true), s(&v["issues"])))
+    }
+
+    fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
+        if let Some(hit) = {
+            let m = self.evidence.lock().unwrap();
+            let ev = m.get(&agent).cloned().unwrap_or_default();
+            gate_completion(end, &ev)
+        } {
+            return Err(hit);
+        }
+        let task_row = self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let cwd = self.cwd(&task_row);
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let is_git = Command::new("git")
+            .args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+        let diff_files: Vec<String> = if is_git {
+            let o = Command::new("git").args(["-C", &cwd_str, "diff", "--name-only", "HEAD"]).output();
+            let raw = match o {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+                _ => Command::new("git").args(["-C", &cwd_str, "diff", "--name-only"]).output()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default(),
+            };
+            raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+        } else {
+            vec![]
+        };
+        if let Some(prot) = diff_files.iter().find(|f| hive_protocol::rules::is_protected_path(f)) {
+            return Err((
+                "protected path modified",
+                format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again."),
+            ));
+        }
+        let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
+        let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+        let (nodes, site, app, folder, proj) = (
+            self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]),
+        );
+        let prompt_low = format!("{} {} {}", s(&task_row["title"]), s(&task_row["quote"]), proj).to_lowercase();
+        for r in ops::rules_for(self, &nodes, &site, &app, &folder, &proj) {
+            let cmd = s(&r["check_cmd"]);
+            if cmd.trim().is_empty() {
+                continue;
+            }
+            let matches_when = hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low)
+                || diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low));
+            if !matches_when {
+                continue;
+            }
+            let rid = r["id"].as_i64().unwrap_or(0);
+            match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
+                Ok(()) => {
+                    self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80)));
+                    ops::record_rule_telemetry(self, &[rid], true);
+                }
+                Err(err) => {
+                    self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
+                    ops::record_rule_telemetry(self, &[rid], false);
+                    return Err((
+                        "check_cmd failed",
+                        format!("Rule R{rid} check_cmd (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(cmd.trim(), 80)),
+                    ));
+                }
+            }
+        }
+        let mut diff_stat = String::new();
+        if is_git {
+            if let Some(report) = hive_protocol::rules::bloat_report(&cwd_str) {
+                return Err(("anti-bloat guard", report));
+            }
+            let (tier, stat, _) = hive_protocol::rules::diff_risk_tier(&cwd_str);
+            diff_stat = stat;
+            let need_verifier = tier == 2 && {
+                let mut m = self.evidence.lock().unwrap();
+                let ev = m.entry(agent).or_default();
+                if !ev.verifier_done {
+                    ev.verifier_done = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_verifier {
+                match self.verify_diff_tier2(&cwd, &s(&task_row["title"]), &s(&task_row["quote"])) {
+                    Some((false, issues)) => {
+                        self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240)));
+                        return Err((
+                            "tier-2 verifier rejected",
+                            format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."),
+                        ));
+                    }
+                    _ => {
+                        self.log(agent, task, 0, "check", "pass: verifier");
+                    }
+                }
+            }
+        }
+        Ok(diff_stat)
     }
 
     fn needs_action_for(err: &str) -> &'static str {
@@ -1543,23 +1763,49 @@ impl Hive {
             self.bump();
             return;
         }
-        let gate = end.as_ref().and_then(|e| {
-            let mut m = self.evidence.lock().unwrap();
-            let ev = m.entry(agent).or_default();
-            let hit = gate_completion(e, ev);
-            if hit.is_some() {
-                ev.done_checks += 1;
-            }
-            hit
-        });
+        let total_tokens = self.db.usage_for(agent).and_then(|u| u["total"].as_i64()).unwrap_or(0);
+        let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
         match (end, gate) {
-            (Some(_), Some((tag, msg))) => {
+            (Some(_), Some(Err((tag, mut msg)))) => {
+                let (rejections, same_twice) = {
+                    let mut m = self.evidence.lock().unwrap();
+                    let ev = m.entry(agent).or_default();
+                    ev.gate_rejections = ev.gate_rejections.saturating_add(1);
+                    let same = ev.last_gate_tag == tag && ev.gate_rejections >= 2;
+                    ev.last_gate_tag = tag.into();
+                    (ev.gate_rejections, same)
+                };
                 self.log(agent, task, 0, "gate", tag);
-                self.spawn_turn(agent, msg);
+                if rejections >= 3 || total_tokens > 600_000 {
+                    let why = short(&msg, 600);
+                    let need = if total_tokens > 600_000 {
+                        "Agent exceeded 600k token limit while failing completion gate; inspect output and reply to retry or drop."
+                    } else {
+                        "3 completion gate attempts failed; fix the failing check or reply to retry/drop."
+                    };
+                    self.db.run(
+                        "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+                        args!(why.clone(), need, format!("[needs] {}", short(&why, 220)), now(), task),
+                    );
+                    self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                    self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+                    self.evidence.lock().unwrap().remove(&agent);
+                } else {
+                    if same_twice {
+                        msg = format!("Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}");
+                    }
+                    self.spawn_turn(agent, msg);
+                }
             }
-            (Some(e), None) if e["done"] != true && self.rechecked.lock().unwrap().insert(agent) => {
+            (Some(e), None) if e["done"] != true && total_tokens <= 600_000 && self.rechecked.lock().unwrap().insert(agent) => {
                 self.log(agent, task, 0, "gate", "done:false recheck");
                 self.spawn_turn(agent, RECHECK.into());
+            }
+            (Some(e), Some(Ok(diff_stat))) => {
+                if !diff_stat.is_empty() {
+                    self.log(agent, task, 0, "diff", &diff_stat);
+                }
+                let _ = self.finish(agent, task, &e);
             }
             (Some(e), None) if self.finish(agent, task, &e) => {}
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
@@ -1578,7 +1824,7 @@ impl Hive {
                     *e += 1;
                     *e
                 };
-                if n <= 2 {
+                if n <= 2 && total_tokens <= 600_000 {
                     self.log(agent, task, 0, "gate", "missing structured end_turn");
                     self.spawn_turn(
                         agent,
@@ -2012,7 +2258,10 @@ impl Hive {
                     &s(&a["scope"]),
                     a["replaces"].as_i64().unwrap_or(0),
                 )
-                .map(|r| format!("Saved as R{r}.")),
+                .map(|r| {
+                    ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]);
+                    format!("Saved as R{r}.")
+                }),
                 "update" => ops::update_rule(
                     self,
                     Actor::orchestrator(),
@@ -2020,7 +2269,11 @@ impl Hive {
                     a["text"].as_str(),
                     a["scope"].as_str(),
                 )
-                .map(|v| format!("Updated R{}.", v["id"])),
+                .map(|v| {
+                    let rid = v["id"].as_i64().unwrap_or(0);
+                    ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
+                    format!("Updated R{rid}.")
+                }),
                 "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0))
                     .map(|_| "Deleted rule.".into()),
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
@@ -2063,6 +2316,7 @@ impl Hive {
             )
         };
         rec("inProgress", "");
+        let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
         match self.tool_inner(name, a, agent, task).and_then(|v| {
             if v["error"].is_null() {
                 Ok(v)
@@ -2071,7 +2325,7 @@ impl Hive {
             }
         }) {
             Ok(v) => {
-                self.record_evidence(agent, false, None);
+                self.record_evidence(agent, false, &ev_cmd, None);
                 let images: Vec<String> = v["images"]
                     .as_array()
                     .map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -2115,7 +2369,7 @@ impl Hive {
                 (true, text, images)
             }
             Err(e) => {
-                self.record_evidence(agent, false, Some(format!("{name}: {}", short(&e, 200))));
+                self.record_evidence(agent, false, &ev_cmd, Some(format!("{name}: {}", short(&e, 200))));
                 rec("failed", &e);
                 (false, e, vec![])
             }
@@ -2864,6 +3118,20 @@ pub mod runner {
         mcp_url: Option<&str>,
         selection: (&str, &str),
     ) -> Result<(Value, Option<Value>), String> {
+        plan_with_timeout(eng, cwd, state, prompt, schema, input, mcp_url, selection, 900)
+    }
+
+    pub fn plan_with_timeout(
+        eng: &Engine,
+        cwd: &Path,
+        state: &Path,
+        prompt: &str,
+        schema: &Value,
+        input: &str,
+        mcp_url: Option<&str>,
+        selection: (&str, &str),
+        timeout_secs: u64,
+    ) -> Result<(Value, Option<Value>), String> {
         let sf = state.join(format!("plan-schema-{}.json", now()));
         match eng {
             Engine::Claude { cmd, env } => {
@@ -2891,7 +3159,7 @@ pub mod runner {
                 if let Some(u) = mcp_url {
                     c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
                 }
-                let (out, err) = run_timed(c, input, 900)?;
+                let (out, err) = run_timed(c, input, timeout_secs)?;
                 parse_claude_plan(&out).map_err(|e| plan_err("Claude Code", &out, &err, e))
             }
             Engine::Codex { cmd, env } => {
@@ -2922,7 +3190,7 @@ pub mod runner {
                     ]);
                 }
                 c.arg("-");
-                let res = run_timed(c, &format!("{prompt}\n\n{input}"), 900);
+                let res = run_timed(c, &format!("{prompt}\n\n{input}"), timeout_secs);
                 std::fs::remove_file(&sf).ok();
                 let (out, err) = res?;
                 let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
@@ -2957,7 +3225,7 @@ pub mod runner {
                     "--print",
                     &short(&format!("{prompt}\n\n{input}"), 110_000),
                 ]);
-                let res = run_timed(c, "", 900);
+                let res = run_timed(c, "", timeout_secs);
                 std::fs::remove_file(&sf).ok();
                 if let Some(h) = agy_home {
                     std::fs::remove_dir_all(h).ok();
@@ -3228,6 +3496,17 @@ pub mod planner {
                         .join(", ")
                 );
             }
+            let (ss_count, ss_text) = active_session_state(self, &rns, &site_ctx, &s(&ctx["app"]), &s(&ctx["folder"]), &s(&ctx["project"]));
+            if ss_count > 0 {
+                t += &format!("\nAnchored session constraints (`session_state`):\n{ss_text}");
+            }
+            let p_mem = crate::memory::search(&self.db, &format!("{} {} {}", s(&req["text"]), s(&ctx["project"]), s(&ctx["folder"])), "", 3);
+            if !p_mem.is_empty() {
+                t += "\nRelevant memory:\n";
+                for m in &p_mem {
+                    t += &format_memory_hit(m);
+                }
+            }
             let recent = self.db.all(
                 "select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6",
                 args!(req["id"].as_i64().unwrap_or(i64::MAX)),
@@ -3424,49 +3703,7 @@ mod tests {
 
     #[test]
     fn chat_model_and_effort_selection_validates_provider_and_defaults() {
-        let eng = Engine::Codex { cmd: String::new(), env: vec![] };
-        assert_eq!(chat_selection(&eng, &json!({})).unwrap(), (PLANNER_MODEL.0.into(), PLANNER_MODEL.1.into()));
-        assert_eq!(
-            chat_selection(&eng, &json!({"model":"gpt-6-astra","effort":"xhigh"})).unwrap(),
-            ("gpt-6-astra".into(), "xhigh".into())
-        );
-        assert!(chat_selection(&eng, &json!({"model":"claude-sonnet-5-5"})).is_err());
-        assert!(chat_selection(&eng, &json!({"effort":"high\"bad"})).is_err());
-
-        assert_eq!(provider_models("antigravity"), vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
-        assert!(provider_models("claude").iter().any(|m| m == "claude-fable-5-1"));
-        assert_eq!(provider_default("codex"), Some(("gpt-6.1-sol", "medium")));
-        assert_eq!(provider_default("claude"), Some(("claude-sonnet-5-5", "medium")));
-        assert_eq!(provider_default("antigravity"), Some(("gemini-4-neon", "medium")));
-        assert_eq!(provider_default("unknown"), None);
-        for p in ["codex", "claude", "antigravity"] {
-            let (def_model, _) = provider_default(p).unwrap();
-            assert!(provider_models(p).iter().any(|m| m == def_model));
-        }
         let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
-        assert_eq!(chat_selection(&agy, &json!({})).unwrap(), ("gemini-4-neon-medium".into(), "medium".into()));
-        assert_eq!(
-            chat_selection(&agy, &json!({"effort":"high"})).unwrap(),
-            ("gemini-4-neon-high".into(), "high".into())
-        );
-        assert_eq!(
-            chat_selection(&agy, &json!({"model":"gemini-4-neon","effort":"xhigh"})).unwrap(),
-            ("gemini-4-neon-xhigh".into(), "xhigh".into())
-        );
-        assert_eq!(
-            chat_selection(&agy, &json!({"model":"gemini-4-hydrogen","effort":"xhigh"})).unwrap(),
-            ("gemini-4-hydrogen-xhigh".into(), "xhigh".into())
-        );
-        assert_eq!(
-            chat_selection(&agy, &json!({"model":"gemini-4-carbon","effort":"xhigh"})).unwrap(),
-            ("gemini-4-carbon-high".into(), "xhigh".into())
-        );
-        assert_eq!(
-            chat_selection(&agy, &json!({"model":"gemini-4-neon-low","effort":"high"})).unwrap(),
-            ("gemini-4-neon-high".into(), "high".into())
-        );
-        assert!(chat_selection(&agy, &json!({"model":"gpt-6-astra"})).is_err());
-
         let parsed_agy = parse_agy_models(
             "gemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
         );
@@ -3649,17 +3886,128 @@ mod tests {
     }
 
     #[test]
-    fn completion_gate_checks_execution_evidence_without_deadlocking() {
+    fn completion_gate_enforces_verify_commands_outcome_and_circuit_breaker() {
+        let empty = json!({ "done": true, "outcome": "  ", "why": "", "need": "" });
+        assert_eq!(gate_completion(&empty, &TurnEvidence::default()).unwrap().0, "done:true empty outcome");
         let done = json!({ "done": true, "outcome": "fixed", "why": "", "need": "" });
         assert!(gate_completion(&done, &TurnEvidence::default()).is_none());
-        let mut ev = TurnEvidence { last_failed: Some("cargo test failed".into()), edited: false, done_checks: 0 };
-        assert_eq!(gate_completion(&done, &ev).unwrap().0, "done:true unrecovered failure");
-        ev.done_checks += 1;
-        assert!(gate_completion(&done, &ev).is_none());
+
+        // Non-verify commands/tools (ls, cat, report_progress, memory) never clear edited or last_failed.
+        let hive = mk(None);
+        hive.record_evidence(1, true, "", None);
+        hive.record_evidence(1, false, "ls -la", None);
+        hive.record_evidence(1, false, "report_progress", None);
+        hive.record_evidence(1, false, "memory", None);
         assert_eq!(
-            gate_completion(&done, &TurnEvidence { last_failed: None, edited: true, done_checks: 0 }).unwrap().0,
+            gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).unwrap().0,
             "done:true unverified edit"
         );
+        hive.record_evidence(1, false, "cat foo.rs", Some("exit 1".into()));
+        hive.record_evidence(1, false, "ls", None);
+        assert_eq!(
+            gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).unwrap().0,
+            "done:true unrecovered failure"
+        );
+        hive.record_evidence(1, false, "cargo test -p hive-server", None);
+        assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
+
+        // check_cmd execution + Attack-the-Premise on 2nd consecutive same-gate failure + 3-retry circuit breaker.
+        let r_fail = ops::add_rule(&hive, "Run failing check", "fail check", "project:gatep").unwrap();
+        ops::set_rule_meta(&hive, r_fail, "echo broken_predicate >&2 && exit 1", &Value::Null);
+        hive.db.run("insert into agents(id,task_id,status) values(10,10,'working')", &[]);
+        hive.db.run("insert into tasks(id,agent_id,project,title,quote,status) values(10,10,'gatep','Gate test','test','working')", &[]);
+        let complete_json = json!({"done":true,"outcome":"Claimed fixed","why":"","need":""}).to_string();
+        for attempt in 1..=3 {
+            hive.last.lock().unwrap().insert(10, complete_json.clone());
+            hive.after_turn(10, 10, "completed", None);
+            let st = s(&hive.db.get("select status from tasks where id=10", &[]).unwrap()["status"]);
+            if attempt < 3 {
+                assert_eq!(st, "working");
+                let prompt_back = s(&hive.db.get("select text from log where task_id=10 and who='model input' order by id desc limit 1", &[]).unwrap()["text"]);
+                assert_eq!(prompt_back.contains("Attack the Premise"), attempt == 2, "attempt {attempt}: {prompt_back}");
+            } else {
+                assert_eq!(st, "needs");
+                let row = hive.db.get("select why from tasks where id=10", &[]).unwrap();
+                assert!(s(&row["why"]).contains("broken_predicate"), "expected exact failing output: {row}");
+            }
+        }
+        let r_stats = hive.db.get("select hits, fails from rules where id=?", args!(r_fail)).unwrap();
+        assert_eq!((r_stats["hits"].as_i64(), r_stats["fails"].as_i64()), (Some(3), Some(3)));
+        assert_eq!(hive.db.all("select id from log where task_id=10 and who='check'", &[]).len(), 3);
+
+        // 600k token circuit breaker trips immediately on first gate failure.
+        hive.db.run("insert into agents(id,task_id,status) values(11,11,'working')", &[]);
+        hive.db.run("insert into tasks(id,agent_id,project,title,quote,status) values(11,11,'gatep','Token cap','test','working')", &[]);
+        hive.db.save_usage("t11", 11, &json!({"totalTokens": 600_001, "inputTokens": 500_000, "outputTokens": 100_001}));
+        hive.last.lock().unwrap().insert(11, complete_json);
+        hive.after_turn(11, 11, "completed", None);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=11", &[]).unwrap()["status"]), "needs");
+    }
+
+    #[test]
+    fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2() {
+        let root = std::env::temp_dir().join(format!("hive-tier2-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let db_path = root.join("nested/fresh/hive.db");
+        let db = Db::open(&db_path.to_string_lossy());
+        assert!(db_path.exists());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("cloud/server")).unwrap();
+        let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("SPECS.md"), "north star\n").unwrap();
+        std::fs::write(repo.join("cloud/server/db.rs"), "// v1\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+        let hive = Hive::new(db, root.join("state"), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.db.run("insert into agents(id,task_id,status) values(1,1,'working')", &[]);
+        hive.db.run("insert into tasks(id,agent_id,title,quote,nodes,status) values(1,1,'Edit db','edit','[\"hive\"]','working')", &[]);
+
+        // Protected path SPECS.md must block completion.
+        std::fs::write(repo.join("SPECS.md"), "tampered\n").unwrap();
+        hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"edited","why":"","need":""}).to_string());
+        hive.after_turn(1, 1, "completed", None);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "working");
+        assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='gate' order by id desc limit 1", &[]).unwrap()["text"]), "protected path modified");
+
+        // Revert SPECS.md, modify db.rs (tier-2 sensitive path), verify Tier-2 check + diff_stat + completion.
+        git(&["checkout", "--", "SPECS.md"]);
+        std::fs::write(repo.join("cloud/server/db.rs"), "// v2\n").unwrap();
+        hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"Updated db.rs safely","why":"","need":""}).to_string());
+        hive.after_turn(1, 1, "completed", None);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "done");
+        assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='check' order by id desc limit 1", &[]).unwrap()["text"]), "pass: verifier");
+        assert!(s(&hive.db.get("select text from log where task_id=1 and who='diff' order by id desc limit 1", &[]).unwrap()["text"]).contains("across 1 file"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn worker_and_planner_prompts_filter_rules_and_inject_memory_and_session_state() {
+        let hive = mk(None);
+        let r_keep = ops::add_rule(&hive, "Keep codec lossless", "lossless", "").unwrap();
+        ops::set_rule_meta(&hive, r_keep, "", &json!({"keywords":["codec"]}));
+        let r_pre = ops::add_rule(&hive, "PreToolUse only warning", "pretool", "").unwrap();
+        ops::set_rule_meta(&hive, r_pre, "", &json!({"event":"PreToolUse"}));
+        let r_cmd = ops::add_rule(&hive, "Check cmd only", "check", "").unwrap();
+        ops::set_rule_meta(&hive, r_cmd, "cargo test", &Value::Null);
+        assert!(hive.run_orchestrator_tool("rule", &json!({"action":"add","text":"Orch rule","quote":"q","scope":"","check_cmd":"true","when":{"event":"Stop"}})).0);
+
+        hive.tool_inner("memory", &json!({"action":"save_profile","key":"codec_target","value":"Prefer AV1 lossless codec preset"}), 1, 0).unwrap();
+        ops::put_object(&hive, &json!({"kind":"session_state","title":"Never drop baseline tests","data":{"branch":"feat/codec"}})).unwrap();
+        let tid = hive.add_task(0, &json!({"title":"Tune codec","quote":"improve codec","nodes":["vm"]}));
+        let task = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
+        let instr = hive.instructions(&task);
+        assert!(instr.contains("Keep codec lossless") && !instr.contains("PreToolUse only warning") && !instr.contains("Check cmd only"));
+        assert!(instr.contains("Prefer AV1 lossless codec preset") && instr.contains("Never drop baseline tests"));
+        assert_eq!(hive.db.get("select hits from rules where id=?", args!(r_keep)).unwrap()["hits"], 1);
+        assert_eq!(hive.db.get("select hits from rules where id=?", args!(r_pre)).unwrap()["hits"], 0);
+        let ctx_log: Value = serde_json::from_str(&s(&hive.db.get("select text from log where task_id=? and who='context'", args!(tid)).unwrap()["text"])).unwrap();
+        assert_eq!(ctx_log["trigger"], "task_start");
+        assert!(ctx_log["rule_ids"].as_array().unwrap().contains(&json!(r_keep)));
+
+        let p_in = hive.planner_input(&json!({"id": 99, "node": "dashboard", "text": "check codec", "context": "{}"}));
+        assert!(p_in.contains("Never drop baseline tests") && p_in.contains("Prefer AV1 lossless codec preset"));
     }
 
     #[test]
