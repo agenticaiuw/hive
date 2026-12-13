@@ -614,12 +614,32 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "node", "result"]) => { hive.db.run("update calls set status='done', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0))); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "inbox"]) => {
-            let aid = hive.db.get("select id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(req.q("session"))).and_then(|r| r["id"].as_i64()).unwrap_or(0);
-            if aid > 0 {
+            let tid = id_q(&req, "task");
+            let aid = if tid > 0 {
+                hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0)
+            } else {
+                hive.db.get("select id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(req.q("session"))).and_then(|r| r["id"].as_i64()).unwrap_or(0)
+            };
+            let wait_secs = req.q("wait").parse::<u64>().unwrap_or(0).min(30);
+            if aid > 0 && wait_secs == 0 {
                 if req.q("idle") == "1" { hive.external_idle(aid); } else { hive.external_check_in(aid); }
             }
-            let rows = hive.db.all("select id,to_agent as agent_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
-            hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
+            let fetch_unread = || {
+                let r = hive.db.all("select id,to_agent as agent_id,to_task as task_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
+                if r.is_empty() { None } else { Some(r) }
+            };
+            let rows = if aid > 0 && wait_secs > 0 {
+                hive.wait_until(wait_secs * 1000, fetch_unread).unwrap_or_default()
+            } else if aid > 0 {
+                fetch_unread().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for r in &rows {
+                if let Some(mid) = r["id"].as_i64() {
+                    hive.db.run("update messages set seen=1 where id=?", args!(mid));
+                }
+            }
             Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status from tasks where agent_id=? and status in ('working','needs')", args!(aid))}))
         }
         ("GET", ["api", "device", "tools"]) => Res::json(&hive.device_tools()),
@@ -1382,6 +1402,23 @@ mod tests {
         assert_eq!(rec_v["context_inject"]["note"], "matched prompt");
         let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
         assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
+        // Reactive A2A long-poll inbox (?task=<id>&wait=5) wakes immediately when another session calls POST /api/tasks/:id/message.
+        let wait_tid = hive.add_task(0, &json!({"title":"Wait for VM","mode":"external","agent":"antigravity:wait-sess"}));
+        let (h_bg, auth_bg) = (hive.clone(), auth.clone());
+        let waiter = std::thread::spawn(move || {
+            handle(&h_bg, req("GET", "/api/inbox", &[("task", &wait_tid.to_string()), ("wait", "5")], &[("authorization", &auth_bg)], &[], "127.0.0.1"))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(handle(&hive, req("POST", &format!("/api/tasks/{wait_tid}/message"), &[], &[("authorization", &auth)], br#"{"text":"badger-vm is online now"}"#, "127.0.0.1")).status, 200);
+        let wake_res = waiter.join().unwrap();
+        assert_eq!(wake_res.status, 200);
+        let wake_v: Value = serde_json::from_slice(&wake_res.body).unwrap();
+        let msgs = wake_v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(s(&msgs[0]["text"]).contains("badger-vm is online now"));
+        // Subsequent immediate poll sees zero unread messages (already marked seen=1).
+        let empty_v: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/inbox", &[("task", &wait_tid.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+        assert!(empty_v["messages"].as_array().unwrap().is_empty());
         std::fs::remove_dir_all(state).ok();
     }
 }

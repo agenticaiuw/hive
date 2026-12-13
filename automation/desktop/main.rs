@@ -234,6 +234,49 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("wait") => {
+            let (mut task_id, mut session, mut timeout_secs) = (String::new(), String::new(), 3600u64);
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--task" | "-t" if i + 1 < args.len() => { task_id = args[i + 1].clone(); i += 2; }
+                    "--session" | "-s" if i + 1 < args.len() => { session = args[i + 1].clone(); i += 2; }
+                    "--timeout" if i + 1 < args.len() => { timeout_secs = args[i + 1].parse().unwrap_or(3600); i += 2; }
+                    v if task_id.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => { task_id = v.into(); i += 1; }
+                    _ => { i += 1; }
+                }
+            }
+            if task_id.is_empty() && session.is_empty() {
+                fail("usage: hive wait --task <ID> | --session <SESSION_ID> [--timeout <secs>]".into());
+            }
+            let query = if !task_id.is_empty() {
+                format!("/api/inbox?task={}&wait=25", harness::urlencode(&task_id))
+            } else {
+                format!("/api/inbox?session={}&wait=25", harness::urlencode(&session))
+            };
+            let start = std::time::Instant::now();
+            loop {
+                match mcp::call("GET", &query, None, 35) {
+                    Ok(v) => {
+                        let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                        if !msgs.is_empty() {
+                            for m in msgs {
+                                if let Some(txt) = m["text"].as_str() { println!("[Hive A2A] {txt}"); }
+                            }
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Hive wait retrying: {e}");
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                }
+                if timeout_secs > 0 && start.elapsed().as_secs() >= timeout_secs {
+                    eprintln!("Timed out waiting for Hive A2A message.");
+                    std::process::exit(124);
+                }
+            }
+        }
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None | Some("daemon") => {
             #[allow(unused_variables)]

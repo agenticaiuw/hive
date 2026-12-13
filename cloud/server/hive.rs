@@ -1528,9 +1528,16 @@ impl Hive {
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         if s(&a["kind"]) == "claude" {
             self.db.run("update tasks set status='idle', why=null, need=null, updated=? where id=? and status in ('needs','done','dropped')", args!(now(), task_id));
-            self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",
-                args!(now(), agent, task_id, format!("From {from} about task #{task_id}: {text}")));
+            let msg_text = format!("From {from} about task #{task_id}: {text}");
+            let msg_id = self.db.run(
+                "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",
+                args!(now(), agent, task_id, &msg_text),
+            );
             self.bump();
+            #[cfg(not(test))]
+            self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text);
+            #[cfg(test)]
+            let _ = msg_id;
             return Ok(());
         }
         if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped") {
@@ -1552,6 +1559,46 @@ impl Hive {
         }
         self.spawn_turn(agent, format!("Message from {from}: {text}"));
         Ok(())
+    }
+
+    pub fn cli_resume_args(agent_name: &str, msg: &str) -> Option<(&'static str, Vec<String>)> {
+        let (prefix, sid) = agent_name.split_once(':')?;
+        let sid = sid.trim();
+        if sid.is_empty() || sid.chars().any(char::is_whitespace) || sid.starts_with('-') {
+            return None;
+        }
+        match prefix {
+            "claude" => Some(("claude", vec!["--resume".into(), sid.into(), "-p".into(), msg.into()])),
+            "codex" => Some(("codex", vec!["exec".into(), "resume".into(), sid.into(), msg.into()])),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) {
+        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return };
+        let Some(bin) = crate::setup::find_bin(&self.state, cli) else { return };
+        let cwd = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .and_then(|c| c["folder"].as_str().map(String::from))
+            .filter(|f| std::path::Path::new(f).is_dir());
+        let Some(cwd) = cwd else { return };
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // Yield 600ms so an active `hive wait` long-poll consumes the message first without double-waking.
+            std::thread::sleep(Duration::from_millis(600));
+            if !me.db.get("select seen from messages where id=?", args!(msg_id)).is_some_and(|r| r["seen"].as_i64() == Some(0)) {
+                return;
+            }
+            me.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id));
+            let _ = std::process::Command::new(&bin)
+                .args(&args_vec)
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        });
     }
 
     pub fn start_now(&self, task_id: i64) -> Result<(), String> {
@@ -4349,5 +4396,10 @@ mod tests {
         assert_eq!(s(&old_after["status"]), "done");
         assert!(s(&old_after["outcome"]).contains(&format!("Superseded by task #{newer}")));
         assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6.3-astra".into()));
+        // External CLI auto-resume builds safe args for claude/codex and rejects non-CLI or flag-injection IDs.
+        assert_eq!(Hive::cli_resume_args("claude:abc-123", "ping"), Some(("claude", vec!["--resume".into(), "abc-123".into(), "-p".into(), "ping".into()])));
+        assert_eq!(Hive::cli_resume_args("codex:xyz_9", "go"), Some(("codex", vec!["exec".into(), "resume".into(), "xyz_9".into(), "go".into()])));
+        assert_eq!(Hive::cli_resume_args("antigravity:uuid", "hi"), None);
+        assert_eq!(Hive::cli_resume_args("claude:--evil", "hi"), None);
     }
 }
