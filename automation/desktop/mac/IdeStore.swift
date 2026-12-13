@@ -17,11 +17,13 @@ final class IdeStore: ObservableObject {
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
     @Published var objects: [ObjectItem] = []
-    @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note")
+    @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note", cached locally for offline use)
+    @Published var nudges: [ObjectItem] = []    // 1-tap actionable follow-ups from Reflect
     @Published var idea = ""
     @Published var selectedNoteId: Int? = nil
     var noteSaveTask: Task<Void, Never>? = nil
     var suppressNoteAutosave = false
+    var lastCalendarSync: Date = .distantPast
     @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
@@ -361,8 +363,14 @@ final class IdeStore: ObservableObject {
                     if next != objects { objects = next }
                 }
                 if let rows = v["notes"] as? [[String: Any]] {
-                    let next = rows.map(ObjectItem.init)
+                    let next = mergeServerNotes(rows.map(ObjectItem.init))
                     if next != notes { notes = next }
+                    saveNotesCache()
+                    if hasPendingOfflineNotes() { Task { await flushOfflineNotes() } }
+                }
+                if let rows = v["nudges"] as? [[String: Any]] {
+                    let next = rows.map(ObjectItem.init)
+                    if next != nudges { nudges = next }
                 }
                 if let rows = v["object_kinds"] as? [[String: Any]] {
                     let next = rows.map { ObjectKindCount(kind: $0["kind"] as? String ?? "", count: ($0["count"] as? NSNumber)?.intValue ?? 0) }.filter { !$0.kind.isEmpty }

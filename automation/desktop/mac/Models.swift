@@ -96,6 +96,7 @@ struct ApprovalItem: Identifiable, Equatable {
 struct ObjectItem: Identifiable, Equatable {
     let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
     let text: String, taskId, requestId: Int, updated: Int64   // a note's own words and the agent it was handed to
+    let why, action, dataJson: String
     init(_ r: [String: Any]) {
         let data = r["data"] as? [String: Any] ?? [:], number = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }
         id = number(r["id"]); kind = r["kind"] as? String ?? ""; scope = r["scope"] as? String ?? ""; status = r["status"] as? String ?? "open"
@@ -103,7 +104,16 @@ struct ObjectItem: Identifiable, Equatable {
         summary = data.sorted { $0.key < $1.key }.prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ")
         text = data["text"] as? String ?? title; taskId = number(data["task_id"]); requestId = number(data["request_id"])
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        why = data["why"] as? String ?? ""; action = data["action"] as? String ?? ""
+        dataJson = (try? JSONSerialization.data(withJSONObject: data)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
+    init(localNote id: Int, text: String, scope: String = "", status: String = "open", updated: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        self.id = id; kind = "note"; self.scope = scope; self.status = status
+        title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+        summary = ""; hasView = false; self.text = text; taskId = 0; requestId = 0; self.updated = updated
+        why = ""; action = ""; dataJson = "{}"
+    }
+    var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
 struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
 struct RuleCodeRef: Identifiable, Equatable, Hashable {

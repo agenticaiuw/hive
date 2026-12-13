@@ -1,4 +1,5 @@
 import AppKit
+import EventKit
 import Foundation
 import SafariServices
 import SwiftUI
@@ -573,24 +574,104 @@ extension IdeStore {
             await persistNote(id: selectedNoteId, text: idea, selectIfCreated: true)
         }
     }
+    private static var notesCacheURL: URL { URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/notes-cache.json") }
+    private static var notesQueueURL: URL { URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/notes-queue.json") }
+
+    func loadNotesCache() {
+        guard notes.isEmpty, let data = try? Data(contentsOf: Self.notesCacheURL),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        notes = rows.map(ObjectItem.init)
+    }
+    func saveNotesCache() {
+        let rows: [[String: Any]] = notes.prefix(200).map { n in
+            ["id": n.id, "kind": "note", "scope": n.scope, "status": n.status, "title": n.title, "updated": n.updated,
+             "data": ["text": n.text, "task_id": n.taskId, "request_id": n.requestId]]
+        }
+        if let b = try? JSONSerialization.data(withJSONObject: rows) {
+            try? FileManager.default.createDirectory(at: Self.notesCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? b.write(to: Self.notesCacheURL, options: .atomic)
+        }
+    }
+    private func loadNoteQueue() -> [[String: Any]] {
+        (try? Data(contentsOf: Self.notesQueueURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+    }
+    private func saveNoteQueue(_ q: [[String: Any]]) {
+        if q.isEmpty { try? FileManager.default.removeItem(at: Self.notesQueueURL); return }
+        if let b = try? JSONSerialization.data(withJSONObject: q) {
+            try? FileManager.default.createDirectory(at: Self.notesQueueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? b.write(to: Self.notesQueueURL, options: .atomic)
+        }
+    }
+    func hasPendingOfflineNotes() -> Bool { !loadNoteQueue().isEmpty }
+    func mergeServerNotes(_ server: [ObjectItem]) -> [ObjectItem] {
+        let q = loadNoteQueue()
+        guard !q.isEmpty else { return server }
+        var byId = Dictionary(uniqueKeysWithValues: server.map { ($0.id, $0) })
+        for op in q {
+            let act = op["op"] as? String ?? "", id = (op["id"] as? NSNumber)?.intValue ?? 0
+            if act == "delete" { byId.removeValue(forKey: id) }
+            else if let txt = op["text"] as? String {
+                byId[id] = ObjectItem(localNote: id, text: txt, scope: op["scope"] as? String ?? "", updated: (op["updated"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000))
+            }
+        }
+        return byId.values.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+    }
+    func flushOfflineNotes() async {
+        let q = loadNoteQueue(); guard !q.isEmpty else { return }
+        var rest: [[String: Any]] = []
+        for op in q {
+            let act = op["op"] as? String ?? "", id = (op["id"] as? NSNumber)?.intValue ?? 0, txt = op["text"] as? String ?? ""
+            let title = String((txt.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+            var ok = false
+            if act == "create" {
+                if let r = await api("POST", "/api/objects", body: ["kind": "note", "scope": op["scope"] as? String ?? "", "status": "open", "title": title, "data": ["text": txt]]) as? [String: Any],
+                   let cid = (r["id"] as? NSNumber)?.intValue, cid > 0 {
+                    if selectedNoteId == id { selectedNoteId = cid }
+                    ok = true
+                }
+            } else if act == "patch", id > 0 {
+                ok = await api("PATCH", "/api/objects/\(id)", body: ["title": title, "data": ["text": txt]]) != nil
+            } else if act == "delete", id > 0 {
+                ok = await api("DELETE", "/api/objects/\(id)") != nil
+            } else { ok = true }
+            if !ok { rest.append(op) }
+        }
+        saveNoteQueue(rest)
+        if rest.isEmpty { refreshState() }
+    }
     func persistNote(id: Int?, text: String, selectIfCreated: Bool) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if let id {
             let ex = notes.first { $0.id == id }
             if ex?.text == text { return }
             var data: [String: Any] = ["text": text]
             if let ex, ex.requestId > 0 { data["request_id"] = ex.requestId }
             if let ex, ex.taskId > 0 { data["task_id"] = ex.taskId }
-            _ = await api("PATCH", "/api/objects/\(id)", body: ["title": title, "data": data])
-            refreshState()
-        } else if !trimmed.isEmpty {
-            let body: [String: Any] = ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]
-            if let r = await api("POST", "/api/objects", body: body) as? [String: Any],
-               let cid = (r["id"] as? NSNumber)?.intValue, cid > 0, selectIfCreated && selectedNoteId == nil {
-                selectedNoteId = cid
+            let ok = id > 0 ? (await api("PATCH", "/api/objects/\(id)", body: ["title": title, "data": data]) != nil) : false
+            if ok { refreshState() } else {
+                let local = ObjectItem(localNote: id, text: text, scope: ex?.scope ?? "", status: ex?.status ?? "open", updated: nowMs)
+                if let idx = notes.firstIndex(where: { $0.id == id }) { notes[idx] = local } else { notes.insert(local, at: 0) }
+                saveNotesCache()
+                var q = loadNoteQueue().filter { ($0["id"] as? NSNumber)?.intValue != id }
+                q.append(["op": id < 0 ? "create" : "patch", "id": id, "text": text, "scope": local.scope, "updated": nowMs])
+                saveNoteQueue(q)
             }
-            refreshState()
+        } else if !trimmed.isEmpty {
+            let scope = selectedProject.isEmpty ? "" : "project:\(selectedProject)"
+            let body: [String: Any] = ["kind": "note", "scope": scope, "status": "open", "title": title, "data": ["text": text]]
+            if let r = await api("POST", "/api/objects", body: body) as? [String: Any],
+               let cid = (r["id"] as? NSNumber)?.intValue, cid > 0 {
+                if selectIfCreated && selectedNoteId == nil { selectedNoteId = cid }
+                refreshState()
+            } else {
+                let lid = min(-1, (notes.map(\.id).min() ?? 0) - 1)
+                notes.insert(ObjectItem(localNote: lid, text: text, scope: scope, updated: nowMs), at: 0)
+                if selectIfCreated && selectedNoteId == nil { selectedNoteId = lid }
+                saveNotesCache()
+                var q = loadNoteQueue(); q.append(["op": "create", "id": lid, "text": text, "scope": scope, "updated": nowMs]); saveNoteQueue(q)
+            }
         }
     }
     func deleteNoteEditor(_ id: Int) {
@@ -599,7 +680,94 @@ extension IdeStore {
             let next = notes.first { $0.id != id && $0.status != "done" }
             suppressNoteAutosave = true; selectedNoteId = next?.id; idea = next?.text ?? ""; suppressNoteAutosave = false
         }
-        deleteObject(id)
+        notes.removeAll { $0.id == id }; saveNotesCache()
+        if id < 0 { saveNoteQueue(loadNoteQueue().filter { ($0["id"] as? NSNumber)?.intValue != id }); return }
+        Task {
+            if await api("DELETE", "/api/objects/\(id)") == nil {
+                var q = loadNoteQueue().filter { ($0["id"] as? NSNumber)?.intValue != id }
+                q.append(["op": "delete", "id": id]); saveNoteQueue(q)
+            } else { refreshState() }
+        }
+    }
+    func recordLifePulse(_ event: String) {
+        Task { _ = await api("POST", "/api/life/sync", body: ["kind": "life_pulse", "event": event, "at": Int64(Date().timeIntervalSince1970 * 1000)]) }
+    }
+    func syncAppleCalendarOverlay() {
+        guard Date().timeIntervalSince(lastCalendarSync) > 300 else { return }
+        lastCalendarSync = Date()
+        let evOk = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+        let remOk = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        guard evOk || remOk else { return }
+        Task.detached(priority: .utility) {
+            let store = EKEventStore(), iso = ISO8601DateFormatter(), now = Date()
+            var events: [[String: Any]] = [], reminders: [[String: Any]] = []
+            if evOk {
+                let end = now.addingTimeInterval(7 * 86400)
+                events = store.events(matching: store.predicateForEvents(withStart: now, end: end, calendars: nil)).prefix(60).map {
+                    ["title": $0.title ?? "", "start": iso.string(from: $0.startDate), "end": iso.string(from: $0.endDate), "calendar": $0.calendar.title, "all_day": $0.isAllDay]
+                }
+            }
+            if remOk {
+                let raw: [EKReminder] = await withCheckedContinuation { cont in
+                    store.fetchReminders(matching: store.predicateForReminders(in: nil)) { cont.resume(returning: ($0 ?? []).filter { !$0.isCompleted }) }
+                }
+                reminders = raw.prefix(40).map { r in
+                    let due = r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }.map { iso.string(from: $0) } ?? ""
+                    return ["title": r.title ?? "", "list": r.calendar.title, "due": due]
+                }
+            }
+            let payload: [String: Any] = ["kind": "calendar_sync", "data": ["events": events, "reminders": reminders, "synced_at": Int64(Date().timeIntervalSince1970 * 1000)]]
+            let jsonData = try? JSONSerialization.data(withJSONObject: payload)
+            await MainActor.run {
+                guard let jsonData, let body = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+                Task { _ = await IdeStore.shared.api("POST", "/api/life/sync", body: body) }
+            }
+        }
+    }
+    func reflectOnNotes() {
+        let recent = notes.filter { $0.status != "done" }.prefix(20).map { "- #\($0.id): \($0.text.prefix(400))" }.joined(separator: "\n")
+        Task {
+            _ = await api("POST", "/api/requests", body: ["text": "Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n\(recent)", "node": "mac"])
+            flash("Reflecting on your notes & rhythm…")
+        }
+    }
+    func actOnNudge(_ n: ObjectItem, dismiss: Bool) {
+        nudges.removeAll { $0.id == n.id }
+        Task {
+            if dismiss { _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "dismiss"]); refreshState(); return }
+            let d = n.dataDict
+            if n.action == "calendar_block" || n.action == "reminder" {
+                let ok = await projectNudgeToApple(n.action, title: (d["event_title"] as? String) ?? n.title, data: d)
+                if !ok { flash("Allow Calendar/Reminders access in System Settings"); refreshState(); return }
+                _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "done"])
+                flash(n.action == "calendar_block" ? "Scheduled in Apple Calendar" : "Added to Apple Reminders")
+                lastCalendarSync = .distantPast; syncAppleCalendarOverlay()
+            } else {
+                _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "do", "node": "mac"])
+                flash("Done")
+            }
+            refreshState()
+        }
+    }
+    private func projectNudgeToApple(_ kind: String, title: String, data: [String: Any]) async -> Bool {
+        let store = EKEventStore(), ent: EKEntityType = kind == "calendar_block" ? .event : .reminder
+        if EKEventStore.authorizationStatus(for: ent) != .fullAccess {
+            let granted = (try? await (ent == .event ? store.requestFullAccessToEvents() : store.requestFullAccessToReminders())) ?? false
+            guard granted else { return false }
+        }
+        let iso = ISO8601DateFormatter()
+        if kind == "calendar_block", let cal = store.defaultCalendarForNewEvents {
+            let ev = EKEvent(eventStore: store); ev.title = title; ev.calendar = cal
+            let st = (data["start"] as? String).flatMap { iso.date(from: $0) } ?? Date().addingTimeInterval(3600)
+            let en = (data["end"] as? String).flatMap { iso.date(from: $0) } ?? st.addingTimeInterval(3600)
+            ev.startDate = st; ev.endDate = en; ev.notes = data["why"] as? String
+            return (try? store.save(ev, span: .thisEvent, commit: true)) != nil
+        } else if let cal = store.defaultCalendarForNewReminders() {
+            let rem = EKReminder(eventStore: store); rem.title = title; rem.calendar = cal; rem.notes = data["why"] as? String
+            if let due = (data["due"] as? String).flatMap({ iso.date(from: $0) }) { rem.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due) }
+            return (try? store.save(rem, commit: true)) != nil
+        }
+        return false
     }
     func handActiveNote() {
         Task {

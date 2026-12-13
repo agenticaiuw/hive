@@ -444,13 +444,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
             self?.allowFullQuit = true
         }
+        for (ev, tag) in [(NSWorkspace.didWakeNotification, "wake"), (NSWorkspace.willSleepNotification, "sleep"), (NSWorkspace.screensDidWakeNotification, "screen_wake"), (NSWorkspace.screensDidSleepNotification, "screen_sleep")] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: ev, object: nil, queue: .main) { _ in
+                Task { @MainActor in IdeStore.shared.recordLifePulse(tag); if tag == "wake" { IdeStore.shared.syncAppleCalendarOverlay() } }
+            }
+        }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] _ in
             self?.allowFullQuit = true
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in
             self?.showDesktopWindow()
         }
-        Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup() }
+        Task { @MainActor in
+            IdeStore.shared.loadNotesCache()
+            IdeStore.shared.recordLifePulse("app_start")
+            IdeStore.shared.syncAppleCalendarOverlay()
+            MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup()
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

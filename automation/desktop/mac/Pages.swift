@@ -306,6 +306,9 @@ struct HomeView: View {
                 HStack(spacing: 8) {
                     VoiceMic(target: .idea)
                     Spacer()
+                    if !s.notes.isEmpty {
+                        Button("Reflect") { s.reflectOnNotes() }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted).help("Suggest 1-tap actions from your notes, sleep rhythm & calendar")
+                    }
                     if let n = activeNote, n.status == "handed" {
                         Button { s.openNote(n) } label: { Text(n.taskId > 0 ? "Agent #\(n.taskId) ›" : "Handed ›").font(inter(12)).foregroundStyle(Ink.link) }.buttonStyle(HandPlain())
                     } else if !s.idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -313,6 +316,19 @@ struct HomeView: View {
                     }
                 }.padding(.horizontal, 16).frame(height: 38)
                 Hair()
+                if let nudge = s.nudges.first {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(nudge.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            if !nudge.why.isEmpty { Text(nudge.why).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) }
+                        }
+                        Spacer(minLength: 6)
+                        Button("Do") { s.actOnNudge(nudge, dismiss: false) }.buttonStyle(Pill(primary: true))
+                        Button("Skip") { s.actOnNudge(nudge, dismiss: true) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
+                    Hair()
+                }
                 VoiceStatus(target: .idea).padding(.horizontal, 24)
                 TextEditor(text: $s.idea)
                     .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
