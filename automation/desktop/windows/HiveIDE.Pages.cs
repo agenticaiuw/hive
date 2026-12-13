@@ -37,14 +37,14 @@ public sealed partial class MainWindow {
             var b = Plain(row, go, () => on, new(9, 6, 9, 6), 15); b.VerticalAlignment = VerticalAlignment.Center; AutomationProperties.SetName(b, label); return b;
         }
         AddDock(_headLeft, Dock.Left, new System.Windows.Shapes.Polygon { Points = new PointCollection { new(5, 0), new(15, 0), new(20, 9), new(15, 18), new(5, 18), new(0, 9) }, Fill = Honey, Margin = new(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
-        var opened = _page == "chat" && _selectedChat != null;
+        var opened = _page == "chat" && (_selectedChat != null || _direct);
         var task = opened ? _tasks.FirstOrDefault(x => x.Id == _selectedChat) : null;
         _headLeft.LastChildFill = opened;
         if (opened) {
             AddDock(_headLeft, Dock.Left, Pill("← Agents", () => ShowPageAsync("agents")));
             var status = task?.Status ?? (_selectedChat < 0 ? Waiting ? "working" : "local" : "loading");
             if (task != null) AddDock(_headLeft, Dock.Right, Chip(task.Badge, Fg, HoverBg));
-            var chip = StatusChip(status); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip);
+            if (_selectedChat != null) { var chip = StatusChip(status); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip); }
             _headLeft.Children.Add(Lbl(HeaderTitle(), Fg, 14, true, new(10, 0, 8, 0)));
         } else {
             AddDock(_headLeft, Dock.Left, nav("Ideas", IcoBoard, OpenHiveAsync, OnBoard));
@@ -329,7 +329,7 @@ public sealed partial class MainWindow {
         var sessions = BoardTasks.OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(rank)!).ToLookup(rank);
         Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.Title, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
         var add = Row(0, 18, 0, 0);
-        AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false); _composer.Focus(); }), Quiet("+ Folder", () => AddProjectFolderAsync(true)));
+        AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }), Quiet("+ Folder", () => AddProjectFolderAsync(true)));
         _pageStack.Children.Add(add);
         if (NeedsCount > 0) {
             _pageStack.Children.Add(Section("Needs You"));

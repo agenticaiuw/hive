@@ -368,7 +368,7 @@ struct AgentsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Ask Hive's Orchestrator to start something")
+                    Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Start a new agent")
                     Button("+ Folder") { s.addProjectFolder() }.buttonStyle(Pill()).help("Start a coding session in a folder")
                 }.padding(.horizontal, 4)
                 if !s.approvals.isEmpty || !needs.isEmpty {

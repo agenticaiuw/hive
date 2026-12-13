@@ -236,7 +236,7 @@ public sealed partial class MainWindow : Window {
     private string ApprovalKey(ApprovalItem a) => BoardTasks.FirstOrDefault(t => t.Id == a.Task)?.SessionKey ?? "approval:" + a.Id;
     private int NeedsCount => BoardTasks.Where(t => t.Status == "needs").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
     private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.Title ?? $"Objective #{id}")
-            : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : "Hive";
+            : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : _direct ? "New agent" : "Hive";
 
     private void BuildUi() {
         var root = new DockPanel { AllowDrop = true };
@@ -343,9 +343,9 @@ public sealed partial class MainWindow : Window {
     // Where you are.
     private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _direct = false; }
     private Task OpenHiveAsync() => OpenHomeAsync(true);
-    private Task OpenHomeAsync(bool board) {
+    private Task OpenHomeAsync(bool board, bool direct = false) {
         _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _dashboard = board;
-        ResetRemoteChat(); Render(); if (board) _chatScroll.ScrollToTop(); return RefreshChatAsync();
+        ResetRemoteChat(); _direct = direct; Render(); if (board) _chatScroll.ScrollToTop(); return direct ? Task.CompletedTask : RefreshChatAsync();
     }
     private async Task OpenTaskAsync(int id) { _page = "chat"; _runTarget = "all"; _selectedChat = id; _dashboard = true; ResetRemoteChat(); Render(); _chatScroll.ScrollToTop(); await RefreshChatAsync(); }
     private async Task OpenFolderAsync(string slug, bool direct = false) { _page = "chat"; _runTarget = "local"; _selectedProject = slug; _selectedChat = null; _dashboard = true; ResetRemoteChat(); _direct = direct; Render(); await RefreshWorkspaceAsync(); }
@@ -799,12 +799,13 @@ public sealed partial class MainWindow : Window {
     private async Task RefreshWorkspaceAsync() {
         var (cwd, sel) = (ActiveCwd, _selectedChange);
         var (br, ch, diff, fls) = await Task.Run(() => {
-            var (_, st) = RunGitCmd(["status", "--porcelain=v1", "-b"], cwd);
+            var (gitOk, st) = RunGitCmd(["status", "--porcelain=v1", "-b"], cwd);
             var b = ""; var c = new List<(string, string)>();
-            foreach (var raw in st.Split('\n', StringSplitOptions.RemoveEmptyEntries)) { var l = raw.TrimEnd('\r'); if (l.StartsWith("## ")) b = l[3..].Split("...")[0]; else if (l.Length >= 4) c.Add((l[..2].Trim(), l[3..].Trim())); }
+            if (gitOk) foreach (var raw in st.Split('\n', StringSplitOptions.RemoveEmptyEntries)) { var l = raw.TrimEnd('\r'); if (l.StartsWith("## ")) b = l[3..].Split("...")[0]; else if (l.Length >= 4) c.Add((l[..2].Trim(), l[3..].Trim())); }
             string d;
-            if (!string.IsNullOrEmpty(sel)) { (_, d) = RunGitCmd(["diff", "--no-color", "HEAD", "--", sel], cwd); if (string.IsNullOrWhiteSpace(d)) { var f = Path.Combine(cwd, sel); d = File.Exists(f) ? string.Join("\n", File.ReadLines(f).Take(250).Select(x => "+ " + x)) : ""; } }
-            else { (_, d) = RunGitCmd(["diff", "--no-color"], cwd); if (d.Length > 100_000) d = d[..100_000]; }
+            if (!string.IsNullOrEmpty(sel)) { (_, d) = gitOk ? RunGitCmd(["diff", "--no-color", "HEAD", "--", sel], cwd) : (false, ""); if (string.IsNullOrWhiteSpace(d)) { var f = Path.Combine(cwd, sel); d = File.Exists(f) ? string.Join("\n", File.ReadLines(f).Take(250).Select(x => "+ " + x)) : ""; } }
+            else if (gitOk && c.Count > 0) { (_, d) = RunGitCmd(["diff", "--no-color"], cwd); if (d.Length > 100_000) d = d[..100_000]; }
+            else { d = ""; }
             var (okLs, ls) = RunGitCmd(["ls-files", "--cached", "--others", "--exclude-standard"], cwd);
             var fs = okLs ? ls.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(x => x.TrimEnd('\r')).Take(300).ToList() : Directory.EnumerateFiles(cwd).Select(x => Path.GetFileName(x)).Where(x => x != null).Cast<string>().Take(200).ToList();
             return (b, c, d, fs);

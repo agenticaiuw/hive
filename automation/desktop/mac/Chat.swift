@@ -592,7 +592,7 @@ struct ChatView: View {
                 VStack(spacing: 10) {
                     Logo(size: 52)
                     if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
-                    else if s.direct { Text("Straight to one agent, no Orchestrator").font(inter(13)).foregroundStyle(Ink.faint) }
+                    else if s.direct { Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint) }
                 }
             }
         }

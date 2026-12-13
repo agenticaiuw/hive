@@ -9,13 +9,13 @@ extension IdeStore {
     // Moving between chats and pages.
     func openHive() { openSession(nil) }
     func open(task id: Int) { openSession(id) }
-    private func openSession(_ id: Int?, project: String = "", path: String = "") {
+    private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {
         page = .chat; selectedChat = id
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showRight = false; showTerm = false; rightTab = 0; selectedChange = nil; selectedFile = nil
         gitChanges = []; diffText = ""; gitBranch = ""; files = []; termLog = ""; termInput = ""; commitMsg = ""
-        resetRemoteChat(); direct = id == nil && inFolder; dashboard = !inFolder
+        resetRemoteChat(); direct = fresh || (id == nil && inFolder); dashboard = !fresh && !inFolder
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder {
             if provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
@@ -43,19 +43,23 @@ extension IdeStore {
         let cwd = activeCwd, pe = loginPath, sel = selectedChange, needFiles = force || files.isEmpty || rightTab == 1, me = self
         Task.detached {
             let git = Self.findCli("git", pathEnv: pe) ?? "/usr/bin/git"
-            let (_, stOut) = Self.runSync(git, ["status", "--porcelain=v1", "-b"], cwd: cwd, pathEnv: pe)
+            let (gitOk, stOut) = Self.runSync(git, ["status", "--porcelain=v1", "-b"], cwd: cwd, pathEnv: pe)
             var br = ""; var ch: [(String, String)] = []
-            for l in stOut.split(separator: "\n") {
-                if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
-                else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
+            if gitOk {
+                for l in stOut.split(separator: "\n") {
+                    if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
+                    else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
+                }
             }
             let diff: String = {
                 if let sel {
-                    let (ok, d) = Self.runSync(git, ["diff", "--no-color", "HEAD", "--", sel], cwd: cwd, pathEnv: pe)
-                    if ok && !d.isEmpty { return String(d.prefix(100_000)) }
+                    if gitOk {
+                        let (ok, d) = Self.runSync(git, ["diff", "--no-color", "HEAD", "--", sel], cwd: cwd, pathEnv: pe)
+                        if ok && !d.isEmpty { return String(d.prefix(100_000)) }
+                    }
                     return (try? String(contentsOfFile: (cwd as NSString).appendingPathComponent(sel), encoding: .utf8))?.split(separator: "\n", omittingEmptySubsequences: false).prefix(250).map { "+ \($0)" }.joined(separator: "\n") ?? ""
                 }
-                return ch.isEmpty ? "" : String(Self.runSync(git, ["diff", "--no-color"], cwd: cwd, pathEnv: pe).1.prefix(100_000))
+                return (!gitOk || ch.isEmpty) ? "" : String(Self.runSync(git, ["diff", "--no-color"], cwd: cwd, pathEnv: pe).1.prefix(100_000))
             }()
             let fFl: [String]? = {
                 guard needFiles else { return nil }
@@ -207,7 +211,13 @@ extension IdeStore {
             if thread.task.status != "dropped" {
                 thread.task.status = process.terminationStatus == 0 ? "done" : "needs"
                 if process.terminationStatus != 0 {
-                    thread.task.progress = "CLI exited with status \(process.terminationStatus)."
+                    let netFail = thread.entries.suffix(12).contains { e in
+                        let t = e.text.lowercased()
+                        return t.contains("error sending request") || t.contains("workspace routing discovery failed") || t.contains("connection reset")
+                    }
+                    thread.task.progress = netFail
+                        ? "\(thread.provider.capitalized) couldn't reach its servers from this Wi-Fi. Switch to Antigravity, use another network, or run on your VM."
+                        : "CLI exited with status \(process.terminationStatus)."
                     thread.append("hive", thread.task.progress)
                 }
             }
@@ -846,7 +856,7 @@ extension IdeStore {
                 tid = id
                 await setNote(n, data: ["text": n.text, "request_id": n.requestId, "task_id": id])
             }
-            if tid > 0 { open(task: tid) } else { newAgent() }
+            if tid > 0 { open(task: tid) } else { openHive(); dashboard = false }
         }
     }
     func organizeNotes() {
@@ -857,6 +867,6 @@ extension IdeStore {
             refreshState()
         }
     }
-    // + New Agent: the Orchestrator's own conversation, the one place on Home where you write to an agent.
-    func newAgent() { openHive(); dashboard = false }
+    // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).
+    func newAgent() { openSession(nil, direct: true) }
 }

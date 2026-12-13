@@ -343,7 +343,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false, voiceStatus = null, voiceSaving = false;
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -362,8 +362,8 @@ const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.project ? `<i clas
 
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
-  view = v; chat = id; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
-  panes[id] = mode;
+  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
+  panes[id] = freshAgent ? 'chat' : mode;
   $('#dash').classList.remove('ready');
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); await refresh(true);
   if (view === v && chat === id && v === 'chat' && !matchMedia('(pointer:coarse)').matches) $(onHome() ? '#idea-text' : '#prompt').focus();
@@ -540,6 +540,7 @@ function renderChat(stick) {
 }
 
 async function loadChat(stick) {
+  if (!chat && freshAgent) { paint('<div class="empty">Start a new agent</div>'); return; }
   if (busy) return; busy = true;
   const g = gen, after = rows.at(-1)?.id || 0;
   try {
@@ -985,7 +986,7 @@ async function openNote(id) {
   }
   tid ? go('chat', tid) : go('chat', 0, 'chat');
 }
-const newAgent = folder => go('chat', 0, 'chat').then(() => $(folder ? '#s-folder' : '#prompt').focus());
+const newAgent = folder => go('chat', 0, 'new').then(() => $(folder ? '#s-folder' : '#prompt').focus());
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
 async function endTasks(btn, tasks, outcome) {
@@ -1268,7 +1269,7 @@ $('#ask').onsubmit = e => {
   sendQueue = sendQueue.then(async () => {
     try {
       const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
-      if (!target && folder) { const s = await api('/api/sessions', { prompt: text, project: '', folder, ...context }); $('#s-folder').value = ''; state.tasks.unshift(s); indexTasks(); return go('chat', s.id); }
+      if (!target && (folder || freshAgent)) { const s = await api('/api/sessions', { prompt: text, project: '', folder, ...context }); $('#s-folder').value = ''; freshAgent = false; state.tasks.unshift(s); indexTasks(); return go('chat', s.id); }
       await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard', context }));
       note(''); await tick(); if (pane() === 'chat') await loadChat(true);
     } catch (err) {

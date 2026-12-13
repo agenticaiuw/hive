@@ -166,9 +166,9 @@ struct TopBar: View {
         let chat = s.page == .chat, t = chat ? s.task : nil
         HStack(spacing: 6) {
             Logo(size: 20).padding(.trailing, 4)
-            if chat && (s.selectedChat != nil || s.inFolder) {
+            if chat && (s.selectedChat != nil || s.inFolder || s.direct) {
                 Button("← Agents") { s.show(.agents) }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
-                Text(t?.title ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
+                Text(t?.title ?? (s.inFolder ? s.folderTitle : s.direct ? "New agent" : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
                 tabButton("Ideas", on: s.onHome) { s.openHive() }

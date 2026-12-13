@@ -430,6 +430,27 @@ fn instructions_symlink_rules_direct_sessions_task_views_and_p2p_apps_work_end_t
     let tid = sess["id"].as_i64().unwrap();
     assert_eq!(sess["mode"], "direct");
     assert_eq!(hive.next_request_to_plan(), None);
+    // Folderless + New Agent direct session starts cleanly without hitting global orchestrator planning.
+    let blank_body = json!({"prompt":"Solve P vs NP","folder":"","project":""}).to_string().into_bytes();
+    let blank_res = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &blank_body, "127.0.0.1"));
+    assert_eq!(blank_res.status, 200);
+    let blank_sess: Value = serde_json::from_slice(&blank_res.body).unwrap();
+    assert!(blank_sess["id"].as_i64().unwrap_or(0) > 0 && blank_sess["mode"] == "direct");
+    assert_eq!(hive.next_request_to_plan(), None);
+
+    // Local Antigravity/Claude/Codex transcript streaming + incremental tail seek.
+    let thome = state.join("transcript-home");
+    let agy_logs = thome.join(".gemini/antigravity/brain/conv-abc/.system_generated/logs");
+    std::fs::create_dir_all(&agy_logs).unwrap();
+    let tf = agy_logs.join("transcript_full.jsonl");
+    std::fs::write(&tf, "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nfirst ask\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>x\"}\n{\"type\":\"GENERIC\",\"content\":\"noise\"}\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"first answer\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a.rs\"}}]}\n").unwrap();
+    let first = local_session_transcript(&thome, "antigravity:conv-abc", 118, 0).unwrap();
+    assert_eq!((first.len(), first[0]["who"].as_str(), first[0]["text"].as_str(), first[1]["text"].as_str(), first[2]["who"].as_str()), (3, Some("owner"), Some("first ask"), Some("first answer"), Some("tool")));
+    assert!(local_session_transcript(&thome, "antigravity:conv-abc", 118, 3).unwrap().is_empty());
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new().append(true).open(&tf).unwrap(), "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>second ask</USER_REQUEST>\"}}").unwrap();
+    let delta = local_session_transcript(&thome, "antigravity:conv-abc", 118, 3).unwrap();
+    assert_eq!((delta.len(), delta[0]["id"].as_i64(), delta[0]["text"].as_str()), (1, Some(4), Some("second ask")));
     assert_eq!(handle(&hive, req("PUT", &format!("/api/tasks/{tid}/view"), &[], &[("authorization", &auth)], br#"{"html":"<h1>Live Status</h1>"}"#, "127.0.0.1")).status, 200);
     let view = handle(&hive, req("GET", &format!("/api/tasks/{tid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1"));
     assert_eq!(view.status, 200);

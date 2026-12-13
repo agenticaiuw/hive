@@ -512,9 +512,25 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") }))
         })),
         ("GET", ["api", "tasks", _]) => {
-            let task = hive.db.get("select t.*, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(id(2)));
-            let usage = task.as_ref().and_then(|t| t["agent_id"].as_i64()).and_then(|aid| hive.db.usage_for(aid));
-            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, id(2)),"log":hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(id(2), id_q(&req, "after")))}))
+            let tid = id(2);
+            let task = hive.db.get("select t.*, a.name as agent_name, a.role as agent_role, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
+            let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
+            let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
+            let after = id_q(&req, "after");
+            let log = if req.q("session") == "1" {
+                let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
+                let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+                local_session_transcript(std::path::Path::new(&home), &aname, tid, after).unwrap_or_else(|| {
+                    if aid > 0 {
+                        hive.db.all("select * from log where id>?2 and (task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(aid, after))
+                    } else {
+                        hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(tid, after))
+                    }
+                })
+            } else {
+                hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 2000", args!(tid, after))
+            };
+            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"log":log}))
         }
         ("POST", ["api", "tasks"]) => {
             let req_id = b["request"].as_i64().unwrap_or(0);
@@ -949,6 +965,117 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
+
+fn compact_tool_json(name: &str, args: &Value) -> String {
+    let small: serde_json::Map<String, Value> = args.as_object().into_iter().flatten().take(6)
+        .map(|(k, v)| (k.clone(), json!(hive_protocol::short(v.as_str().unwrap_or(&v.to_string()).trim(), 160)))).collect();
+    json!({"tool": name, "arguments": small}).to_string()
+}
+
+fn find_local_transcript(home: &std::path::Path, agent_name: &str) -> Option<(&'static str, std::path::PathBuf)> {
+    let (kind, sid) = agent_name.split_once(':')?;
+    let sid = sid.trim();
+    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") { return None; }
+    match kind {
+        "antigravity" => ["transcript_full.jsonl", "transcript.jsonl"].into_iter()
+            .map(|f| home.join(".gemini/antigravity/brain").join(sid).join(".system_generated/logs").join(f))
+            .find(|p| p.is_file()).map(|p| ("antigravity", p)),
+        "claude" => std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten()
+            .map(|d| d.path().join(format!("{sid}.jsonl"))).find(|p| p.is_file()).map(|p| ("claude", p)),
+        "codex" => {
+            let (suf, mut st) = (format!("-{sid}.jsonl"), vec![home.join(".codex/sessions")]);
+            while let Some(d) = st.pop() {
+                for p in std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()) {
+                    if p.is_dir() { st.push(p); } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suf)) { return Some(("codex", p)); }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>) {
+    let push = |out: &mut Vec<(String, String)>, who: &str, t: &str, cap: usize| {
+        let s = t.trim();
+        if !s.is_empty() { out.push((who.into(), hive_protocol::short(s, cap))); }
+    };
+    match kind {
+        "antigravity" if line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            match v["type"].as_str().unwrap_or("") {
+                "USER_INPUT" => {
+                    let raw = v["content"].as_str().unwrap_or("");
+                    let body = raw.split("<USER_REQUEST>").nth(1).map(|s| s.split("</USER_REQUEST>").next().unwrap_or(s))
+                        .unwrap_or_else(|| if raw.trim_start().starts_with("<CONTEXT_SUMMARY>") { "" } else { raw });
+                    push(out, "owner", body, 12_000);
+                }
+                "PLANNER_RESPONSE" => {
+                    push(out, "worker", v["content"].as_str().unwrap_or(""), 16_000);
+                    for tc in v["tool_calls"].as_array().into_iter().flatten() {
+                        if let Some(n) = tc["name"].as_str().filter(|s| !s.is_empty()) { out.push(("tool".into(), compact_tool_json(n, &tc["args"]))); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "claude" if line.contains("\"user\"") || line.contains("\"assistant\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            if v["isMeta"].as_bool() == Some(true) { return; }
+            let c = &v["message"]["content"];
+            if v["type"] == "user" {
+                let t = c.as_str().map(String::from).unwrap_or_else(|| c.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                push(out, "owner", &t, 12_000);
+            } else if v["type"] == "assistant" {
+                for b in c.as_array().into_iter().flatten() {
+                    if b["type"] == "text" { push(out, "worker", b["text"].as_str().unwrap_or(""), 16_000); }
+                    else if b["type"] == "tool_use" { if let Some(n) = b["name"].as_str() { out.push(("tool".into(), compact_tool_json(n, &b["input"]))); } }
+                }
+            }
+        }
+        "codex" if line.contains("\"message\"") || line.contains("\"function_call\"") => {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+            let p = &v["payload"];
+            if v["type"] == "response_item" && p["type"] == "message" {
+                let t = p["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+                let role = p["role"].as_str().unwrap_or("");
+                if role == "user" && !t.trim_start().starts_with("# AGENTS.md") && !t.trim_start().starts_with("<environment_context>") { push(out, "owner", &t, 12_000); }
+                else if role == "assistant" { push(out, "worker", &t, 16_000); }
+            } else if v["type"] == "response_item" && p["type"] == "function_call" {
+                if let Some(n) = p["name"].as_str() {
+                    let a: Value = p["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
+                    out.push(("tool".into(), compact_tool_json(n, &a)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn local_session_transcript(home: &std::path::Path, agent_name: &str, task_id: i64, after: i64) -> Option<Vec<Value>> {
+    use std::{collections::HashMap, io::{BufRead, BufReader, Seek, SeekFrom}, sync::{Mutex, OnceLock}};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, Vec<Value>)>>> = OnceLock::new();
+    let (kind, path) = find_local_transcript(home, agent_name)?;
+    let len = std::fs::metadata(&path).ok()?.len();
+    let mut g = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let (prev, rows) = g.entry(path.clone()).or_insert_with(|| (0, Vec::new()));
+    if len < *prev { *prev = 0; rows.clear(); }
+    if len > *prev {
+        let mut f = std::fs::File::open(&path).ok()?;
+        let _ = f.seek(SeekFrom::Start(*prev));
+        let (mut r, mut line, mut parsed) = (BufReader::new(f), String::new(), Vec::new());
+        while r.read_line(&mut line).unwrap_or(0) > 0 && line.ends_with('\n') {
+            *prev += line.len() as u64;
+            parsed.clear();
+            parse_transcript_line(kind, &line, &mut parsed);
+            for (who, text) in parsed.drain(..) { rows.push(json!({"id": (rows.len() as i64) + 1, "task_id": task_id, "who": who, "text": text})); }
+            line.clear();
+        }
+    }
+    let (has_rows, slice) = (!rows.is_empty(), rows.iter().filter(|r| r["id"].as_i64().unwrap_or(0) > after).cloned().collect::<Vec<_>>());
+    if g.len() > 16 { if let Some(k) = g.keys().find(|k| *k != &path).cloned() { g.remove(&k); } }
+    has_rows.then_some(slice)
+}
 
 #[cfg(test)]
 mod tests;
