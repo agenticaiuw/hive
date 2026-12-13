@@ -196,13 +196,6 @@ pub fn restart_server() {
     });
 }
 
-#[allow(dead_code)]
-pub fn reinstall(repo: &Path) -> Result<Reinstall, String> {
-    let res = reinstall_build(repo, false)?;
-    restart_server();
-    Ok(res)
-}
-
 pub mod cred {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};

@@ -1,0 +1,255 @@
+import Foundation
+// MARK: - Models & Store
+
+struct ProviderInfo: Identifiable {
+    let id, label: String
+    var installed = true, signedIn = false, isDefault = false
+    var defaultModel = "", defaultEffort = ""
+    var detail = "", loginUrl = "", loginCode = "", loginError = ""
+    var needsCode = false, pending = false
+}
+struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
+struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
+private func hiveTriggerLabel(_ raw: String) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "pre_tool", "pretooluse", "before_edit": return "before edit"
+    case "on_prompt", "userpromptsubmit", "prompt": return "on prompt"
+    case "before_commit", "pre_commit": return "before commit"
+    case "after_compact", "precompact": return "after compact"
+    case "session_start", "sessionstart": return "session start"
+    case let s: return s.replacingOccurrences(of: "_", with: " ")
+    }
+}
+struct TaskItem: Identifiable, Equatable {
+    let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
+    var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
+    var hasView = false, viewRev: Int64 = 0
+    var agentId = 0, agentRole = "", agentKind = "", agentName = ""
+    var toolCalls = 0, toolErrors = 0
+    var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = []
+    var needsSummary: String {
+        let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = parts.first else { return "" }
+        if parts.count > 1 && !parts[1].localizedCaseInsensitiveContains(first.prefix(24)) { return "\(first) — \(parts[1])" }
+        return first
+    }
+    // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
+    var sourceLabel: String {
+        let name = agentName.lowercased()
+        let harness = [("antigravity", "Antigravity"), ("claude", "Claude Code"), ("codex", "Codex"), ("cursor", "Cursor"), ("gemini", "Gemini CLI")].first { name.hasPrefix($0.0) }?.1
+        if agentRole == "external" || mode == "external" || (agentRole != "worker" && name.contains(":") && harness != nil) { return harness ?? "External" }
+        return mode == "direct" ? "Direct" : "Orchestrator"
+    }
+    var harness: String { ["Orchestrator", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
+    // The conversation it belongs to: tasks sharing an agent (or an outside harness session) are one session.
+    var sessionKey: String? {
+        if agentRole == "external" && !agentName.isEmpty { return "x:\(agentName)" }
+        return agentId > 0 ? "a\(agentId)" : mode == "direct" ? "t\(id)" : nil
+    }
+    var groupKey: String { sessionKey ?? "t\(id)" }
+    var receipt: String { toolCalls > 0 ? "\(toolCalls) tool\(toolCalls == 1 ? "" : "s") · \(toolErrors) error\(toolErrors == 1 ? "" : "s")" : "" }
+    var proofStrip: (line: String, help: String) {
+        var parts: [String] = [], help: [String] = []
+        if toolCalls > 0 {
+            let err = toolErrors > 0 ? " (\(toolErrors) error\(toolErrors == 1 ? "" : "s"))" : ""
+            let s = "\(toolCalls) tool\(toolCalls == 1 ? "" : "s")\(err)"
+            parts.append(s); help.append(s)
+        }
+        if checksPassed > 0 || checksFailed > 0 {
+            if checksPassed > 0 && checksFailed > 0 {
+                parts.append("\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed · \(checksFailed) failed")
+                help.append("Checks: \(checksPassed) passed, \(checksFailed) failed")
+            } else if checksPassed > 0 {
+                let s = "\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed"
+                parts.append(s); help.append("Checks: \(checksPassed) passed")
+            } else {
+                let s = "\(checksFailed) check\(checksFailed == 1 ? "" : "s") failed"
+                parts.append(s); help.append("Checks: \(checksFailed) failed")
+            }
+        }
+        let diff = diffStat.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !diff.isEmpty {
+            parts.append(diff.components(separatedBy: " across ").first ?? diff)
+            help.append("Diff: \(diff)")
+        }
+        let trig = hiveTriggerLabel(contextInjectTrigger)
+        let note = contextInjectNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !contextInjectRules.isEmpty {
+            parts.append("\(contextInjectRules.count) rule\(contextInjectRules.count == 1 ? "" : "s") injected" + (trig.isEmpty ? "" : " (\(trig))"))
+            let ids = contextInjectRules.map { "R\($0)" }.joined(separator: ", ")
+            help.append("Injected rules: \(ids)" + (trig.isEmpty ? "" : " (\(trig))"))
+        } else if !trig.isEmpty {
+            parts.append("context injected (\(trig))")
+            help.append("Trigger: \(trig)")
+        } else if !note.isEmpty {
+            parts.append(note)
+        }
+        if !note.isEmpty { help.append(note) }
+        return (parts.joined(separator: " · "), help.joined(separator: "\n"))
+    }
+}
+struct ApprovalItem: Identifiable, Equatable {
+    let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
+    let taskTitle: String, detail: String?
+    var rescue: Bool { tool == "human_rescue" }
+}
+struct ObjectItem: Identifiable, Equatable {
+    let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
+    let text: String, taskId, requestId: Int, updated: Int64   // a note's own words and the agent it was handed to
+    init(_ r: [String: Any]) {
+        let data = r["data"] as? [String: Any] ?? [:], number = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }
+        id = number(r["id"]); kind = r["kind"] as? String ?? ""; scope = r["scope"] as? String ?? ""; status = r["status"] as? String ?? "open"
+        title = r["title"] as? String ?? ""; hasView = (r["has_view"] as? NSNumber)?.boolValue ?? false
+        summary = data.sorted { $0.key < $1.key }.prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ")
+        text = data["text"] as? String ?? title; taskId = number(data["task_id"]); requestId = number(data["request_id"])
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+    }
+}
+struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
+struct RuleCodeRef: Identifiable, Equatable, Hashable {
+    let path: String; let line: Int; let kind: String
+    var id: String { "\(kind):\(path):\(line)" }
+    var label: String { kind == "tag" && line > 0 ? "\(path):\(line)" : path }
+}
+struct IntentAuditFinding: Identifiable, Equatable {
+    let kind, path: String; let line: Int; let detail: String; var ruleId = 0; var scope = ""
+    var id: String { "\(kind):\(ruleId):\(path):\(line):\(detail)" }
+    var location: String { line > 0 ? "\(path):\(line)" : path }
+    var badgeLabel: String { kind == "orphan" && ruleId > 0 ? "orphan · R\(ruleId)" : (kind.isEmpty ? "finding" : kind.replacingOccurrences(of: "_", with: " ")) }
+}
+struct RuleItem: Identifiable, Equatable {
+    let id: Int; let text, scope, code: String
+    var checkCmd = "", whenJson = ""; var hits = 0, fails = 0
+    var codeRefs: [RuleCodeRef] = []; var overrides = 0; var noisy = false
+    static func parse(_ r: [String: Any]) -> RuleItem {
+        let refs: [RuleCodeRef] = (r["code_refs"] as? [[String: Any]] ?? []).compactMap {
+            let p = ($0["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return p.isEmpty ? nil : RuleCodeRef(path: p, line: ($0["line"] as? NSNumber)?.intValue ?? 0, kind: ($0["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }, str = { (k: String) in r[k] as? String ?? "" }
+        return RuleItem(id: num("id"), text: str("text"), scope: str("scope"), code: str("code"), checkCmd: str("check_cmd"), whenJson: str("when_json"),
+                        hits: num("hits"), fails: num("fails"), codeRefs: refs, overrides: num("overrides"), noisy: (r["noisy"] as? Bool) ?? (num("noisy") != 0))
+    }
+    var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var triggers: [String] {
+        var out: [String] = []
+        let add: (String) -> Void = { s in if !s.isEmpty && !out.contains(s) { out.append(s) } }
+        if !checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { add("check script") }
+        let raw = whenJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty {
+            let before = out.count
+            if let data = raw.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let ev = obj["event"] as? String {
+                    for p in ev.split(separator: "|") {
+                        let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty && t != "*" { add(hiveTriggerLabel(t)) }
+                    }
+                }
+                if let g = (obj["path_glob"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty && g != "*" {
+                    add("path: \(g)")
+                }
+                if let kws = obj["keywords"] as? [String] {
+                    let clean = kws.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !clean.isEmpty { add("kw: " + clean.prefix(2).joined(separator: ", ") + (clean.count > 2 ? " +\(clean.count - 2)" : "")) }
+                }
+                if out.count == before && obj.keys.contains(where: { !["event", "path_glob", "keywords"].contains($0) }) { add("triggered") }
+            } else {
+                add("triggered")
+            }
+        }
+        if out.isEmpty && !isExtension { add("always") }
+        return out
+    }
+}
+struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
+struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
+// An installed app or a Marketplace entry: the server gives both the same shape.
+struct AppItem: Identifiable, Equatable {
+    var id: String { slug }
+    let slug, title, description, kind: String, engines: [String], tweakable: Bool, votes: Int
+    init(_ r: [String: Any]) {
+        slug = r["slug"] as? String ?? ""; title = r["title"] as? String ?? ""; description = r["description"] as? String ?? ""
+        kind = r["kind"] as? String ?? "addon"; engines = r["oss_engines"] as? [String] ?? []
+        tweakable = r["tweakable"] as? Bool ?? true; votes = (r["votes"] as? NSNumber)?.intValue ?? 0
+    }
+    var name: String { title.isEmpty ? slug : title }
+    var tags: [String] { (kind == "interface" ? ["Interface"] : []) + engines }
+}
+struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
+enum Page { case chat, agents, rules, knowledge, apps, devices, accounts }
+struct BoardSession: Identifiable {
+    let tasks: [TaskItem]
+    let focus: TaskItem
+    var id: String { focus.groupKey }
+    init(_ group: [TaskItem]) {
+        tasks = group
+        focus = group.first { $0.status == "needs" } ?? group.first { $0.status == "working" }
+            ?? group.first { IdeStore.pending.contains($0.status) } ?? group[0]
+    }
+    static func grouped(_ tasks: [TaskItem]) -> [BoardSession] {
+        let newest = tasks.filter { $0.status != "dropped" }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        return Dictionary(grouping: newest, by: \.groupKey).values.map(BoardSession.init).sorted {
+            ($0.tasks[0].updated, $0.tasks[0].id) > ($1.tasks[0].updated, $1.tasks[0].id)
+        }
+    }
+}
+struct VoiceSettings {
+    enum Route { case local, vm }
+    let runOn: String
+    let autoPaste, copyClipboard: Bool
+    let vmInstalled: Bool?
+
+    init(_ status: [String: Any] = [:]) {
+        let settings = status["settings"] as? [String: Any] ?? status
+        runOn = settings["run_on"] as? String ?? "auto"
+        autoPaste = settings["auto_paste"] as? Bool ?? true
+        copyClipboard = settings["copy_clipboard"] as? Bool ?? true
+        vmInstalled = status["vm_installed"] as? Bool
+    }
+
+    func route(local: Bool, server: Bool) -> Route? {
+        if runOn != "vm", local { return .local }
+        if runOn != "local", server, vmInstalled != false { return .vm }
+        return nil
+    }
+}
+struct QuickTask: Identifiable { let id: Int; let title, status: String }
+extension IdeStore {
+    // Local threads use negative IDs. Server polls never replace their history or resume token.
+    final class LocalSession {
+        let folder, provider: String
+        var task: TaskItem, entries: [ChatEntry] = [], sid: String?, process: Process?
+        init(_ task: TaskItem, folder: String, provider: String) { self.task = task; self.folder = folder; self.provider = provider }
+
+        func append(_ who: String, _ text: String) {
+            guard !text.isEmpty else { return }
+            entries.append(ChatEntry(id: entries.count + 1, who: who, text: text))
+        }
+        func consume(_ line: String) {
+            typealias JSON = [String: Any]
+            guard let v = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSON else { append("tool", line); return }
+            let result = v["result"] as? JSON
+            if let token = (v["thread_id"] ?? v["session_id"] ?? v["conversation_id"] ?? result?["conversation_id"]) as? String { sid = token }
+            switch (v["type"] ?? v["event"]) as? String {
+            case "item.completed":
+                if let item = v["item"] as? JSON {
+                    if let text = item["text"] as? String { append("hive", text) }
+                    else { append("tool", (item["command"] ?? item["type"]) as? String ?? "") }
+                }
+            case "assistant":
+                for block in (v["message"] as? JSON)?["content"] as? [JSON] ?? [] {
+                    if let text = block["text"] as? String { append("hive", text) }
+                    else if let name = block["name"] as? String { append("tool", name) }
+                }
+            case "step_update":
+                if let delta = (v["step_update"] as? JSON)?["text_delta"] as? String {
+                    if entries.last?.who == "hive" { entries[entries.count - 1].text += delta } else { append("hive", delta) }
+                }
+            case "result":
+                if entries.last?.who != "hive" { append("hive", (result?["response"] ?? v["result"]) as? String ?? "") }
+            case "error", "turn.failed": append("hive", (v["message"] ?? (v["error"] as? JSON)?["message"]) as? String ?? "CLI error")
+            default: break
+            }
+        }
+    }
+}

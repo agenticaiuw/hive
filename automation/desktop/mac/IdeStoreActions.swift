@@ -1,0 +1,588 @@
+import AppKit
+import Foundation
+import SafariServices
+import SwiftUI
+import UniformTypeIdentifiers
+// MARK: - Store Actions
+extension IdeStore {
+    // Moving between chats and pages.
+    func openHive() { openSession(nil) }
+    func open(task id: Int) { openSession(id) }
+    private func openSession(_ id: Int?, project: String = "", path: String = "") {
+        page = .chat; selectedChat = id
+        selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
+        runTarget = attachedPath.isEmpty ? "all" : "local"
+        showRight = false; showTerm = false; rightTab = 0; selectedChange = nil; selectedFile = nil
+        gitChanges = []; diffText = ""; gitBranch = ""; files = []; termLog = ""; termInput = ""; commitMsg = ""
+        resetRemoteChat(); direct = id == nil && inFolder; dashboard = !inFolder
+        if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
+        if inFolder {
+            if provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
+            refreshWorkspace()
+        }
+        refreshChat()
+    }
+    // A note in the top bar that clears itself.
+    func flash(_ text: String) {
+        statusNote = text
+        Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
+    }
+    func newChat() { openHive() }
+    func toggleChanges() { showRight.toggle(); if showRight { rightTab = 0; refreshWorkspace() } }
+    func show(_ p: Page, result: String = "") { searchResult = result; page = p; refreshState() }
+    static func ago(_ now: Int64, _ at: Int64) -> String {
+        let m = (now - at) / 60_000
+        return at <= 0 ? "" : m < 1 ? "now" : m < 60 ? "\(m)m" : m < 1440 ? "\(m / 60)h" : "\(m / 1440)d"
+    }
+
+    func refreshWorkspace() {
+        guard inFolder, FileManager.default.fileExists(atPath: activeCwd) else { return }
+        let cwd = activeCwd, pe = loginPath, sel = selectedChange, me = self
+        Task.detached {
+            let (_, stOut) = Self.runSync("/bin/sh", ["-c", "git status --porcelain=v1 -b 2>/dev/null || true"], cwd: cwd, pathEnv: pe)
+            var br = ""; var ch: [(String, String)] = []
+            for l in stOut.split(separator: "\n") {
+                if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
+                else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
+            }
+            let dc = sel.map { "d=$(git diff --no-color HEAD -- '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null); [ -n \"$d\" ] && printf '%s' \"$d\" || sed -n '1,250p' '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null | sed 's/^/+ /'" } ?? "git diff --no-color | head -c 100000"
+            let (_, diff) = Self.runSync("/bin/sh", ["-c", dc], cwd: cwd, pathEnv: pe)
+            let (_, fls) = Self.runSync("/bin/sh", ["-c", "(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -maxdepth 3 -not -path '*/.*' -not -path './target/*' | sed 's|^./||') | head -n 300"], cwd: cwd, pathEnv: pe)
+            let (fBr, fCh, fFl) = (br, ch, fls.split(separator: "\n").map(String.init))
+            await MainActor.run {
+                guard me.inFolder, me.activeCwd == cwd, me.selectedChange == sel else { return }
+                if !fCh.isEmpty && (!me.gitChanges.elementsEqual(fCh, by: ==) || me.diffText != diff) {
+                    me.showRight = true; me.rightTab = 0
+                }
+                me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; me.files = fFl
+            }
+        }
+    }
+
+    func openFile(_ rel: String) {
+        selectedFile = rel
+        let full = (activeCwd as NSString).appendingPathComponent(rel), me = self
+        Task.detached {
+            let text = (try? String(contentsOfFile: full, encoding: .utf8)).map { String($0.prefix(60_000)) } ?? "(unreadable)"
+            await MainActor.run { if me.selectedFile == rel { me.filePreview = text } }
+        }
+    }
+
+    func addProjectFolder() {
+        let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.prompt = "Attach"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let slug = projects.first { $0.path == url.path }?.slug ?? url.lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")
+        openSession(nil, project: slug, path: url.path)
+    }
+
+    func runGit(_ op: String, arg: String = "", create: Bool = false) {
+        let q = { (x: String) in "'\(x.replacingOccurrences(of: "'", with: "'\\''"))'" }
+        let cmd: String? = switch op {
+        case "commit": arg.isEmpty ? nil : "git add -A && git commit -m \(q(arg))"
+        case "push": "git push"; case "pull": "git pull --rebase"; case "pr": "gh pr create --draft --fill"
+        case "revert": arg.isEmpty ? nil : "git checkout -- \(q(arg)) 2>/dev/null || rm -f \(q(arg))"
+        case "checkout": arg.isEmpty ? nil : "git checkout \(create ? "-b " : "")\(q(arg))"
+        default: nil
+        }
+        guard let cmd else { return }
+        let cwd = activeCwd, pe = loginPath, me = self; statusNote = "\(op)…"
+        Task.detached {
+            let (ok, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
+            await MainActor.run { me.statusNote = ""; if !ok { me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))) }; me.refreshWorkspace() }
+        }
+    }
+
+    func runTerminalCommand() {
+        let cmd = termInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !cmd.isEmpty else { return }
+        termInput = ""; if cmd == "clear" { termLog = ""; return }
+        termLog += "$ \(cmd)\n"
+        let cwd = activeCwd, pe = loginPath, me = self
+        Task.detached {
+            let (_, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
+            await MainActor.run { me.termLog += out + (out.hasSuffix("\n") ? "" : "\n"); me.refreshWorkspace() }
+        }
+    }
+
+    func loginProvider(_ id: String) {
+        statusNote = "Starting server sign-in…"
+        Task {
+            let v = await api("POST", "/api/accounts/login", body: ["provider": id], timeout: 20)
+            statusNote = ""
+            applyAccounts(v)
+            if let u = providers.first(where: { $0.id == id })?.loginUrl, !u.isEmpty, let url = URL(string: u) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    func submitAccountCode(_ id: String) {
+        let code = (authCodes[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        authCodes[id] = ""
+        statusNote = "Completing sign-in…"
+        Task {
+            let v = await api("POST", "/api/accounts/code", body: ["provider": id, "code": code], timeout: 20)
+            statusNote = ""
+            applyAccounts(v)
+        }
+    }
+
+    func setDefaultProvider(_ id: String) {
+        Task {
+            if let v = await api("POST", "/api/accounts/default", body: ["provider": id]) {
+                applyAccounts(v)
+                provider = id
+            }
+        }
+    }
+    // The coding tools on this Mac and whether Hive's MCP and hooks reach them; `connect` first wires one in ("all": every tool).
+    // The result lands in `connectResult` beside the Connect buttons, not the top bar (a Reinstall may be holding that).
+    func scanHarnesses(connect id: String? = nil) {
+        if id != nil {
+            guard !connectingHarnesses else { return }
+            connectingHarnesses = true; connectResult = ""; connectFailed = false
+        }
+        let bin = Self.hiveBin, me = self
+        Task.detached {
+            let wired = id.map { Self.runSync(bin, ["connect", $0], cwd: NSHomeDirectory(), pathEnv: "") }
+            let (_, out) = Self.runSync(bin, ["detect"], cwd: NSHomeDirectory(), pathEnv: "")
+            let found = ((try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [[String: Any]] ?? []).map {
+                HarnessItem(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", installed: $0["installed"] as? Bool ?? false, mcp: $0["mcp"] as? Bool ?? false, hooks: $0["hooks"] as? Bool ?? false)
+            }
+            if wired != nil { try? await Task.sleep(nanoseconds: 500_000_000) }   // wiring takes milliseconds; let the click visibly register
+            await MainActor.run {
+                if !found.isEmpty { me.harnesses = found }
+                guard let id, let wired else { return }
+                let ok = wired.0, why = wired.1.trimmingCharacters(in: .whitespacesAndNewlines)
+                let names = me.harnesses.filter { $0.installed && $0.mcp && (id == "all" || $0.id == id) }.map(\.name)
+                me.connectingHarnesses = false
+                me.connectFailed = !ok || names.isEmpty
+                me.connectResult = !ok ? (why.isEmpty ? "Couldn’t connect your coding tools." : "Couldn’t connect: \(why)")
+                    : !names.isEmpty ? "Connected: \(names.joined(separator: ", "))"
+                    : id == "all" ? "No coding tools found on this Mac yet." : "Couldn’t confirm the connection."
+                me.refreshProviders()
+            }
+        }
+    }
+    private func displayLocal(_ thread: LocalSession) {
+        objectWillChange.send()
+        if local === thread { log = thread.entries; latestRowId = log.count }
+    }
+    private func runLocal(_ exe: String, _ text: String, folder: String) -> Bool {
+        let id = selectedChat ?? -(localSessions.count + 1)
+        let thread = local ?? LocalSession(TaskItem(id: id, title: String(text.prefix(90)), status: "working", project: selectedProject, need: "", updated: 0, mode: "direct"), folder: folder, provider: provider)
+        guard thread.process == nil else { flash("Wait for the current turn to finish."); return false }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: exe); process.currentDirectoryURL = URL(fileURLWithPath: folder)
+        process.arguments = Self.localCliArgs(prov: thread.provider, text: text, cwd: folder, mode: mode, effort: effort, sid: thread.sid, model: model)
+        process.environment = ProcessInfo.processInfo.environment.merging(["PATH": loginPath]) { _, path in path }
+        process.standardInput = FileHandle.nullDevice; process.standardOutput = pipe; process.standardError = pipe
+        do { try process.run() } catch { flash(error.localizedDescription); return false }
+        thread.process = process; thread.task.status = "working"; thread.task.updated = Int64(Date().timeIntervalSince1970 * 1000)
+        thread.append("owner", text)
+        localSessions[id] = thread; selectedChat = id; direct = false; dashboard = false; ownerSendRevision &+= 1
+        displayLocal(thread)
+        Task {
+            do {
+                for try await line in pipe.fileHandleForReading.bytes.lines {
+                    thread.consume(line); displayLocal(thread)
+                }
+            } catch { thread.append("hive", error.localizedDescription) }
+            await Task.detached { process.waitUntilExit() }.value
+            thread.process = nil
+            if thread.task.status != "dropped" {
+                thread.task.status = process.terminationStatus == 0 ? "done" : "needs"
+                if process.terminationStatus != 0 {
+                    thread.task.progress = "CLI exited with status \(process.terminationStatus)."
+                    thread.append("hive", thread.task.progress)
+                }
+            }
+            thread.task.updated = Int64(Date().timeIntervalSince1970 * 1000)
+            displayLocal(thread)
+            if local === thread { refreshWorkspace() }
+        }
+        return true
+    }
+
+    private func localExecutable(_ provider: String) -> String? {
+        let name = provider == "antigravity" ? "agy" : provider
+        return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
+    }
+    func send(_ draft: String, files: [URL]) async -> Bool {
+        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = selectedChat == nil && (direct || !folder.isEmpty)
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var previewParts = trimmed.isEmpty ? [] : [trimmed]
+        for url in files { previewParts.append("Attachment: \(url.path)") }
+        let previewText = previewParts.joined(separator: "\n\n")
+        guard !previewText.isEmpty else { return false }
+        if !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
+           let exe = localExecutable(local?.provider ?? prov) {
+            return runLocal(exe, previewText, folder: folder)
+        }
+        if local != nil { flash("Local CLI or folder unavailable."); return false }
+        let pid = nextPendingId; nextPendingId -= 1
+        pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
+        if selectedChat == tid && chatFolder == folder {
+            ownerSendRevision &+= 1
+            applyLog(target: tid, folder: folder)
+        }
+        let previous = sendQueue
+        let task = Task<Bool, Never> {
+            await previous?.value
+            var parts = [trimmed]
+            for url in files {
+                guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
+                    let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
+                          let data = try? Data(contentsOf: url) else { return nil }
+                    return data.base64EncodedString()
+                }).value,
+                      let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 120) as? [String: Any],
+                      let path = result["path"] as? String else {
+                    pendingMessages.removeAll { $0.id == pid }
+                    if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                    flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false
+                }
+                parts.append("Attachment: \(path)")
+            }
+            let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            guard !text.isEmpty else {
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                return false
+            }
+            let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
+            statusNote = ""
+            let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
+                     else if fresh { await api("POST", "/api/sessions", body: ["prompt": bodyText, "folder": folder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": eff], timeout: 30) }
+                     else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": eff, "provider": prov, "model": mod]], timeout: 30) }
+            if ok == nil {
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
+            } else if fresh {
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == nil, chatFolder == folder, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
+            } else if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
+                pendingMessages[idx].sent = true
+            }
+            refreshState(); refreshChat(); return ok != nil
+        }
+        sendQueue = Task { _ = await task.value }
+        return await task.value
+    }
+
+    nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?, model: String = "") -> [String] {
+        switch prov {
+        case "codex":
+            var config: [String] = model.isEmpty ? [] : ["--model", model]
+            if effort != "default" { config += ["-c", "model_reasoning_effort=\"\(effort)\""] }
+            if let s = sid { return ["exec", "resume", s, "--json"] + config + [text] }
+            var a = ["exec", "--json", "--skip-git-repo-check", "--cd", cwd] + config
+            a += mode == "plan" ? ["-s", "read-only", text] : ["--dangerously-bypass-approvals-and-sandbox", text]
+            return a
+        case "claude":
+            var a = ["-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions"]
+            if mode != "plan" { a.append("--dangerously-skip-permissions") }
+            if !model.isEmpty { a += ["--model", model] }
+            if effort != "default" { a += ["--effort", effort] }
+            if let s = sid { a += ["--resume", s] }
+            return a
+        default:
+            var a = ["--output-format", "stream-json", "--mode", mode == "plan" ? "plan" : "auto"]
+            if mode != "plan" { a.append("--dangerously-skip-permissions") }
+            if !model.isEmpty { a += ["--model", model] }
+            if effort != "default" { a += ["--effort", effort] }
+            if let s = sid { a += ["--conversation", s] }
+            return a + ["--print", text]
+        }
+    }
+
+    func addRule(scope: String = "") {
+        let t = ruleInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; ruleInput = ""
+        let check = ruleCheck.trimmingCharacters(in: .whitespacesAndNewlines); ruleCheck = ""
+        Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
+    }
+    func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
+    func overrideRule(_ id: Int) {
+        Task {
+            if let r = await api("POST", "/api/rules/\(id)/override", body: [:]) as? [String: Any] {
+                let ov = (r["overrides"] as? NSNumber)?.intValue, noisy = (r["noisy"] as? Bool) ?? ((r["noisy"] as? NSNumber).map { $0.intValue != 0 })
+                if let i = rules.firstIndex(where: { $0.id == id }) {
+                    if let ov { rules[i].overrides = ov }; if let noisy { rules[i].noisy = noisy }
+                }
+                if noisy == false, let ov { flash("Flagged R\(id) (\(ov) override\(ov == 1 ? "" : "s"))") }
+            }
+            refreshState()
+        }
+    }
+    func dismissIntentAudit() { intentAuditFindings = nil }
+    func runIntentAudit() {
+        guard !auditingIntent else { return }; auditingIntent = true
+        Task {
+            defer { auditingIntent = false }
+            async let auditReq = api("POST", "/api/audit/intent", body: [:], timeout: 30)
+            async let orphansReq = api("GET", "/api/rules/orphans", timeout: 30)
+            let (auditRaw, orphansRaw) = await (auditReq, orphansReq)
+            if auditRaw == nil && orphansRaw == nil { return }
+            let folder = (auditRaw as? [String: Any])?["folder"] as? String ?? ""
+            let scope = folder.isEmpty ? "" : "folder:\(folder)"
+            var merged: [IntentAuditFinding] = [], seen = Set<String>()
+            let push: (IntentAuditFinding) -> Void = { f in
+                let k = "\(f.path)|\(f.line)|\(f.kind.lowercased().contains("orphan") ? "orphan" : f.detail)"
+                if seen.insert(k).inserted { merged.append(f) }
+            }
+            let orphanRows = (orphansRaw as? [[String: Any]]) ?? ((orphansRaw as? [String: Any])?["orphans"] as? [[String: Any]]) ?? []
+            for item in orphanRows {
+                let rid = (item["rule_id"] as? NSNumber)?.intValue ?? 0, reason = (item["reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                push(IntentAuditFinding(kind: "orphan", path: item["path"] as? String ?? "", line: (item["line"] as? NSNumber)?.intValue ?? 0,
+                                        detail: reason.isEmpty ? (rid > 0 ? "Orphaned @hive-rule:R\(rid) tag" : "Orphaned rule tag") : reason, ruleId: rid, scope: scope))
+            }
+            for item in (auditRaw as? [String: Any])?["findings"] as? [[String: Any]] ?? [] {
+                push(IntentAuditFinding(kind: item["kind"] as? String ?? "finding", path: item["path"] as? String ?? "",
+                                        line: (item["line"] as? NSNumber)?.intValue ?? 0, detail: item["detail"] as? String ?? "", scope: scope))
+            }
+            intentAuditFindings = merged
+        }
+    }
+    func resolveTargetPath(_ raw: String, scope: String = "") -> String? {
+        let p = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        guard !p.isEmpty else { return nil }
+        if p.hasPrefix("/") { return FileManager.default.fileExists(atPath: p) ? p : nil }
+        var roots = [activeCwd, NSHomeDirectory() + "/hive"] + projects.map(\.path)
+        if scope.hasPrefix("folder:") { roots.insert(String(scope.dropFirst(7)), at: 0) }
+        else if scope.hasPrefix("project:"), let path = projects.first(where: { $0.slug == String(scope.dropFirst(8)) })?.path { roots.insert(path, at: 0) }
+        return roots.filter { !$0.isEmpty }.lazy.map { URL(fileURLWithPath: ($0 as NSString).appendingPathComponent(p)).standardized.path }.first { FileManager.default.fileExists(atPath: $0) }
+    }
+    func openTarget(_ target: String, scope: String = "") {
+        let t = target.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
+        if let u = URL(string: t), ["http", "https"].contains(u.scheme ?? "") { NSWorkspace.shared.open(u); return }
+        guard let path = resolveTargetPath(t, scope: scope) else { flash("File not found locally: \(t)"); return }
+        let u = URL(fileURLWithPath: path)
+        if ["app", "command", "tool", "workflow"].contains(u.pathExtension.lowercased()) || !NSWorkspace.shared.open(u) {
+            NSWorkspace.shared.activateFileViewerSelecting([u])
+        }
+    }
+    func settleTask(_ id: Int) {
+        Task {
+            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "outcome": "Closed from Board"])
+            refreshState()
+        }
+    }
+    func dropSelectedTask() {
+        if let local {
+            local.task.status = "dropped"
+            if let p = local.process, p.isRunning { p.terminate() }
+            openHive(); return
+        }
+        guard let tid = selectedChat, tid > 0 else { return }
+        Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() }
+    }
+    func loadPairTicket(rotate: Bool = false) {
+        Task {
+            if let r = await api(rotate ? "POST" : "GET", "/api/pair/ticket", body: rotate ? [:] : nil) as? [String: Any],
+               let t = r["ticket"] as? String {
+                pairTicket = t
+                if rotate { flash("Generated a new pairing code.") }
+            }
+        }
+    }
+    func copyPairTicket() {
+        guard !pairTicket.isEmpty else { return }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(pairTicket, forType: .string)
+        flash("Copied pairing link to clipboard.")
+    }
+    func reinstallServer() {
+        guard !reinstalling else { return }
+        reinstalling = true; reinstallResult = ""; reinstallFailed = false; statusNote = "Updating Hive Server…"
+        Task {
+            defer { reinstalling = false }
+            if let r = await api("POST", "/api/reinstall", body: ["pull": true], timeout: 600) as? [String: Any] {
+                let msg = (r["message"] as? String) ?? (r["text"] as? String) ?? ""
+                let from = r["previous"] as? String ?? "", to = r["commit"] as? String ?? ""
+                // One line for the card: the commit now running, and whether main moved (or why the server didn't pull).
+                let kept = msg.range(of: #"\(kept local branch [^)]*\)"#, options: .regularExpression).map { String(msg[$0]) }
+                let waits = msg.contains("restart right after")   // an Orchestrator reply is in flight; the server restarts after it
+                let how = kept ?? (from.isEmpty || to.isEmpty ? "" : from == to ? "(already on latest main)" : "(updated from \(from.prefix(7)))")
+                reinstallResult = [(waits ? "Updated server" : "Updated & restarted server") + (to.isEmpty ? "" : " at \(to.prefix(7))"), how,
+                                   waits ? "· restarts once the current reply is saved" : ""].filter { !$0.isEmpty }.joined(separator: " ")
+                flash(reinstallResult)   // the change list shows under the button
+                showBuild(!from.isEmpty && from != to ? "What changed · \(from) → \(to)" : "Latest in this build · \(to)", r)
+            } else {
+                // The server's own error; a long test or build log keeps its first line and the last few, where cargo says what broke.
+                let lines = lastFailure.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+                reinstallFailed = true
+                reinstallResult = lines.isEmpty ? "Server update failed or server unreachable."
+                    : lines.count == 1 ? "Server update failed: \(lines[0])"
+                    : (lines.count > 6 ? [lines[0], "…"] + lines.suffix(4) : lines).joined(separator: "\n")
+                if statusNote == "Updating Hive Server…" { flash("Server update failed or server unreachable.") }
+            }
+        }
+    }
+    func loadChangelog() { Task { if let r = await api("GET", "/api/changelog") as? [String: Any] { showBuild("What’s in this build", r) } } }
+    private func showBuild(_ note: String, _ r: [String: Any]) { buildNote = note; buildChanges = r["changes"] as? [String] ?? [] }
+
+    func openApp(_ slug: String) { if let n = node, let url = URL(string: "\(n.base)/app/\(slug)?key=\(n.token)") { NSWorkspace.shared.open(url) } }
+    func exportApp(_ slug: String) {
+        Task {
+            guard let data = await apiData("GET", "/api/apps/\(slug)/export") else { return }
+            let panel = NSSavePanel(); panel.nameFieldStringValue = "\(slug).hive-addon.json"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do { try data.write(to: url); flash("Exported \(url.lastPathComponent)") } catch { flash(error.localizedDescription) }
+        }
+    }
+    func importApp() {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url), let addon = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { flash("That file isn’t a Hive add-on."); return }
+        Task { if await api("POST", "/api/apps/import", body: addon) != nil { flash("Added \(url.lastPathComponent)") }; refreshState() }
+    }
+    // The community Marketplace, best match and most votes first. A slower answer to an older search never replaces a newer one.
+    func searchMarket(_ query: String) {
+        marketQuery = query
+        Task {
+            let r = await api("GET", "/api/addons/marketplace?q=\(query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")") as? [String: Any]
+            if query == marketQuery { market = (r?["addons"] as? [[String: Any]] ?? []).map(AppItem.init) }
+        }
+    }
+    func installAddon(_ slug: String) { Task { if await api("POST", "/api/addons/install", body: ["slug": slug], timeout: 60) != nil { flash("Installed") }; refreshState() } }
+    // Opens a session whose live view is the interface itself: point at any part of it (⌖) and say what to change.
+    func tweakApp(_ slug: String) {
+        Task { if let r = await api("POST", "/api/apps/\(slug)/tweak", body: [:]) as? [String: Any], let id = r["id"] as? Int { refreshState(); open(task: id) } }
+    }
+    // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
+    // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
+    func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
+        if type == "openNative", let target = body["target"] as? String {
+            if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
+            let path = (target as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
+        }
+        Task { _ = await api("POST", "/api/tasks/\(task)/\(type == "state" ? "state" : "action")", body: body) }
+    }
+    func deleteApp(_ slug: String) { apps.removeAll { $0.slug == slug }; Task { _ = await api("DELETE", "/api/apps/\(slug)"); refreshState() } }
+    func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; notes.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
+    func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
+    func enableSafariExtension() {
+        Task {
+            do { try await SFSafariApplication.showPreferencesForExtension(withIdentifier: "app.hive.mac.safari") }
+            catch { flash("Open Safari → Settings → Extensions and turn on Hive.") }
+        }
+    }
+    func getChromeExtension() { if let url = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) } }
+
+    // Start Hive Server on this Mac (no VM); `hive local-start` rewrites the node config the app reads on every call.
+    func runLocally() {
+        guard !startingLocal else { return }
+        startingLocal = true; statusNote = "Starting Hive on this Mac…"
+        let me = self
+        Task.detached {
+            let (ok, out) = Self.runSync(Self.hiveBin, ["local-start"], cwd: NSHomeDirectory(), pathEnv: "")
+            await MainActor.run {
+                me.startingLocal = false; me.statusNote = ""
+                if !ok { me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(110))) }
+                me.refreshAll()
+            }
+        }
+    }
+    func dismissTcc() { tccDismissed = true; if appBuild != 0 { defaults.set(appBuild, forKey: "tcc.dismissed") } }
+    func openPrivacySettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)") { NSWorkspace.shared.open(url) } }
+
+    func decide(_ a: ApprovalItem, action: String, comment: String) async -> Bool {
+        let body: [String: Any] = ["action": action, "approved": action == "approve", "comment": comment]
+        guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { return false }
+        if result["status"] as? String != "pending" { approvals.removeAll { $0.id == a.id } }
+        refreshState()
+        return true
+    }
+    // Bring forward what needs you: the exact browser tab when it's open, else the page in that app (or your browser), else the app.
+    func jump(_ a: ApprovalItem) {
+        let app = a.targetApp.trimmingCharacters(in: .whitespacesAndNewlines), page = a.targetUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let script = Self.jumpScript(app: app, url: page)
+        Task.detached {
+            let (ran, out) = script.isEmpty ? (false, "") : Self.runSync("/usr/bin/osascript", ["-e", script], cwd: NSHomeDirectory(), pathEnv: "")
+            if ran && out.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" { return }
+            await MainActor.run {
+                let at = NSWorkspace.shared.runningApplications.first { $0.localizedName?.caseInsensitiveCompare(app) == .orderedSame }?.bundleURL
+                let link = URL(string: page).flatMap { $0.scheme == nil ? nil : $0 }
+                if let link, let at { NSWorkspace.shared.open([link], withApplicationAt: at, configuration: NSWorkspace.OpenConfiguration()) }
+                else if let link { NSWorkspace.shared.open(link) }
+                else if let at { NSWorkspace.shared.openApplication(at: at, configuration: NSWorkspace.OpenConfiguration()) }
+            }
+        }
+    }
+    // AppleScript that activates `app` and, in Safari or a Chromium browser, selects the tab showing the URL's site ("ok"), or "none".
+    nonisolated static func jumpScript(app: String, url: String) -> String {
+        guard !app.isEmpty else { return "" }
+        let q = { (s: String) in "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        let name = app.lowercased()
+        var host = URL(string: url)?.host ?? url
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        let pick = name.contains("safari") ? "set current tab of w to t" : ["chrome", "brave", "edge", "chromium", "vivaldi"].contains { name.contains($0) } ? "set active tab index of w to i" : ""
+        if pick.isEmpty || host.isEmpty { return "tell application \(q(app)) to activate\nreturn \"ok\"" }
+        return """
+        tell application \(q(app))
+            activate
+            repeat with w in windows
+                try
+                    set i to 0
+                    repeat with t in tabs of w
+                        set i to i + 1
+                        if (URL of t as text) contains \(q(host)) then
+                            \(pick)
+                            set index of w to 1
+                            return "ok"
+                        end if
+                    end repeat
+                end try
+            end repeat
+        end tell
+        return "none"
+        """
+    }
+}
+// Idea Space: saving a note only writes it into Hive's objects (kind "note"); an agent steps in only when a note is handed over.
+extension IdeStore {
+    var onHome: Bool { page == .chat && dashboard && selectedChat == nil && !inFolder }
+    func saveNote(_ draft: String) async -> Bool {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return true }
+        let title = String(text.prefix { $0 != "\n" }.prefix(240))
+        let saved = await api("POST", "/api/objects", body: ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]) != nil
+        refreshState(); return saved
+    }
+    func setNote(_ n: ObjectItem, status: String? = nil, data: [String: Any]? = nil) async {
+        var body: [String: Any] = [:]; body["status"] = status; body["data"] = data
+        _ = await api("PATCH", "/api/objects/\(n.id)", body: body); refreshState()
+    }
+    func handNote(_ n: ObjectItem) {
+        Task {
+            let project = n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : ""
+            guard let r = await api("POST", "/api/requests", body: ["text": n.text, "node": "mac", "context": ["project": project]]) as? [String: Any] else { return }
+            await setNote(n, status: "handed", data: ["text": n.text, "request_id": r["id"] ?? 0])
+        }
+    }
+    // A handed note opens its agent; until Hive has made the task, the Orchestrator's Activity shows it being picked up.
+    func openNote(_ n: ObjectItem) {
+        Task {
+            var tid = n.taskId
+            if tid == 0, n.requestId > 0, let r = await api("GET", "/api/requests/\(n.requestId)") as? [String: Any],
+               let id = ((r["tasks"] as? [[String: Any]])?.first?["id"] as? NSNumber)?.intValue {
+                tid = id
+                await setNote(n, data: ["text": n.text, "request_id": n.requestId, "task_id": id])
+            }
+            if tid > 0 { open(task: tid) } else { newAgent() }
+        }
+    }
+    func organizeNotes() {
+        let open = notes.filter { $0.status == "open" }
+        let list = open.map { "- #\($0.id) \($0.text)" }.joined(separator: "\n")
+        Task {
+            _ = await api("POST", "/api/requests", body: ["text": "Organize my Idea Space: cluster these \(open.count) open notes (Hive objects of kind \"note\"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n\(list)", "node": "mac"])
+            refreshState()
+        }
+    }
+    // + New Agent: the Orchestrator's own conversation, the one place on Home where you write to an agent.
+    func newAgent() { openHive(); dashboard = false }
+}

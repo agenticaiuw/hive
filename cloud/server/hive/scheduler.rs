@@ -1,0 +1,776 @@
+//! Task & request scheduling, direct/external session lifecycle, and message routing.
+
+use super::{list, Hive, LEVELS, STALL_MS};
+use crate::{args, db::now, ops};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn auto_update_clis(state: &Path) {
+    let stamp = state.join("cli-update.stamp");
+    let recent = stamp
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|e| e < Duration::from_secs(12 * 3600));
+    if recent {
+        return;
+    }
+    let _ = std::fs::write(&stamp, now().to_string());
+    let mut args = vec!["install", "-g", "@anthropic-ai/claude-code@latest", "@openai/codex@latest"];
+    if Path::new("/root/.local/lib/node_modules").is_dir() {
+        args.splice(1..1, ["--prefix", "/root/.local"]);
+    }
+    let _ = Command::new("npm")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("agy")
+        .arg("update")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+impl Hive {
+    pub fn run(self: &Arc<Self>) {
+        self.db.run(
+            "update requests set status='dropped', reply='Skipped stale check-in from before restart.' where status in ('new','planning') and node like 'monitor:#%'",
+            &[],
+        );
+        self.db.run(
+            "update requests set status='external', reply='Handled in source session.' where status in ('new','planning') and coalesce(agent,'')!=''",
+            &[],
+        );
+        self.db.run("update requests set status='new' where status='planning'", &[]);
+        self.reconcile_statuses();
+        {
+            let me = self.clone();
+            std::thread::spawn(move || me.resume_working());
+        }
+        {
+            let state = self.state.clone();
+            std::thread::spawn(move || loop {
+                auto_update_clis(&state);
+                std::thread::sleep(Duration::from_secs(12 * 3600));
+            });
+        }
+        loop {
+            self.tick();
+            let seen = *self.changed.0.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            self.wait_until(3000, || (*self.changed.0.lock().unwrap() != seen).then_some(()));
+        }
+    }
+
+    pub fn external_check_in(&self, agent: i64) {
+        let was_idle = self.db.get("select status from agents where id=? and kind='claude'", args!(agent)).is_some_and(|r| s(&r["status"]) != "working");
+        self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where agent_id=agents.id and status in ('idle','working'))", args!(now(), agent));
+        self.db.run("update tasks set status='working', updated=? where agent_id=? and status in ('idle','working')", args!(now(), agent));
+        if was_idle { self.bump(); }
+    }
+
+    pub fn external_idle(&self, agent: i64) {
+        self.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(now(), agent));
+        self.db.run("update agents set status='idle', updated=? where id=? and kind='claude' and status='working'", args!(now(), agent));
+        self.bump();
+    }
+
+    pub(crate) fn reconcile_statuses(&self) {
+        // A stopped worker cannot leave its task claiming to be running. Keep the
+        // activity timestamp so the watchdog can still supervise unfinished work.
+        self.db.run(
+            "update tasks set status='idle' where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where status='idle')",
+            args!(now() - 120_000),
+        );
+        self.db.run(
+            "update agents set status=case when (select status from tasks where id=agents.task_id)='done' then 'done' else 'idle' end where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs'))",
+            &[],
+        );
+    }
+
+    pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
+        self.db
+            .get(
+                "select id from requests where status='new' and coalesce(agent,'')='' order by case when node like 'monitor:#%' then 2 when node like 'worker:#%' then 1 else 0 end, id limit 1",
+                &[],
+            )
+            .and_then(|r| r["id"].as_i64())
+    }
+
+    /// Starts the next planning turn and returns the request it answers. Messages the owner sent to the same chat while
+    /// the planner was busy ride along with the newest of them, so a burst costs one turn instead of one each.
+    pub(crate) fn start_turn(&self) -> Option<i64> {
+        const BURST: &str = "status='new' and coalesce(agent,'')='' and id>=?1 and node not like 'monitor:#%' and node not like 'worker:#%' and node=(select node from requests where id=?1) and coalesce(context,'')=(select coalesce(context,'') from requests where id=?1)";
+        let first = self.next_request_to_plan()?;
+        let id = self
+            .db
+            .get(&format!("select max(id) id from requests where {BURST}"), args!(first))
+            .and_then(|r| r["id"].as_i64())
+            .unwrap_or(first);
+        self.db.run(&format!("update requests set status='planning' where id=?1 or ({BURST})"), args!(first));
+        Some(id)
+    }
+
+    /// Closes the messages that rode along with request `id`: answered by its reply, or back in line if it failed.
+    pub(crate) fn settle_burst(&self, id: i64, answered: bool) {
+        if answered {
+            self.db.run(
+                "update requests set status='planned', reply=? where status='planning' and id<>?",
+                args!(format!("Answered together with request #{id}."), id),
+            );
+        } else {
+            self.db.run("update requests set status='new' where status='planning' and id<>?", args!(id));
+        }
+    }
+
+    /// Restarts the server now, or right after the planning turn in flight has saved its reply: a restart that kills
+    /// a turn makes it run again from the start. True when the restart is waiting for a turn.
+    pub(crate) fn restart_after_turn(&self) -> bool {
+        self.pending_restart.store(true, Ordering::SeqCst);
+        if self.planning.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.pending_restart.swap(false, Ordering::SeqCst) {
+            crate::vm::restart_server();
+        }
+        false
+    }
+
+    fn tick(self: &Arc<Self>) {
+        self.reconcile_statuses();
+        self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 300_000));
+        self.db.run(
+            "update agents set status='idle' where kind='claude' and status='working' and coalesce(updated,at,0)<?",
+            args!(now() - 300_000),
+        );
+        self.db.run(
+            "update tasks set status='dropped', updated=? where status='idle' and coalesce(updated,at,0)<?",
+            args!(now(), now() - 7 * 86_400_000),
+        );
+
+        if self.planning.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if let Some(id) = self.start_turn() {
+                self.bump();
+                let me = self.clone();
+                std::thread::spawn(move || me.plan(id));
+            } else {
+                self.planning.store(false, Ordering::SeqCst);
+            }
+        }
+        for t in
+            self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where status='open' and agent_id is null order by id", &[])
+        {
+            let id = t["id"].as_i64().unwrap_or(0);
+            let deps = self.task_deps(&t);
+            let mut wait_dep = false;
+            for dep in deps {
+                let st = self
+                    .db
+                    .get("select status from tasks where id=?", args!(dep))
+                    .map(|r| s(&r["status"]))
+                    .unwrap_or_default();
+                if st == "dropped" {
+                    self.db.run(
+                        "update tasks set status='needs', why=?, need=?, updated=? where id=?",
+                        args!(
+                            format!("Prerequisite task #{dep} was dropped."),
+                            "Drop this task or tell Hive how to proceed.",
+                            now(),
+                            id
+                        ),
+                    );
+                    self.bump();
+                    wait_dep = true;
+                    break;
+                }
+                if st != "done" {
+                    wait_dep = true;
+                    break;
+                }
+            }
+            if wait_dep {
+                continue;
+            }
+            self.db.run("update tasks set status='working', updated=? where id=?", args!(now(), id));
+            let me = self.clone();
+            std::thread::spawn(move || me.start_agent(id));
+        }
+        for a in self.db.all("select id from agents where kind!='claude' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks where agent_id=agents.id and status='queued')", &[]) {
+            if let Some(t) = self.db.get("select id from tasks where agent_id=? and status='queued' order by id limit 1", args!(a["id"].as_i64().unwrap_or(0))) {
+                self.start_agent(t["id"].as_i64().unwrap_or(0));
+            }
+        }
+        for t in self.db.all(
+            "select id, every from tasks where every>0 and status='done' and updated<=?-every*3600000",
+            args!(now()),
+        ) {
+            let (id, every) = (t["id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0));
+            if let Err(e) = self.message_task(
+                id,
+                0,
+                &format!("Time for this task's next run (repeats every {every}h): do it again."),
+                "hive",
+            ) {
+                eprintln!("couldn't repeat task {id}: {e}");
+                self.db.run("update tasks set updated=? where id=?", args!(now(), id));
+            }
+        }
+        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and a.kind!='claude' and coalesce(t.updated,t.at,0)<=?", args!(now() - STALL_MS)) {
+            let aid = t["agent_id"].as_i64().unwrap_or(0);
+            if !self.running.lock().unwrap().contains_key(&aid) {
+                continue;
+            }
+            let (id, title, mins) = (t["id"].as_i64().unwrap_or(0), s(&t["title"]), ((now() - t["last_act"].as_i64().unwrap_or(0)).max(0) / 60_000).max(1));
+            self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+        }
+    }
+
+    fn resume_working(self: &Arc<Self>) {
+        for a in
+            self.db.all("select id from agents where kind!='claude' and status='working' and thread is not null", &[])
+        {
+            self.spawn_turn(
+                a["id"].as_i64().unwrap_or(0),
+                "Hive restarted while you were working. Carry on with your task.".into(),
+            );
+        }
+    }
+
+    pub fn parse_depends_on(v: &Value) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut push = |n: i64| { if n > 0 && !out.contains(&n) { out.push(n); } };
+        if let Some(n) = v.as_i64() {
+            push(n);
+        } else if let Some(arr) = v.as_array() {
+            for item in arr { if let Some(n) = item.as_i64() { push(n); } }
+        } else if let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                for n in Self::parse_depends_on(&parsed) { push(n); }
+            } else {
+                for tok in raw.split([',', ' ']) { if let Ok(n) = tok.trim().parse::<i64>() { push(n); } }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn task_deps(&self, row: &Value) -> Vec<i64> {
+        let mut deps = Self::parse_depends_on(&row["depends_on"]);
+        for n in Self::parse_depends_on(&row["depends_on_json"]) {
+            if n > 0 && !deps.contains(&n) { deps.push(n); }
+        }
+        deps
+    }
+
+    pub(crate) fn unresolved_deps(&self, deps: &[i64]) -> Vec<i64> {
+        deps.iter().copied().filter(|&d| {
+            self.db.get("select status from tasks where id=?", args!(d)).map(|r| s(&r["status"])).unwrap_or_default() != "done"
+        }).collect()
+    }
+
+    pub fn add_task(self: &Arc<Self>, request: i64, t: &Value) -> i64 {
+        let level = {
+            let l = s(&t["level"]);
+            if LEVELS.iter().any(|x| x.0 == l) {
+                l
+            } else {
+                "normal".into()
+            }
+        };
+        let nodes = if t["nodes"].is_array() { t["nodes"].clone() } else { json!(["vm"]) };
+        let req_row = self.db.get("select agent, context from requests where id=?", args!(request));
+        let req_ctx = req_row
+            .as_ref()
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .unwrap_or(Value::Null);
+        let model = {
+            let m = s(&t["model"]);
+            if !m.trim().is_empty() { m.trim().to_string() } else { s(&req_ctx["model"]).trim().to_string() }
+        };
+        let effort = {
+            let e = s(&t["effort"]);
+            if !e.trim().is_empty() { e.trim().to_string() } else { s(&req_ctx["effort"]).trim().to_string() }
+        };
+        let prov = {
+            let p = s(&t["provider"]);
+            let raw = if !p.trim().is_empty() { p.trim().to_string() } else { s(&req_ctx["provider"]).trim().to_string() };
+            if !raw.is_empty() {
+                raw
+            } else {
+                let low = model.to_ascii_lowercase();
+                if low.starts_with("claude") || low.contains("fable") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku") {
+                    "claude".into()
+                } else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") || low.contains("codex") || low.contains("astra") {
+                    "codex".into()
+                } else if low.starts_with("gemini") || low.contains("neon") || low.contains("agy") {
+                    "antigravity".into()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let dep_ids = Self::parse_depends_on(&t["depends_on"]);
+        let (every, dep, dep_json, cont, proj) = (
+            t["every"].as_i64().unwrap_or(0).max(0),
+            dep_ids.first().copied().unwrap_or(0),
+            if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() },
+            t["continue_worker"].as_i64().or_else(|| t["continue_agent"].as_i64()).unwrap_or(0).max(0),
+            s(&t["project"]).trim().to_string(),
+        );
+        ops::touch_project(self, &proj, &nodes);
+        let mode = match s(&t["mode"]).trim() {
+            "direct" => "direct",
+            "external" => "external",
+            _ => "worker",
+        };
+        let tid = self.db.run("insert into tasks(request_id,project,title,quote,nodes,level,every,depends_on,depends_on_json,continue_agent,at,updated,provider,model,effort,mode) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, every, dep, dep_json, cont, now(), now(), prov, model, effort, mode));
+        if let Some(old_id) = t["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
+            let note = format!("Superseded by task #{tid}: {}", short(&s(&t["title"]), 120));
+            self.db.run("update tasks set status='done', outcome=?, progress=?, updated=? where id=? and status!='done'", args!(note.clone(), note, now(), old_id));
+        }
+        let blocked_by = self.unresolved_deps(&dep_ids);
+        if let Some(req) = req_row
+            .map(|r| s(&r["agent"]))
+            .filter(|x| !x.is_empty())
+            .or_else(|| {
+                let a = s(&t["agent"]);
+                (!a.trim().is_empty()).then(|| a.trim().to_string())
+            })
+        {
+            let aid = self.agent_for_session(&req, tid);
+            if !blocked_by.is_empty() {
+                let wait_lbl = blocked_by.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                self.db.run("update tasks set agent_id=?, status='queued', progress=? where id=?", args!(aid, format!("Waiting on {wait_lbl}"), tid));
+            } else {
+                self.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
+            }
+            let quote = s(&t["quote"]);
+            if !quote.trim().is_empty() {
+                self.log(aid, tid, request, "owner", &quote);
+            }
+        }
+        self.log(0, tid, request, "hive", &format!("New task #{tid}: {}", s(&t["title"])));
+        self.bump();
+        tid
+    }
+
+    pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
+        let prompt = {
+            let p = s(&b["prompt"]);
+            if p.trim().is_empty() { s(&b["text"]) } else { p }
+        };
+        if prompt.trim().is_empty() {
+            return Err("Give a starting prompt for the session.".into());
+        }
+        let folder = crate::db::canonical_folder(&s(&b["folder"]));
+        let proj = ops::resolve_project(self, &folder, &s(&b["project"]));
+        let title = {
+            let t = s(&b["title"]);
+            if t.trim().is_empty() {
+                short(prompt.lines().next().unwrap_or(&prompt).trim(), 72)
+            } else {
+                t.trim().into()
+            }
+        };
+        let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else { vec!["vm".into()] };
+        if nodes.is_empty() {
+            nodes.push("vm".into());
+        }
+        if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") {
+            nodes.push("hive".into());
+        }
+        let ctx = json!({
+            "folder": folder,
+            "project": proj,
+            "provider": s(&b["provider"]),
+            "model": s(&b["model"]),
+            "effort": s(&b["effort"]),
+            "direct": true,
+        });
+        let rid = self.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",
+            args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx),
+        );
+        let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);
+        let tid = self.add_task(
+            rid,
+            &json!({
+                "title": title,
+                "quote": prompt.trim(),
+                "project": proj,
+                "nodes": nodes,
+                "level": s(&b["level"]),
+                "provider": s(&b["provider"]),
+                "model": s(&b["model"]),
+                "effort": s(&b["effort"]),
+                "mode": "direct",
+            }),
+        );
+        self.log(0, tid, 0, "owner", prompt.trim());
+        if delay_mins > 0 {
+            let msg = format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)");
+            self.db.run("update tasks set status='queued', progress=?, updated=? where id=?", args!(msg.clone(), now(), tid));
+            self.log(0, tid, 0, "hive", &msg);
+            self.bump();
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs((delay_mins as u64) * 60));
+                if me.db.get("select status from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["status"]) == "queued") {
+                    me.start_agent(tid);
+                }
+            });
+            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "queued", "delay_minutes": delay_mins}));
+        }
+        self.bump();
+        let me = self.clone();
+        std::thread::spawn(move || me.start_agent(tid));
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "delay_minutes": 0}))
+    }
+
+    fn agent_for_session(&self, name: &str, task: i64) -> i64 {
+        if let Some(a) = self.db.get("select id from agents where kind='claude' and name=?", args!(name)) {
+            let id = a["id"].as_i64().unwrap_or(0);
+            self.db.run(
+                "update agents set task_id=?, role='external', status='working', updated=? where id=?",
+                args!(task, now(), id),
+            );
+            return id;
+        }
+        self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'working',?,?)", args!(task, name, now(), now()))
+    }
+
+    fn ready_for_task(&self, agent: i64) -> bool {
+        self.db.get("select 1 from agents a join tasks t on t.id=a.task_id where a.id=? and a.status in ('idle','done') and t.status='done'", args!(agent)).is_some()
+            && !self.running.lock().unwrap().contains_key(&agent)
+    }
+
+    pub fn start_agent(self: &Arc<Self>, task_id: i64) {
+        let _lock = self.assignments.lock().unwrap();
+        let Some(task) = self.db.get("select * from tasks where id=?", args!(task_id)) else {
+            return;
+        };
+        if !matches!(s(&task["status"]).as_str(), "open" | "working" | "queued") {
+            return;
+        }
+        let eng = match self.resolve_engine(&s(&task["provider"])) {
+            Ok(e) => e,
+            Err(e) => {
+                self.db.run(
+                    "update tasks set status='needs', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
+                    args!(e.clone(), now(), task_id),
+                );
+                self.log(0, task_id, 0, "hive", &e);
+                self.bump();
+                return;
+            }
+        };
+        let ((def_model, def_effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
+        let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
+        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
+        let owner = task["agent_id"].as_i64().or_else(|| {
+            let cont = task["continue_agent"].as_i64().unwrap_or(0);
+            (cont > 0
+                && self.db.get("select 1 from agents where id=? and kind=?", args!(cont, kind)).is_some()
+                && self.ready_for_task(cont))
+            .then_some(cont)
+        });
+        let agent = if let Some(aid) = owner {
+            self.db.run("update tasks set agent_id=?, status='queued' where id=?", args!(aid, task_id));
+            if !self.ready_for_task(aid) {
+                self.bump();
+                return;
+            }
+            self.db.run("update agents set task_id=?, thread=null, tools='', status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
+            aid
+        } else {
+            self.db.run("insert into agents(task_id,kind,role,name,status,at,updated,model,effort) values(?,?,'worker',?,'working',?,?,?,?)",
+                args!(task_id, kind, short(&s(&task["title"]), 60), now(), now(), model, effort))
+        };
+        self.db
+            .run("update tasks set agent_id=?, status='working', updated=? where id=?", args!(agent, now(), task_id));
+        self.spawn_turn(agent, "Start on your task now.".into());
+        self.bump();
+    }
+
+    pub fn message_task(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str) -> Result<(), String> {
+        let task = self
+            .db
+            .get("select * from tasks where id=?", args!(task_id))
+            .ok_or(format!("there's no task #{task_id}"))?;
+        let Some(agent) = task["agent_id"].as_i64() else {
+            self.log(0, task_id, request, from, text);
+            if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done") {
+                let dep = task["depends_on"].as_i64().unwrap_or(0);
+                let dep_dropped = dep > 0
+                    && self
+                        .db
+                        .get("select status from tasks where id=?", args!(dep))
+                        .is_some_and(|r| s(&r["status"]) == "dropped");
+                if dep_dropped {
+                    self.db.run(
+                        "update tasks set status='open', depends_on=0, why=null, need=null, updated=? where id=?",
+                        args!(now(), task_id),
+                    );
+                } else {
+                    self.db.run(
+                        "update tasks set status='open', why=null, need=null, updated=? where id=?",
+                        args!(now(), task_id),
+                    );
+                }
+            } else {
+                self.db.run("update tasks set updated=? where id=?", args!(now(), task_id));
+            }
+            self.bump();
+            return Ok(());
+        };
+        self.log(agent, task_id, request, from, text);
+        let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
+        if s(&a["kind"]) == "claude" {
+            self.db.run("update tasks set status='idle', why=null, need=null, updated=? where id=? and status in ('needs','done','dropped')", args!(now(), task_id));
+            let msg_text = format!("From {from} about task #{task_id}: {text}");
+            let msg_id = self.db.run(
+                "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",
+                args!(now(), agent, task_id, &msg_text),
+            );
+            self.bump();
+            #[cfg(not(test))]
+            self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text);
+            #[cfg(test)]
+            let _ = msg_id;
+            return Ok(());
+        }
+        if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped") {
+            self.db.run(
+                "update tasks set status='working', why=null, need=null, updated=? where id=?",
+                args!(now(), task_id),
+            );
+        }
+        if a["task_id"] != task["id"] {
+            self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), task_id));
+            self.bump();
+            return Ok(());
+        }
+        self.kill_running(agent);
+        self.nudges.lock().unwrap().remove(&agent);
+        if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) {
+            ev.gate_rejections = 0;
+            ev.last_gate_tag.clear();
+        }
+        self.spawn_turn(agent, format!("Message from {from}: {text}"));
+        Ok(())
+    }
+
+    pub fn cli_resume_args(agent_name: &str, msg: &str) -> Option<(&'static str, Vec<String>)> {
+        let (prefix, sid) = agent_name.split_once(':')?;
+        let sid = sid.trim();
+        if sid.is_empty() || sid.chars().any(char::is_whitespace) || sid.starts_with('-') {
+            return None;
+        }
+        match prefix {
+            "claude" => Some(("claude", vec!["--resume".into(), sid.into(), "-p".into(), msg.into()])),
+            "codex" => Some(("codex", vec!["exec".into(), "resume".into(), sid.into(), msg.into()])),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) {
+        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return };
+        let Some(bin) = crate::setup::find_bin(&self.state, cli) else { return };
+        let cwd = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .and_then(|c| c["folder"].as_str().map(String::from))
+            .filter(|f| std::path::Path::new(f).is_dir());
+        let Some(cwd) = cwd else { return };
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // Yield 600ms so an active `hive wait` long-poll consumes the message first without double-waking.
+            std::thread::sleep(Duration::from_millis(600));
+            if !me.db.get("select seen from messages where id=?", args!(msg_id)).is_some_and(|r| r["seen"].as_i64() == Some(0)) {
+                return;
+            }
+            me.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id));
+            let _ = std::process::Command::new(&bin)
+                .args(&args_vec)
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        });
+    }
+
+    pub fn start_now(&self, task_id: i64) -> Result<(), String> {
+        let _lock = self.assignments.lock().unwrap();
+        let t = self.db.get("select status from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        if s(&t["status"]) != "queued" {
+            return Err(format!("it's {}, not waiting", s(&t["status"])));
+        }
+        self.db.run("update tasks set agent_id=null, status='open', updated=? where id=?", args!(now(), task_id));
+        self.bump();
+        Ok(())
+    }
+
+    pub fn drop_task(self: &Arc<Self>, task_id: i64) {
+        let Some(task) = self.db.get("select status from tasks where id=?", args!(task_id)) else {
+            return;
+        };
+        if !matches!(s(&task["status"]).as_str(), "open" | "queued" | "working" | "needs" | "idle") {
+            return;
+        }
+        self.db.run("update tasks set status='dropped', updated=? where id=?", args!(now(), task_id));
+        if let Some(a) = self.db.get(
+            "select a.id from agents a join tasks t on t.agent_id=a.id where t.id=? and a.task_id=t.id",
+            args!(task_id),
+        ) {
+            let aid = a["id"].as_i64().unwrap_or(0);
+            self.kill_running(aid);
+            self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), aid));
+        }
+        self.bump();
+    }
+
+    pub(super) fn trigger_dependents(self: &Arc<Self>, done_id: i64, done_title: &str, outcome: &str) {
+        let rows = self.db.all(
+            "select id, agent_id, title, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where status in ('open','queued','idle','working') and (depends_on>0 or coalesce(depends_on_json,'')!='')",
+            &[],
+        );
+        for row in rows {
+            let dep_tid = row["id"].as_i64().unwrap_or(0);
+            if dep_tid <= 0 || dep_tid == done_id { continue; }
+            let deps = self.task_deps(&row);
+            if !deps.contains(&done_id) || !self.unresolved_deps(&deps).is_empty() { continue; }
+            let dep_title = s(&row["title"]);
+            let note = format!(
+                "Dependency #{done_id} ({}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start it now.",
+                short(done_title, 90), short(outcome, 300), short(&dep_title, 90)
+            );
+            let aid = row["agent_id"].as_i64().unwrap_or(0);
+            let is_external = aid > 0 && self.db.get("select kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["kind"]) == "claude");
+            if is_external {
+                self.db.run("update tasks set status='working', progress=?, updated=? where id=?", args!(format!("[unblocked] #{done_id} done"), now(), dep_tid));
+                let _ = self.message_task(dep_tid, 0, &note, "hive-dependency");
+            } else {
+                self.db.run("update tasks set status='open', progress=?, updated=? where id=? and status='queued'", args!(format!("[unblocked] #{done_id} done"), now(), dep_tid));
+                self.log(aid, dep_tid, 0, "hive", &note);
+                self.bump();
+            }
+        }
+    }
+
+    pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
+        let info =
+            self.db.get("select request_id, project, title from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let (req_id, proj, title) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]));
+        if e["done"] == true {
+            let out = s(&e["outcome"]);
+            let prog = format!("[done] {}", short(&out, 240));
+            self.db.run(
+                "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
+                args!(out, prog, now(), task),
+            );
+            if let Some(next_id) = self
+                .db
+                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
+                .and_then(|r| r["id"].as_i64())
+            {
+                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
+            } else {
+                self.db.run("update agents set status='done', updated=? where id=?", args!(now(), agent));
+            }
+            self.log(agent, task, 0, "done", &out);
+            ops::record_project_outcome(self, &proj, task, &title, &out);
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
+            self.trigger_dependents(task, &title, &out);
+            if !self.local.is_empty() && req_id > 0 {
+                let total = self
+                    .db
+                    .get("select count(*) as n from tasks where request_id=?", args!(req_id))
+                    .and_then(|r| r["n"].as_i64())
+                    .unwrap_or(0);
+                let left = self.db.get("select count(*) as n from tasks where request_id=? and status in ('open','queued','working','needs')", args!(req_id)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+                if total > 1 && left == 0 {
+                    self.maybe_schedule_monitor(task, "complete", &format!("All {total} tasks for request #{req_id} finished (last #{task}: {title}). Inspect outcomes, verify quality, and synthesize a concise update (or reply empty string if already clear)."));
+                }
+            }
+        } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
+            let (why, need) = (s(&e["why"]), s(&e["need"]));
+            let prog = format!("[blocked] {}", short(&need, 240));
+            self.db.run(
+                "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+                args!(why, need, prog, now(), task),
+            );
+            if let Some(next_id) = self
+                .db
+                .get("select id from tasks where agent_id=? and status='working' order by id desc limit 1", args!(agent))
+                .and_then(|r| r["id"].as_i64())
+            {
+                self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent));
+            } else {
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+            }
+            self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
+            if !self.local.is_empty() {
+                self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
+            }
+        } else {
+            return false;
+        }
+        self.monitors.lock().unwrap().remove(&task);
+        self.nudges.lock().unwrap().remove(&agent);
+        self.rechecked.lock().unwrap().remove(&agent);
+        self.evidence.lock().unwrap().remove(&agent);
+        self.bump();
+        true
+    }
+
+    pub fn end_task(self: &Arc<Self>, task: i64, e: &Value) -> Result<(), String> {
+        let agent = self
+            .db
+            .get("select agent_id from tasks where id=?", args!(task))
+            .and_then(|r| r["agent_id"].as_i64())
+            .ok_or(format!("there's no task #{task} with an agent"))?;
+        if self.finish(agent, task, e) {
+            Ok(())
+        } else {
+            Err("Say done with outcome, or needs with why and need.".into())
+        }
+    }
+
+    /// The owner worked a control in a task's live view: save the state they changed, then steer the task's agent with the exact action.
+    pub fn view_action(self: &Arc<Self>, task_id: i64, action: &Value) -> Result<Value, String> {
+        let state = ops::task_state(self, task_id, &action["state"])?;
+        self.message_task(task_id, 0, &ops::action_text("this task's live view", action, &state), "owner")?;
+        Ok(json!({"ok": true, "state": state}))
+    }
+
+    /// A new request from the owner for the orchestrator to plan.
+    pub fn owner_request(&self, node: &str, text: &str, context: &Value) -> i64 {
+        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node, text, context.clone()));
+        self.log(0, 0, rid, &format!("owner via {node}"), text);
+        self.bump();
+        rid
+    }
+
+    /// "Tweak with Agent": open a session whose live view is the interface itself, so the owner can point at any part and say what to change.
+    pub fn tweak_app(self: &Arc<Self>, slug: &str) -> Result<Value, String> {
+        let app = ops::list_apps(self).into_iter().find(|a| a["slug"] == slug).ok_or("No such app.")?;
+        let title = s(&app["title"]);
+        let task = self.start_direct_session(&json!({
+            "title": format!("Tweak {title}"),
+            "prompt": format!("Customize my installed interface \"{title}\" (`{slug}`). It is this task's live view: I'll point at parts of it and say what to change. Read its HTML with ui(action=\"export_addon\", slug=\"{slug}\"), save each change with ui(action=\"publish_app\", slug=\"{slug}\"), then show it again with ui(action=\"use_interface\", slug=\"{slug}\")."),
+        }))?;
+        ops::use_interface(self, task["id"].as_i64().unwrap_or(0), slug, &Value::Null)?;
+        Ok(task)
+    }
+
+}

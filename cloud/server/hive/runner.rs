@@ -1,0 +1,754 @@
+//! Unified Codex/Claude/Antigravity subprocess runner, stream parser, and worker turn execution.
+
+use super::{end_schema, ended, names, Engine, Hive, MCP_NOTES, NO_HOOKS};
+use crate::{args, db::now};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, PartialEq)]
+pub enum Ev {
+    Session(String),
+    Usage(String, Value),
+    Text(String),
+    Command { text: String, failed: bool },
+    Log(&'static str, String),
+    Error(String),
+}
+
+pub fn base_cmd(cmd: &str, env: &[(String, String)], cwd: &Path) -> Command {
+    let mut c = Command::new(cmd);
+    c.envs(env.iter().cloned())
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(t) => t.clone(),
+        Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub fn parse_json_text(raw: &str) -> Result<Value, String> {
+    let t = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        return Ok(v);
+    }
+    if let Some(rest) = t.strip_prefix("```") {
+        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
+        if let Ok(v) = serde_json::from_str::<Value>(body.rsplit_once("```").map(|(b, _)| b).unwrap_or(body).trim())
+        {
+            return Ok(v);
+        }
+    }
+    serde_json::from_str::<Value>(t).map_err(|e| {
+        if t.is_empty() {
+            "empty planner answer".into()
+        } else {
+            format!("planner answer wasn't JSON ({e})")
+        }
+    })
+}
+
+pub fn agy_env(
+    state: &Path,
+    env: &[(String, String)],
+    token: &str,
+    mcp_url: Option<&str>,
+) -> Result<(Option<PathBuf>, Vec<(String, String)>), String> {
+    let Some(url) = mcp_url else { return Ok((None, env.to_vec())) };
+    let real = env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| state.to_path_buf());
+    let tmp = state.join(format!("agy-home-{token}"));
+    let link_except = |src: &Path, dst: &Path, skip: &[&str]| {
+        std::fs::create_dir_all(dst).ok();
+        #[cfg(unix)]
+        if let Ok(rd) = std::fs::read_dir(src) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if !skip.iter().any(|s| name.to_string_lossy() == *s) {
+                    std::os::unix::fs::symlink(ent.path(), dst.join(&name)).ok();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (src, skip);
+    };
+    link_except(&real, &tmp, &[".gemini"]);
+    link_except(&real.join(".gemini"), &tmp.join(".gemini"), &["antigravity", "config"]);
+    let mcp_cfg = json!({"mcpServers":{"hive":{"disabled":false,"url":url,"serverUrl":url}}}).to_string();
+    for sub in ["config", "antigravity"] {
+        let dir = tmp.join(".gemini").join(sub);
+        link_except(&real.join(".gemini").join(sub), &dir, &["mcp_config.json"]);
+        std::fs::write(dir.join("mcp_config.json"), &mcp_cfg)
+            .map_err(|e| format!("couldn't write agy {sub}/mcp_config.json: {e}"))?;
+    }
+    let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME").cloned().collect();
+    next.push(("HOME".into(), tmp.to_string_lossy().into()));
+    Ok((Some(tmp), next))
+}
+
+fn usage_obj(u: &Value) -> Option<Value> {
+    let o = u.as_object()?;
+    let g = |k: &str| o.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let (i, out) = (g("input_tokens"), g("output_tokens"));
+    let c = g("cached_input_tokens")
+        + g("cache_read_tokens")
+        + g("cache_read_input_tokens")
+        + g("cache_creation_input_tokens");
+    let tot = g("total_tokens").max(i + out + g("cache_read_input_tokens") + g("cache_creation_input_tokens"));
+    (tot > 0).then(|| json!({"totalTokens": tot, "inputTokens": i, "outputTokens": out, "cachedInputTokens": c}))
+}
+
+#[derive(Default)]
+pub struct StreamParser {
+    session: String,
+    bash: HashMap<String, String>,
+}
+
+impl StreamParser {
+    fn session(&mut self, id: Option<&str>, out: &mut Vec<Ev>) {
+        if let Some(id) = id {
+            self.session = id.into();
+            out.push(Ev::Session(id.into()));
+        }
+    }
+
+    pub fn parse(&mut self, m: &Value) -> Vec<Ev> {
+        let mut out = vec![];
+        match m["type"].as_str().unwrap_or("") {
+            "thread.started" => self.session(m["thread_id"].as_str(), &mut out),
+            "item.completed" => {
+                let it = &m["item"];
+                match it["type"].as_str().unwrap_or("") {
+                    "agent_message" | "agentMessage" => {
+                        let t = text_of(&it["text"]);
+                        if !t.is_empty() {
+                            out.push(Ev::Text(t));
+                        }
+                    }
+                    "reasoning" => {
+                        let mut t = text_of(&it["text"]);
+                        if t.trim().is_empty() {
+                            t = text_of(&it["summary"]);
+                        }
+                        if !t.trim().is_empty() {
+                            out.push(Ev::Log("thinking", t));
+                        }
+                    }
+                    "command_execution" | "commandExecution" => {
+                        let failed = it["exit_code"].as_i64().or(it["exitCode"].as_i64()).is_some_and(|c| c != 0)
+                            || s(&it["status"]) == "failed";
+                        let agg = {
+                            let a = s(&it["aggregated_output"]);
+                            if a.is_empty() {
+                                s(&it["aggregatedOutput"])
+                            } else {
+                                a
+                            }
+                        };
+                        out.push(Ev::Command {
+                            text: format!("$ {}\n{}", s(&it["command"]), short(&agg, 3000)),
+                            failed,
+                        });
+                    }
+                    "file_change" | "fileChange" => out.push(Ev::Log("files", short(&it.to_string(), 400))),
+                    _ => {}
+                }
+            }
+            "turn.completed" => {
+                if !self.session.is_empty() {
+                    if let Some(u) = usage_obj(&m["usage"]) {
+                        out.push(Ev::Usage(self.session.clone(), u));
+                    }
+                }
+            }
+            "turn.failed" => out.push(Ev::Error(s(&m["error"]["message"]))),
+            "system" if m["subtype"] == "init" => self.session(m["session_id"].as_str(), &mut out),
+            "assistant" if m["parent_tool_use_id"].is_null() => {
+                for b in m["message"]["content"].as_array().into_iter().flatten() {
+                    let i = &b["input"];
+                    match (b["type"].as_str().unwrap_or(""), b["name"].as_str().unwrap_or("")) {
+                        ("text", _) => {
+                            let t = text_of(&b["text"]);
+                            if !t.trim().is_empty() {
+                                out.push(Ev::Text(t));
+                            }
+                        }
+                        ("thinking", _) => {
+                            let t = text_of(&b["thinking"]);
+                            if !t.trim().is_empty() {
+                                out.push(Ev::Log("thinking", t));
+                            }
+                        }
+                        ("tool_use", "Bash") => {
+                            self.bash.insert(text_of(&b["id"]), text_of(&i["command"]));
+                        }
+                        ("tool_use", "Edit" | "Write" | "MultiEdit") => {
+                            out.push(Ev::Log("files", text_of(&i["file_path"])))
+                        }
+                        ("tool_use", "WebSearch") => out.push(Ev::Log("search", text_of(&i["query"]))),
+                        _ => {}
+                    }
+                }
+            }
+            "user" if m["parent_tool_use_id"].is_null() => {
+                for b in m["message"]["content"].as_array().into_iter().flatten() {
+                    if b["type"] == "tool_result" {
+                        if let Some(cmd) = self.bash.remove(&text_of(&b["tool_use_id"])) {
+                            out.push(Ev::Command {
+                                text: format!("$ {cmd}\n{}", short(&text_of(&b["content"]), 3000)),
+                                failed: b["is_error"] == true,
+                            });
+                        }
+                    }
+                }
+            }
+            "result" => {
+                let sub = m["subtype"].as_str().unwrap_or("");
+                if m["is_error"] == true || sub.starts_with("error") {
+                    let r = text_of(&m["result"]);
+                    out.push(Ev::Error(if r.is_empty() { sub.into() } else { r }));
+                }
+            }
+            "" => match m["event"].as_str().unwrap_or("") {
+                "init" => self.session(m["conversation_id"].as_str(), &mut out),
+                "step_update" if m["step_update"]["state"] == "DONE" => {
+                    let su = &m["step_update"];
+                    match su["step_type"].as_str().unwrap_or("") {
+                        "run_command" => out.push(Ev::Command {
+                            text: format!("$ {}", s(&su["command"])),
+                            failed: su["exit_code"].as_i64().is_some_and(|c| c != 0),
+                        }),
+                        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+                            out.push(Ev::Log("files", s(&su["path"])))
+                        }
+                        "thinking" | "thought" => {
+                            let t = ["thinking", "thought", "text", "message"]
+                                .into_iter()
+                                .map(|k| text_of(&su[k]))
+                                .find(|v| !v.trim().is_empty())
+                                .unwrap_or_default();
+                            if !t.is_empty() {
+                                out.push(Ev::Log("thinking", t));
+                            }
+                        }
+                        _ => {
+                            let thought = ["thinking", "thought"]
+                                .into_iter()
+                                .map(|k| text_of(&su[k]))
+                                .find(|v| !v.trim().is_empty())
+                                .unwrap_or_default();
+                            if !thought.is_empty() {
+                                out.push(Ev::Log("thinking", thought));
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    let r = &m["result"];
+                    if self.session.is_empty() {
+                        self.session(r["conversation_id"].as_str(), &mut out);
+                    }
+                    if !self.session.is_empty() {
+                        if let Some(u) = usage_obj(&r["usage"]) {
+                            out.push(Ev::Usage(self.session.clone(), u));
+                        }
+                    }
+                    let st = s(&r["status"]);
+                    if !st.is_empty() && st != "SUCCESS" {
+                        let err = s(&r["error"]);
+                        out.push(Ev::Error(if err.is_empty() { st } else { err }));
+                    } else if r["structured_output"].is_object() {
+                        out.push(Ev::Text(r["structured_output"].to_string()));
+                    } else if !text_of(&r["response"]).trim().is_empty() {
+                        out.push(Ev::Text(text_of(&r["response"])));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        out
+    }
+}
+
+fn plan_err(who: &str, out: &str, err: &str, e: String) -> String {
+    if out.trim().is_empty() && !err.trim().is_empty() {
+        format!("{who} failed: {}", err.trim())
+    } else {
+        e
+    }
+}
+
+pub fn plan(
+    eng: &Engine,
+    cwd: &Path,
+    state: &Path,
+    prompt: &str,
+    schema: &Value,
+    input: &str,
+    mcp_url: Option<&str>,
+    selection: (&str, &str),
+) -> Result<(Value, Option<Value>), String> {
+    plan_with_timeout(eng, cwd, state, prompt, schema, input, mcp_url, selection, 900)
+}
+
+pub fn plan_with_timeout(
+    eng: &Engine,
+    cwd: &Path,
+    state: &Path,
+    prompt: &str,
+    schema: &Value,
+    input: &str,
+    mcp_url: Option<&str>,
+    selection: (&str, &str),
+    timeout_secs: u64,
+) -> Result<(Value, Option<Value>), String> {
+    let sf = state.join(format!("plan-schema-{}.json", now()));
+    match eng {
+        Engine::Claude { cmd, env } => {
+            let mut c = base_cmd(cmd, env, cwd);
+            c.args([
+                "-p",
+                "--output-format",
+                "json",
+                "--json-schema",
+                &schema.to_string(),
+                "--model",
+                selection.0,
+                "--effort",
+                selection.1,
+                "--append-system-prompt",
+                prompt,
+                "--strict-mcp-config",
+                "--permission-mode",
+                "bypassPermissions",
+                "--dangerously-skip-permissions",
+                "--no-session-persistence",
+                "--settings",
+                NO_HOOKS,
+            ]);
+            if let Some(u) = mcp_url {
+                c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
+            }
+            let (out, err) = run_timed(c, input, timeout_secs)?;
+            parse_claude_plan(&out).map_err(|e| plan_err("Claude Code", &out, &err, e))
+        }
+        Engine::Codex { cmd, env } => {
+            std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
+            let mut c = base_cmd(cmd, env, cwd);
+            c.args([
+                "exec",
+                "--json",
+                "--ignore-user-config",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-C",
+                &cwd.to_string_lossy(),
+                "-m",
+                selection.0,
+                "-c",
+                &format!("model_reasoning_effort=\"{}\"", selection.1),
+                "--output-schema",
+                &sf.to_string_lossy(),
+            ]);
+            if let Some(u) = mcp_url {
+                c.args([
+                    "-c",
+                    &format!("mcp_servers.hive.url=\"{u}\""),
+                    "-c",
+                    "mcp_servers.hive.tool_timeout_sec=1200",
+                ]);
+            }
+            c.arg("-");
+            let res = run_timed(c, &format!("{prompt}\n\n{input}"), timeout_secs);
+            std::fs::remove_file(&sf).ok();
+            let (out, err) = res?;
+            let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
+            for ev in out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).flat_map(|v| p.parse(&v)) {
+                match ev {
+                    Ev::Text(t) => last = t,
+                    Ev::Usage(_, u) => usage = Some(u),
+                    Ev::Error(e) => fail = Some(e),
+                    _ => {}
+                }
+            }
+            if let Some(e) = fail {
+                return Err(format!("planner error: {e}"));
+            }
+            parse_json_text(&last).map(|v| (v, usage)).map_err(|e| plan_err("Codex", &last, &err, e))
+        }
+        Engine::Antigravity { cmd, env } => {
+            std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
+            let (agy_home, e) = agy_env(state, env, &crate::api::random(12), mcp_url)?;
+            let mut c = base_cmd(cmd, &e, cwd);
+            c.args([
+                "--output-format",
+                "json",
+                "--json-schema",
+                &sf.to_string_lossy(),
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--model",
+                selection.0,
+                "--effort",
+                selection.1,
+                "--print",
+                &short(&format!("{prompt}\n\n{input}"), 110_000),
+            ]);
+            let res = run_timed(c, "", timeout_secs);
+            std::fs::remove_file(&sf).ok();
+            if let Some(h) = agy_home {
+                std::fs::remove_dir_all(h).ok();
+            }
+            let (out, err) = res?;
+            parse_agy_plan(&out).map_err(|e| plan_err("Antigravity", &out, &err, e))
+        }
+    }
+}
+
+fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String), String> {
+    let mut child = c.spawn().map_err(|e| format!("couldn't spawn planner: {e}"))?;
+    let (mut stdin, mut stdout, mut stderr) =
+        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let data = input.to_string();
+    std::thread::spawn(move || {
+        if !data.is_empty() {
+            stdin.write_all(data.as_bytes()).ok();
+        }
+    });
+    let ((tx, rx), (etx, erx)) = (mpsc::channel(), mpsc::channel());
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        stdout.read_to_string(&mut s).ok();
+        tx.send(s).ok();
+    });
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        stderr.read_to_string(&mut s).ok();
+        etx.send(s).ok();
+    });
+    let got = rx.recv_timeout(Duration::from_secs(secs));
+    child.kill().ok();
+    child.wait().ok();
+    Ok((
+        got.map_err(|_| "the planner took too long".to_string())?,
+        erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default(),
+    ))
+}
+
+fn extract_plan(r: &Value, key: &str) -> Result<(Value, Option<Value>), String> {
+    let usage = usage_obj(&r["usage"]);
+    if r["structured_output"].is_object() {
+        Ok((r["structured_output"].clone(), usage))
+    } else {
+        parse_json_text(&text_of(&r[key])).map(|v| (v, usage))
+    }
+}
+
+pub fn parse_agy_plan(out: &str) -> Result<(Value, Option<Value>), String> {
+    let t = out.trim();
+    let r: Value = serde_json::from_str(t).or_else(|_| {
+        t.lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .ok_or_else(|| format!("Antigravity said: {t}"))
+    })?;
+    let st = s(&r["status"]);
+    if !st.is_empty() && st != "SUCCESS" {
+        let msg = s(&r["error"]);
+        return Err(format!("planner error: {}", if msg.is_empty() { st } else { msg }));
+    }
+    extract_plan(&r, "response")
+}
+
+pub fn parse_claude_plan(out: &str) -> Result<(Value, Option<Value>), String> {
+    let t = out.trim();
+    let parsed: Value = serde_json::from_str(t).or_else(|_| {
+        t.lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v["type"] == "result"))
+            .ok_or_else(|| format!("Claude Code said: {t}"))
+    })?;
+    let r = match &parsed {
+        Value::Array(items) => {
+            items.iter().rev().find(|v| v["type"] == "result").or_else(|| items.last()).ok_or("empty event list")?
+        }
+        other => other,
+    };
+    let sub = r["subtype"].as_str().unwrap_or("");
+    if r["is_error"] == true || sub.starts_with("error") {
+        let msg = text_of(&r["result"]);
+        return Err(format!("planner error: {}", if msg.is_empty() { sub } else { &msg }));
+    }
+    extract_plan(r, "result")
+}
+
+impl Hive {
+    pub(super) fn spawn_turn(self: &Arc<Self>, agent: i64, text: String) {
+        if self.is_stub() {
+            let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
+            self.log(agent, tid, 0, "model input", &text);
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = me.run_worker_turn(agent, &text) {
+                let tid = me
+                    .db
+                    .get("select task_id from agents where id=?", args!(agent))
+                    .and_then(|r| r["task_id"].as_i64())
+                    .unwrap_or(0);
+                me.db.run(
+                    "update tasks set status='needs', why=?, need='Send a message to retry.', updated=? where id=?",
+                    args!(format!("Hive couldn't run worker: {e}"), now(), tid),
+                );
+                me.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                me.log(agent, tid, 0, "hive", &format!("Couldn't run the worker: {e}"));
+                me.bump();
+            }
+        });
+    }
+
+    fn run_worker_turn(self: &Arc<Self>, agent: i64, text: &str) -> Result<(), String> {
+        let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
+        let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
+        let tid = task["id"].as_i64().unwrap_or(0);
+        let eng = self.resolve_engine(&s(&task["provider"]))?;
+        let ((def_model, def_effort), cwd, token) =
+            (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
+        let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
+        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
+        let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
+        let thread = s(&a["thread"]);
+        let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
+        let sys = if !fresh {
+            self.db
+                .get("select text from log where agent_id=? and task_id=? and who='session input' order by id desc limit 1", args!(agent, tid))
+                .map(|r| s(&r["text"]))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("{}\n\n{MCP_NOTES}", self.instructions(&task)))
+        } else {
+            let s = format!("{}\n\n{MCP_NOTES}", self.instructions(&task));
+            self.log(agent, tid, 0, "session input", &s);
+            s
+        };
+        self.log(agent, tid, 0, "model input", text);
+        self.db
+            .run("update agents set tools=?, status='working', updated=? where id=?", args!(want_tools, now(), agent));
+        self.mcp.lock().unwrap().insert(token.clone(), agent);
+        let mcp_url = format!("{}/mcp/{token}", self.local);
+        let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", now()));
+        let mut agy_home: Option<PathBuf> = None;
+        let (mut cmd, prompt) = match &eng {
+            Engine::Claude { cmd, env } => {
+                let mut c = base_cmd(cmd, env, &cwd);
+                c.args([
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--dangerously-skip-permissions",
+                    "--strict-mcp-config",
+                    "--settings",
+                    NO_HOOKS,
+                    "--model",
+                    &model,
+                    "--effort",
+                    &effort,
+                    "--append-system-prompt",
+                    &sys,
+                    "--mcp-config",
+                    &json!({"mcpServers":{"hive":{"type":"http","url":mcp_url}}}).to_string(),
+                ]);
+                if !fresh {
+                    c.args(["--resume", &thread]);
+                }
+                (c, text.to_string())
+            }
+            Engine::Codex { cmd, env } => {
+                std::fs::write(&schema_file, end_schema().to_string()).ok();
+                let mut c = base_cmd(cmd, env, &cwd);
+                c.arg("exec");
+                if !fresh {
+                    c.arg("resume");
+                }
+                c.args([
+                    "--json",
+                    "--ignore-user-config",
+                    "--skip-git-repo-check",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "-m",
+                    &model,
+                    "-c",
+                    &format!("model_reasoning_effort=\"{effort}\""),
+                    "-c",
+                    &format!("mcp_servers.hive.url=\"{mcp_url}\""),
+                    "-c",
+                    "mcp_servers.hive.tool_timeout_sec=1200",
+                    "--output-schema",
+                    &schema_file.to_string_lossy(),
+                ]);
+                if fresh {
+                    c.args(["-C", &cwd.to_string_lossy(), "-"]);
+                    (c, format!("{sys}\n\n{text}"))
+                } else {
+                    c.args([&thread, "-"]);
+                    (c, text.to_string())
+                }
+            }
+            Engine::Antigravity { cmd, env } => {
+                std::fs::write(&schema_file, end_schema().to_string()).ok();
+                let (h, e) = agy_env(&self.state, env, &token, Some(&mcp_url))?;
+                agy_home = h;
+                let mut c = base_cmd(cmd, &e, &cwd);
+                c.args([
+                    "--output-format",
+                    "stream-json",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--model",
+                    &model,
+                    "--effort",
+                    &effort,
+                    "--json-schema",
+                    &schema_file.to_string_lossy(),
+                ]);
+                if !fresh {
+                    c.args(["--conversation", &thread]);
+                }
+                let msg = if fresh { format!("{sys}\n\n{text}") } else { text.to_string() };
+                c.args(["--print", &short(&msg, 110_000)]);
+                (c, String::new())
+            }
+        };
+        let mut child = cmd.spawn().map_err(|e| {
+            self.mcp.lock().unwrap().remove(&token);
+            std::fs::remove_file(&schema_file).ok();
+            if let Some(h) = &agy_home {
+                std::fs::remove_dir_all(h).ok();
+            }
+            format!("couldn't start {}: {e}", Self::engine_id(&eng))
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if !prompt.is_empty() {
+                std::thread::spawn(move || {
+                    stdin.write_all(prompt.as_bytes()).ok();
+                });
+            }
+        }
+        let stdout = child.stdout.take().unwrap();
+        let stderr_join = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                err.take(4096).read_to_end(&mut buf).ok();
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+        let slot = Arc::new(Mutex::new(Some(child)));
+        self.running.lock().unwrap().insert(agent, slot.clone());
+        let mut parser = StreamParser::default();
+        let mut err_msg: Option<String> = None;
+        let mut raw_out = String::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with("Warning:") {
+                    raw_out = short(t, 400);
+                }
+                continue;
+            };
+            for ev in parser.parse(&v) {
+                match ev {
+                    Ev::Session(sid) => {
+                        self.db.run("update agents set thread=? where id=?", args!(sid, agent));
+                    }
+                    Ev::Usage(sid, u) => self.db.save_usage(&sid, agent, &u),
+                    Ev::Text(t) => {
+                        if ended(&t).is_some() {
+                            self.last.lock().unwrap().insert(agent, t);
+                        } else if !t.trim().is_empty() {
+                            self.log(agent, tid, 0, "agent", &t);
+                        }
+                    }
+                    Ev::Command { text, failed } => {
+                        let cmd_line = text.lines().next().unwrap_or("").trim_start_matches("$ ");
+                        self.record_evidence(agent, false, cmd_line, failed.then(|| short(&text, 200)));
+                        if !text.is_empty() {
+                            self.log(agent, tid, 0, "command", &text);
+                        }
+                    }
+                    Ev::Log(who, t) => {
+                        if who == "files" {
+                            self.record_evidence(agent, true, "", None);
+                        }
+                        if !t.is_empty() {
+                            self.log(agent, tid, 0, who, &t);
+                        }
+                    }
+                    Ev::Error(e) => err_msg = Some(e),
+                }
+            }
+        }
+        let interrupted = {
+            let mut running = self.running.lock().unwrap();
+            if running.get(&agent).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+                running.remove(&agent);
+                false
+            } else {
+                true
+            }
+        };
+        let exit_ok = slot.lock().unwrap().take().and_then(|mut c| c.wait().ok()).is_none_or(|st| st.success());
+        let stderr_tail = stderr_join.and_then(|h| h.join().ok()).unwrap_or_default();
+        self.mcp.lock().unwrap().remove(&token);
+        std::fs::remove_file(&schema_file).ok();
+        if let Some(h) = &agy_home {
+            std::fs::remove_dir_all(h).ok();
+        }
+        if !interrupted {
+            self.release_all(agent);
+        }
+        let turn_err = err_msg.or_else(|| {
+            (!interrupted && !exit_ok).then(|| {
+                if !stderr_tail.is_empty() {
+                    short(&stderr_tail, 600)
+                } else if !raw_out.is_empty() {
+                    raw_out
+                } else {
+                    "Agent process exited with a non-zero status".into()
+                }
+            })
+        });
+        if let Some(e) = &turn_err {
+            self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
+        }
+        self.after_turn(agent, tid, if interrupted { "interrupted" } else { "completed" }, turn_err.as_deref());
+        Ok(())
+    }
+
+}

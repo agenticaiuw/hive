@@ -8,9 +8,8 @@ pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
-create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, at integer, active integer default 1);
+create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
-create table if not exists instructions(id integer primary key, at integer, updated integer, project text default '', folder text default '', session text default '', harness text default '', text text not null, status text default 'open', note text default '');
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
@@ -31,7 +30,6 @@ create index if not exists tasks_status on tasks(status);
 create index if not exists messages_pair on messages(from_task, to_task, id);
 create index if not exists messages_inbox on messages(to_agent, kind, seen);
 create index if not exists memory_tier_key on memory(tier, key);
-create index if not exists instructions_scope on instructions(status, folder, project, id);
 create index if not exists approvals_status on approvals(status, at);
 create index if not exists calls_agent_status on calls(agent_id, status);
 create index if not exists calls_node_status on calls(node, status, id);
@@ -96,6 +94,8 @@ impl Db {
             "alter table rules add column hits integer default 0",
             "alter table rules add column fails integer default 0",
             "alter table rules add column last_hit integer default 0",
+            "alter table rules add column overrides integer default 0",
+            "alter table tasks add column depends_on_json text default ''",
         ] {
             c.execute_batch(sql).ok();
         }
@@ -873,7 +873,7 @@ pub mod ops {
             return ex["id"].as_i64().unwrap_or(0);
         }
         let title = format!("Weekly tech-debt & dead-code sweep ({slug})");
-        let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules) and active Hive rules with hits=0 for /no-prose deletion, delete text restating code, and promote repeated gate/call_loops/denied/session_state failures into deterministic check_cmd / when_json rules (or types/lints/tests); (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
+        let quote = format!("Run a weekly Garbage Collection & /no-prose sweep on canonical origin/main for project '{slug}': (1) delete dead/unreferenced code, routes, CSS, and obsolete migration shims; (2) consolidate duplicated helpers; (3) audit unstructured .md prose (AGENTS.md/docs/rules), active Hive rules with hits=0, noisy rules (overrides >= 2), and dangling @hive-rule:R<id> orphans for deletion, delete text restating code, and promote repeated gate/call_loops/denied/session_state failures into deterministic check_cmd / when_json rules (or types/lints/tests); (4) never weaken tests or edit SPECS.md; (5) verify 100% passing tests and net negative LOC.");
         let t = now();
         let st = if run_now { "open" } else { "done" };
         hive.db.run(
@@ -960,13 +960,37 @@ pub mod ops {
         String::new()
     }
 
+    pub fn rule_is_noisy(hits: i64, overrides: i64) -> bool {
+        let (h, o) = (hits.max(0), overrides.max(0));
+        o >= 2 && o.saturating_mul(100) / (h.max(1) + o) >= 15
+    }
+
+    pub fn hydrate_rule(mut r: Value) -> Value {
+        let h = r["hits"].as_i64().unwrap_or(0);
+        let o = r["overrides"].as_i64().unwrap_or(0);
+        r["overrides"] = json!(o);
+        r["noisy"] = json!(rule_is_noisy(h, o));
+        r
+    }
+
+    pub fn override_rule(hive: &Hive, id: i64) -> Result<Value, String> {
+        let row = hive.db.get(
+            "update rules set overrides=coalesce(overrides,0)+1 where id=? and active=1 returning id, coalesce(hits,0) as hits, coalesce(overrides,0) as overrides",
+            args!(id),
+        ).ok_or_else(|| format!("No active rule R{id}."))?;
+        let (hits, overrides) = (row["hits"].as_i64().unwrap_or(0), row["overrides"].as_i64().unwrap_or(0));
+        hive.bump();
+        Ok(json!({"ok": true, "id": id, "overrides": overrides, "noisy": rule_is_noisy(hits, overrides)}))
+    }
+
     pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
         let eff_proj = resolve_project(hive, folder, project);
         let mut rows: Vec<Value> = hive
             .db
-            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit from rules where active=1 order by id", &[])
+            .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides from rules where active=1 order by id", &[])
             .into_iter()
             .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
+            .map(hydrate_rule)
             .collect();
         rows.sort_by_key(|r| {
             (
@@ -978,25 +1002,7 @@ pub mod ops {
         rows
     }
 
-    pub fn format_rules_organized(rows: &[Value]) -> String {
-        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-        for r in rows {
-            if !r["code"].is_null() && !s(&r["code"]).trim().is_empty() {
-                continue;
-            }
-            let label = match s(&r["scope"]).trim() {
-                "" => "global".into(),
-                sc => sc.into(),
-            };
-            let line = format!("- R{} {}", r["id"], s(&r["text"]));
-            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) {
-                list.push(line);
-            } else {
-                groups.push((label, vec![line]));
-            }
-        }
-        groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
-    }
+    pub use hive_protocol::rules::format_rules_organized;
 
     fn validate_scope(scope: &str) -> Result<String, String> {
         let sc = scope.trim();
@@ -1521,45 +1527,6 @@ pub mod ops {
         Ok(res)
     }
 
-    pub fn add_instruction(
-        hive: &Hive,
-        text: &str,
-        folder: &str,
-        project: &str,
-        session: &str,
-        harness: &str,
-    ) -> Result<Value, String> {
-        let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if cleaned.is_empty() {
-            return Err("Give the instruction text.".into());
-        }
-        let text: String = if cleaned.chars().count() > 320 {
-            let cut: String = cleaned.chars().take(319).collect();
-            format!("{}…", cut.trim_end())
-        } else {
-            cleaned
-        };
-        let text = text.as_str();
-        let canon = crate::db::canonical_folder(folder);
-        let proj = resolve_project(hive, &canon, project);
-        let (sess, harn) = (session.trim(), harness.trim());
-        if !sess.is_empty() {
-            if let Some(ex) = hive.db.get(
-                "select * from instructions where status='open' and session=? and lower(trim(text))=lower(trim(?)) order by id desc limit 1",
-                args!(sess, text),
-            ) {
-                return Ok(ex);
-            }
-        }
-        let t = now();
-        let id = hive.db.run(
-            "insert into instructions(at,updated,project,folder,session,harness,text,status) values(?,?,?,?,?,?,?,'open')",
-            args!(t, t, proj, canon, sess, harn, text),
-        );
-        hive.bump();
-        Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": "open", "text": text})))
-    }
-
     pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
         let raw = session.trim();
         if raw.is_empty() {
@@ -1568,58 +1535,16 @@ pub mod ops {
         let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
         let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
         let sql = format!(
-            "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)){filter} order by t.id desc limit 100"
+            "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and (a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2)){filter} order by t.id desc limit 100"
         );
-        hive.db.all(&sql, args!(raw, bare))
-    }
-
-    pub fn list_instructions(hive: &Hive, folder: &str, project: &str, session: &str, status: &str) -> Vec<Value> {
-        let eff_proj = resolve_project(hive, folder, project);
-        let st = status.trim();
-        let rows = if st.is_empty() || st == "all" {
-            hive.db.all("select * from instructions order by case when status='open' then 0 else 1 end, id desc limit 200", &[])
-        } else {
-            hive.db.all("select * from instructions where status=? order by id desc limit 200", args!(st))
-        };
-        let (f_q, s_q) = (folder.trim(), session.trim());
-        rows.into_iter()
-            .filter(|r| {
-                if !s_q.is_empty() {
-                    let rs = s(&r["session"]);
-                    if !rs.is_empty() {
-                        return rs == s_q;
-                    }
-                    if f_q.is_empty() && eff_proj.is_empty() {
-                        return false;
-                    }
-                }
-                let rf = s(&r["folder"]);
-                let rp = s(&r["project"]);
-                if f_q.is_empty() && eff_proj.is_empty() {
-                    return true;
-                }
-                (!f_q.is_empty() && !rf.is_empty() && (crate::db::folder_matches(f_q, &rf) || crate::db::folder_matches(&rf, f_q)))
-                    || (!eff_proj.is_empty() && !rp.is_empty() && rp.eq_ignore_ascii_case(&eff_proj))
-            })
-            .collect()
-    }
-
-    pub fn update_instruction(hive: &Hive, id: i64, status: &str, note: &str) -> Result<Value, String> {
-        let st = match status.trim() {
-            "" | "done" => "done",
-            "open" => "open",
-            "dropped" => "dropped",
-            other => return Err(format!("invalid status '{other}' (use open|done|dropped)")),
-        };
-        if hive.db.get("select id from instructions where id=?", args!(id)).is_none() {
-            return Err(format!("no instruction #I{id}"));
+        let mut rows = hive.db.all(&sql, args!(raw, bare));
+        for row in &mut rows {
+            let deps = hive.task_deps(row);
+            let blocked = hive.unresolved_deps(&deps);
+            row["depends_on_ids"] = json!(deps);
+            row["blocked_by"] = json!(blocked);
         }
-        hive.db.run(
-            "update instructions set status=?, note=case when ?='' then note else ? end, updated=? where id=?",
-            args!(st, note.trim(), note.trim(), now(), id),
-        );
-        hive.bump();
-        Ok(hive.db.get("select * from instructions where id=?", args!(id)).unwrap_or(json!({"id": id, "status": st})))
+        rows
     }
 
     pub fn list_sessions(hive: &Hive) -> Vec<Value> {
@@ -2253,6 +2178,13 @@ load();
             );
             let text = format_rules_organized(&rules_for(&hive, &[], "", "", "", "hive"));
             assert!(text.find("[project:hive]").unwrap() < text.find("[global]").unwrap());
+            // Noise budget: overrides >= 2 and >= 15% of (hits.max(1) + overrides) marks noisy.
+            let o1 = override_rule(&hive, r1).unwrap();
+            assert_eq!((&o1["overrides"], &o1["noisy"]), (&json!(1), &json!(false)));
+            let o2 = override_rule(&hive, r1).unwrap();
+            assert_eq!((&o2["overrides"], &o2["noisy"]), (&json!(2), &json!(true)));
+            assert!(!rule_is_noisy(20, 2) && rule_is_noisy(10, 2));
+            assert!(override_rule(&hive, 99999).is_err());
         }
     }
 }

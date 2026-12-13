@@ -1,33 +1,13 @@
-# Hive VM
+# Hive Server & Optional 24/7 VM
 
-## Oracle Cloud
+Hive runs **PC-first locally** on your Mac or Windows computer (`127.0.0.1:8790`) by default, and pairs additional devices (phone, browser extension, secondary desktops) directly over **encrypted peer-to-peer Iroh QUIC + Mainline DHT** (`iroh://…`) with zero VPN accounts or port forwarding.
 
-We use an Oracle Cloud always free VM instance, shape `VM.Standard.A1.Flex`, which has an ARM processor.
+## Optional 24/7 Server (Residential or Cloud Linux)
 
-We assume you already have an Oracle cloud account, with the payment plan on the **pay as you go** subscription.
+Running `hive-server` on an always-on machine (e.g. a spare home laptop on residential Wi-Fi, or a cloud Linux VM) keeps background tasks running 24/7 without laptop sleep:
 
-- Note: the Oracle Cloud Free Tier (30 day trial with $300 credits) is likely to run into issues with VM availability. Upgrade your account to PAYG [here](https://cloud.oracle.com/invoices-and-orders/upgrade-and-payment)
+- **Quick binary:** download `hive-server-linux-$(uname -m)` from Releases and run `sudo ./hive-server`.
+- **Source systemd setup:** run `sudo cloud/vm/install.sh` (plus `sudo cloud/vm/install.sh screen` if you also want headless Xvfb/Chromium UI).
+- **Optional OCI Always Free ARM VM (`VM.Standard.A1.Flex`):** `cloud/vm/provision.sh` and `cloud/vm/terraform/` automate OCI provisioning in your own tenancy without storing credentials or state in this repo.
 
-## Terraform
-
-To automate VM provisioning (to avoid manually clicking through the web UI cloud console), we use terraform via the Oracle Cloud Shell. The main design principle is to make the workflow repeatable and recoverable.
-
-- Terraform creates and manages OCI resources: the VM, networking, and related cloud configuration.
-
-This keeps every club member's VM instance in its member’s own tenancy/subscription. The club repository supplies the configuration; it should never hold credentials or Terraform state.
-
-Current status: stub `main.tf` implemented
-
-## Ansible
-
-Ansible configures software and settings inside the VM: packages, users, services, firewall, and club-specific tools.
-
-This mainly serves to configure podman to run the container of the hive `server`
-
-Current status: implementation TODO.
-
-## Provision Script
-
-This is the main entry point for club members to conveniently paste into the cloud shell and run.
-
-Current status: stub `provision.sh` implemented.
+Move state anytime via **Devices → Backup** (`hive-backup.db`) and workspace sync (`hive sync` / `POST /api/projects/:slug/sync`).

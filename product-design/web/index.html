@@ -119,6 +119,8 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .x { flex:none; padding:0 8px; border-radius:999px; font-size:13px; line-height:24px; color:var(--faint); opacity:0; } .row:hover .x, .x.sure, .x:focus-visible { opacity:1; } .x:hover, .x.sure { color:var(--alert); background:var(--alert-surface); }
 .rules-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:2px 0 12px; }
 .rules-bar .tabs { margin:0; }
+.rules-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.rules-audit { min-height:32px; height:32px; gap:6px; padding:0 13px; font-size:13px; border-color:var(--line-strong); background:var(--surface); } .rules-audit:hover:not(:disabled) { background:var(--surface-2); }
 .rules-find { display:flex; align-items:center; gap:6px; height:32px; width:min(240px,100%); padding:0 12px; border-radius:999px; background:var(--surface); border:1px solid var(--line); }
 .rules-find:focus-within { border-color:var(--honey); }
 .rules-find input { flex:1; min-width:0; border:0; background:none; font-size:13px; color:var(--fg); }
@@ -133,12 +135,27 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rule-card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .rule-card-top small { font:11.5px/1 var(--mono); color:var(--faint); font-variant-numeric:tabular-nums; }
 .rule-card p { margin:0; font-size:13.5px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; white-space:pre-wrap; }
-.rule-card:hover .x, .note:hover .x { opacity:1; }
+.rule-acts { display:inline-flex; align-items:center; gap:4px; }
+.rule-act { flex:none; padding:0 7px; border-radius:999px; font-size:11.5px; line-height:22px; color:var(--faint); opacity:0; transition:opacity .12s, color .12s, background-color .12s; }
+.rule-card:hover .x, .rule-card:focus-within .x, .rule-card:hover .rule-act, .rule-card:focus-within .rule-act, .rule-act:focus-visible, .note:hover .x { opacity:1; }
+.rule-act:hover:not(:disabled) { color:var(--honey); background:var(--honey-surface); } .rule-act:disabled { opacity:.6; }
 .rule-meta { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:auto; }
+button.ref-pill { flex:none; padding:0 7px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--muted); background:var(--surface-2); } button.ref-pill:hover, button.ref-pill.on { color:var(--fg); background:var(--surface-3); }
+.rule-refs { display:flex; flex-direction:column; gap:4px; padding-top:2px; }
+.rule-ref { display:flex; align-items:center; gap:6px; width:100%; padding:4px 7px; border-radius:6px; background:var(--surface-2); font:11.5px/1.35 var(--mono); color:var(--link); text-align:left; } .rule-ref:hover { background:var(--surface-3); }
+.rule-ref span, .audit-path span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.audit-strip { margin:0 0 12px; padding:10px 12px; border-radius:12px; background:var(--surface); border:1px solid var(--line-strong); }
+.audit-strip.clean { display:flex; align-items:center; gap:8px; padding:8px 12px; background:var(--good-surface); border-color:var(--line); color:var(--good); font-size:12.5px; }
+.audit-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; font-size:12.5px; font-weight:600; color:var(--honey); }
+.audit-strip .x { opacity:1; margin-left:auto; } .audit-strip .x:hover { color:var(--fg); background:var(--surface-2); }
+.audit-list { display:flex; flex-direction:column; gap:5px; max-height:200px; overflow-y:auto; }
+.audit-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 8px; font-size:12.5px; }
+.audit-path { display:inline-flex; max-width:100%; font:11.5px/1.35 var(--mono); color:var(--link); } .audit-detail { color:var(--muted); overflow-wrap:anywhere; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide, #bar.wide { max-width:1180px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
 .badge.good { color:var(--good); background:var(--good-surface); border-color:transparent; }
+.badge.warn { color:var(--honey); background:var(--honey-surface); border-color:transparent; }
 .badge.fail { color:var(--alert); background:var(--alert-surface); border-color:var(--alert-border); }
 .badge.unused { color:var(--faint); border-color:var(--line); }
 .end { margin-left:auto; }
@@ -204,7 +221,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .digest > summary:hover { color:var(--muted); } .digest > summary i { display:inline-block; font-style:normal; transition:transform .15s; } .digest[open] > summary i { transform:rotate(180deg); }
 .digest .label { padding:14px 2px 6px; } .digest .session .btn { flex:none; } .digest time { font-size:12px; color:var(--faint); }
 
-@media (hover:none) { .x, .note-acts { opacity:1; } }
+@media (hover:none) { .x, .note-acts, .rule-act { opacity:1; } }
 @media (max-width:850px) {
   .top { padding:calc(8px + env(safe-area-inset-top)) 12px 8px; flex-wrap:wrap; }
   .top .tab { padding:0 9px; font-size:13px; } #actions kbd { display:none; }
@@ -299,9 +316,9 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', reinstalling = false, reinstallNote = '', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false;
 let offline = '', barSig = '', byId = new Map();
-const opened = new Set(), panes = { 0: 'dashboard' };
+const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
 const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\[working\]\s*/i, '');
 function indexTasks() {
@@ -618,28 +635,54 @@ function taskProof(t) {
 }
 const groupRules = list => list.reduce((g,r) => ((g[r.scope || ''] ??= []).push(r), g), Object.create(null));
 const scopeOrder = g => Object.keys(g).sort((a,b) => !!a - !!b || g[b].length - g[a].length || scopeName(a).localeCompare(scopeName(b)));
+const refLabel = ref => ref.kind === 'tag' && Number(ref.line) > 0 ? `${ref.path}:${ref.line}` : String(ref.path || '');
+function auditStripHtml() {
+  if (!intentAudit) return '';
+  if (!intentAudit.length) {
+    return `<div class="audit-strip clean"><span>Codebase clean — no orphaned rule tags or audit findings.</span><button type="button" class="x" onclick="dismissAudit()" aria-label="Dismiss">✕</button></div>`;
+  }
+  return `<div class="audit-strip"><div class="audit-head"><span>Intent audit · ${esc(plural(intentAudit.length, 'finding'))}</span><button type="button" class="x" onclick="dismissAudit()" aria-label="Dismiss">✕</button></div><div class="audit-list">${intentAudit.map(f => {
+    const loc = Number(f.line) > 0 ? `${f.path}:${f.line}` : String(f.path || '');
+    const badgeText = f.kind === 'orphan' && Number(f.rule_id) > 0 ? `orphan · R${f.rule_id}` : String(f.kind || 'finding').replace(/_/g, ' ');
+    return `<div class="audit-row"><i class="badge warn">${esc(badgeText)}</i>${loc ? `<button type="button" class="audit-path" data-copy="${esc(loc)}" onclick="copyText(this,this.dataset.copy)" title="Copy ${esc(loc)}"><span>${esc(loc)}</span></button>` : ''}${f.detail ? `<span class="audit-detail">${esc(f.detail)}</span>` : ''}</div>`;
+  }).join('')}</div></div>`;
+}
 function ruleListHtml() {
   const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === rulesTab && (rulesScope === null || (r.scope || '') === rulesScope)
-    && [r.text, r.scope, scopeName(r.scope), `R${r.id}`].some(v => String(v || '').toLowerCase().includes(q))));
+    && [r.text, r.scope, scopeName(r.scope), `R${r.id}`, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].some(v => String(v || '').toLowerCase().includes(q))));
   const scopes = scopeOrder(groups);
   if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser Meta-extensions yet.')}</div>`;
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
     + groups[s].map(r => {
       const trigs = ruleTriggers(r), hits = Number(r.hits || 0), fails = Number(r.fails || 0), isTweak = ruleTab(r) === 'tweaks', hasCheck = !!String(r.check_cmd || '').trim();
+      const refs = Array.isArray(r.code_refs) ? r.code_refs.filter(x => x && x.path) : [], isOpen = expandedRefs.has(r.id);
+      const overrides = Number(r.overrides || 0), noisy = Boolean(r.noisy);
       const trigHtml = trigs.map(t => {
         const isCheck = t === 'check script', tip = isCheck ? r.check_cmd : (t === 'always' ? 'Applies on every prompt in scope' : r.when_json);
         return `<i class="badge${isCheck ? ' good' : ''}" title="${esc(tip)}">${esc(t)}</i>`;
       }).join('');
-      const telHtml = (hits > 0 ? `<i class="badge end" title="Matched ${plural(hits, 'time')}">${esc(plural(hits, 'hit'))}</i>`
-        : (!isTweak && !hasCheck && !fails ? `<i class="badge unused end" title="No recorded rule hits yet">unused</i>` : ''))
-        + (fails > 0 ? `<i class="badge fail${hits > 0 ? '' : ' end'}" title="Failed ${plural(fails, 'time')}">${esc(plural(fails, 'fail'))}</i>` : '');
-      const meta = trigHtml || telHtml ? `<div class="rule-meta">${trigHtml}${telHtml}</div>` : '';
-      return `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></div><p>${esc(r.text)}</p>${meta}</div>`;
+      const refsBtn = refs.length ? `<button type="button" class="ref-pill${isOpen ? ' on' : ''}" onclick="toggleRuleRefs(${r.id})" title="${isOpen ? 'Hide' : 'Show'} linked files">${esc(plural(refs.length, 'file'))} ${isOpen ? '▴' : '▾'}</button>` : '';
+      const telBadges = [];
+      if (noisy) {
+        const lbl = overrides > 0 ? `noisy · ${plural(overrides, 'override')}` : 'noisy';
+        telBadges.push(`<i class="badge warn" title="Flagged as not useful ${esc(plural(overrides, 'time'))}">${esc(lbl)}</i>`);
+      }
+      if (hits > 0) telBadges.push(`<i class="badge" title="Matched ${esc(plural(hits, 'time'))}">${esc(plural(hits, 'hit'))}</i>`);
+      else if (!isTweak && !hasCheck && !fails) telBadges.push(`<i class="badge unused" title="No recorded rule hits yet">unused</i>`);
+      if (fails > 0) telBadges.push(`<i class="badge fail" title="Failed ${esc(plural(fails, 'time'))}">${esc(plural(fails, 'fail'))}</i>`);
+      if (telBadges.length) telBadges[0] = telBadges[0].replace('class="badge', 'class="badge end');
+      const telHtml = telBadges.join('');
+      const meta = trigHtml || refsBtn || telHtml ? `<div class="rule-meta">${trigHtml}${refsBtn}${telHtml}</div>` : '';
+      const refsHtml = isOpen && refs.length ? `<div class="rule-refs">${refs.map(ref => {
+        const lbl = refLabel(ref);
+        return `<button type="button" class="rule-ref" data-copy="${esc(lbl)}" onclick="copyText(this,this.dataset.copy)" title="Copy ${esc(lbl)}"><span>${esc(lbl)}</span></button>`;
+      }).join('')}</div>` : '';
+      return `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><span class="rule-acts end"><button type="button" class="rule-act" onclick="overrideRule(this,${r.id})" title="Flag rule as noisy or not useful">Not useful</button><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></span></div><p>${esc(r.text)}</p>${meta}${refsHtml}</div>`;
     }).join('')
     + '</div>').join('');
 }
 const dataRows = m => ({
-  facts: (m.profile || []).filter(x => !String(x.key).startsWith('ledger:') && x.key !== 'chat.selection').map(x => [x.key.replace(/_/g,' '), x.value]),
+  facts: (m.profile || []).filter(x => x.key !== 'chat.selection').map(x => [x.key.replace(/_/g,' '), x.value]),
   contacts: (m.contacts || []).map(x => [x.name, [x.relation,x.email,x.phone,x.org,x.notes].filter(Boolean).join(' · ')]),
   playbooks: (m.playbooks || []).map(x => [x.title || x.host, x.steps])
 });
@@ -650,10 +693,10 @@ function renderExtra() {
     const list = rulesTab === 'agent' ? agent : tweaks, groups = groupRules(list), summary = scopeOrder(groups);
     if (rulesScope !== null && !(rulesScope in groups)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
-    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div>`;
+    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><button type="button" class="btn rules-audit" onclick="runIntentAudit()" ${auditingIntent ? 'disabled' : ''} title="Scan for orphaned @hive-rule tags and stale code leftovers">${auditingIntent ? '<i class="spin"></i>Auditing…' : 'Audit codebase'}</button><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>`;
     const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${groups[s].length}</b></button>`).join('')}</div>` : '';
-    html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
+    html = bar + auditStripHtml() + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
     const entries = Object.entries(dataRows(extra)).filter(([,rows]) => rows.length), objs = state.objects || [], kinds = state.object_kinds || [];
     const name = k => k[0].toUpperCase() + k.slice(1);
@@ -868,6 +911,45 @@ async function delRule(btn, id) {
   if (!sure(btn)) return;
   await api(`/api/rules/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh();
 }
+function toggleRuleRefs(id) { if (!expandedRefs.delete(id)) expandedRefs.add(id); if ($('#rules-list')) $('#rules-list').innerHTML = ruleListHtml(); }
+function copyText(btn, text) {
+  if (!text) return;
+  const span = btn.querySelector('span') || btn, prev = span.textContent;
+  navigator.clipboard?.writeText(text).then(() => { span.textContent = `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {});
+}
+async function overrideRule(btn, id) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/rules/${id}/override`, {}), item = Array.isArray(extra) && extra.find(x => x.id === id);
+    if (item) { if (res.overrides !== undefined) item.overrides = res.overrides; if (res.noisy !== undefined) item.noisy = res.noisy; }
+    viewSig = null; await refresh();
+  } catch (e) { alert(e.message); }
+  finally { if (btn && btn.isConnected) btn.disabled = false; }
+}
+async function runIntentAudit() {
+  if (auditingIntent) return;
+  auditingIntent = true; viewSig = null; if (extra && view === 'rules') renderExtra();
+  try {
+    const [auditOut, orphanOut] = await Promise.allSettled([api('/api/audit/intent', {}), api('/api/rules/orphans')]);
+    if (auditOut.status === 'rejected' && orphanOut.status === 'rejected') throw auditOut.reason;
+    const merged = [], seen = new Set();
+    const push = f => {
+      const k = `${f.path || ''}|${Number(f.line || 0)}|${String(f.kind || '').toLowerCase().includes('orphan') ? 'orphan' : String(f.detail || '')}`;
+      if (!seen.has(k)) { seen.add(k); merged.push(f); }
+    };
+    const orphans = orphanOut.status === 'fulfilled' ? (Array.isArray(orphanOut.value) ? orphanOut.value : (orphanOut.value?.orphans || [])) : [];
+    for (const o of orphans) {
+      const rid = Number(o.rule_id || 0);
+      push({ kind: 'orphan', rule_id: rid, path: o.path || '', line: Number(o.line || 0), detail: String(o.reason || '').trim() || (rid > 0 ? `Orphaned @hive-rule:R${rid} tag` : 'Orphaned rule tag') });
+    }
+    for (const f of (auditOut.status === 'fulfilled' && Array.isArray(auditOut.value?.findings) ? auditOut.value.findings : [])) {
+      push({ kind: f.kind || 'finding', path: f.path || '', line: Number(f.line || 0), detail: f.detail || '' });
+    }
+    intentAudit = merged;
+  } catch (e) { alert(e.message); }
+  finally { auditingIntent = false; viewSig = null; if (extra && view === 'rules') renderExtra(); }
+}
+function dismissAudit() { intentAudit = null; viewSig = null; if (extra && view === 'rules') renderExtra(); }
 async function delApp(btn, slug) { if (sure(btn)) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); } }
 async function importApp(input) {
   const file = input.files[0]; input.value = ''; if (!file) return;
@@ -1023,7 +1105,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
+Object.assign(window, { noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
@@ -1050,7 +1132,7 @@ $('#search').onclick = async () => {
   find.oninput = search; search();
   const [rules,memory] = await Promise.all([api('/api/rules').catch(() => []),api('/api/memory').catch(() => ({}))]);
   if (find.oninput !== search || !spot.open) return;
-  for (const r of rules) add('Rule',`R${r.id} ${r.text}`,() => { rulesScope = null; rulesTab = ruleTab(r); rulesQuery = 'R'+r.id; go('rules'); },r.scope);
+  for (const r of rules) add('Rule',`R${r.id} ${r.text}`,() => { rulesScope = null; rulesTab = ruleTab(r); rulesQuery = 'R'+r.id; go('rules'); },[r.scope, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].filter(Boolean).join(' '));
   for (const [k,rows] of Object.entries(dataRows(memory))) rows.forEach(([key,v],i) => data(k,k+'-'+i,`${key} · ${v}`));
   search();
 };

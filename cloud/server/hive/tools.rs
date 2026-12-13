@@ -1,0 +1,768 @@
+//! HTTP MCP server handler, device/orchestrator tool dispatch, one-way door approvals, and loop breaker.
+
+use super::{end_schema, list, list_values, node_online, Hive, PHONE_ID};
+use crate::{args, db::now, ops::{self, Actor, Role}, tools};
+use hive_protocol::{b64, short, str_val as s};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+impl Hive {
+    pub fn mcp(self: &Arc<Self>, token: &str, m: &Value) -> Result<Option<Value>, String> {
+        let agent = self.mcp.lock().unwrap().get(token).copied().ok_or("no such agent")?;
+        if agent == 0 {
+            return Ok(hive_protocol::mcp::answer(
+                m,
+                "",
+                || tools::orchestrator().iter().map(tools::for_mcp).collect(),
+                |n, a| self.run_orchestrator_tool(n, a),
+            ));
+        }
+        let task = self
+            .db
+            .get("select t.* from agents a join tasks t on t.id=a.task_id where a.id=?", args!(agent))
+            .unwrap_or(json!({}));
+        let tid = task["id"].as_i64().unwrap_or(0);
+        let tools = || {
+            let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified.","inputSchema":end_schema()}));
+            t
+        };
+        Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
+            if name != "end_turn" {
+                return self.run_tool(name, a, agent, tid);
+            }
+            if !a["done"].is_boolean() {
+                return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]);
+            }
+            self.last.lock().unwrap().insert(
+                agent,
+                json!({"done":a["done"],"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"])})
+                    .to_string(),
+            );
+            (true, "Recorded. End your turn now.".into(), vec![])
+        }))
+    }
+
+    pub(crate) fn kinds(&self) -> Vec<String> {
+        let mut k = vec!["vm".to_string()];
+        if self.repo.is_some() {
+            k.push("hive".into());
+        }
+        k.extend(self.db.all("select distinct kind from nodes order by kind", &[]).iter().map(|r| s(&r["kind"])));
+        k
+    }
+
+    pub(crate) fn task_kinds(&self, task: &Value) -> Vec<String> {
+        let k = list(&task["nodes"]);
+        if k.is_empty() {
+            vec!["vm".into()]
+        } else {
+            k
+        }
+    }
+
+    pub(crate) fn tools_for(&self, kinds: &[String]) -> Vec<Value> {
+        const HIDDEN: &[&str] = &[
+            "browser_type_password",
+            "mac_type_password",
+            "windows_type_password",
+            "mac_hand_back",
+            "mac_restore_phone_passcode",
+        ];
+        let mut out = tools::worker(kinds);
+        let mut seen: HashSet<String> = out.iter().map(|t| s(&t["name"])).collect();
+        for n in self.db.all("select kind, tools from nodes order by seen desc", &[]) {
+            if !kinds.contains(&s(&n["kind"])) {
+                continue;
+            }
+            for mut t in list_values(&n["tools"]) {
+                let name = s(&t["name"]);
+                if HIDDEN.contains(&name.as_str()) {
+                    continue;
+                }
+                if n["kind"] == "browser" {
+                    t["inputSchema"]["properties"]["browser"] =
+                        json!({"type":"string","description":"Browser device ID from browser_devices."});
+                }
+                if seen.insert(name) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn device_tools(&self) -> Value {
+        let devices: Vec<Value> = self
+            .db
+            .all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by seen desc", &[])
+            .into_iter()
+            .map(|n| json!({"id": n["id"], "kind": n["kind"], "name": n["name"], "online": node_online(&n)}))
+            .collect();
+        let kinds = ["browser", "mac", "phone", "windows"].map(String::from);
+        let tools: Vec<Value> = self
+            .tools_for(&kinds)
+            .into_iter()
+            .filter(|t| {
+                let n = s(&t["name"]);
+                n.starts_with("browser_") || n.starts_with("mac_") || n.starts_with("phone_") || n.starts_with("windows_") || matches!(n.as_str(), "type_password" | "page_code")
+            })
+            .collect();
+        json!({"devices": devices, "tools": tools})
+    }
+
+    pub fn call_device_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &str) -> Result<(String, Vec<String>), String> {
+        let name = tool.trim();
+        let allowed = (name.starts_with("browser_") || name.starts_with("mac_") || name.starts_with("phone_") || name.starts_with("windows_") || matches!(name, "type_password" | "page_code"))
+            && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
+        if !allowed {
+            return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
+        }
+        let sname = if session.trim().is_empty() { "external:mcp" } else { session.trim() };
+        let (aid, tid) = self
+            .db
+            .get("select id, task_id from agents where kind='claude' and name in (?1,'claude:'||?1,'codex:'||?1,'antigravity:'||?1,'cursor:'||?1,'gemini:'||?1) order by id desc limit 1", args!(sname))
+            .and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
+            .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
+        let had_lock = self.locks.lock().unwrap().values().any(|(h, _)| *h == aid);
+        let (ok, text, images) = self.run_tool(name, args, aid, tid);
+        let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
+        if hand_back || (!had_lock && name != "mac_take_over") {
+            self.locks.lock().unwrap().retain(|_, (h, _)| *h != aid);
+        }
+        if ok { Ok((text, images)) } else { Err(text) }
+    }
+
+    pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
+        let (id, kind) = (s(&node["id"]), s(&node["kind"]));
+        if id == PHONE_ID && !hive_phone::connected() {
+            return Err("The iPhone is offline. Open Hive Phone first.".into());
+        }
+        let seen = || {
+            self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).unwrap_or(0)
+        };
+        let here = || {
+            let t = seen();
+            (t >= now() - 90_000).then_some(t)
+        };
+        if here().is_none() {
+            let wait = if seen() >= now() - 300_000 { 30_000 } else { 0 };
+            if wait == 0 || self.wait_until(wait, here).is_none() {
+                return Err(format!(
+                    "The owner's {kind} ({}) is offline, so {tool} can't run right now.",
+                    s(&node["name"])
+                ));
+            }
+        }
+        let call = self.db.run(
+            "insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)",
+            args!(id, tool, args.clone(), agent, now()),
+        );
+        self.bump();
+        let done = self.wait_until(secs * 1000, || {
+            self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"]))
+        });
+        self.db.run("update calls set args='{}' where id=?", args!(call));
+        match done {
+            Some(r) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
+            None => {
+                self.db.run("update calls set status='timeout' where id=?", args!(call));
+                Err(if here().is_none() {
+                    format!("The {kind} went offline during {tool}: check, then try again.")
+                } else {
+                    format!("The {kind} didn't answer {tool} within {secs}s.")
+                })
+            }
+        }
+    }
+
+    pub(crate) fn run_orchestrator_tool(self: &Arc<Self>, name: &str, a: &Value) -> (bool, String, Vec<String>) {
+        let id = crate::api::random(12);
+        let rec = |st: &str, out: &str| {
+            self.log(
+                0,
+                0,
+                0,
+                "tool-item",
+                &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)})
+                    .to_string(),
+            )
+        };
+        rec("inProgress", "");
+        let res = match name {
+            "inspect" => {
+                ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| v.to_string())
+            }
+            "history" => Ok(serde_json::to_string(&self.history(
+                &s(&a["query"]),
+                &s(&a["project"]),
+                a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX),
+                10,
+            ))
+            .unwrap_or_default()),
+            "memory" => ops::memory(self, a).map(|v| v.to_string()),
+            "objects" => self.run_objects_tool(a),
+            "manage_worker" => {
+                let (act, tid) = (s(&a["action"]), a["task"].as_i64().unwrap_or(0));
+                match act.trim() {
+                    "check_in" => {
+                        let msg = {
+                            let t = s(&a["text"]);
+                            if t.trim().is_empty() {
+                                "Orchestrator check-in: call report_progress with your current phase, progress, and any blockers.".into()
+                            } else {
+                                t
+                            }
+                        };
+                        self.message_task(tid, 0, &msg, "orchestrator")
+                            .map(|_| format!("Check-in sent to task #{tid}."))
+                    }
+                    "message" => self
+                        .message_task(tid, 0, &s(&a["text"]), "orchestrator")
+                        .map(|_| format!("Sent message to task #{tid}.")),
+                    "grant" => ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&a["nodes"])).map(|ns| {
+                        let _ = self.message_task(
+                            tid,
+                            0,
+                            "Orchestrator granted additional device nodes; updated tools are active.",
+                            "hive",
+                        );
+                        format!("Task #{tid} nodes: {}", ns.join(", "))
+                    }),
+                    "start" => self.start_now(tid).map(|_| format!("Started queued task #{tid}.")),
+                    "drop" => {
+                        self.drop_task(tid);
+                        Ok(format!("Dropped task #{tid}."))
+                    }
+                    other => {
+                        Err(format!("Unknown manage_worker action '{other}' (use check_in|message|grant|start|drop)."))
+                    }
+                }
+            }
+            "rule" => match s(&a["action"]).trim() {
+                "" | "add" => ops::add_rule_replacing(
+                    self,
+                    &s(&a["text"]),
+                    &s(&a["quote"]),
+                    &s(&a["scope"]),
+                    a["replaces"].as_i64().unwrap_or(0),
+                )
+                .map(|r| {
+                    ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]);
+                    format!("Saved as R{r}.")
+                }),
+                "update" => ops::update_rule(
+                    self,
+                    Actor::orchestrator(),
+                    a["id"].as_i64().unwrap_or(0),
+                    a["text"].as_str(),
+                    a["scope"].as_str(),
+                )
+                .map(|v| {
+                    let rid = v["id"].as_i64().unwrap_or(0);
+                    ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
+                    format!("Updated R{rid}.")
+                }),
+                "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0))
+                    .map(|_| "Deleted rule.".into()),
+                other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
+            },
+            "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
+            "reinstall" => {
+                ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
+            }
+            "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
+            _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
+        };
+        match res {
+            Ok(t) => {
+                rec("completed", &t);
+                (true, t, vec![])
+            }
+            Err(e) => {
+                rec("failed", &e);
+                (false, e, vec![])
+            }
+        }
+    }
+
+    pub(crate) fn run_tool(
+        self: &Arc<Self>,
+        name: &str,
+        a: &Value,
+        agent: i64,
+        task: i64,
+    ) -> (bool, String, Vec<String>) {
+        let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
+        let rec = |st: &str, out: &str| {
+            self.log(
+                agent,
+                task,
+                0,
+                "tool-item",
+                &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out})
+                    .to_string(),
+            )
+        };
+        rec("inProgress", "");
+        let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
+        match self.tool_inner(name, a, agent, task).and_then(|v| {
+            if v["error"].is_null() {
+                Ok(v)
+            } else {
+                Err(s(&v["error"]))
+            }
+        }) {
+            Ok(v) => {
+                self.record_evidence(agent, false, &ev_cmd, None);
+                let images: Vec<String> = v["images"]
+                    .as_array()
+                    .map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                for img in &images {
+                    if let Some((hdr, enc)) = img.split_once(',') {
+                        let ext = match hdr {
+                            "data:image/png;base64" => "png",
+                            "data:image/jpeg;base64" => "jpg",
+                            "data:image/webp;base64" => "webp",
+                            _ => continue,
+                        };
+                        if let Some(bytes) = b64::decode(enc) {
+                            let p = self.save_file(&format!("{name}.{ext}"), &bytes, "agent");
+                            if let Some(fid) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').next())
+                            {
+                                self.log(
+                                    agent,
+                                    task,
+                                    0,
+                                    "image",
+                                    &json!({"url": format!("api/files/{fid}"), "tool": name}).to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let raw = if v.is_string() { s(&v) } else { s(&v["text"]) };
+                let text = if raw.chars().count() <= 6_000 {
+                    raw
+                } else {
+                    let path = self.save_file(&format!("{name}-output.txt"), raw.as_bytes(), "tool");
+                    format!(
+                        "{}\n\n[Output truncated: full {} chars saved at {}.]",
+                        raw.chars().take(5_000).collect::<String>(),
+                        raw.chars().count(),
+                        path.display()
+                    )
+                };
+                rec("completed", &text);
+                (true, text, images)
+            }
+            Err(e) => {
+                self.record_evidence(agent, false, &ev_cmd, Some(format!("{name}: {}", short(&e, 200))));
+                rec("failed", &e);
+                (false, e, vec![])
+            }
+        }
+    }
+
+    fn require_node(&self, task: i64, node: &str) -> Result<(), String> {
+        if task <= 0 {
+            return Ok(());
+        }
+        let Some(trow) = self.db.get("select nodes from tasks where id=?", args!(task)) else {
+            return Ok(());
+        };
+        if self.task_kinds(&trow).iter().any(|k| k == node) {
+            Ok(())
+        } else {
+            Err(format!("Task #{task} is not granted node '{node}'. Call request_help(kind=\"capability\", node=\"{node}\", ...) to ask the orchestrator."))
+        }
+    }
+
+    fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
+        if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
+            let site = s(&a["site"]);
+            return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));
+        }
+        if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
+            return Some(("delete_apple", format!("Delete an Apple {}. This removes it from your synced devices.", s(&a["action"]).trim_start_matches("delete_"))));
+        }
+        if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
+            let cmd = s(&a["command"]);
+            let low = cmd.to_ascii_lowercase();
+            let rm = low.find("rm -rf").or_else(|| low.find("rm -fr")).filter(|_| {
+                [" /", " ~", "$home", "..", "\"/", "'/"].iter().any(|p| low.contains(p))
+            });
+            let force_push = low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"));
+            let outbound_send = (low.contains("osascript") && (low.contains("messages") || low.contains("mail")) && low.contains("send"))
+                || low.contains("sendmail ");
+            let mut effects = Vec::new();
+            if let Some(start) = rm {
+                let target = cmd[start + 6..].split([';', '&', '|', '\n', '>', '<']).next().unwrap_or("").trim();
+                effects.push(format!("Delete files with {} ({}). This bypasses Trash.", &cmd[start..start + 6], short(target.trim_start_matches("-- "), 90)));
+            }
+            if force_push {
+                effects.push("Force-push Git changes. This can overwrite remote history.".into());
+            }
+            if low.contains("drop table") {
+                effects.push("Drop a database table. This deletes its records.".into());
+            }
+            if low.contains("drop database") {
+                effects.push("Drop a database. This deletes all its tables and records.".into());
+            }
+            if outbound_send {
+                effects.push("Send an outbound email or message. It may not be possible to recall it.".into());
+            }
+            if !effects.is_empty() {
+                return Some(("destructive_shell", effects.join(" ")));
+            }
+        }
+        if name == "ui" && s(&a["action"]).trim() == "install_addon" {
+            return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
+        }
+        if a["one_way_door"] == true {
+            return Some(("one_way_door", format!("Run {name}. The agent flagged this action as irreversible.")));
+        }
+        None
+    }
+
+    pub(super) fn one_way_hash(name: &str, a: &Value) -> String {
+        let mut clean = a.clone();
+        if let Some(m) = clean.as_object_mut() {
+            m.remove("approval_id");
+            m.remove("confirmed");
+        }
+        crate::api::hash(&format!("{name}:{clean}"))
+    }
+
+    fn check_loop_breaker(&self, agent: i64, sig: &str) -> Result<(), String> {
+        if agent <= 0 {
+            return Ok(());
+        }
+        let loops = self.call_loops.lock().unwrap();
+        let Some(hist) = loops.get(&agent) else { return Ok(()) };
+        let same_fail = hist.iter().rev().take_while(|(k, ok)| k == sig && !*ok).count();
+        let same_any = hist.iter().rev().take_while(|(k, _)| k == sig).count();
+        if same_fail >= 3 || same_any >= 5 {
+            return Err("LOOP_CIRCUIT_BREAKER: Repeated identical tool call without progress. Change strategy or escalate via request_help.".into());
+        }
+        Ok(())
+    }
+
+    fn record_loop_call(&self, agent: i64, sig: String, ok: bool) {
+        if agent <= 0 {
+            return;
+        }
+        let mut loops = self.call_loops.lock().unwrap();
+        let hist = loops.entry(agent).or_default();
+        hist.push((sig, ok));
+        if hist.len() > 8 {
+            hist.drain(0..hist.len() - 8);
+        }
+    }
+
+    pub(crate) fn tool_inner(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
+        let loop_sig = crate::api::hash(&format!("{name}:{a}"));
+        self.check_loop_breaker(agent, &loop_sig)?;
+        if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
+            let ph = Self::one_way_hash(name, a);
+            if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
+                let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
+                let row = ops::create_approval(self, task, agent, name, action, &summary, &detail, &ph, &s(&a["target_app"]), &s(&a["target_url"]));
+                let aid = s(&row["id"]);
+                return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+            }
+        }
+        let res = self.tool_dispatch(name, a, agent, task);
+        self.record_loop_call(agent, loop_sig, res.is_ok());
+        res
+    }
+
+    fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
+        let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
+        match name {
+            "inspect" => {
+                if !actor.is_control_plane() {
+                    return Err(
+                        "Only the orchestrator agent can call inspect; workers use history or request_help.".into()
+                    );
+                }
+                return ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
+                    .map(|v| json!(v.to_string()));
+            }
+            "browser_devices" => {
+                self.require_node(task, "browser")?;
+                return Ok(json!(serde_json::to_string(&self.db.all("select id, coalesce(display_name,name) as name, seen from nodes where kind='browser' order by seen desc", &[])).unwrap()));
+            }
+            "handoff" => {
+                if s(&a["action"]).trim() == "list" {
+                    return Ok(json!(serde_json::to_string(&ops::list_sessions(self)).unwrap_or_default()));
+                }
+                return ops::handoff(
+                    self,
+                    actor,
+                    a["task"].as_i64().ok_or("give the task id")?,
+                    &s(&a["kind"]),
+                    &s(&a["text"]),
+                )
+                .map(|m| json!(m))
+            }
+            "ui" => {
+                let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
+                return self.run_ui_tool(a, target_tid).map(|m| json!(m));
+            }
+            "request_help" => {
+                let node_or_target = if s(&a["kind"]).trim() == "rescue" {
+                    format!("{}|{}", s(&a["target_app"]), s(&a["target_url"]))
+                } else {
+                    s(&a["node"])
+                };
+                return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &node_or_target).map(|m| json!(m));
+            }
+            "report_progress" => {
+                return ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))
+                    .map(|m| json!(m))
+            }
+            "history" => {
+                return Ok(json!(serde_json::to_string(&self.history(
+                    &s(&a["query"]),
+                    &s(&a["project"]),
+                    a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX),
+                    10
+                ))
+                .unwrap()))
+            }
+            "memory" => return ops::memory(self, a).map(|v| json!(v.to_string())),
+            "objects" => return self.run_objects_tool(a).map(|v| json!(v)),
+            "type_password" => {
+                let kind = match s(&a["kind"]).trim().to_ascii_lowercase().as_str() {
+                    "" | "login" => "login",
+                    "card" => "card",
+                    o => return Err(format!("kind must be 'login' or 'card', got '{o}'")),
+                };
+                let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
+                if kind == "card" && field.trim().is_empty() {
+                    return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
+                }
+                if tool.is_empty() {
+                    return (if kind == "card" {
+                        crate::vm::type_card_field(&site, &field)
+                    } else {
+                        crate::vm::type_password(&site, &user)
+                    })
+                    .map(|m| json!(m));
+                }
+                let target = match tool.as_str() {
+                    "browser_type" => "browser_type_password",
+                    "mac_type" | "mac_input" => "mac_type_password",
+                    "windows_type" | "windows_input" => "windows_type_password",
+                    _ => {
+                        return Err(
+                            "tool must be browser_type, mac_type/mac_input, or windows_type/windows_input".into()
+                        )
+                    }
+                };
+                let mut args =
+                    serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({}));
+                for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] {
+                    args[k] = json!(v);
+                }
+                let r = self.tool_inner(target, &args, agent, task)?;
+                return Ok(if r["error"].is_null() {
+                    json!(format!(
+                        "Typed saved {kind} for {} with {tool}.",
+                        if site.is_empty() { "default" } else { &site }
+                    ))
+                } else {
+                    r
+                });
+            }
+            "lock" => return self.lock_files(&list(&a["files"]), agent),
+            "reinstall" => {
+                self.require_node(task, "hive")?;
+                return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message));
+            }
+            "rule" => {
+                let rid = ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]))?;
+                ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
+                return Ok(json!(format!("Saved as R{rid}.")));
+            }
+            "page_code" => {
+                self.require_node(task, "browser")?;
+                return ops::set_page_code(self, a["rule"].as_i64().unwrap_or(0), &s(&a["css"]), &s(&a["js"]))
+                    .map(|m| json!(m));
+            }
+            _ => {}
+        }
+        if actor.role == Role::Orchestrator {
+            return Err(format!(
+                "Orchestrator agent cannot invoke execution tool '{name}'; dispatch a worker instead."
+            ));
+        }
+        let selected = a["browser"].as_str().filter(|id| !id.is_empty());
+        let internal_kind = match name {
+            "browser_type_password" => Some("browser"),
+            "mac_type_password" | "mac_hand_back" => Some("mac"),
+            "windows_type_password" => Some("windows"),
+            _ => None,
+        };
+        let (node, decl) = if name.starts_with("browser_") {
+            let devices = self
+                .db
+                .all("select id, kind, name, seen, tools from nodes where kind='browser' order by seen desc", &[]);
+            let online: Vec<Value> =
+                devices.iter().filter(|n| n["seen"].as_i64().unwrap_or(0) > now() - 90_000).cloned().collect();
+            if selected.is_none() && online.len() > 1 {
+                return Err("Choose a browser device ID with browser_devices and pass browser on every call.".into());
+            }
+            let pool = if selected.is_some() || online.is_empty() { devices } else { online };
+            pool.into_iter().filter(|n| selected.is_none_or(|id| n["id"] == id)).find_map(|n| {
+                list_values(&n["tools"])
+                    .into_iter()
+                    .find(|t| t["name"] == name)
+                    .or_else(|| internal_kind.map(|_| json!({})))
+                    .map(|t| (n, t))
+            })
+        } else if let Some(kind) = internal_kind {
+            self.db
+                .get(
+                    "select id, kind, name, seen, tools from nodes where kind=? order by seen desc limit 1",
+                    args!(kind),
+                )
+                .map(|n| {
+                    let d = list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).unwrap_or(json!({}));
+                    (n, d)
+                })
+        } else {
+            self.db
+                .all(
+                    "select id, kind, coalesce(display_name,name) as name, seen, tools from nodes order by seen desc",
+                    &[],
+                )
+                .into_iter()
+                .find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).map(|t| (n.clone(), t)))
+        }
+        .ok_or(format!("Hive has no tool called {name}"))?;
+        self.require_node(task, &s(&node["kind"]))?;
+        if node["name"] == "Safari on iPhone" {
+            self.take_lock(&format!("{PHONE_ID} touch"), agent)?;
+        }
+        let mac_input = node["kind"] == "mac"
+            && matches!(
+                name,
+                "mac_screenshot"
+                    | "mac_take_over"
+                    | "mac_input"
+                    | "mac_click"
+                    | "mac_drag"
+                    | "mac_scroll"
+                    | "mac_key"
+                    | "mac_type"
+                    | "mac_type_password"
+                    | "mac_authenticate"
+            );
+        if let Some(lock) = if mac_input { Some("input") } else { decl["lock"].as_str() } {
+            self.take_lock(&format!("{} {lock}", s(&node["id"])), agent)?;
+        }
+        let mut args = if matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password") {
+            let mut safe = json!({ "kind": s(&a["kind"]), "site": s(&a["site"]), "username": s(&a["username"]), "field": s(&a["field"]) });
+            if name == "browser_type_password" {
+                safe["tab"] = a["tab"].clone();
+                safe["i"] = a["i"].clone();
+            }
+            safe
+        } else {
+            a.clone()
+        };
+        if let Some(p) = a["vm_path"].as_str() {
+            args["data"] = json!(b64::encode(&std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?));
+        }
+        let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
+        let mut r = self.call_node(&node, name, &args, agent, secs)?;
+        if name == "browser_open" && r["error"].is_null() {
+            let pbs = crate::memory::playbooks_for_host(&self.db, &s(&a["url"]));
+            let hint = crate::memory::format_playbooks_hint(&pbs);
+            if !hint.is_empty() {
+                for p in &pbs {
+                    if let Some(pid) = p["id"].as_i64() {
+                        self.db.run("update memory set uses=uses+1 where id=? and tier='playbook'", args!(pid));
+                    }
+                }
+                r["text"] = json!(format!(
+                    "{}\n\n{hint}",
+                    r["text"].as_str().map(String::from).unwrap_or_else(|| r.to_string())
+                ));
+            }
+        }
+        if name == "mac_apple" && r["error"].is_null() {
+            let act = s(&a["action"]);
+            if matches!(act.as_str(), "delete_reminder" | "delete_event") && !s(&a["external_id"]).is_empty() {
+                self.db.run(
+                    "update tasks set external_ref='' where external_ref like ?",
+                    args!(format!("%:{}", s(&a["external_id"]))),
+                );
+            } else if task > 0 {
+                if let Some(ext) = r["external_id"].as_str().filter(|v| !v.is_empty()) {
+                    self.db.run(
+                        "update tasks set external_ref=? where id=?",
+                        args!(format!("{}:{ext}", r["apple_kind"].as_str().unwrap_or("reminder")), task),
+                    );
+                }
+            }
+        }
+        if name == "mac_hand_back" || (name == "mac_input" && a["action"] == "hand_back") {
+            let lock = format!("{} input", s(&node["id"]));
+            self.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent));
+            self.bump();
+        }
+        if let (Some(data), Some(fname)) = (r["data"].as_str(), r["name"].as_str()) {
+            let path =
+                self.save_file(fname, &b64::decode(data).ok_or("the device sent a broken file")?, &s(&node["kind"]));
+            r = json!({ "text": format!("{}Saved at {}", r["text"].as_str().map(|t| format!("{t}\n")).unwrap_or_default(), path.display()) });
+        }
+        Ok(r)
+    }
+
+    fn run_objects_tool(&self, a: &Value) -> Result<String, String> {
+        match s(&a["action"]).trim() {
+            "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(
+                self,
+                &s(&a["kind"]),
+                &s(&a["scope"]),
+                &s(&a["status"]),
+                &s(&a["query"]),
+                a["limit"].as_i64().unwrap_or(50),
+            ))
+            .unwrap_or_default()),
+            "put" => ops::put_object(self, a).map(|v| v.to_string()),
+            "update" => ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a).map(|v| v.to_string()),
+            "delete" => ops::delete_object(self, a["id"].as_i64().ok_or("give object id")?)
+                .map(|()| "Deleted object.".into()),
+            "feedback" => ops::report_feedback(
+                self,
+                &s(&a["category"]),
+                &s(&a["title"]),
+                &s(&a["detail"]),
+                &s(&a["component"]),
+            )
+            .map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
+            other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
+        }
+    }
+
+    fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
+        match s(&a["action"]).trim() {
+            "task_view" => ops::set_task_view(self, task_id, &s(&a["html"]), &a["state"]),
+            "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
+            "publish_app" => ops::save_app(self, a)
+                .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
+            "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
+            "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
+            "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
+            "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon).")),
+        }
+    }
+
+}

@@ -1,0 +1,699 @@
+//! Hive's brain: task scheduling, unified Codex/Claude subprocess runner, HTTP MCP server, and orchestrator planner.
+
+mod gates;
+pub mod planner;
+pub mod runner;
+mod scheduler;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+use crate::{args, db::{now, Db}};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Debug)]
+pub(super) struct TurnEvidence {
+    pub(super) last_failed: Option<String>,
+    pub(super) edited: bool,
+    pub(super) gate_rejections: u8,
+    pub(super) last_gate_tag: String,
+    pub(super) verifier_done: bool,
+}
+
+#[derive(Clone)]
+pub enum Engine {
+    Codex { cmd: String, env: Vec<(String, String)> },
+    Claude { cmd: String, env: Vec<(String, String)> },
+    Antigravity { cmd: String, env: Vec<(String, String)> },
+}
+
+pub struct Hive {
+    pub db: Db,
+    pub state: PathBuf,
+    pub repo: Option<PathBuf>,
+    pub engine: Engine,
+    pub version: String,
+    pub local: String,
+    pub(super) running: Mutex<HashMap<i64, Arc<Mutex<Option<Child>>>>>,
+    pub(super) nudges: Mutex<HashMap<i64, u32>>,
+    pub(super) rechecked: Mutex<HashSet<i64>>,
+    pub(super) evidence: Mutex<HashMap<i64, TurnEvidence>>,
+    pub(super) last: Mutex<HashMap<i64, String>>,
+    pub(super) monitors: Mutex<HashMap<i64, (i64, u8)>>,
+    pub(crate) locks: Mutex<HashMap<String, (i64, i64)>>,
+    pub(super) assignments: Mutex<()>,
+    pub(super) planning: AtomicBool,
+    pub(crate) pending_restart: AtomicBool,
+    pub(crate) reinstall_lock: Mutex<()>,
+    pub(super) changed: (Mutex<u64>, Condvar),
+    pub(crate) mcp: Mutex<HashMap<String, i64>>,
+    pub moved_to: Mutex<Option<String>>,
+    model_cache: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
+}
+
+pub const LEVELS: [(&str, &str, &str); 4] = [
+    ("easy", "gpt-6-luna", "low"),
+    ("normal", "gpt-6.1-terra", "low"),
+    ("hard", "gpt-6.1-sol", "medium"),
+    ("hardest", "gpt-6-astra", "high"),
+];
+pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
+pub fn strip_effort_suffix(model: &str) -> &str {
+    ["-xhigh", "-high", "-medium", "-low"]
+        .into_iter()
+        .find_map(|s| model.strip_suffix(s))
+        .unwrap_or(model)
+}
+
+const CODEX_EXTRA_MODELS: &[&str] = &["gpt-6.3-astra"];
+const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1", "claude-fable-5-2"];
+const AGY_EXTRA_MODELS: &[&str] = &[
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-neon-low",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+];
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
+    let s = item.into();
+    if !s.is_empty() && !out.iter().any(|x| x == &s) {
+        out.push(s);
+    }
+}
+
+pub fn parse_agy_models(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let id = line.split_whitespace().next().unwrap_or("");
+        if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            push_unique(&mut out, id);
+        }
+    }
+    out
+}
+
+pub fn parse_codex_models(json_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(json_text) else { return out };
+    let Some(models) = v["models"].as_array() else { return out };
+    for m in models {
+        if m["visibility"].as_str() == Some("hide") {
+            continue;
+        }
+        if let Some(slug) = m["slug"].as_str().or_else(|| m["id"].as_str()) {
+            push_unique(&mut out, slug);
+        }
+    }
+    out
+}
+
+fn static_raw_models(provider: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match provider {
+        "codex" => {
+            for (_, m, _) in LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in CODEX_EXTRA_MODELS {
+                push_unique(&mut out, m);
+            }
+        }
+        "claude" => {
+            for (_, m, _) in CLAUDE_LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in CLAUDE_EXTRA_MODELS {
+                push_unique(&mut out, m);
+            }
+        }
+        "antigravity" => {
+            for (_, m, _) in AGY_LEVELS {
+                push_unique(&mut out, m);
+            }
+            for &m in AGY_EXTRA_MODELS {
+                push_unique(&mut out, m);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(super) fn display_models(provider: &str, raw: &[String]) -> Vec<String> {
+    let strip = provider == "antigravity";
+    let mut models = Vec::new();
+    for m in raw {
+        push_unique(&mut models, if strip { strip_effort_suffix(m) } else { m.as_str() });
+    }
+    models
+}
+
+pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "codex" => Some(PLANNER_MODEL),
+        "claude" => Some(CLAUDE_PLANNER),
+        "antigravity" => Some((strip_effort_suffix(AGY_PLANNER.0), AGY_PLANNER.1)),
+        _ => None,
+    }
+}
+
+fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
+    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) {
+        return None;
+    }
+    let exact = format!("{base}-{effort}");
+    if raw_models.iter().any(|m| m == &exact) {
+        return Some(exact);
+    }
+    if effort == "xhigh" {
+        let high = format!("{base}-high");
+        if raw_models.iter().any(|m| m == &high) {
+            return Some(high);
+        }
+    }
+    if raw_models.iter().any(|m| m == base) {
+        return Some(base.to_string());
+    }
+    let med = format!("{base}-medium");
+    if raw_models.iter().any(|m| m == &med) {
+        return Some(med);
+    }
+    raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
+}
+
+pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
+    let default = match eng {
+        Engine::Codex { .. } => PLANNER_MODEL,
+        Engine::Claude { .. } => CLAUDE_PLANNER,
+        Engine::Antigravity { .. } => AGY_PLANNER,
+    };
+    let effort = match context["effort"].as_str().unwrap_or("default") {
+        "default" | "" => default.1,
+        "fast" => "low",
+        "deep" => "high",
+        e @ ("low" | "medium" | "high" | "xhigh") => e,
+        _ => return Err("Unknown reasoning effort.".into()),
+    };
+    if matches!(eng, Engine::Antigravity { .. }) {
+        let raw = context["model"].as_str().filter(|s| !s.is_empty());
+        let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
+        let resolved = resolve_agy_model(raw_models, base, effort)
+            .ok_or_else(|| format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)))?;
+        return Ok((resolved, effort.into()));
+    }
+    let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
+    if model != default.0 && !raw_models.iter().any(|m| m == model) {
+        return Err(format!("Model '{model}' is not available for this provider."));
+    }
+    Ok((model.into(), effort.into()))
+}
+
+pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
+    ("easy", "claude-haiku-5-5", "low"),
+    ("normal", "claude-sonnet-5-5", "medium"),
+    ("hard", "claude-opus-5-5", "high"),
+    ("hardest", "claude-opus-5-5", "xhigh"),
+];
+pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
+pub const AGY_LEVELS: [(&str, &str, &str); 4] = [
+    ("easy", "gemini-4-carbon-low", "low"),
+    ("normal", "gemini-4-neon-medium", "medium"),
+    ("hard", "gemini-4-neon-high", "high"),
+    ("hardest", "gemini-4-neon-xhigh", "xhigh"),
+];
+pub(crate) const AGY_PLANNER: (&str, &str) = ("gemini-4-neon-medium", "medium");
+pub(super) const CLAUDE_AGENT: &str = "claude-agent";
+pub(super) const AGY_AGENT: &str = "agy";
+pub(super) const STALL_MS: i64 = 240_000;
+pub(super) const MAX_STALL_CHECKS: u8 = 2;
+pub(crate) const PHONE_ID: &str = "phone-iphone";
+pub(super) const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
+pub(super) const RECHECK: &str = "Before stopping for the owner: is this truly only theirs (a decision, one-way door, or biometric)? If you need another device node, call request_help(kind=\"capability\", ...). Otherwise keep going; if truly theirs, end the same way again.";
+pub(super) const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP server. End every turn by calling `end_turn` (or outputting the end JSON) with done=true+outcome ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified; otherwise use done=false+why+need.";
+pub(super) const VM_NOTES: &str = "- VM shell (Ubuntu, root). Screen Xvfb :99 (`DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99`; `vm-chrome`, `vm-shot`, xdotool). Credential vault: `hive-cred list`, `type_password`. Shared files: /var/lib/hive/files.";
+
+pub(crate) fn node_online(n: &Value) -> bool {
+    n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_phone::connected())
+}
+
+pub(crate) fn list_values(v: &Value) -> Vec<Value> {
+    match v {
+        Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null),
+        o => o.clone(),
+    }
+    .as_array()
+    .cloned()
+    .unwrap_or_default()
+}
+
+pub fn list(v: &Value) -> Vec<String> {
+    list_values(v).iter().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+pub(super) fn names(tools: &[Value]) -> String {
+    let mut n: Vec<String> = tools.iter().map(|t| s(&t["name"])).collect();
+    n.sort();
+    n.join(",")
+}
+
+pub(super) fn end_schema() -> Value {
+    let st = |d: &str| json!({ "type": "string", "description": d });
+    json!({
+        "type": "object", "additionalProperties": false, "required": ["done", "outcome", "why", "need"],
+        "properties": {
+            "done": { "type": "boolean", "description": "True ONLY after every requested observable deliverable has already happened, been delivered/rendered, and been verified." },
+            "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Why you stopped."), "need": st("What you need from owner.")
+        }
+    })
+}
+
+pub(super) fn ended(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text).ok().filter(|v| v["done"].is_boolean())
+}
+
+impl Hive {
+    pub fn new(
+        db: Db,
+        state: PathBuf,
+        repo: Option<PathBuf>,
+        engine: Engine,
+        version: String,
+        local: String,
+    ) -> Arc<Hive> {
+        Arc::new(Hive {
+            db,
+            state,
+            repo,
+            engine,
+            version,
+            local,
+            running: Mutex::new(HashMap::new()),
+            nudges: Mutex::new(HashMap::new()),
+            rechecked: Mutex::new(HashSet::new()),
+            evidence: Mutex::new(HashMap::new()),
+            last: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            assignments: Mutex::new(()),
+            planning: AtomicBool::new(false),
+            pending_restart: AtomicBool::new(false),
+            reinstall_lock: Mutex::new(()),
+            changed: (Mutex::new(0), Condvar::new()),
+            mcp: Mutex::new(HashMap::new()),
+            moved_to: Mutex::new(None),
+            model_cache: Mutex::new(HashMap::new()),
+            call_loops: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(super) fn is_stub(&self) -> bool {
+        matches!(&self.engine, Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } if cmd.is_empty())
+            && self.local.is_empty()
+    }
+
+    pub fn raw_provider_models(&self, provider: &str) -> Vec<String> {
+        if let Some((at, list)) = self.model_cache.lock().unwrap().get(provider) {
+            if at.elapsed() < MODEL_CACHE_TTL {
+                return list.clone();
+            }
+        }
+        let mut out = Vec::new();
+        match provider {
+            "antigravity" if !self.is_stub() => {
+                if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("models").envs(crate::setup::engine_env(&self.state, "antigravity"));
+                    if let Ok(res) = cmd.output() {
+                        if res.status.success() {
+                            out = parse_agy_models(&String::from_utf8_lossy(&res.stdout));
+                        }
+                    }
+                }
+            }
+            "codex" => {
+                let mut paths = vec![self.state.join("codex/models_cache.json")];
+                for (k, v) in crate::setup::engine_env(&self.state, "codex") {
+                    if k == "CODEX_HOME" && !v.is_empty() {
+                        paths.insert(0, PathBuf::from(v).join("models_cache.json"));
+                    }
+                }
+                if !self.is_stub() {
+                    if let Ok(home) = std::env::var("HOME") {
+                        paths.push(PathBuf::from(home).join(".codex/models_cache.json"));
+                    }
+                }
+                for path in paths {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        out = parse_codex_models(&text);
+                        if !out.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for m in static_raw_models(provider) {
+            push_unique(&mut out, m);
+        }
+        self.model_cache.lock().unwrap().insert(provider.to_string(), (Instant::now(), out.clone()));
+        out
+    }
+
+    pub fn provider_models(&self, provider: &str) -> Vec<String> {
+        display_models(provider, &self.raw_provider_models(provider))
+    }
+
+    pub fn planning_folders(&self) -> Vec<String> {
+        self.db
+            .all(
+                "select distinct coalesce(json_extract(context,'$.folder'),'') as folder from requests where status in ('new','planning') and coalesce(agent,'')='' and node not like 'monitor:#%' and node not like 'worker:#%'",
+                &[],
+            )
+            .into_iter()
+            .map(|r| s(&r["folder"]))
+            .collect()
+    }
+
+    pub fn is_planning(&self) -> bool {
+        !self.planning_folders().is_empty()
+    }
+
+    pub fn engine_name(&self) -> &'static str {
+        Self::engine_id(&self.engine)
+    }
+    pub(super) fn engine_id(e: &Engine) -> &'static str {
+        match e {
+            Engine::Claude { .. } => "claude",
+            Engine::Antigravity { .. } => "antigravity",
+            Engine::Codex { .. } => "codex",
+        }
+    }
+    pub(super) fn worker_kind_for(e: &Engine) -> &'static str {
+        match e {
+            Engine::Claude { .. } => CLAUDE_AGENT,
+            Engine::Antigravity { .. } => AGY_AGENT,
+            Engine::Codex { .. } => "codex",
+        }
+    }
+    pub fn model_for_engine(e: &Engine, level: &str) -> (&'static str, &'static str) {
+        let t = match e {
+            Engine::Claude { .. } => &CLAUDE_LEVELS,
+            Engine::Antigravity { .. } => &AGY_LEVELS,
+            Engine::Codex { .. } => &LEVELS,
+        };
+        let (_, m, eff) = t.iter().find(|l| l.0 == level).copied().unwrap_or(t[1]);
+        (m, eff)
+    }
+    pub fn model_for(&self, level: &str) -> (&'static str, &'static str) {
+        Self::model_for_engine(&self.engine, level)
+    }
+    pub(super) fn mk_engine(state: &Path, id: &str, bin: &Path) -> Engine {
+        let (cmd, env) = (bin.to_string_lossy().into(), crate::setup::engine_env(state, id));
+        match id {
+            "claude" => Engine::Claude { cmd, env },
+            "antigravity" => Engine::Antigravity { cmd, env },
+            _ => Engine::Codex { cmd, env },
+        }
+    }
+    pub fn resolve_engine(&self, requested: &str) -> Result<Engine, String> {
+        let req = requested.trim();
+        let target = if req.is_empty() || req.eq_ignore_ascii_case("auto") {
+            let def = crate::setup::engine(&self.state);
+            if def != self.engine_name() {
+                if let Some(bin) = crate::setup::find_bin(&self.state, &def) {
+                    if crate::setup::probe_account(&self.state, &def).1 {
+                        return Ok(Self::mk_engine(&self.state, &def, &bin));
+                    }
+                }
+            }
+            return Ok(self.engine.clone());
+        } else {
+            crate::setup::normalize_engine(req)
+                .ok_or_else(|| format!("Unknown AI provider '{req}' (use codex|claude|antigravity)."))?
+        };
+        let stub = match &self.engine {
+            Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } => cmd.is_empty(),
+        };
+        if target == self.engine_name() && stub {
+            return Ok(self.engine.clone());
+        }
+        let bin = crate::setup::find_bin(&self.state, target)
+            .ok_or_else(|| format!("{} is not installed on this Hive Server.", crate::setup::label(target)))?;
+        if !crate::setup::probe_account(&self.state, target).1 {
+            return Err(format!(
+                "{} is not signed in on this Hive Server. Open Accounts to sign in on the server.",
+                crate::setup::label(target)
+            ));
+        }
+        Ok(Self::mk_engine(&self.state, target, &bin))
+    }
+
+    pub fn start_phone(&self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let token = crate::api::random(24);
+            self.db.run("delete from tokens where node='phone:iPhone'", &[]);
+            self.db.run(
+                "insert into tokens(hash, node, at) values(?,?,?)",
+                args!(crate::api::hash(&token), "phone:iPhone", now()),
+            );
+            hive_phone::start(
+                self.state.clone(),
+                hive_protocol::Conf { server: self.local.clone(), token, id: PHONE_ID.into() },
+            );
+        });
+    }
+
+    pub fn bump(&self) {
+        *self.changed.0.lock().unwrap() += 1;
+        self.changed.1.notify_all();
+    }
+
+    pub fn wait_until<T>(&self, ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = *self.changed.0.lock().unwrap();
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let g = self.changed.0.lock().unwrap();
+            if *g != seen {
+                continue;
+            }
+            let _ = self.changed.1.wait_timeout(g, left.min(Duration::from_secs(5))).unwrap();
+        }
+    }
+
+    pub fn log(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
+        let t_now = now();
+        let body = if matches!(who, "tool-item" | "orchestrator input" | "session input" | "model input") {
+            text.to_string()
+        } else {
+            short(text, 20000)
+        };
+        self.db.run(
+            "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
+            args!(t_now, agent, task, request, who, body),
+        );
+        if agent > 0 && task > 0 && matches!(who, "agent" | "thinking" | "command" | "tool-item" | "files" | "progress") {
+            self.db.run("update tasks set updated=? where id=? and status='working'", args!(t_now, task));
+        }
+        self.bump();
+    }
+
+    pub(crate) fn maybe_schedule_monitor(&self, task: i64, reason: &str, prompt: &str) -> bool {
+        if task <= 0 {
+            return false;
+        }
+        let node = format!("monitor:#{task}");
+        if self
+            .db
+            .get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone()))
+            .is_some()
+        {
+            return false;
+        }
+        let t_now = now();
+        if reason == "stall" {
+            let last_act = self
+                .db
+                .get("select coalesce(updated,at,0) as u from tasks where id=?", args!(task))
+                .and_then(|r| r["u"].as_i64())
+                .unwrap_or(0);
+            let mut m = self.monitors.lock().unwrap();
+            let e = m.entry(task).or_insert((0, 0));
+            if last_act > e.0 {
+                e.1 = 0;
+            }
+            if e.1 >= MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < STALL_MS) {
+                return false;
+            }
+            *e = (t_now, e.1 + 1);
+        }
+        let rid = self.db.run(
+            "insert into requests(at,node,agent,text,context) values(?,?,'',?,?)",
+            args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason}).to_string()),
+        );
+        self.log(0, task, rid, "monitor", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
+        true
+    }
+
+    pub fn project_dir(&self, slug: &str) -> Result<PathBuf, String> {
+        let clean = slug.trim();
+        if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
+            return Err("Give a valid project slug.".into());
+        }
+        Ok(self.state.join("work").join(clean))
+    }
+
+    pub(super) fn cwd(&self, task: &Value) -> PathBuf {
+        let proj = s(&task["project"]);
+        let cwd = if let Some(r) = &self.repo {
+            if list(&task["nodes"]).iter().any(|n| n == "hive") { r.clone() } else { self.project_cwd(&proj, &s(&task["id"])) }
+        } else {
+            self.project_cwd(&proj, &s(&task["id"]))
+        };
+        std::fs::create_dir_all(&cwd).ok();
+        cwd
+    }
+
+    fn project_cwd(&self, proj: &str, task_id: &str) -> PathBuf {
+        if !proj.is_empty() {
+            if let Ok(dir) = self.project_dir(proj) {
+                if dir.is_dir() {
+                    return dir;
+                }
+            }
+            if let Some(p) = self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj)).map(|r| s(&r["path"])).filter(|p| !p.is_empty()) {
+                let pb = PathBuf::from(&p);
+                if pb.is_dir() {
+                    return pb;
+                }
+            }
+        }
+        self.state.join("work").join(task_id)
+    }
+
+    pub(super) fn kill_running(&self, agent: i64) {
+        if let Some(slot) = self.running.lock().unwrap().remove(&agent) {
+            if let Some(mut child) = slot.lock().unwrap().take() {
+                child.kill().ok();
+                child.wait().ok();
+            }
+        }
+    }
+
+    // --- Locks & Tool Dispatch ---
+
+    pub(crate) fn take_lock(&self, name: &str, agent: i64) -> Result<(), String> {
+        let got = self.wait_until(120_000, || {
+            let mut l = self.locks.lock().unwrap();
+            match l.get(name) {
+                Some((h, _)) if *h != agent => None,
+                _ => {
+                    l.insert(name.into(), (agent, now()));
+                    Some(())
+                }
+            }
+        });
+        got.ok_or_else(|| {
+            let h = self.locks.lock().unwrap().get(name).map(|x| x.0).unwrap_or(0);
+            let holder = self
+                .db
+                .get("select t.id, t.title from agents a join tasks t on t.id=a.task_id where a.id=?", args!(h))
+                .map(|r| format!("#{} {}", r["id"], s(&r["title"])))
+                .unwrap_or_default();
+            format!("The {name} is in use by task {holder}; try again or handoff to that task.")
+        })
+    }
+
+    pub(super) fn lock_files(&self, files: &[String], agent: i64) -> Result<Value, String> {
+        let root = self.repo.as_ref().map(|r| format!("{}/", r.display())).unwrap_or_default();
+        let files: Vec<String> = files
+            .iter()
+            .map(|f| f.trim().strip_prefix(root.as_str()).unwrap_or(f.trim()).trim_start_matches("./").into())
+            .filter(|f: &String| !f.is_empty())
+            .collect();
+        if files.is_empty() {
+            return Err("Name the files to lock.".into());
+        }
+        let mut locks = self.locks.lock().unwrap();
+        if let Some((f, h)) = files
+            .iter()
+            .find_map(|f| locks.get(&format!("file {f}")).filter(|h| h.0 != agent).map(|h| (f.clone(), h.0)))
+        {
+            drop(locks);
+            return Err(format!("{f} is locked by agent {h}; wait or handoff."));
+        }
+        for f in &files {
+            locks.insert(format!("file {f}"), (agent, now()));
+        }
+        drop(locks);
+        self.bump();
+        Ok(json!(format!("Locked {}. No other worker can lock them until your turn ends.", files.join(", "))))
+    }
+
+    pub(crate) fn release_all(self: &Arc<Self>, agent: i64) {
+        let (t0, mut macs) = (now(), vec![]);
+        self.locks.lock().unwrap().retain(|lock, v| {
+            if v.0 != agent {
+                return true;
+            }
+            lock.strip_suffix(" input")
+                .and_then(|id| self.db.get("select * from nodes where id=? and kind='mac'", args!(id)))
+                .map(|node| macs.push((lock.clone(), node)))
+                .is_some()
+        });
+        for (lock, node) in macs {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                me.call_node(&node, "mac_hand_back", &json!({}), agent, 30).ok();
+                me.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent && v.1 <= t0));
+                me.bump();
+            });
+        }
+        self.bump();
+    }
+
+    pub fn locks(&self) -> Value {
+        json!(self
+            .locks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| json!({ "lock": k, "agent": v.0, "since": v.1 }))
+            .collect::<Vec<_>>())
+    }
+
+    pub fn save_file(&self, name: &str, data: &[u8], node: &str) -> PathBuf {
+        let clean: String =
+            name.chars().map(|c| if c.is_alphanumeric() || ".-_ ".contains(c) { c } else { '_' }).collect();
+        let id =
+            self.db.run("insert into files(name,size,node,at) values(?,?,?,?)", args!(clean, data.len(), node, now()));
+        let dir = self.state.join("files");
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join(format!("{id}-{clean}"));
+        std::fs::write(&path, data).ok();
+        self.bump();
+        path
+    }
+}

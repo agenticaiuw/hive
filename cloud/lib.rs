@@ -619,10 +619,40 @@ pub mod mcp {
 }
 
 pub mod rules {
-    use serde_json::Value;
+    use serde_json::{json, Value};
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    const RULE_TAG: &str = concat!("@hive-rule", ":R");
+
+    fn rule_when_obj(r: &Value) -> Option<serde_json::Map<String, Value>> {
+        let raw = r["when_json"].as_str().unwrap_or("").trim();
+        let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
+        w.as_object().cloned()
+    }
+
+    pub fn format_rules_organized(rows: &[Value]) -> String {
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for r in rows {
+            if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() {
+                continue;
+            }
+            let sc = crate::str_val(&r["scope"]);
+            let label = match sc.trim() {
+                "" => "global".into(),
+                v => v.into(),
+            };
+            let line = format!("- R{} {}", r["id"], crate::str_val(&r["text"]));
+            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) {
+                list.push(line);
+            } else {
+                groups.push((label, vec![line]));
+            }
+        }
+        groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
+    }
 
     pub fn glob_matches(glob: &str, path: &str) -> bool {
         let (g, p) = (glob.trim().replace('\\', "/"), path.trim().replace('\\', "/"));
@@ -644,10 +674,17 @@ pub mod rules {
         gi == gb.len()
     }
 
+    fn rule_glob_matches(glob: &str, folder: &str, rel: &str) -> bool {
+        if glob_matches(glob, rel) { return true; }
+        if let Some(stripped) = glob.strip_prefix("**/") {
+            if glob_matches(stripped, rel) { return true; }
+        }
+        let abs = format!("{}/{}", folder.trim_end_matches(&['/', '\\'][..]), rel);
+        glob_matches(glob, &abs)
+    }
+
     pub fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str) -> bool {
-        let raw = r["when_json"].as_str().unwrap_or("").trim();
-        let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
-        let Some(obj) = w.as_object() else { return true };
+        let Some(obj) = rule_when_obj(r) else { return true };
         if let Some(ev) = obj.get("event").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
             if !ev.split('|').any(|e| e.trim().eq_ignore_ascii_case(event)) { return false; }
         }
@@ -672,6 +709,26 @@ pub mod rules {
         if low.contains("rm -rf /") || low.contains("rm -rf ~") || low.contains("rm -rf ..") { return Some("destructive rm -rf"); }
         if low.contains("git push") && (low.contains(" --force") || low.contains(" -f ")) { return Some("force git push"); }
         if low.contains("drop table") || low.contains("drop database") { return Some("destructive SQL drop"); }
+        None
+    }
+
+    pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
+        let low = cmd.to_ascii_lowercase();
+        for key in ["anthropic_api_key=", "openai_api_key=", "gemini_api_key=", "xai_api_key="] {
+            if let Some(i) = low.find(key) {
+                let rest = low[i + key.len()..].trim_start_matches(['"', '\'']);
+                if !rest.is_empty() && !rest.starts_with([' ', '\t', ';', '"', '\'']) {
+                    return Some("paid LLM API key invocation (use CLI subscription login instead, or ask owner explicitly)");
+                }
+            }
+        }
+        let is_http_call = low.contains("curl ") || low.contains("wget ") || low.contains("http ") || low.contains("fetch(") || low.contains("urllib") || low.contains("requests.");
+        if is_http_call && ["api.anthropic.com/v1", "api.openai.com/v1", "generativelanguage.googleapis.com", "api.x.ai/v1"].iter().any(|h| low.contains(h)) {
+            return Some("direct paid LLM HTTP API call (use CLI subscription login instead, or ask owner explicitly)");
+        }
+        if ["oci compute instance launch", "aws ec2 run-instances", "gcloud compute instances create"].iter().any(|k| low.contains(k)) {
+            return Some("paid cloud VM creation (requires explicit owner approval)");
+        }
         None
     }
 
@@ -711,33 +768,257 @@ pub mod rules {
         }
     }
 
-    pub fn bloat_report(folder: &str) -> Option<String> {
-        let (mut added, mut deleted, mut biggest) = (0usize, 0usize, None::<(String, usize)>);
-        if let Ok(o) = Command::new("git").args(["-C", folder, "diff", "HEAD", "--shortstat"]).output() {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let num = |kw: &str| s.split(',').find(|p| p.contains(kw)).and_then(|p| p.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-            added += num("insertion"); deleted += num("deletion");
+    fn is_skipped_rel(rel: &str) -> bool {
+        let low = rel.to_ascii_lowercase();
+        low.is_empty() || low.ends_with(".lock") || low.ends_with("-lock.json") || low.contains(".min.") || low.starts_with(".hive/")
+    }
+
+    fn read_text_file(path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 512 * 1024 { return None; }
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.iter().take(1024).any(|&b| b == 0) { return None; }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn tracked_text_files(folder: &str) -> Vec<(String, String)> {
+        if folder.trim().is_empty() || !Path::new(folder).is_dir() { return vec![]; }
+        let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "-z"]).output() else { return vec![] };
+        if !o.status.success() { return vec![]; }
+        let mut out = Vec::new();
+        for raw in o.stdout.split(|&b| b == 0) {
+            let rel = String::from_utf8_lossy(raw).into_owned();
+            if is_skipped_rel(&rel) { continue; }
+            if let Some(txt) = read_text_file(&Path::new(folder).join(&rel)) {
+                out.push((rel, txt));
+            }
         }
-        if let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
-            for rel in String::from_utf8_lossy(&o.stdout).lines().take(200) {
-                let low = rel.to_ascii_lowercase();
-                if low.ends_with(".lock") || low.ends_with("-lock.json") || low.contains(".min.") || low.starts_with(".hive/") { continue; }
-                let path = Path::new(folder).join(rel);
-                if std::fs::metadata(&path).is_ok_and(|m| !m.is_file() || m.len() > 512 * 1024) { continue; }
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if bytes.iter().take(1024).any(|&b| b == 0) { continue; }
-                    let lines = bytes.iter().filter(|&&b| b == b'\n').count() + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
-                    added += lines;
-                    if biggest.as_ref().is_none_or(|(_, n)| lines > *n) { biggest = Some((rel.into(), lines)); }
+        out
+    }
+
+    fn has_dead_code_allow(line: &str) -> bool {
+        let code = line.trim_start().split("//").next().unwrap_or("");
+        code.contains("#[") && code.contains("allow(") && code.contains(concat!("dead_", "code"))
+    }
+
+    fn parse_shortstat(stdout: &[u8]) -> (usize, usize) {
+        let s = String::from_utf8_lossy(stdout);
+        let num = |kw: &str| s.split(',').find(|p| p.contains(kw)).and_then(|p| p.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        (num("insertion"), num("deletion"))
+    }
+
+    fn git_shortstat(folder: &str, args: &[&str]) -> Option<(usize, usize)> {
+        let o = Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
+        o.status.success().then(|| parse_shortstat(&o.stdout))
+    }
+
+    fn diff_dead_code_file(folder: &str, diff_args: &[&str]) -> Option<String> {
+        let o = Command::new("git").args(["-C", folder, "diff", "-U0"]).args(diff_args).args(["--", "*.rs"]).output().ok()?;
+        if !o.status.success() { return None; }
+        let mut cur = String::new();
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                cur = p.to_string();
+            } else if let Some(added) = line.strip_prefix('+').filter(|_| !line.starts_with("+++ ")) {
+                if has_dead_code_allow(added) {
+                    return Some(if cur.is_empty() { "Rust diff".into() } else { cur });
                 }
             }
         }
-        let max_new = biggest.as_ref().map(|(_, n)| *n).unwrap_or(0);
-        if (added > 250 && added > deleted.saturating_mul(4)) || max_new > 300 {
+        None
+    }
+
+    pub fn bloat_report_staged(folder: &str) -> Option<String> {
+        if folder.trim().is_empty() { return None; }
+        if let Some(file) = diff_dead_code_file(folder, &["--cached"]) {
+            return Some(format!("Anti-bloat guard: staged Rust diff in `{file}` introduces a dead-code suppression attribute. Delete unused items instead of suppressing warnings."));
+        }
+        let (added, deleted) = git_shortstat(folder, &["diff", "--cached", "--shortstat"]).unwrap_or((0, 0));
+        if added > 350 && added > deleted.saturating_mul(4) {
+            return Some(format!("Anti-bloat guard: +{added} / -{deleted} staged lines. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests before committing."));
+        }
+        None
+    }
+
+    pub fn bloat_report(folder: &str) -> Option<String> {
+        if folder.trim().is_empty() { return None; }
+        let has_head = git_shortstat(folder, &["diff", "HEAD", "--shortstat"]);
+        let (mut added, deleted) = has_head
+            .or_else(|| git_shortstat(folder, &["diff", "--cached", "--shortstat"]))
+            .unwrap_or((0, 0));
+        let mut dead_file = diff_dead_code_file(folder, if has_head.is_some() { &["HEAD"] } else { &["--cached"] });
+        let mut biggest: Option<(String, usize)> = None;
+        if let Ok(o) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
+            for rel in String::from_utf8_lossy(&o.stdout).lines().take(200) {
+                if is_skipped_rel(rel) { continue; }
+                let Some(txt) = read_text_file(&Path::new(folder).join(rel)) else { continue };
+                let lines = txt.lines().count();
+                added += lines;
+                if biggest.as_ref().is_none_or(|(_, n)| lines > *n) { biggest = Some((rel.into(), lines)); }
+                if dead_file.is_none() && rel.to_ascii_lowercase().ends_with(".rs") && txt.lines().any(has_dead_code_allow) {
+                    dead_file = Some(rel.into());
+                }
+            }
+        }
+        if let Some(file) = dead_file {
+            return Some(format!("Anti-bloat guard: `{file}` introduces a dead-code suppression attribute. Delete unused items instead of suppressing warnings."));
+        }
+        if added > 350 && added > deleted.saturating_mul(4) {
             let extra = biggest.filter(|(_, n)| *n > 200).map(|(f, n)| format!(" (largest new file `{f}`: {n} lines)")).unwrap_or_default();
             return Some(format!("Anti-bloat guard: +{added} / -{deleted} uncommitted lines{extra}. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests."));
         }
         None
+    }
+
+    fn extract_rule_tags(line: &str) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut rest = line;
+        while let Some(i) = rest.find(RULE_TAG) {
+            rest = &rest[i + RULE_TAG.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let boundary_ok = !rest.as_bytes().get(digits.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if !digits.is_empty() && boundary_ok {
+                if let Some(id) = digits.parse::<i64>().ok().filter(|&n| n > 0) {
+                    out.push(id);
+                }
+                rest = &rest[digits.len()..];
+            }
+        }
+        out
+    }
+
+    pub fn extract_rule_citations(text: &str) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(i) = rest.find("[R").or_else(|| rest.find("[r")) {
+            rest = &rest[i + 2..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && rest[digits.len()..].starts_with(']') {
+                if let Some(id) = digits.parse::<i64>().ok().filter(|&n| n > 0) {
+                    if !out.contains(&id) { out.push(id); }
+                }
+                rest = &rest[digits.len() + 1..];
+            }
+        }
+        out
+    }
+
+    fn scan_tracked(files: &[(String, String)], folder: &str, rules: &[Value]) -> (HashMap<i64, Vec<Value>>, Vec<Value>) {
+        let mut refs_map: HashMap<i64, Vec<Value>> = HashMap::new();
+        let mut orphans = Vec::new();
+        let active_ids: HashSet<i64> = rules.iter()
+            .filter(|r| r["active"].as_i64().unwrap_or(1) != 0)
+            .filter_map(|r| r["id"].as_i64().filter(|&id| id > 0))
+            .collect();
+        let inactive_ids: HashSet<i64> = rules.iter()
+            .filter(|r| r["active"].as_i64() == Some(0))
+            .filter_map(|r| r["id"].as_i64().filter(|&id| id > 0))
+            .collect();
+        let glob_rules: Vec<(i64, String)> = rules.iter()
+            .filter(|r| r["active"].as_i64().unwrap_or(1) != 0)
+            .filter_map(|r| {
+                let id = r["id"].as_i64().filter(|&n| n > 0)?;
+                let g = rule_when_obj(r)?.get("path_glob").and_then(Value::as_str).map(str::trim).filter(|g| !g.is_empty() && *g != "*")?.to_string();
+                Some((id, g))
+            })
+            .collect();
+        let mut glob_counts: HashMap<i64, usize> = HashMap::new();
+        for (rel, txt) in files {
+            if txt.contains(RULE_TAG) {
+                for (idx, line) in txt.lines().enumerate() {
+                    for rid in extract_rule_tags(line) {
+                        if active_ids.contains(&rid) {
+                            refs_map.entry(rid).or_default().push(json!({"path": rel, "line": idx + 1, "kind": "tag"}));
+                        } else {
+                            let reason = if inactive_ids.contains(&rid) { "inactive rule" } else { "missing rule" };
+                            orphans.push(json!({"rule_id": rid, "path": rel, "line": idx + 1, "reason": reason}));
+                        }
+                    }
+                }
+            }
+            for (rid, glob) in &glob_rules {
+                let cnt = glob_counts.entry(*rid).or_insert(0);
+                if *cnt < 8 && rule_glob_matches(glob, folder, rel) {
+                    refs_map.entry(*rid).or_default().push(json!({"path": rel, "line": 0, "kind": "glob"}));
+                    *cnt += 1;
+                }
+            }
+        }
+        (refs_map, orphans)
+    }
+
+    pub fn scan_rule_refs(folder: &str, rules: &[Value]) -> (HashMap<i64, Vec<Value>>, Vec<Value>) {
+        let files = tracked_text_files(folder);
+        scan_tracked(&files, folder, rules)
+    }
+
+    fn has_stale_marker(line: &str) -> bool {
+        line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "TODO" | "FIXME"))
+    }
+
+    pub fn intent_audit(folder: &str, active_rule_ids: &[i64]) -> Vec<Value> {
+        let files = tracked_text_files(folder);
+        let active_rules: Vec<Value> = active_rule_ids.iter().map(|&id| json!({"id": id, "active": 1})).collect();
+        let (_, orphans) = scan_tracked(&files, folder, &active_rules);
+        let mut findings: Vec<Value> = orphans.into_iter().map(|o| {
+            let rid = o["rule_id"].as_i64().unwrap_or(0);
+            json!({
+                "kind": "orphan_rule_tag",
+                "severity": "warn",
+                "path": o["path"],
+                "line": o["line"],
+                "rule_id": rid,
+                "detail": format!("Dangling {RULE_TAG}{rid} tag ({})", crate::str_val(&o["reason"])),
+            })
+        }).collect();
+        for (rel, txt) in &files {
+            let loc = txt.lines().count();
+            if loc > 2000 {
+                findings.push(json!({
+                    "kind": "monolith",
+                    "severity": "info",
+                    "path": rel,
+                    "line": 0,
+                    "loc": loc,
+                    "detail": format!("Large file ({loc} LOC > 2000) — review for modular split"),
+                }));
+            }
+            let low = rel.to_ascii_lowercase();
+            let is_rs = low.ends_with(".rs");
+            let is_js = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue", ".svelte"].iter().any(|ext| low.ends_with(ext));
+            let is_spec = Path::new(rel).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("SPECS.md") || n.eq_ignore_ascii_case("README.md"));
+            if !(is_rs || is_js || is_spec) { continue; }
+            for (idx, line) in txt.lines().enumerate() {
+                if is_rs && has_dead_code_allow(line) {
+                    findings.push(json!({
+                        "kind": "suppression_hack",
+                        "severity": "warn",
+                        "path": rel,
+                        "line": idx + 1,
+                        "detail": "Dead-code suppression attribute; delete unused code instead of suppressing",
+                    }));
+                }
+                if is_js && line.contains(concat!("eslint", "-disable")) {
+                    findings.push(json!({
+                        "kind": "suppression_hack",
+                        "severity": "warn",
+                        "path": rel,
+                        "line": idx + 1,
+                        "detail": "Linter suppression comment; fix underlying issue instead of silencing",
+                    }));
+                }
+                if is_spec && has_stale_marker(line) {
+                    findings.push(json!({
+                        "kind": "stale_todo",
+                        "severity": "info",
+                        "path": rel,
+                        "line": idx + 1,
+                        "detail": format!("Stale marker in {rel}: {}", crate::short(line.trim(), 140)),
+                    }));
+                }
+            }
+        }
+        findings
     }
 
     pub fn diff_risk_tier(folder: &str) -> (u8, String, Vec<String>) {
@@ -759,6 +1040,76 @@ pub mod rules {
         let stat = format!("+{} -{} across {} file{}", added, deleted, files.len(), if files.len() == 1 { "" } else { "s" });
         let tier = if sensitive || (added + deleted > 250 && files.len() >= 5) { 2 } else if added + deleted <= 80 && files.len() <= 3 && files.iter().all(|f| f.ends_with(".md") || f.ends_with(".txt")) { 0 } else { 1 };
         (tier, stat, files)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bloat_guard_allows_clean_modular_files_and_blocks_staged_or_suppressed_bloat() {
+            let root = std::env::temp_dir().join(format!("hive-rules-bloat-{}", std::process::id()));
+            std::fs::remove_dir_all(&root).ok();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&root).args(a).status().unwrap().success());
+            git(&["init", "-q"]);
+            std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            git(&["add", "."]);
+            git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+            // A 310-line modular new file is <= 350 and no longer tripped by max_new > 300.
+            std::fs::write(root.join("src/module.rs"), "pub fn x() {}\n".repeat(310)).unwrap();
+            assert!(bloat_report(&root.to_string_lossy()).is_none());
+
+            // Staging >350 lines triggers bloat_report_staged; dead-code suppression triggers both guards.
+            std::fs::write(root.join("src/module.rs"), "pub fn x() {}\n".repeat(360)).unwrap();
+            git(&["add", "src/module.rs"]);
+            assert!(bloat_report_staged(&root.to_string_lossy()).is_some());
+            assert!(bloat_report(&root.to_string_lossy()).is_some());
+
+            std::fs::write(root.join("src/module.rs"), format!("{}\npub fn dead() {{}}\n", concat!("#[allow(", "dead_code)]"))).unwrap();
+            git(&["add", "src/module.rs"]);
+            assert!(bloat_report_staged(&root.to_string_lossy()).unwrap().contains("dead-code suppression"));
+            assert!(bloat_report(&root.to_string_lossy()).unwrap().contains("dead-code suppression"));
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn scans_rule_refs_orphans_globs_citations_and_intent_audit() {
+            let root = std::env::temp_dir().join(format!("hive-rules-scan-{}", std::process::id()));
+            std::fs::remove_dir_all(&root).ok();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&root).args(a).status().unwrap().success());
+            git(&["init", "-q"]);
+            for i in 0..10 {
+                let tag = if i == 0 { format!("// {}R1 keep fast\n// {}R99 old\n", concat!("@hive-rule", ":"), concat!("@hive-rule", ":")) } else { String::new() };
+                std::fs::write(root.join(format!("src/f{i}.rs")), format!("{tag}pub fn f{i}() {{}}\n")).unwrap();
+            }
+            std::fs::write(root.join("src/hack.rs"), format!("{}\nfn unused() {{}}\n", concat!("#[allow(", "dead_code)]"))).unwrap();
+            std::fs::write(root.join("src/app.js"), format!("// {}\nconsole.log(1);\n", concat!("eslint", "-disable-next-line"))).unwrap();
+            std::fs::write(root.join("src/huge.txt"), "line\n".repeat(2005)).unwrap();
+            std::fs::write(root.join("README.md"), "# Demo\nTODO: remove stale note\n").unwrap();
+            git(&["add", "."]);
+            git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+            let rules = vec![
+                json!({"id": 1, "active": 1, "scope": "", "text": "Keep fast", "when_json": "{\"path_glob\":\"src/*.rs\"}"}),
+                json!({"id": 99, "active": 0, "scope": "", "text": "Old rule"}),
+            ];
+            let (refs_map, orphans) = scan_rule_refs(&root.to_string_lossy(), &rules);
+            let r1_refs = refs_map.get(&1).unwrap();
+            assert_eq!(r1_refs.iter().filter(|x| x["kind"] == "tag").count(), 1);
+            assert_eq!(r1_refs.iter().filter(|x| x["kind"] == "glob").count(), 8, "glob hits capped at 8");
+            assert_eq!(orphans.len(), 1);
+            assert_eq!((orphans[0]["rule_id"].as_i64(), orphans[0]["reason"].as_str()), (Some(99), Some("inactive rule")));
+
+            let findings = intent_audit(&root.to_string_lossy(), &[1]);
+            let kinds: Vec<&str> = findings.iter().filter_map(|f| f["kind"].as_str()).collect();
+            assert!(kinds.contains(&"orphan_rule_tag") && kinds.contains(&"suppression_hack") && kinds.contains(&"monolith") && kinds.contains(&"stale_todo"), "got: {findings:?}");
+            assert_eq!(findings.iter().filter(|f| f["kind"] == "suppression_hack").count(), 2);
+            assert_eq!(extract_rule_citations("Applied [R1] and verified [R42] ([R1] again)"), vec![1, 42]);
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 }
 

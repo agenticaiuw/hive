@@ -1,0 +1,357 @@
+import AppKit
+import Foundation
+import SwiftUI
+// MARK: - Approvals (the floating guard, and Needs you)
+
+// One thing waiting on you: a rescue (jump to the app, then Done) or a one-way door (approve once, or deny).
+struct ApprovalCard: View {
+    let a: ApprovalItem
+    @ObservedObject var s: IdeStore
+    @State private var comment = ""
+    @State private var sending = false
+    @State private var expanded = false
+
+    private func send(_ action: String) {
+        let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sending && (action != "comment" || !note.isEmpty) else { return }
+        sending = true
+        Task {
+            if await s.decide(a, action: action, comment: note) { comment = "" }
+            sending = false
+        }
+    }
+
+    var body: some View {
+        let task = s.tasks.first { $0.id == a.taskId }
+        let detail = [a.detail ?? "", a.targetUrl, a.targetApp].first { !$0.isEmpty }
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Tag(text: task?.harness ?? "Hive")
+                if let project = task?.project, !project.isEmpty { Tag(text: project) }
+                Spacer(minLength: 4)
+                Tag(text: a.rescue ? "Needs you" : "One-way door", color: Ink.honey, fill: Ink.honeyBg)
+            }
+            Text(a.taskTitle.isEmpty ? task?.title ?? "Hive" : a.taskTitle).font(inter(14, .semibold)).lineLimit(2)
+            if s.deferredApprovals.contains(a.id) {
+                Button("Review") { s.deferredApprovals.remove(a.id) }.buttonStyle(Pill())
+            } else {
+                Text(a.summary).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                if let detail {
+                    DisclosureGroup("Details", isExpanded: $expanded) {
+                        ScrollView { Text(detail).font(mono(11.5)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(height: 110).padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
+                    }.font(inter(12)).foregroundStyle(Ink.muted)
+                }
+                if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
+                    Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
+                }
+                HStack(spacing: 8) {
+                    Button(a.rescue ? "Done" : "Approve once") { send("approve") }.buttonStyle(Pill(primary: true))
+                    Button(a.rescue ? "Dismiss" : "Deny") { send("deny") }.buttonStyle(Pill())
+                    Button("Later") {
+                        s.deferredApprovals.insert(a.id)
+                        ApprovalHUD.shared.update(s.approvals)
+                    }.buttonStyle(Pill())
+                }
+                if a.detail != nil {
+                    HStack {
+                        Field(prompt: "Steer this task…", text: $comment) { send("comment") }
+                        Button("Send") { send("comment") }.buttonStyle(Pill()).disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }.disabled(sending)
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.strong))
+    }
+}
+
+struct ApprovalStack: View {
+    let items: [ApprovalItem]
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            ForEach(items.prefix(1)) { ApprovalCard(a: $0, s: IdeStore.shared) }
+            if items.count > 1 { Button("\(items.count - 1) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
+        }
+        .frame(width: 380).fixedSize(horizontal: false, vertical: true)
+        .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
+    }
+}
+// Top-right, above every app and without taking focus, whenever something is waiting on you.
+@MainActor
+final class ApprovalHUD {
+    static let shared = ApprovalHUD()
+    private var panel: NSPanel?
+    private var host: FirstClickHostingView<ApprovalStack>?
+
+    func update(_ pending: [ApprovalItem]) {
+        let items = pending.filter { !IdeStore.shared.deferredApprovals.contains($0.id) }
+        guard !items.isEmpty else { panel?.orderOut(nil); return }
+        if let host { host.rootView = ApprovalStack(items: items) } else {
+            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
+            let h = FirstClickHostingView(rootView: ApprovalStack(items: items))
+            p.contentView = h; panel = p; host = h
+        }
+        guard let panel, let host else { return }
+        resize(host.fittingSize)
+        panel.orderFrontRegardless()
+    }
+    func resize(_ size: CGSize) {
+        guard let panel else { return }
+        if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
+    }
+}
+// Nonactivating floating bar showing live work/thinking dialogue and a Take Back button + ⌃⌥⎋ hotkey.
+@MainActor
+final class MacControlIndicator {
+    static let shared = MacControlIndicator()
+    nonisolated static let revokePath = NSHomeDirectory() + "/.hive/control-revoke"
+    private var observer: NSObjectProtocol?
+    private var panel: NSPanel?
+    private var expiry: Timer?
+    private var dismissal: Timer?
+    private var dialogueTimer: Timer?
+    private var globalKeyMon: Any?
+    private var localKeyMon: Any?
+    private var isActive = false
+    private var lastStatusText = "You can use your Mac again"
+
+    nonisolated static func isTakeBackShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        keyCode == 53 && flags.intersection([.control, .option, .command, .shift]) == [.control, .option]
+    }
+
+    nonisolated static func writeRevokeMarker(at path: String = revokePath, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? "\(nowMs)\n".write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func start() {
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("app.hive.mac.control"), object: nil, queue: .main
+        ) { notification in
+            let deadline = (notification.object as? String).flatMap(TimeInterval.init)
+            Task { @MainActor in self.update(deadline) }
+        }
+    }
+
+    func refreshDialogue() {
+        guard isActive else { return }
+        render(active: true, statusText: lastStatusText)
+    }
+
+    func takeBackControl() {
+        Self.writeRevokeMarker()
+        lastStatusText = "You took back control"
+        update(nil, statusText: "You took back control")
+    }
+
+    private func stopMonitors() {
+        dialogueTimer?.invalidate(); dialogueTimer = nil
+        if let m = globalKeyMon { NSEvent.removeMonitor(m); globalKeyMon = nil }
+        if let m = localKeyMon { NSEvent.removeMonitor(m); localKeyMon = nil }
+    }
+
+    private func startMonitors() {
+        stopMonitors()
+        globalKeyMon = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if Self.isTakeBackShortcut(keyCode: e.keyCode, flags: e.modifierFlags) {
+                Task { @MainActor in self?.takeBackControl() }
+            }
+        }
+        localKeyMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if Self.isTakeBackShortcut(keyCode: e.keyCode, flags: e.modifierFlags) {
+                Task { @MainActor in self?.takeBackControl() }
+                return nil
+            }
+            return e
+        }
+        dialogueTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            Task { @MainActor in
+                IdeStore.shared.refreshState()
+                MacControlIndicator.shared.refreshDialogue()
+            }
+        }
+    }
+
+    private func render(active: Bool, statusText: String) {
+        let width: CGFloat = active ? 460 : 360
+        let height: CGFloat = active ? 82 : 54
+        let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                                      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = window
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.isOpaque = false; window.backgroundColor = .clear
+        window.hasShadow = true; window.ignoresMouseEvents = !active
+        window.setContentSize(NSSize(width: width, height: height))
+        if active {
+            let line = IdeStore.shared.activeControlDialogue
+            window.contentView = NSHostingView(rootView:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "cursorarrow").foregroundStyle(Ink.honey)
+                        Text("Hive is using mouse & keyboard")
+                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                        Spacer(minLength: 6)
+                        Button { [weak self] in
+                            self?.takeBackControl()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "hand.raised.fill").font(.system(size: 11, weight: .semibold))
+                                Text("Take back · ⌃⌥⎋").font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.red.opacity(0.88), in: Capsule())
+                        }.buttonStyle(HandPlain())
+                    }
+                    Text(line.isEmpty ? "Working…" : line)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(width: width, height: height)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+            )
+        } else {
+            window.contentView = NSHostingView(rootView:
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(statusText).font(.system(size: 14, weight: .semibold))
+                }.foregroundStyle(Color.green)
+                    .frame(width: width, height: height).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+            )
+        }
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: frame.midX - width / 2, y: frame.maxY - height - 16))
+        }
+        window.orderFrontRegardless()
+    }
+
+    private func update(_ deadline: TimeInterval?, statusText: String = "You can use your Mac again") {
+        expiry?.invalidate(); dismissal?.invalidate()
+        let active = deadline.map { $0 > Date().timeIntervalSince1970 } ?? false
+        isActive = active
+        if active {
+            lastStatusText = "You can use your Mac again"
+            startMonitors()
+        } else {
+            stopMonitors()
+        }
+        render(active: active, statusText: statusText)
+        if let deadline, active {
+            expiry = Timer.scheduledTimer(withTimeInterval: max(0.1, deadline - Date().timeIntervalSince1970), repeats: false) { _ in
+                Task { @MainActor in self.update(nil) }
+            }
+        } else {
+            dismissal = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { _ in
+                Task { @MainActor in self.panel?.orderOut(nil) }
+            }
+        }
+    }
+}
+
+// Built-in floating prompt when a newer Hive.app is installed on disk, matching the Mac control overlay.
+@MainActor
+final class AppUpdateIndicator {
+    static let shared = AppUpdateIndicator()
+    private var panel: NSPanel?
+    private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var dismissedVersion = ""
+    private var shownVersion = ""
+
+    nonisolated static func pendingVersion(running: String, disk: String, dismissed: String) -> String? {
+        let r = running.trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = disk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !r.isEmpty, !d.isEmpty, d != r, d != dismissed else { return nil }
+        return d
+    }
+
+    nonisolated static func readBundleVersion(at appPath: String) -> String {
+        let plist = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: plist) else { return "" }
+        return (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) ?? ""
+    }
+
+    func start() {
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        guard bundlePath == HiveInstance.installedApp else { return }
+        let running = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        let check: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
+            if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
+                self.show(version: version)
+            } else if disk == running {
+                self.hide()
+            }
+        }
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("app.hive.mac.update"), object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            Task { @MainActor in check() }
+        }
+        check()
+    }
+
+    private func show(version: String) {
+        guard shownVersion != version || panel?.isVisible != true else { return }
+        shownVersion = version
+        let window = panel ?? NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 56),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        panel = window
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.isOpaque = false; window.backgroundColor = .clear
+        window.hasShadow = true; window.ignoresMouseEvents = false
+        window.contentView = NSHostingView(rootView:
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Ink.honey)
+                Text("Hive \(version) is ready").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                Spacer(minLength: 4)
+                Button("Later") { [weak self] in
+                    self?.dismissedVersion = version
+                    self?.hide()
+                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
+                Button("Update & Relaunch") { [weak self] in
+                    self?.relaunch()
+                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
+                    .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())
+            }.padding(.horizontal, 14)
+                .frame(width: 420, height: 56).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+        )
+        if let screen = NSScreen.main {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: frame.midX - 210, y: frame.maxY - 72))
+        }
+        window.orderFrontRegardless()
+    }
+
+    private func hide() {
+        shownVersion = ""
+        panel?.orderOut(nil)
+    }
+
+    private func relaunch() {
+        hide()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-g", "-n", HiveInstance.installedApp, "--args", "--replace", "--background"]
+        try? p.run()
+    }
+}

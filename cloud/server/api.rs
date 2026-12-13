@@ -119,6 +119,45 @@ fn ok_or(r: Result<Value, String>, code: u16) -> Res {
     }
 }
 
+fn audit_folder(hive: &Hive, folder: &str, project: &str) -> Option<String> {
+    let f = folder.trim();
+    if !f.is_empty() && std::path::Path::new(f).is_dir() {
+        return Some(f.into());
+    }
+    let p = project.trim();
+    if !p.is_empty() {
+        if let Some(path) = hive.db.get("select path from projects where lower(slug)=lower(?) and trim(path)!=''", args!(p))
+            .map(|r| s(&r["path"])).filter(|x| std::path::Path::new(x).is_dir())
+        {
+            return Some(path);
+        }
+        if let Ok(d) = hive.project_dir(p) {
+            if d.is_dir() { return Some(d.to_string_lossy().into_owned()); }
+        }
+    }
+    if let Some(r) = hive.repo.as_deref().filter(|r| r.is_dir()) {
+        return Some(r.to_string_lossy().into_owned());
+    }
+    hive.db.all("select path from projects where trim(path)!='' order by updated desc limit 5", &[])
+        .into_iter().map(|r| s(&r["path"])).find(|x| std::path::Path::new(x).is_dir())
+}
+
+fn all_active_rules(hive: &Hive) -> Vec<Value> {
+    hive.db.all("select * from rules where active=1 order by id", &[])
+}
+
+fn enrich_rules(hive: &Hive, rows: Vec<Value>, folder: &str, project: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = rows.into_iter().map(ops::hydrate_rule).collect();
+    let mut refs_map = audit_folder(hive, folder, project)
+        .map(|dir| hive_protocol::rules::scan_rule_refs(&dir, &out).0)
+        .unwrap_or_default();
+    for r in &mut out {
+        let rid = r["id"].as_i64().unwrap_or(0);
+        r["code_refs"] = json!(refs_map.remove(&rid).unwrap_or_default());
+    }
+    out
+}
+
 fn safe_origin_and_host(req: &Req) -> bool {
     if let Some(host) = req.headers.get("host").map(String::as_str).filter(|h| !h.is_empty()) {
         let name = match host.strip_prefix('[') {
@@ -330,7 +369,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "planner_usage": hive.db.usage_for(0), "locks": hive.locks(), "now": now(),
                 "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),
-                "instructions": [],
+                "rules": enrich_rules(hive, all_active_rules(hive), "", ""),
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
                 "notes": ops::list_objects(hive, "note", "", "", "", 120),
                 "object_kinds": ops::object_kinds_summary(hive),
@@ -390,7 +429,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                     let title = s(&item["title"]).trim().to_string();
                     if title.is_empty() { continue; }
                     let mut m = item.clone();
-                    for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "replaces"] {
+                    for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "replaces", "depends_on"] {
                         if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); }
                     }
                     if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
@@ -440,10 +479,6 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view(hive, id(2), &s(&b["html"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
         ("GET", ["api", "sessions"]) => Res::json(&json!(ops::list_sessions(hive))),
         ("POST", ["api", "sessions"]) => ok_or(hive.start_direct_session(&b), 400),
-        ("GET", ["api", "instructions"]) => Res::json(&json!(ops::list_instructions(hive, req.q("folder"), req.q("project"), req.q("session"), req.q("status")))),
-        ("POST", ["api", "instructions"]) => ok_or(ops::add_instruction(hive, &s(&b["text"]), &s(&b["folder"]), &s(&b["project"]), &s(&b["session"]), &s(&b["harness"])), 400),
-        ("PATCH", ["api", "instructions", _]) => ok_or(ops::update_instruction(hive, id(2), &s(&b["status"]), &s(&b["note"])), 400),
-        ("DELETE", ["api", "instructions", _]) => { hive.db.run("delete from instructions where id=?", args!(id(2))); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "addons", "marketplace"]) => Res::json(&ops::search_addons(req.q("q"))),
         ("POST", ["api", "addons", "install"]) => ok_or(ops::install_addon(hive, &s(&b["slug"])), 400),
         ("GET", ["api", "voice", "status"]) => Res::json(&ops::voice_status(hive)),
@@ -492,7 +527,56 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"commit": hive.version, "changes": changes}))
         }
         ("GET", ["api", "log"]) => Res::json(&json!(hive.db.all("select * from log where id > ? and (?=0 or request_id=?) order by id desc limit ?", args!(id_q(&req, "after"), id_q(&req, "request"), id_q(&req, "request"), req.q("limit").parse::<i64>().unwrap_or(300))))),
-        ("GET", ["api", "rules"]) => Res::json(&json!(if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { hive.db.all("select * from rules where active=1 order by id", &[]) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) })),
+        ("GET", ["api", "rules"]) => {
+            let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) {
+                all_active_rules(hive)
+            } else {
+                ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project"))
+            };
+            Res::json(&json!(enrich_rules(hive, base, req.q("folder"), req.q("project"))))
+        }
+        ("GET", ["api", "rules", "orphans"]) => {
+            let all_rules = hive.db.all("select id, active, when_json from rules order by id", &[]);
+            let orphans = audit_folder(hive, req.q("folder"), req.q("project"))
+                .map(|dir| hive_protocol::rules::scan_rule_refs(&dir, &all_rules).1)
+                .unwrap_or_default();
+            Res::json(&json!(orphans))
+        }
+        ("POST", ["api", "rules", _, "override"]) => ok_or(ops::override_rule(hive, id(2)), 404),
+        ("POST", ["api", "audit", "intent"]) => {
+            let req_folder = s(&b["folder"]);
+            if !req_folder.trim().is_empty() && !std::path::Path::new(req_folder.trim()).is_dir() {
+                return Res::err(400, "Folder does not exist.");
+            }
+            let folder = audit_folder(hive, &req_folder, &s(&b["project"])).unwrap_or_default();
+            let active_ids: Vec<i64> = hive.db.all("select id from rules where active=1 order by id", &[])
+                .into_iter().filter_map(|r| r["id"].as_i64()).collect();
+            let findings = if folder.is_empty() { vec![] } else { hive_protocol::rules::intent_audit(&folder, &active_ids) };
+            let scope = if folder.is_empty() { String::new() } else { format!("folder:{}", hive_protocol::canonical_folder(&folder)) };
+            let mut counts = serde_json::Map::new();
+            for f in &findings {
+                let k = s(&f["kind"]);
+                let n = counts.get(&k).and_then(Value::as_i64).unwrap_or(0) + 1;
+                counts.insert(k, json!(n));
+            }
+            let mut obj = json!({
+                "kind": "intent_audit",
+                "scope": scope,
+                "status": if findings.is_empty() { "clean" } else { "open" },
+                "title": format!("Intent audit: {} finding{}", findings.len(), if findings.len() == 1 { "" } else { "s" }),
+                "data": {
+                    "folder": folder,
+                    "total": findings.len(),
+                    "counts": counts,
+                    "findings": findings.iter().take(200).cloned().collect::<Vec<_>>(),
+                }
+            });
+            if let Some(eid) = hive.db.get("select id from objects where kind='intent_audit' and lower(scope)=lower(?) order by updated desc limit 1", args!(scope)).and_then(|r| r["id"].as_i64()) {
+                obj["id"] = json!(eid);
+            }
+            let _ = ops::put_object(hive, &obj);
+            Res::json(&json!({"ok": true, "folder": folder, "findings": findings}))
+        }
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
         ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
@@ -1334,9 +1418,9 @@ mod tests {
         let pres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &pointed.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
         let prules = pres["rules"].as_array().unwrap();
         assert!(prules.iter().any(|r| r["scope"] == "app:Calendar") && prules.iter().any(|r| r["scope"] == "site:docs.google.com"), "pointed request must match app: and site: rules from context.url, got: {prules:?}");
-        // Unified Tasks: legacy POST /api/instructions never spawns raw-prompt cards; active agent batch POST /api/tasks creates multiple session-isolated tasks that track cleanly until all finish.
-        let _ = ops::add_instruction(&hive, "Raw prompt should not create task", "/tmp/proj", "proj", "sess-raw", "antigravity").unwrap();
-        assert!(ops::session_tasks(&hive, "sess-raw", false).is_empty(), "POST /api/instructions must never auto-create raw-prompt task cards");
+        // Legacy /api/instructions CRUD routes are removed; active agent batch POST /api/tasks creates multiple session-isolated tasks that track cleanly until all finish.
+        assert_eq!(handle(&hive, req("GET", "/api/instructions", &[], &[("authorization", &auth)], &[], "127.0.0.1")).status, 404);
+        assert_eq!(handle(&hive, req("POST", "/api/instructions", &[], &[("authorization", &auth)], br#"{"text":"legacy"}"#, "127.0.0.1")).status, 404);
         let batch = json!({"agent":"antigravity:sess-a","project":"proj","mode":"external","nodes":["mac"],"tasks":[{"title":"Unify tasks and instructions","quote":"wtf is instruction and task"},{"title":"Support multi-task prompts","quote":"instruct many tasks in one prompt"}]});
         let bres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/tasks", &[], &[("authorization", &auth)], &batch.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
         let bids: Vec<i64> = bres["ids"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
@@ -1419,6 +1503,70 @@ mod tests {
         // Subsequent immediate poll sees zero unread messages (already marked seen=1).
         let empty_v: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/inbox", &[("task", &wait_tid.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
         assert!(empty_v["messages"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end() {
+        let (hive, state) = test_hive("tricorder-audit", true);
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let repo = state.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+        git(&["init", "-q"]);
+        let tag_prefix = concat!("@hive-rule", ":");
+        std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R1 keep\n// {tag_prefix}R999 missing\nfn main() {{}}\n")).unwrap();
+        std::fs::write(repo.join("README.md"), "# Demo\nTODO: clean me\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+        let rid = ops::add_rule(&hive, "Keep main lean", "lean", "").unwrap();
+        ops::set_rule_meta(&hive, rid, "", &json!({"path_glob":"src/*.rs"}));
+        let repo_s = repo.to_string_lossy().to_string();
+        let call = |m: &str, p: &str, q: &[(&str, &str)], body: Value| {
+            let bytes = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+            let r = handle(&hive, req(m, p, q, &[("authorization", &auth)], &bytes, "127.0.0.1"));
+            (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+        };
+
+        // Override increments and flips noisy once threshold is hit.
+        let (st1, o1) = call("POST", &format!("/api/rules/{rid}/override"), &[], Value::Null);
+        assert_eq!((st1, o1["ok"].clone(), o1["overrides"].clone(), o1["noisy"].clone()), (200, json!(true), json!(1), json!(false)));
+        let (st2, o2) = call("POST", &format!("/api/rules/{rid}/override"), &[], Value::Null);
+        assert_eq!((st2, o2["overrides"].clone(), o2["noisy"].clone()), (200, json!(2), json!(true)));
+
+        // GET /api/rules?folder=... returns code_refs, overrides, noisy.
+        let (rs_st, rs_v) = call("GET", "/api/rules", &[("folder", &repo_s)], Value::Null);
+        assert_eq!(rs_st, 200);
+        let r1 = rs_v.as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap();
+        assert_eq!((r1["overrides"].clone(), r1["noisy"].clone()), (json!(2), json!(true)));
+        let refs = r1["code_refs"].as_array().unwrap();
+        assert!(refs.iter().any(|c| c["kind"] == "tag" && c["path"] == "src/main.rs" && c["line"] == 1));
+        assert!(refs.iter().any(|c| c["kind"] == "glob" && c["path"] == "src/main.rs" && c["line"] == 0));
+
+        // GET /api/rules/orphans reports dangling @hive-rule:R999.
+        let (os_st, os_v) = call("GET", "/api/rules/orphans", &[("folder", &repo_s)], Value::Null);
+        assert_eq!(os_st, 200);
+        let orphans = os_v.as_array().unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!((orphans[0]["rule_id"].clone(), orphans[0]["line"].clone()), (json!(999), json!(2)));
+
+        // GET /api/state includes enriched rules when a project folder is configured.
+        ops::upsert_project_full(&hive, Actor::owner(), "demo", "Demo", "", None, Some(&repo_s), None).unwrap();
+        let (st_code, state_v) = call("GET", "/api/state", &[], Value::Null);
+        assert_eq!(st_code, 200);
+        let st_rule = state_v["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap();
+        assert_eq!(st_rule["noisy"], true);
+        assert!(!st_rule["code_refs"].as_array().unwrap().is_empty());
+
+        // POST /api/audit/intent runs static audit and persists summary into objects(kind="intent_audit").
+        let (au_st, au_v) = call("POST", "/api/audit/intent", &[], json!({"folder": repo_s}));
+        assert_eq!((au_st, au_v["ok"].clone()), (200, json!(true)));
+        let findings = au_v["findings"].as_array().unwrap();
+        assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag") && findings.iter().any(|f| f["kind"] == "stale_todo"));
+        let saved = ops::list_objects(&hive, "intent_audit", "", "", "", 10);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["data"]["total"], json!(findings.len()));
         std::fs::remove_dir_all(state).ok();
     }
 }

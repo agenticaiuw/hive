@@ -4,8 +4,13 @@ set -eu
 cd "$(dirname "$0")/../.."
 testdir=$(mktemp -d)
 trap 'rm -rf "$testdir"' EXIT
-sed '/^@main$/d' automation/desktop/mac/HiveIDE.swift > "$testdir/ChatTests.swift"
-cat >> "$testdir/ChatTests.swift" <<'SWIFT'
+for f in automation/desktop/mac/*.swift; do
+    sed '/^@main$/d' "$f" > "$testdir/$(basename "$f")"
+done
+cat > "$testdir/ChatTests.swift" <<'SWIFT'
+import AppKit
+import Foundation
+
 @main
 struct ChatTests {
     @MainActor static func main() {
@@ -170,5 +175,5 @@ struct ChatTests {
     }
 }
 SWIFT
-swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir/ChatTests.swift" -o "$testdir/chat-tests"
+swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 "$testdir/chat-tests"

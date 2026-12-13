@@ -883,7 +883,7 @@ mod p2p {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 mod ui {
     pub const MAX_ITEMS: usize = 200;
 
@@ -1202,7 +1202,12 @@ mod daemon_guard {
         fn getppid() -> i32;
     }
 
-    pub struct Lock(#[allow(dead_code)] File);
+    pub struct Lock(File);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            let _ = &self.0;
+        }
+    }
 
     fn try_lock(file: &File) -> bool {
         unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
