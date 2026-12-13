@@ -394,11 +394,6 @@ public sealed partial class MainWindow {
         if (await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" }) == null) SetStatus(_lastFailure);
         await RefreshStateAsync();
     }
-    private async Task OrganizeNotesAsync() {
-        var notes = string.Join("\n", _notes.Where(n => n.Status == "open").Select(n => "- " + Regex.Replace(n.Text, @"\s+", " ")));
-        if (await AskHiveAsync("Organize my Idea Space notes: cluster related ideas, surface connections, and save the result as structured Hive objects. Don't delete or edit my notes.\n\n" + notes) <= 0) { SetStatus(_lastFailure); return; }
-        SetStatus("Hive is organizing your notes…"); _noteTimer.Start();
-    }
 
     private void RenderPage() {
         _pageStack.Children.Clear();
@@ -528,7 +523,7 @@ public sealed partial class MainWindow {
                         var copy = Pill("Copy", () => { Clipboard.SetText(body); SetStatus("Copied"); return Task.CompletedTask; });
                         copy.Margin = new(0, 0, 8, 0); acts.Children.Add(copy);
                     }
-                    if (o.HasView) acts.Children.Add(Pill("Open view", () => { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}/api/objects/{o.Id}/view?key={Uri.EscapeDataString(c.Token)}"); return Task.CompletedTask; }));
+                    if (o.HasView) acts.Children.Add(Pill("Open view", () => { OpenAuthed($"/api/objects/{o.Id}/view"); return Task.CompletedTask; }));
                     var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; RenderPage(); } });
                     del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
                     var title = o.Title.Length > 0 ? o.Title : $"#{o.Id}";
@@ -545,7 +540,7 @@ public sealed partial class MainWindow {
                 if (rows.Children.Count > 0) rows.Children.Add(Hair());
                 var sure = _confirmApp == a.Slug;
                 var acts = Row(0, 0, 0, 0);
-                acts.Children.Add(Pill("Open", () => { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}/app/{a.Slug}?key={Uri.EscapeDataString(c.Token)}"); return Task.CompletedTask; }, true));
+                acts.Children.Add(Pill("Open", () => { OpenAuthed($"/app/{a.Slug}"); return Task.CompletedTask; }, true));
                 var del = Remove(sure, "Remove app", async () => { if (sure) { _confirmApp = ""; await ApiAsync("DELETE", $"/api/apps/{a.Slug}"); await RefreshStateAsync(); } else { _confirmApp = a.Slug; RenderPage(); } });
                 del.Margin = new(8, 0, 0, 0); del.VerticalAlignment = VerticalAlignment.Center; acts.Children.Add(del);
                 rows.Children.Add(Listing(a.Title.Length > 0 ? a.Title : a.Slug, a.Description, acts));

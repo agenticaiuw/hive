@@ -36,26 +36,39 @@ extension IdeStore {
         return at <= 0 ? "" : m < 1 ? "now" : m < 60 ? "\(m)m" : m < 1440 ? "\(m / 60)h" : "\(m / 1440)d"
     }
 
-    func refreshWorkspace() {
-        guard inFolder, FileManager.default.fileExists(atPath: activeCwd) else { return }
-        let cwd = activeCwd, pe = loginPath, sel = selectedChange, me = self
+    func refreshWorkspace(force: Bool = true) {
+        guard inFolder, FileManager.default.fileExists(atPath: activeCwd), !pollingWorkspace else { return }
+        if !force, Date().timeIntervalSince(lastWorkspaceRefresh) < (showRight || local?.process != nil ? 9 : 15) { return }
+        pollingWorkspace = true; lastWorkspaceRefresh = Date()
+        let cwd = activeCwd, pe = loginPath, sel = selectedChange, needFiles = force || files.isEmpty || rightTab == 1, me = self
         Task.detached {
-            let (_, stOut) = Self.runSync("/bin/sh", ["-c", "git status --porcelain=v1 -b 2>/dev/null || true"], cwd: cwd, pathEnv: pe)
+            let git = Self.findCli("git", pathEnv: pe) ?? "/usr/bin/git"
+            let (_, stOut) = Self.runSync(git, ["status", "--porcelain=v1", "-b"], cwd: cwd, pathEnv: pe)
             var br = ""; var ch: [(String, String)] = []
             for l in stOut.split(separator: "\n") {
                 if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
                 else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
             }
-            let dc = sel.map { "d=$(git diff --no-color HEAD -- '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null); [ -n \"$d\" ] && printf '%s' \"$d\" || sed -n '1,250p' '\($0.replacingOccurrences(of: "'", with: "'\\''"))' 2>/dev/null | sed 's/^/+ /'" } ?? "git diff --no-color | head -c 100000"
-            let (_, diff) = Self.runSync("/bin/sh", ["-c", dc], cwd: cwd, pathEnv: pe)
-            let (_, fls) = Self.runSync("/bin/sh", ["-c", "(git ls-files --cached --others --exclude-standard 2>/dev/null || find . -maxdepth 3 -not -path '*/.*' -not -path './target/*' | sed 's|^./||') | head -n 300"], cwd: cwd, pathEnv: pe)
-            let (fBr, fCh, fFl) = (br, ch, fls.split(separator: "\n").map(String.init))
-            await MainActor.run {
-                guard me.inFolder, me.activeCwd == cwd, me.selectedChange == sel else { return }
-                if !fCh.isEmpty && (!me.gitChanges.elementsEqual(fCh, by: ==) || me.diffText != diff) {
-                    me.showRight = true; me.rightTab = 0
+            let diff: String = {
+                if let sel {
+                    let (ok, d) = Self.runSync(git, ["diff", "--no-color", "HEAD", "--", sel], cwd: cwd, pathEnv: pe)
+                    if ok && !d.isEmpty { return String(d.prefix(100_000)) }
+                    return (try? String(contentsOfFile: (cwd as NSString).appendingPathComponent(sel), encoding: .utf8))?.split(separator: "\n", omittingEmptySubsequences: false).prefix(250).map { "+ \($0)" }.joined(separator: "\n") ?? ""
                 }
-                me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; me.files = fFl
+                return ch.isEmpty ? "" : String(Self.runSync(git, ["diff", "--no-color"], cwd: cwd, pathEnv: pe).1.prefix(100_000))
+            }()
+            let fFl: [String]? = {
+                guard needFiles else { return nil }
+                let (ok, ls) = Self.runSync(git, ["ls-files", "--cached", "--others", "--exclude-standard"], cwd: cwd, pathEnv: pe)
+                if ok { return ls.split(separator: "\n").prefix(300).map(String.init) }
+                return Self.runSync("/usr/bin/find", [".", "-maxdepth", "3", "-not", "-path", "*/.*", "-not", "-path", "./target/*"], cwd: cwd, pathEnv: pe).1.split(separator: "\n").prefix(300).map { $0.hasPrefix("./") ? String($0.dropFirst(2)) : String($0) }
+            }()
+            let (fBr, fCh) = (br, ch)
+            await MainActor.run {
+                me.pollingWorkspace = false
+                guard me.inFolder, me.activeCwd == cwd, me.selectedChange == sel else { return }
+                if !fCh.isEmpty && (!me.gitChanges.elementsEqual(fCh, by: ==) || me.diffText != diff) { me.showRight = true; me.rightTab = 0 }
+                me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; if let fFl { me.files = fFl }
             }
         }
     }
@@ -578,6 +591,15 @@ extension IdeStore {
     private static var notesCacheURL: URL { URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/notes-cache.json") }
     private static var notesQueueURL: URL { URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/notes-queue.json") }
 
+    private static func writeJson(_ obj: Any, to url: URL) {
+        guard let b = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? b.write(to: url, options: .atomic)
+    }
+    private static func noteTitle(_ text: String) -> String {
+        String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+    }
+
     func loadNotesCache() {
         guard notes.isEmpty, let data = try? Data(contentsOf: Self.notesCacheURL),
               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
@@ -588,20 +610,14 @@ extension IdeStore {
             ["id": n.id, "kind": "note", "scope": n.scope, "status": n.status, "title": n.title, "updated": n.updated,
              "data": ["text": n.text, "task_id": n.taskId, "request_id": n.requestId]]
         }
-        if let b = try? JSONSerialization.data(withJSONObject: rows) {
-            try? FileManager.default.createDirectory(at: Self.notesCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? b.write(to: Self.notesCacheURL, options: .atomic)
-        }
+        Self.writeJson(rows, to: Self.notesCacheURL)
     }
     private func loadNoteQueue() -> [[String: Any]] {
         (try? Data(contentsOf: Self.notesQueueURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
     }
     private func saveNoteQueue(_ q: [[String: Any]]) {
         if q.isEmpty { try? FileManager.default.removeItem(at: Self.notesQueueURL); return }
-        if let b = try? JSONSerialization.data(withJSONObject: q) {
-            try? FileManager.default.createDirectory(at: Self.notesQueueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? b.write(to: Self.notesQueueURL, options: .atomic)
-        }
+        Self.writeJson(q, to: Self.notesQueueURL)
     }
     func hasPendingOfflineNotes() -> Bool { !loadNoteQueue().isEmpty }
     func mergeServerNotes(_ server: [ObjectItem]) -> [ObjectItem] {
@@ -622,7 +638,7 @@ extension IdeStore {
         var rest: [[String: Any]] = []
         for op in q {
             let act = op["op"] as? String ?? "", id = (op["id"] as? NSNumber)?.intValue ?? 0, txt = op["text"] as? String ?? ""
-            let title = String((txt.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+            let title = Self.noteTitle(txt)
             var ok = false
             if act == "create" {
                 if let r = await api("POST", "/api/objects", body: ["kind": "note", "scope": op["scope"] as? String ?? "", "status": "open", "title": title, "data": ["text": txt]]) as? [String: Any],
@@ -642,7 +658,7 @@ extension IdeStore {
     }
     func persistNote(id: Int?, text: String, selectIfCreated: Bool) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
+        let title = Self.noteTitle(text)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if let id {
             let ex = notes.first { $0.id == id }
@@ -820,7 +836,7 @@ extension IdeStore {
     func saveNote(_ draft: String) async -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return true }
-        let title = String(text.prefix { $0 != "\n" }.prefix(240))
+        let title = Self.noteTitle(text)
         let saved = await api("POST", "/api/objects", body: ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]) != nil
         refreshState(); return saved
     }

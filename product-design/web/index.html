@@ -974,13 +974,6 @@ async function openNote(id) {
   }
   tid ? go('chat', tid) : go('chat', 0, 'chat');
 }
-async function organize(btn) {
-  const open = (state.notes || []).filter(o => o.status === 'open');
-  btn.disabled = true;
-  await api('/api/requests', { text: `Organize my Idea Space: cluster these ${open.length} open notes (Hive objects of kind "note"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n${open.map(o => `- #${o.id} ${noteText(o)}`).join('\n')}`, node: 'dashboard' })
-    .then(() => note('Hive is organizing your ideas. Follow it under Agents.'), e => note(e.message));
-  tick();
-}
 const newAgent = folder => go('chat', 0, 'chat').then(() => $(folder ? '#s-folder' : '#prompt').focus());
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
@@ -1286,7 +1279,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, organize, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, reinstallServer, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

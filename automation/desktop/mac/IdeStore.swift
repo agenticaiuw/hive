@@ -132,6 +132,8 @@ final class IdeStore: ObservableObject {
     private var pollingState = false
     private var pollingProviders = false
     private var pollingChat: Int?? = nil
+    var pollingWorkspace = false
+    var lastWorkspaceRefresh: Date = .distantPast
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
     private var rawActive = false
@@ -212,10 +214,10 @@ final class IdeStore: ObservableObject {
                 me.refreshProviders()
             }
         }
-        refreshState(); refreshChat(); refreshWorkspace()
+        refreshState(); refreshChat()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
-            Task { @MainActor in me.refreshState(); me.refreshChat(); if me.inFolder { me.refreshWorkspace() } }
+            Task { @MainActor in me.refreshState(); me.refreshChat(); if me.inFolder { me.refreshWorkspace(force: false) } }
         }
     }
 
@@ -231,10 +233,24 @@ final class IdeStore: ObservableObject {
         return dirs.map { ($0 as NSString).appendingPathComponent(name) }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    // One of Hive's small JSON files in ~/.config/hive (node, status, …); empty when missing.
+    private nonisolated static let configLock = NSLock()
+    private nonisolated(unsafe) static var configCache: [String: (mtime: Date, size: Int, json: [String: Any])] = [:]
+
+    // One of Hive's small JSON files in ~/.config/hive (node, status, …), cached by mtime/size; empty when missing.
     nonisolated static func config(_ name: String) -> [String: Any] {
-        guard let d = try? Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/\(name).json")),
+        let path = NSHomeDirectory() + "/.config/hive/\(name).json"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let mtime = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.intValue else {
+            configLock.lock(); configCache.removeValue(forKey: name); configLock.unlock()
+            return [:]
+        }
+        configLock.lock()
+        if let hit = configCache[name], hit.mtime == mtime, hit.size == size { configLock.unlock(); return hit.json }
+        configLock.unlock()
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+        configLock.lock(); configCache[name] = (mtime, size, j); configLock.unlock()
         return j
     }
 
@@ -271,7 +287,7 @@ final class IdeStore: ObservableObject {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
-    func refreshAll() { refreshProviders(); refreshState(); refreshChat(); refreshWorkspace() }
+    func refreshAll() { refreshProviders(); refreshState(); refreshChat(); if inFolder { refreshWorkspace() } }
 
     func applyAccounts(_ v: Any?) {
         guard let j = v as? [String: Any], let arr = j["accounts"] as? [[String: Any]] else { return }

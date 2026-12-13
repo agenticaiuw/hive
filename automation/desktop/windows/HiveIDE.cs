@@ -148,10 +148,8 @@ public sealed partial class MainWindow : Window {
         IcoFolder = "M1.8,4.2 A1,1 0 0 1 2.8,3.2 H6 L7.4,4.8 H13.2 A1,1 0 0 1 14.2,5.8 V11.8 A1,1 0 0 1 13.2,12.8 H2.8 A1,1 0 0 1 1.8,11.8 Z",
         IcoPlus = "M8,3.5 V12.5 M3.5,8 H12.5", IcoUp = "M8,13 V3 M3.5,7.5 L8,3 L12.5,7.5", IcoClose = "M4,4 L12,12 M12,4 L4,12",
         IcoOptions = "M2,5 H9 M12,5 H14 M2,11 H4 M7,11 H14 M9,5 A1.5,1.5 0 1 1 12,5 A1.5,1.5 0 1 1 9,5 Z M4,11 A1.5,1.5 0 1 1 7,11 A1.5,1.5 0 1 1 4,11 Z",
-        IcoPane = "M2.8,3 H13.2 A1.2,1.2 0 0 1 14.4,4.2 V11.8 A1.2,1.2 0 0 1 13.2,13 H2.8 A1.2,1.2 0 0 1 1.6,11.8 V4.2 A1.2,1.2 0 0 1 2.8,3 Z M10,3 V13",
-        IcoTerminal = "M2.5,4 L6.5,8 L2.5,12 M8,12.5 H13.5", IcoRight = "M6,3.5 L10.5,8 L6,12.5", IcoDown = "M3.5,6 L8,10.5 L12.5,6", IcoCheck = "M3,8.5 L6.5,12 L13,4.5",
+        IcoRight = "M6,3.5 L10.5,8 L6,12.5", IcoDown = "M3.5,6 L8,10.5 L12.5,6", IcoCheck = "M3,8.5 L6.5,12 L13,4.5",
         IcoBoard = "M2.3,4.3 L3.6,5.6 L5.9,3.3 M2.3,10.3 L3.6,11.6 L5.9,9.3 M8.5,4.5 H13.7 M8.5,10.5 H13.7",
-        IcoApps = "M2.5,2.5 H6.5 V6.5 H2.5 Z M9.5,2.5 H13.5 V6.5 H9.5 Z M2.5,9.5 H6.5 V13.5 H2.5 Z M9.5,9.5 H13.5 V13.5 H9.5 Z",
         IcoCamera = "M2.2,5.2 H5 L6.2,3.4 H9.8 L11,5.2 H13.8 A1.2,1.2 0 0 1 15,6.4 V12.4 A1.2,1.2 0 0 1 13.8,13.6 H2.2 A1.2,1.2 0 0 1 1,12.4 V6.4 A1.2,1.2 0 0 1 2.2,5.2 Z M8,7 A2.2,2.2 0 1 1 8,11.4 A2.2,2.2 0 1 1 8,7 Z";
 
     private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0)),
@@ -401,18 +399,26 @@ public sealed partial class MainWindow : Window {
             _ = Dispatcher.InvokeAsync(() => ApiAsync("POST", "/api/life/sync", new { kind = "life_pulse", @event = e.Mode == PowerModes.Suspend ? "sleep" : "wake", at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }));
     }
 
+    private static readonly object NodeConfLock = new();
+    private static (DateTime Mtime, long Len, (string BaseUrl, string Token)? Conf)? _nodeConfCache;
+
     private static (string BaseUrl, string Token)? LoadNodeConf() {
         try {
             var path = Path.Combine(HomeDir, ".config", "hive", "node.json");
-            if (!File.Exists(path)) return null;
+            var info = new FileInfo(path);
+            if (!info.Exists) { lock (NodeConfLock) _nodeConfCache = null; return null; }
+            var (mtime, len) = (info.LastWriteTimeUtc, info.Length);
+            lock (NodeConfLock) if (_nodeConfCache is { } c && c.Mtime == mtime && c.Len == len) return c.Conf;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var srv = doc.RootElement.GetProperty("server").GetString() ?? "";
             var tok = doc.RootElement.GetProperty("token").GetString() ?? "";
-            return string.IsNullOrEmpty(srv) || string.IsNullOrEmpty(tok) ? null : (srv.StartsWith("http://127.0.0.1:8790", StringComparison.OrdinalIgnoreCase) ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok);
+            (string BaseUrl, string Token)? conf = string.IsNullOrEmpty(srv) || string.IsNullOrEmpty(tok) ? null : (srv.StartsWith("http://127.0.0.1:8790", StringComparison.OrdinalIgnoreCase) ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok);
+            lock (NodeConfLock) _nodeConfCache = (mtime, len, conf);
+            return conf;
         } catch { return null; }
     }
 
-    // Every call re-reads node.json, so a server started or paired meanwhile is used at once; why a call failed feeds the offline banner.
+    // Cached by node.json mtime, so a server started or paired meanwhile is used at once; why a call failed feeds the offline banner.
     private async Task<JsonNode?> ApiAsync(string method, string path, object? body = null, int timeoutSec = 20) {
         var conf = LoadNodeConf(); if (conf == null) { _lastFailure = "This PC isn't connected to a Hive Server yet."; return null; }
         try {
@@ -790,13 +796,13 @@ public sealed partial class MainWindow : Window {
     private async Task RefreshWorkspaceAsync() {
         var (cwd, sel) = (ActiveCwd, _selectedChange);
         var (br, ch, diff, fls) = await Task.Run(() => {
-            var (_, st) = RunGitCmd("status --porcelain=v1 -b", cwd);
+            var (_, st) = RunGitCmd(["status", "--porcelain=v1", "-b"], cwd);
             var b = ""; var c = new List<(string, string)>();
             foreach (var raw in st.Split('\n', StringSplitOptions.RemoveEmptyEntries)) { var l = raw.TrimEnd('\r'); if (l.StartsWith("## ")) b = l[3..].Split("...")[0]; else if (l.Length >= 4) c.Add((l[..2].Trim(), l[3..].Trim())); }
             string d;
-            if (!string.IsNullOrEmpty(sel)) { (_, d) = RunGitCmd($"diff --no-color HEAD -- \"{sel.Replace("\"", "\\\"")}\"", cwd); if (string.IsNullOrWhiteSpace(d)) { var f = Path.Combine(cwd, sel); d = File.Exists(f) ? string.Join("\n", File.ReadLines(f).Take(250).Select(x => "+ " + x)) : ""; } }
-            else { (_, d) = RunGitCmd("diff --no-color", cwd); if (d.Length > 100_000) d = d[..100_000]; }
-            var (okLs, ls) = RunGitCmd("ls-files --cached --others --exclude-standard", cwd);
+            if (!string.IsNullOrEmpty(sel)) { (_, d) = RunGitCmd(["diff", "--no-color", "HEAD", "--", sel], cwd); if (string.IsNullOrWhiteSpace(d)) { var f = Path.Combine(cwd, sel); d = File.Exists(f) ? string.Join("\n", File.ReadLines(f).Take(250).Select(x => "+ " + x)) : ""; } }
+            else { (_, d) = RunGitCmd(["diff", "--no-color"], cwd); if (d.Length > 100_000) d = d[..100_000]; }
+            var (okLs, ls) = RunGitCmd(["ls-files", "--cached", "--others", "--exclude-standard"], cwd);
             var fs = okLs ? ls.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(x => x.TrimEnd('\r')).Take(300).ToList() : Directory.EnumerateFiles(cwd).Select(x => Path.GetFileName(x)).Where(x => x != null).Cast<string>().Take(200).ToList();
             return (b, c, d, fs);
         });
@@ -849,17 +855,27 @@ public sealed partial class MainWindow : Window {
         win.Content = stack; win.ShowDialog(); return Task.CompletedTask;
     }
 
+    private static (bool Ok, string Out) RevertFile(string arg, string cwd) {
+        var r = RunGitCmd(["checkout", "--", arg], cwd);
+        if (r.Ok) return r;
+        var root = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(cwd, arg));
+        if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(full)) { File.Delete(full); return (true, ""); }
+        return r;
+    }
     private async Task RunGitAsync(string op, string arg = "", bool create = false) {
-        string? ps = op switch {
-            "commit" => string.IsNullOrWhiteSpace(arg) ? null : $"git add -A; git commit -m \"{arg.Replace("\"", "\\\"")}\"",
-            "push" => "git push", "pull" => "git pull --rebase", "pr" => "gh pr create --draft --fill",
-            "revert" => string.IsNullOrWhiteSpace(arg) ? null : $"git checkout -- \"{arg}\" 2>$null; if ($LASTEXITCODE -ne 0) {{ Remove-Item -Force \"{arg}\" }}",
-            "checkout" => string.IsNullOrWhiteSpace(arg) ? null : $"git checkout {(create ? "-b " : "")}\"{arg}\"",
-            _ => null
-        };
-        if (ps == null) { SetStatus(op == "commit" ? "Write a commit message first." : op == "revert" ? "Pick a changed file first." : "Nothing to do."); return; }
+        if ((op is "commit" or "revert" or "checkout" && string.IsNullOrWhiteSpace(arg)) || op is not ("commit" or "push" or "pull" or "pr" or "revert" or "checkout")) {
+            SetStatus(op == "commit" ? "Write a commit message first." : op == "revert" ? "Pick a changed file first." : "Nothing to do.");
+            return;
+        }
         var cwd = ActiveCwd; SetStatus($"git {op}…");
-        var (ok, outp) = await Task.Run(() => RunSync("powershell.exe", ["-NoProfile", "-Command", ps], cwd));
+        var (ok, outp) = await Task.Run(() => op switch {
+            "commit" => RunGitCmd(["add", "-A"], cwd) is { Ok: false } add ? add : RunGitCmd(["commit", "-m", arg], cwd),
+            "push" => RunGitCmd(["push"], cwd), "pull" => RunGitCmd(["pull", "--rebase"], cwd),
+            "pr" => RunSync(FindCli("gh") ?? "gh", ["pr", "create", "--draft", "--fill"], cwd),
+            "revert" => RevertFile(arg, cwd), "checkout" => RunGitCmd(create ? ["checkout", "-b", arg] : ["checkout", arg], cwd),
+            _ => (false, "Nothing to do.")
+        });
         var b = outp.Trim().Replace('\n', ' '); if (b.Length > 80) b = b[..80];
         SetStatus($"git {op} {(ok ? "done" : "failed")}: {b}"); await RefreshWorkspaceAsync();
     }
@@ -1170,7 +1186,7 @@ public sealed partial class MainWindow : Window {
             hero.Children.Add(new TextBlock { Text = obj.Quote.Length > 0 ? obj.Quote : obj.Title, FontSize = 14.5, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 22, MaxHeight = 110 });
             if (latest != null) hero.Children.Add(new TextBlock { Text = latest, FontSize = 13.5, Foreground = Honey, TextWrapping = TextWrapping.Wrap, MaxHeight = 80, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 8, 0, 0) });
             if (obj.HasView) {
-                var openHtml = Pill("Open live HTML dashboard", () => { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}/api/tasks/{obj.Id}/view?key={Uri.EscapeDataString(c.Token)}"); return Task.CompletedTask; }, true);
+                var openHtml = Pill("Open live HTML dashboard", () => { OpenAuthed($"/api/tasks/{obj.Id}/view"); return Task.CompletedTask; }, true);
                 openHtml.Margin = new(0, 8, 0, 0); hero.Children.Add(openHtml);
             }
             if (obj.ProofStrip is { Line.Length: > 0 } proof) {
@@ -1214,7 +1230,7 @@ public sealed partial class MainWindow : Window {
         if (_wasWaiting) { var sp = Spinner(); sp.HorizontalAlignment = HorizontalAlignment.Left; sp.Margin = new(0, 2, 0, 16); _chatStack.Children.Add(sp); }
         else if (_log.Count == 0 && _direct) _chatStack.Children.Add(new TextBlock { Text = "Straight to one agent, no Orchestrator", Foreground = Faint, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, Margin = new(0, 48, 0, 0) });
         else if (_log.Count == 0 && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur) {
-            var st = Lbl(cur.Status == "open" ? "Waiting to start…" : char.ToUpperInvariant(cur.Status[0]) + cur.Status[1..], Faint, 13);
+            var st = Lbl(cur.Status == "open" ? "Waiting to start…" : cur.Status.Length > 0 ? char.ToUpperInvariant(cur.Status[0]) + cur.Status[1..] : "", Faint, 13);
             st.HorizontalAlignment = HorizontalAlignment.Center; st.Margin = new(0, 48, 0, 0);
             _chatStack.Children.Add(st);
         }
@@ -1348,7 +1364,7 @@ public sealed partial class MainWindow : Window {
         return dirs.SelectMany(d => exts.Select(e => Path.Combine(d, name + e))).FirstOrDefault(File.Exists);
     }
 
-    private static ProcessStartInfo MakeCliStartInfo(string exe, List<string> args, string cwd) {
+    private static ProcessStartInfo MakeCliStartInfo(string exe, IReadOnlyList<string> args, string cwd) {
         var script = exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || exe.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
         var psi = new ProcessStartInfo { FileName = script ? "cmd.exe" : exe, WorkingDirectory = cwd, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
         if (script) { psi.ArgumentList.Add("/c"); psi.ArgumentList.Add(exe); }
@@ -1356,16 +1372,16 @@ public sealed partial class MainWindow : Window {
         return psi;
     }
 
-    private static (bool Ok, string Out) RunGitCmd(string args, string cwd) => RunSync("git", [], cwd, args);
-    private static (bool Ok, string Out) RunSync(string exe, List<string> args, string cwd, string? raw = null) {
+    private static (bool Ok, string Out) RunGitCmd(IReadOnlyList<string> args, string cwd) => RunSync("git", args, cwd);
+    private static (bool Ok, string Out) RunSync(string exe, IReadOnlyList<string> args, string cwd) {
         try {
-            var psi = raw != null ? new ProcessStartInfo(exe, raw) { WorkingDirectory = cwd, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true } : MakeCliStartInfo(exe, args, cwd);
-            using var p = Process.Start(psi); if (p == null) return (false, "Failed to start process.");
+            using var p = Process.Start(MakeCliStartInfo(exe, args, cwd)); if (p == null) return (false, "Failed to start process.");
             p.StandardInput.Close(); var o = p.StandardOutput.ReadToEndAsync(); var e = p.StandardError.ReadToEndAsync();
             p.WaitForExit(); return (p.ExitCode == 0, o.Result + e.Result);
         } catch (Exception ex) { return (false, ex.Message); }
     }
 
+    private static void OpenAuthed(string path) { if (LoadNodeConf() is { } c) OpenUrl($"{c.BaseUrl}{path}?key={Uri.EscapeDataString(c.Token)}"); }
     private static void OpenUrl(string url) {
         if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
