@@ -681,10 +681,15 @@ fn approval_explains_effects_and_keeps_the_full_script_in_details() {
     assert_eq!(approval["detail"], cmd);
     let summary = s(&approval["summary"]);
     assert!(summary.contains("Run on Mac:") && summary.contains("$HOME/old clips") && summary.contains("Force-push") && !summary.contains("STUDIO"));
-    // Regression: read-only Mail AppleScript reading `sender of m` must NOT trigger outbound-send approval.
+    // Regression: read-only Mail AppleScript reading `sender of m` must NOT trigger outbound-send approval, and reconcile clears stale false-positive & finished-task approvals.
     let read_mail = json!({"command":"osascript -e 'tell application \"Mail\" to return sender of first message of inbox'"});
     let err = hive.tool_inner("mac_shell", &read_mail, 9, 0).unwrap_err();
     assert!(!err.contains("Blocked one-way door"), "read-only Mail sender query falsely blocked: {err}");
+    ops::create_approval(&hive, (0, 9), ("mac_shell", "destructive_shell"), ("Old false positive", "osascript -e 'tell application \"Mail\" to return sender of m'", "h-fp"), ("", ""));
+    let tid = hive.db.run("insert into tasks(request_id,agent_id,title,status,at,updated) values(0,9,'Done task','done',1,1)", &[]);
+    ops::create_approval(&hive, (tid, 9), ("mac_shell", "destructive_shell"), ("Leftover", "rm -rf ~/old", "h-done"), ("", ""));
+    hive.reconcile_statuses();
+    assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["payload_hash"] != "h-fp" && a["payload_hash"] != "h-done"));
 }
 
 #[test]

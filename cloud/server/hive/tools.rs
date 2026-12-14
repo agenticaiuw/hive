@@ -378,7 +378,7 @@ impl Hive {
         }
     }
 
-    fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
+    pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
             let site = s(&a["site"]);
             return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));

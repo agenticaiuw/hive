@@ -120,6 +120,19 @@ impl Hive {
                 self.db.run("update agents set status='done' where id=?", args!(aid));
             } else { self.db.run("update tasks set status='idle' where id=?", args!(tid)); }
         }
+        let ts = now();
+        self.db.run(
+            "update approvals set status='expired', decided_at=? where status='pending' and task_id>0 and exists (select 1 from tasks where id=approvals.task_id and status in ('done','dropped'))",
+            args!(ts),
+        );
+        for a in self.db.all("select id, tool, detail, summary from approvals where status='pending' and action='destructive_shell'", &[]) {
+            let (id, tool, det, sum) = (s(&a["id"]), s(&a["tool"]), s(&a["detail"]), s(&a["summary"]));
+            match Self::classify_one_way_door(&tool, &json!({"command": det})) {
+                None => { self.db.run("update approvals set status='dismissed', decided_at=? where id=? and status='pending'", args!(ts, id)); }
+                Some((_, next)) if next != sum => { self.db.run("update approvals set summary=? where id=? and status='pending'", args!(next, id)); }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
@@ -746,6 +759,7 @@ impl Hive {
             return;
         }
         self.db.run("update tasks set status='dropped', updated=? where id=?", args!(now(), task_id));
+        self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task_id));
         if let Some(a) = self.db.get(
             "select a.id from agents a join tasks t on t.agent_id=a.id where t.id=? and a.task_id=t.id",
             args!(task_id),
@@ -809,6 +823,7 @@ impl Hive {
                 "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
                 args!(out, prog, now(), task),
             );
+            self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task));
             self.advance_or_set_agent_status(agent, "done");
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
