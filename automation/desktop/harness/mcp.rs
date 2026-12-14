@@ -5,8 +5,18 @@ use std::io::{BufRead, Write};
 
 const MCP_TASKS_URI: &str = "ui://hive/tasks.html";
 const MCP_TASKS_HTML: &str = include_str!("../../../product-design/web/mcp-tasks.html");
+const HIVE_KIT_HTML: &str = include_str!("../../../product-design/web/hive-kit.html");
 
-const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; add_task & end_task as the unified session task tracker; hand_off (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); add_rule/get_rules for narrow personal/project rules; memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
+fn mcp_tasks_html() -> &'static str {
+    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HTML.get_or_init(|| {
+        let style = HIVE_KIT_HTML.split("</style>").next().map(|s| format!("{s}</style>")).unwrap_or_default();
+        let viz = HIVE_KIT_HTML.split("/*hive-viz-start*/").nth(1).and_then(|s| s.split("/*hive-viz-end*/").next()).unwrap_or("");
+        MCP_TASKS_HTML.replace("<!--HIVE_KIT_STYLE-->", &style).replace("/*HIVE_KIT_VIZ*/", viz)
+    }).as_str()
+}
+
+const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; add_task & end_task as the unified session task tracker; ui(action='task_view') to build a project-native interactive visual Workspace (graph/timeline/chart/matrix/studio via hive.viz.* or inline SVG/Canvas + hive.action controls — live in Hive Desktop and the right sidebar; call ui(action='kit_guide') for primitives); hand_off (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); add_rule/get_rules for narrow personal/project rules; memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
 
 pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -37,7 +47,8 @@ fn tools() -> Vec<Value> {
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
         tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks side panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
-        tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add) for this agent's Hive Tasks.", json!({"action":s("list|done|add"),"task":n("Task id"),"title":s("Task title"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
+        tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, view, view_action, view_state) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|view|view_action|view_state"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
+        tool("ui", "Build a project-native interactive HTML Workspace for this session's task (shown live in both Hive Desktop and the Hive right sidebar) so the owner can visually explore structure, inspect details on demand, and directly manipulate/steer work (drag clips, explore dependency graphs, scrub timelines, compare metrics) instead of flat text. Commit to `idiom` and `controls` before `html`; call action='kit_guide' for Hive's zero-dependency offline primitives (`hive.viz.{graph,timeline,chart}`, `.hive-split`/`.hive-stage`/`.hive-inspector`/`.hive-kpis`/`.hive-matrix`/`.hive-clip`/`.hive-trim`, and `window.hive.{action,setState}`).", json!({"action":s("task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app"),"task":n("Task id (defaults to this session's latest active task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":{"type":"array","items":{"type":"string"},"description":"Interactive controls/manipulations wired in this Workspace (task_view)"},"html":s("Self-contained offline HTML (no external CDNs; include visual structure + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"]),
         tool("add_rule", "Save a personal/project rule (scope: project:/folder:/node:/site:/app: or \"\" rarely; NEVER save universal Hive behaviors, one-time task specs, or facts as rules; attach deterministic `when` {event,path_glob,tool_glob,cmd_prefix,domain,keywords} or `check_cmd`).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Deterministic trigger JSON {event, path_glob, tool_glob, cmd_prefix, domain, keywords}"}}), &["scope", "rule", "quote"]),
         tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
         tool("memory", "Proactively save & search durable, concise facts about the owner (`save_profile`: orgs, roles, handles, devices, stable preferences — never secrets or one-off task logs), people (`save_contact`), and verified site workflows (`save_playbook`). Search here first before asking the owner.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"ok":{"type":"boolean"}}), &["action"]),
@@ -280,7 +291,51 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     mark_recorded(&sess_id, true);
                     ok_panel("Added task.".into(), panel_state(&folder, &project, &sess_id))
                 }
-                other => Err(format!("Unknown panel action '{other}' (use list|done|add).")),
+                "view" => {
+                    let tid = id("task")?;
+                    let mut p = panel_state(&folder, &project, &sess_id);
+                    p["view"] = hive("GET", &format!("/api/tasks/{tid}/view?raw=1"), None)?;
+                    ok_panel("Loaded workspace view.".into(), p)
+                }
+                "view_action" | "view_state" => {
+                    let (tid, ep) = (id("task")?, if text("action").trim() == "view_action" { "action" } else { "state" });
+                    let payload = if a["payload"].is_object() { a["payload"].clone() } else { json!({}) };
+                    let r = hive("POST", &format!("/api/tasks/{tid}/{ep}"), Some(&payload))?;
+                    let mut p = panel_state(&folder, &project, &sess_id);
+                    p[if ep == "action" { "action_result" } else { "state_result" }] = r;
+                    ok_panel(format!("Saved workspace {ep}."), p)
+                }
+                other => Err(format!("Unknown panel action '{other}' (use list|done|add|view|view_action|view_state).")),
+            }
+        }
+        "ui" => {
+            let (folder, project, sess_id, _) = resolve_ctx();
+            let resolve_tid = || -> Result<i64, String> {
+                if let Some(t) = a["task"].as_i64().filter(|&n| n > 0) { return Ok(t); }
+                let ps = panel_state(&folder, &project, &sess_id);
+                let ts = ps["tasks"].as_array().cloned().unwrap_or_default();
+                ts.iter().find(|t| !matches!(t["status"].as_str(), Some("done" | "dropped"))).or_else(|| ts.first())
+                    .and_then(|t| t["id"].as_i64()).ok_or_else(|| "Give `task` id (or call add_task first).".into())
+            };
+            match text("action").trim() {
+                "kit_guide" => ok(hive("GET", "/api/ui/kit-guide", None)?["guide"].as_str().unwrap_or("").into()),
+                "task_view" => {
+                    let mut body = json!({"html": text("html"), "enforce": true});
+                    if a["state"].is_object() { body["state"] = a["state"].clone(); }
+                    let r = hive("POST", &format!("/api/tasks/{}/view", resolve_tid()?), Some(&body))?;
+                    ok(r["message"].as_str().unwrap_or("Updated live Workspace.").into())
+                }
+                "use_interface" => {
+                    let mut body = json!({"slug": text("slug")});
+                    if a["state"].is_object() { body["state"] = a["state"].clone(); }
+                    let r = hive("POST", &format!("/api/tasks/{}/use_interface", resolve_tid()?), Some(&body))?;
+                    ok(r["message"].as_str().unwrap_or("Attached interface to task Workspace.").into())
+                }
+                "list_apps" => ok(serde_json::to_string(&hive("GET", "/api/apps", None)?).unwrap_or_default()),
+                "search_addons" => ok(serde_json::to_string(&hive("GET", &format!("/api/addons/marketplace?q={}", urlencode(&text("query"))), None)?).unwrap_or_default()),
+                "install_addon" => ok(serde_json::to_string(&hive("POST", "/api/addons/install", Some(&json!({"slug": text("slug")})))?).unwrap_or_default()),
+                "publish_app" => ok(serde_json::to_string(&hive("POST", "/api/apps", Some(a))?).unwrap_or_default()),
+                other => Err(format!("Unknown ui action '{other}' (use task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app).")),
             }
         }
         "add_rule" => {
@@ -464,7 +519,7 @@ pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> 
         uri: MCP_TASKS_URI,
         name: "Hive Tasks",
         mime: "text/html;profile=mcp-app",
-        text: MCP_TASKS_HTML,
+        text: mcp_tasks_html(),
         meta: json!({"ui":{"prefersBorder":false}}),
     }];
     hive_protocol::mcp::answer_with_apps(m, INSTRUCTIONS, tools, &resources, |name, a| match run(name, a, me.as_ref().expect("named"), hive) {
@@ -510,6 +565,11 @@ mod tests {
                 "/api/rules" => json!({"id":9}),
                 p if p.starts_with("/api/rules?") => json!([{"id":3,"text":"Use tabs","code":null},{"id":4,"text":"x","code":"js"}]),
                 "/api/tasks/12/end" => json!({"ok":true}),
+                "/api/tasks/12/view" => json!({"ok":true,"message":"Updated live HTML dashboard for task #12."}),
+                "/api/tasks/12/view?raw=1" => json!({"task":12,"title":"Fix","html":"<div class=\"hive-stage\"></div><button>Run</button>","state":{"clip":1},"rev":2}),
+                "/api/tasks/12/action" => json!({"ok":true,"state":{"clip":2}}),
+                "/api/tasks/12/state" => json!({"state":{"clip":2}}),
+                "/api/ui/kit-guide" => json!({"guide":"hive.viz.graph"}),
                 "/api/memory" => json!({"results":[{"tier":"profile","key":"school","value":"UW Madison"}]}),
                 "/api/objects" => json!({"id":19,"kind":"flight_watch","title":"MSN-SFO"}),
                 p if p.starts_with("/api/objects?") => json!({"objects":[{"id":19,"kind":"flight_watch","title":"MSN-SFO"}]}),
@@ -525,7 +585,7 @@ mod tests {
         let init = send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}}));
         assert!(init.to_string().contains("add_task") && init["result"]["capabilities"]["resources"].is_object());
         let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tlist.len(), 12);
+        assert_eq!(tlist.len(), 13);
         // Only task_status exposes the aux_pane entrypoint so add_task/end_task never hijack the user's side-pane tab.
         let status_meta = &tlist.iter().find(|t| t["name"] == "task_status").unwrap()["_meta"];
         assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
@@ -538,14 +598,21 @@ mod tests {
         let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":MCP_TASKS_URI}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("ui/initialize"));
+        assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("hive-stage"));
         let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix","quote":"fix"}}}));
         assert!(add_raw["result"]["isError"] == false && add_raw["result"].get("structuredContent").is_none());
         let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));
         assert!(panel_raw["result"]["isError"] == false && panel_raw["result"]["structuredContent"]["tasks"].is_array());
+        let pv = send(json!({"id":24,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"view","task":12}}}));
+        assert!(pv["result"]["structuredContent"]["view"]["rev"] == 2);
+        let pa = send(json!({"id":25,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"view_action","task":12,"payload":{"kind":"trim"}}}}));
+        assert!(pa["result"]["structuredContent"]["action_result"]["ok"] == true);
         let mut tool = |n: &str, a: Value| {
             let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}}));
             (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
+        assert!(tool("ui", json!({"action":"kit_guide"})).1.contains("hive.viz.graph"));
+        assert!(!tool("ui", json!({"action":"task_view","task":12,"idiom":"graph","controls":["Filter"],"html":"<svg></svg><button>Go</button>"})).0);
         let batch_res = tool("add_task", json!({"tasks":[{"title":"A","quote":"do a"},{"title":"B","quote":"do b"}]}));
         assert!(!batch_res.0 && batch_res.1.contains("#12 A") && batch_res.1.contains("#13 B"));
         assert!(tool("task_status", json!({"task":12})).1.contains("no key"));

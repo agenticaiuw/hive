@@ -342,6 +342,7 @@ public sealed partial class MainWindow {
             foreach (var t in sessions[1]) {
                 var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.Title, Fg, 13.5, true));
                 var badges = Row(0, 4, 0, 0); badges.Children.Add(Chip(t.Badge, Fg, HoverBg));
+                if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); badges.Children.Add(d); }
                 if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 150; badges.Children.Add(p); }
                 info.Children.Add(badges);
                 var outcome = new[] { t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);

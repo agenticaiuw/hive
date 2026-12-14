@@ -156,6 +156,7 @@ struct ObjectiveDashboardView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Tag(text: t.harness).fixedSize()
+                        if !t.device.isEmpty { Tag(text: t.device, color: Ink.text, fill: Ink.hover).fixedSize() }
                         if !t.project.isEmpty { Tag(text: t.project) }
                         TaskStatus(t: t)
                         Spacer()

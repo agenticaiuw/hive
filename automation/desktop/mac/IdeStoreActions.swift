@@ -188,7 +188,7 @@ extension IdeStore {
     }
     private func runLocal(_ exe: String, _ text: String, folder: String) -> Bool {
         let id = selectedChat ?? -(localSessions.count + 1)
-        let thread = local ?? LocalSession(TaskItem(id: id, title: String(text.prefix(90)), status: "working", project: selectedProject, need: "", updated: 0, mode: "direct"), folder: folder, provider: provider)
+        let thread = local ?? LocalSession(TaskItem(id: id, title: String(text.prefix(90)), status: "working", project: selectedProject, need: "", updated: 0, mode: "direct", device: Host.current().localizedName ?? "This Mac"), folder: folder, provider: provider)
         guard thread.process == nil else { flash("Wait for the current turn to finish."); return false }
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: exe); process.currentDirectoryURL = URL(fileURLWithPath: folder)

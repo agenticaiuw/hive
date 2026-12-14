@@ -22,7 +22,7 @@ private func hiveTriggerLabel(_ raw: String) -> String {
 }
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
-    var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = ""
+    var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
     var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0, tokens = 0

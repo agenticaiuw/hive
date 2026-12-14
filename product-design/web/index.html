@@ -358,7 +358,7 @@ function indexTasks() {
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
 const onHome = () => view === 'chat' && !chat && pane() === 'dashboard';
 const harness = t => ['Orchestrator','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
-const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.project ? `<i class="badge">${esc(t.project)}</i>` : ''}`;
+const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.device ? `<i class="badge">${esc(t.device)}</i>` : ''}${t.project ? `<i class="badge">${esc(t.project)}</i>` : ''}`;
 
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();

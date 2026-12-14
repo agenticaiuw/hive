@@ -370,7 +370,7 @@ final class IdeStore: ObservableObject {
                             need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
                             why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
-                            lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "",
+                            lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                             agentId: aid, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",

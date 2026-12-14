@@ -39,7 +39,7 @@ sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "") {
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
     private static readonly string[][] Harnesses = [["antigravity", "Antigravity"], ["claude", "Claude Code"], ["codex", "Codex"], ["cursor", "Cursor"], ["gemini", "Gemini CLI"]];
@@ -504,7 +504,7 @@ public sealed partial class MainWindow : Window {
             Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
-            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok);
+            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"));
     }
 
     private static ObjectItem ParseObjItem(JsonNode? n) {
@@ -1159,6 +1159,7 @@ public sealed partial class MainWindow : Window {
             var hero = new StackPanel { Margin = new(16, 14, 16, 14) };
             var meta = Row(0, 0, 0, 8);
             AddChildren(meta, Chip(obj.Badge, Fg, HoverBg), StatusChip(obj.Status));
+            if (obj.Device.Length > 0) { var d = Chip(obj.Device, Fg, HoverBg); d.Margin = new(0, 0, 6, 0); meta.Children.Add(d); }
             if (obj.Project.Length > 0) { var c = Chip(obj.Project, Muted, HoverBg); c.MaxWidth = 220; c.Margin = new(0, 0, 6, 0); meta.Children.Add(c); }
             if (obj.Updated > 0) meta.Children.Add(Lbl($"Updated {Ago(_now, obj.Updated)}", Faint, 12, m: new(0, 2, 0, 0)));
             hero.Children.Add(meta);

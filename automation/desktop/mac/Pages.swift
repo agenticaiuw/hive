@@ -418,6 +418,7 @@ struct AgentsPage: View {
                     Text(t.title).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer(minLength: 6)
                     Tag(text: t.harness).fixedSize()
+                    if !t.device.isEmpty { Tag(text: t.device).fixedSize() }
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                 }.frame(minHeight: 34).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.title : t.outcome)
@@ -444,7 +445,11 @@ struct AgentsPage: View {
                 } else if !line.isEmpty {
                     Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
                 }
-                HStack(spacing: 6) { Tag(text: t.harness).fixedSize(); if !t.project.isEmpty { Tag(text: t.project) } }
+                HStack(spacing: 6) {
+                    Tag(text: t.harness).fixedSize()
+                    if !t.device.isEmpty { Tag(text: t.device, color: Ink.text, fill: Ink.hover).fixedSize() }
+                    if !t.project.isEmpty { Tag(text: t.project) }
+                }
             }
             .multilineTextAlignment(.leading).padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
             .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
