@@ -887,12 +887,42 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
         "findings_total": findings.len(),
         "findings": findings.into_iter().take(40).collect::<Vec<_>>(),
         "steps": [
-            {"id": "property_tests", "title": "Mine git history & add property/invariant tests", "detail": prop_lbl, "enabled": true},
-            {"id": "dead_code", "title": "Prune AI slop, dead code & oversized files", "detail": spot_lbl, "enabled": true},
-            {"id": "intent_cleanup", "title": "Clean dangling rule tags & stale markers", "detail": clean_lbl, "enabled": true},
-            {"id": "workspace", "title": "Publish interactive Audit Workspace", "detail": "Live bug-class catalog, invariant coverage matrix, and net LOC removed", "enabled": true},
+            {"id": "security_invariants", "title": "Hunt security, auth & implicit-invariant counterexamples", "detail": "Audit every route/API/auth/CSRF/IDOR boundary, XSS/HTML/SQL/SSRF/traversal sink, and state-machine invariant for concrete file:line repros", "enabled": true},
+            {"id": "property_tests", "title": "Mine git history & add randomized property/fuzz tests", "detail": prop_lbl, "enabled": true},
+            {"id": "perf_bottlenecks", "title": "Find hot-path performance & query bottlenecks", "detail": "Hunt N+1 loops, serial await waterfalls, unbounded scans, missing indexes, and heavy allocations across backend & frontend", "enabled": true},
+            {"id": "dead_code", "title": "Purge AI slop, dead code, bloat & duplicate logic", "detail": spot_lbl, "enabled": true},
+            {"id": "intent_cleanup", "title": "Clean suppressions, dangling rule tags & stale markers", "detail": clean_lbl, "enabled": true},
+            {"id": "workspace", "title": "Publish interactive Audit Workspace", "detail": "Live counterexample catalog, property-test fuzz coverage, perf fixes, and net LOC removed", "enabled": true},
         ]
     })
+}
+
+/// Authoritative multi-track adversarial audit prompt (single source of truth across Mac, Windows, and Web).
+pub fn audit_session_prompt(plan: &Value) -> String {
+    let name = plan["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("project");
+    let (cf, loc, tf, gc) = (plan["code_files"].as_u64().unwrap_or(0), plan["total_loc"].as_u64().unwrap_or(0), plan["test_files"].as_u64().unwrap_or(0), plan["git_commits"].as_u64().unwrap_or(0));
+    let prop = if plan["has_property_tests"].as_bool().unwrap_or(false) { "present" } else { "MISSING (0 suites)" };
+    let spots: Vec<String> = plan["hotspots"].as_array().into_iter().flatten().take(5).filter_map(|h| Some(format!("{} ({} LOC)", h["path"].as_str()?, h["loc"].as_u64()?))).collect();
+    let enabled: Vec<&str> = plan["steps"].as_array().into_iter().flatten().filter(|s| s["enabled"].as_bool().unwrap_or(true)).filter_map(|s| s["id"].as_str()).collect();
+    let has = |id: &str| enabled.is_empty() || enabled.contains(&id);
+    let mut tracks = Vec::new();
+    if has("security_invariants") {
+        tracks.push("1) Security & Implicit-Invariant Counterexample Hunter — audit EVERY backend & frontend route, auth/session/CSRF/IDOR check, XSS/HTML/SVG/SQL/SSRF/path-traversal sink, and state-machine/data-integrity invariant. Return concrete file:line repros only (no fluff).");
+    }
+    if has("property_tests") {
+        tracks.push("2) Git-History Bug Catalog & Randomized Property-Test Designer — mine git log for every recurring bug class, cross-check existing tests, and specify REAL seeded randomized property/invariant/state-machine tests (proptest / fast-check / deterministic seeded PRNG with PROP_SEED hammering hundreds of random inputs per invariant — NEVER 1-5 static examples).");
+    }
+    if has("perf_bottlenecks") {
+        tracks.push("3) Hot-Path Performance & Query Bottleneck Auditor — hunt N+1 DB/API loops, serial await waterfalls, unbounded SELECT/scans, missing indexes, and heavy hot-path allocations with exact file:line & expected speedup.");
+    }
+    if has("dead_code") || has("intent_cleanup") {
+        tracks.push("4) Dead Code, AI Slop & Bloat Deletion Auditor — measure baseline LOC per top-level directory, grep-verify unused files/routes/exports/CSS/helpers/suppressions, and list duplicated logic to collapse for major net-negative LOC.");
+    }
+    let hot = if spots.is_empty() { String::new() } else { format!("; hotspots: {}", spots.join(", ")) };
+    format!(
+        "Audit codebase: {name}\nBaseline: {cf} code files, {loc} LOC, {gc} git commits, {tf} test files, property tests: {prop}{hot}.\n\nPhase 1 — Parallel Adversarial Discovery (MANDATORY): Immediately spawn parallel subagents using the SAME model and reasoning effort — one per enabled track below — covering the ENTIRE codebase (both backend & frontend, never just one folder):\n{}\n\nPhase 2 — Fix, Fuzz & Delete (2 full passes):\n- Fix EVERY code-verified security, logic, auth, and data-integrity counterexample (replace fragile regex/ad-hoc guards with proper parsers/state machines).\n- Add REAL seeded randomized property-based / state-machine fuzz tests (`proptest` for Rust, `fast-check` or zero-dep seeded PRNG with `PROP_SEED` for TS/JS/Python), then run fresh-seed fuzz runs (`PROP_SEED=$RANDOM`) to uncover and fix ADDITIONAL live bugs.\n- Delete verified dead code, obsolete generators/styles, unused exports, and duplicated helpers (report real net LOC delta per directory).\n- Verify with full build, typecheck, unit + randomized property tests, and real runtime/browser checks.\n\nPhase 3 — Local Branch Only & Audit Workspace:\n- Keep all commits on a dedicated local audit branch (leave main/production and unrelated dirty edits untouched). NEVER run `git push` without explicit owner approval.\n- Publish & refresh the live interactive Audit Workspace showing every bug class & file:line counterexample fixed, fuzz seed & property-test coverage, perf wins, and net LOC removed.",
+        tracks.join("\n")
+    )
 }
 
 fn html_esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
@@ -1278,7 +1308,9 @@ mod tests {
         assert_eq!(plan["has_property_tests"].as_bool(), Some(false));
         assert_eq!(plan["git_commits"].as_u64(), Some(1));
         assert_eq!(plan["hotspots"][0]["path"].as_str(), Some("src/big.rs"));
-        assert_eq!(plan["steps"].as_array().map(Vec::len), Some(4));
+        assert_eq!(plan["steps"].as_array().map(Vec::len), Some(6));
+        let p = audit_session_prompt(&plan);
+        assert!(p.contains("Security & Implicit-Invariant Counterexample Hunter") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("NEVER run `git push`"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

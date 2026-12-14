@@ -302,12 +302,8 @@ extension IdeStore {
     }
     func startCodebaseAudit() {
         guard let plan = auditPlan else { return }
-        let chosen = plan.steps.filter(\.enabled)
-        guard !chosen.isEmpty else { flash("Select at least one audit step."); return }
-        let spots = plan.hotspots.prefix(5).map { "\($0.path) (\($0.loc) LOC)" }.joined(separator: ", ")
-        let lines = chosen.enumerated().map { "\($0.offset + 1). \($0.element.title) — \($0.element.detail)" }.joined(separator: "\n")
-        let prompt = "Audit codebase: \(plan.name)\nMetrics: \(plan.codeFiles) files, \(plan.totalLoc) LOC, \(plan.gitCommits) commits, \(plan.testFiles) tests, property tests: \(plan.hasPropertyTests ? "present" : "missing")\(spots.isEmpty ? "" : "; hotspots: \(spots)").\nExecute these selected steps and verify with full build & tests:\n\(lines)\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed."
-        let payload = plan.payload
+        guard plan.steps.contains(where: \.enabled) else { flash("Select at least one audit step."); return }
+        let prompt = "Audit codebase: \(plan.name)", payload = plan.payload
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }

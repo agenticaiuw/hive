@@ -804,8 +804,9 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
         "audit_plan": {"name": "demo", "code_files": 12, "total_loc": 2400, "test_files": 3, "git_commits": 40, "findings_total": 5, "has_property_tests": false, "hotspots": [{"path": "src/big.rs", "loc": 900}], "steps": [{"id": "dead_code", "title": "Prune dead code", "detail": "src/big.rs", "enabled": true}]}
     })).unwrap();
     let aid_t = audit["id"].as_i64().unwrap();
-    let arow = hive.db.get("select view_html, view_rev from tasks where id=?", args!(aid_t)).unwrap();
+    let arow = hive.db.get("select view_html, view_rev, quote from tasks where id=?", args!(aid_t)).unwrap();
     assert!(s(&arow["view_html"]).contains("hive-kpis") && arow["view_rev"].as_i64() == Some(1));
+    assert!(s(&arow["quote"]).contains("Parallel Adversarial Discovery") && s(&arow["quote"]).contains("NEVER run `git push`"));
     let sub = hive.start_direct_session(&json!({"prompt": "Review CSS", "parent_task": aid_t})).unwrap();
     let srow = hive.db.get("select * from tasks where id=?", args!(sub["id"].clone())).unwrap();
     assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));

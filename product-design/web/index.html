@@ -1171,13 +1171,10 @@ async function checkInSubagent(i) {
 }
 async function startAudit(btn) {
   const p = auditPlan; if (!p) return;
-  const chosen = (p.steps || []).filter(s => s.enabled); if (!chosen.length) return note('Select at least one audit step.');
-  const spots = (p.hotspots || []).slice(0, 5).map(h => `${h.path} (${h.loc} LOC)`).join(', ');
-  const lines = chosen.map((s, i) => `${i + 1}. ${s.title} — ${s.detail}`).join('\n');
-  const prompt = `Audit codebase \`${p.name}\` (${p.code_files} files, ${p.total_loc} LOC, ${p.git_commits} commits, ${p.test_files} tests, property tests: ${p.has_property_tests ? 'present' : 'missing'}${spots ? '; hotspots: ' + spots : ''}).\nExecute these selected steps and verify with full build & tests:\n${lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.`;
+  if (!(p.steps || []).some(s => s.enabled)) return note('Select at least one audit step.');
   auditPlan = null; if (btn) btn.disabled = true;
   try {
-    const r = await api('/api/sessions', { prompt, folder: p.folder || ($('#s-folder')?.value || '').trim(), provider: provider.value, model: model.value, effort: $('#effort')?.value || '', audit_plan: p });
+    const r = await api('/api/sessions', { prompt: `Audit codebase: ${p.name}`, folder: p.folder || ($('#s-folder')?.value || '').trim(), provider: provider.value, model: model.value, effort: $('#effort')?.value || '', audit_plan: p });
     await tick(); if (r?.id) go('chat', r.id, 'dashboard');
   } catch (e) { note(e.message); if (btn) btn.disabled = false; }
 }

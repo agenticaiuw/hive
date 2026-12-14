@@ -1004,10 +1004,8 @@ public sealed partial class MainWindow : Window {
         if (_auditPlan is not { } p) return;
         var chosen = p.Steps.Where(s => s.Enabled).ToList();
         if (chosen.Count == 0) { SetStatus("Select at least one audit step."); return; }
-        var spots = string.Join(", ", p.Hotspots.Take(5).Select(h => $"{h.Path} ({h.Loc} LOC)"));
-        var lines = string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"));
-        var prompt = $"Audit codebase `{p.Name}` ({p.CodeFiles} files, {p.TotalLoc} LOC, {p.GitCommits} commits, {p.TestFiles} tests, property tests: {(p.HasPropertyTests ? "present" : "missing")}{(spots.Length > 0 ? "; hotspots: " + spots : "")}).\nExecute these selected steps and verify with full build & tests:\n{lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.";
-        if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt); return; }
+        var prompt = $"Audit codebase: {p.Name}";
+        if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt + "\n" + string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"))); return; }
         var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
         var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
         var res = await ApiAsync("POST", "/api/sessions", new { prompt = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{prompt}" : prompt, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);

@@ -515,7 +515,9 @@ impl Hive {
     }
 
     pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
-        let prompt = {
+        let prompt = if b["audit_plan"].is_object() {
+            hive_protocol::rules::audit_session_prompt(&b["audit_plan"])
+        } else {
             let p = s(&b["prompt"]);
             if p.trim().is_empty() { s(&b["text"]) } else { p }
         };
