@@ -1259,13 +1259,16 @@ public sealed partial class MainWindow : Window {
         if (_selectedChat is not < 0) {
             s.Children.Add(Lbl("AI", Faint, 11.5, true, new(10, 6, 10, 3)));
             var ready = _providers.Where(x => x.SignedIn).ToList();
-            foreach (var p in ready.Count > 0 ? ready : _providers) item(p.Label, p.Id == curProv, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, provider: p.Id); else _provider = p.Id; });
+            foreach (var p in ready.Count > 0 ? ready : _providers) item(p.Label, p.Id == curProv, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, provider: p.Id); else { _provider = p.Id; if (p.Id != "codex" && _effort == "ultra") _effort = "max"; } });
             gap();
         }
         item("Plan first", _mode == "plan", () => _mode = _mode == "plan" ? "build" : "plan");
         gap();
         s.Children.Add(Lbl("Effort", Faint, 11.5, true, new(10, 4, 10, 3)));
-        foreach (var (id, label) in new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"), ("ultra", "Ultra") })
+        var efforts = curProv == "codex"
+            ? new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"), ("ultra", "Ultra") }
+            : new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max") };
+        foreach (var (id, label) in efforts)
             item(label, curEff == id, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, effort: id); else _effort = id; });
         _menu.Child = new Border { Background = Card, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(12), Padding = new(6), Child = s };
         _menu.PlacementTarget = _optionsBtn; _menu.IsOpen = true;
@@ -1324,8 +1327,13 @@ public sealed partial class MainWindow : Window {
     }
 
     private static string Ago(long now, long at) { var m = (now - at) / 60_000; return at <= 0 ? "" : m < 1 ? "now" : m < 60 ? $"{m}m" : m < 1440 ? $"{m / 60}h" : $"{m / 1440}d"; }
-    // A rule's exact scope: Global, a folder's full path (C:\… or /Users/…), or the scope as stored (project:…, site:…, app:…, node:…).
-    private static string ScopeName(string scope) => scope.Length == 0 ? "Global" : scope.StartsWith("folder:", StringComparison.Ordinal) ? scope[7..] : scope;
+    private static string ScopeName(string scope) {
+        if (scope.Length == 0) return "Global";
+        if (!scope.StartsWith("folder:", StringComparison.Ordinal)) return scope;
+        var p = scope[7..];
+        var segs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segs.Length >= 3 && (segs[0] == "Users" || segs[0] == "home") ? "~/" + string.Join("/", segs[2..]) : p;
+    }
 
     // The few pieces every screen is built from.
     private static FontFamily LoadSans() {

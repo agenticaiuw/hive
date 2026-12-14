@@ -227,6 +227,83 @@ pub fn scope_applies(scope: &str, nodes: &[String], site: &str, app: &str, folde
     }
 }
 
+pub fn project_paths(db: &Db) -> Vec<(String, String)> {
+    db.all("select slug, path from projects where trim(coalesce(path,''))!=''", &[])
+        .into_iter()
+        .map(|r| (hive_protocol::str_val(&r["slug"]), hive_protocol::str_val(&r["path"])))
+        .collect()
+}
+
+pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
+    use hive_protocol::{rules::canonical_scope_with_projects, str_val as s};
+    let mut projects_cleaned = 0usize;
+    if let Some(map) = b["project_paths"].as_object() {
+        for (slug, path_v) in map {
+            let p = canonical_folder(&s(path_v));
+            if !slug.trim().is_empty() && !p.is_empty() {
+                hive.db.run(
+                    "insert into projects(slug,title,summary,default_nodes,status,path,updated) values(?,?,'','[]','active',?,?) on conflict(slug) do update set path=excluded.path, updated=excluded.updated",
+                    args!(slug.trim(), slug.trim(), p, now()),
+                );
+            }
+        }
+    }
+    for row in hive.db.all("select slug, coalesce(path,'') as path from projects", &[]) {
+        let (sl, p) = (s(&row["slug"]), s(&row["path"]));
+        let is_junk = sl.starts_with('/') || sl.contains("scratch-workspaces") || sl.contains(".t3/scratch") || sl.contains("/private/tmp/");
+        if is_junk {
+            hive.db.run("delete from projects where slug=?", args!(sl));
+            projects_cleaned += 1;
+        } else if p.trim().is_empty() {
+            let key: String = sl.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
+            let has_named = project_paths(&hive.db).iter().any(|(os, _)| os != &sl && os.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>() == key);
+            if has_named {
+                hive.db.run("delete from projects where slug=?", args!(sl));
+                projects_cleaned += 1;
+            }
+        }
+    }
+    let projs = project_paths(&hive.db);
+    let aliases: Vec<(String, String)> = b["aliases"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), s(v))).collect();
+    let mut rescoped = 0usize;
+    for r in hive.db.all("select id, scope from rules where active=1 order by id", &[]) {
+        let (id, old) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]));
+        if let Ok(new_sc) = canonical_scope_with_projects(&old, &projs, &aliases) {
+            if new_sc != old {
+                hive.db.run("update rules set scope=? where id=?", args!(new_sc, id));
+                rescoped += 1;
+            }
+        }
+    }
+    let mut deduped = 0usize;
+    let mut kept: Vec<Value> = Vec::new();
+    for r in hive.db.all("select id, text, scope, coalesce(code,'') as code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits from rules where active=1 order by id", &[]) {
+        if !s(&r["code"]).trim().is_empty() { continue; }
+        let (sc, txt) = (s(&r["scope"]), s(&r["text"]));
+        if let Some(ex) = kept.iter_mut().find(|k| s(&k["scope"]).eq_ignore_ascii_case(&sc) && ops::is_duplicate_rule(&s(&k["text"]), &txt)) {
+            let score = |x: &Value| -> (i64, i64, usize) {
+                ((!s(&x["check_cmd"]).trim().is_empty() as i64) * 4 + (!s(&x["when_json"]).trim().is_empty() as i64) * 2, x["hits"].as_i64().unwrap_or(0), s(&x["text"]).len())
+            };
+            let win_is_new = score(&r) > score(ex);
+            let (win, lose) = if win_is_new { (&r, &*ex) } else { (&*ex, &r) };
+            let (wid, lid) = (win["id"].as_i64().unwrap_or(0), lose["id"].as_i64().unwrap_or(0));
+            let hits = win["hits"].as_i64().unwrap_or(0) + lose["hits"].as_i64().unwrap_or(0);
+            let chk = if s(&win["check_cmd"]).trim().is_empty() { s(&lose["check_cmd"]) } else { s(&win["check_cmd"]) };
+            let wj = if s(&win["when_json"]).trim().is_empty() { s(&lose["when_json"]) } else { s(&win["when_json"]) };
+            hive.db.run("update rules set hits=?, check_cmd=?, when_json=? where id=?", args!(hits, chk, wj, wid));
+            hive.db.run("update rules set active=0 where id=?", args!(lid));
+            if win_is_new { *ex = r; }
+            ex["hits"] = json!(hits);
+            ex["check_cmd"] = json!(chk);
+            ex["when_json"] = json!(wj);
+            deduped += 1;
+        } else {
+            kept.push(r);
+        }
+    }
+    if rescoped + deduped + projects_cleaned > 0 { hive.bump(); }
+    json!({"ok": true, "rescoped": rescoped, "deduped": deduped, "projects_cleaned": projects_cleaned})
+}
 
 pub mod memory;
 pub mod ops;

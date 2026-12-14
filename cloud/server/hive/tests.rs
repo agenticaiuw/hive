@@ -42,9 +42,11 @@ fn chat_model_and_effort_selection_validates_provider_and_defaults() {
     let codex = Engine::Codex { cmd: String::new(), env: vec![] };
     let claude = Engine::Claude { cmd: String::new(), env: vec![] };
     assert_eq!(super::normalize_effort(&codex, "default", "medium"), "medium");
-    assert_eq!(super::normalize_effort(&codex, "ultra", "medium"), "max");
+    assert_eq!(super::normalize_effort(&codex, "ultra", "medium"), "ultra");
     assert_eq!(super::normalize_effort(&claude, "ultra", "medium"), "max");
-    assert_eq!(super::normalize_effort(&agy, "ultra", "medium"), "ultra");
+    assert_eq!(super::normalize_effort(&agy, "ultra", "medium"), "max");
+    assert!(Hive::needs_action_for("This content was flagged for possible cybersecurity risk. If you're doing authorized security work, apply for Daybreak access.").contains("safety filter"));
+    assert!(Hive::needs_action_for("401 Unauthorized: invalid token").contains("Sign in to this provider again"));
 
     let hive = mk(None);
     std::fs::create_dir_all(hive.state.join("codex")).unwrap();
@@ -806,7 +808,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let aid_t = audit["id"].as_i64().unwrap();
     let arow = hive.db.get("select view_html, view_rev, quote from tasks where id=?", args!(aid_t)).unwrap();
     assert!(s(&arow["view_html"]).contains("hive-kpis") && arow["view_rev"].as_i64() == Some(1));
-    assert!(s(&arow["quote"]).contains("Parallel Adversarial Discovery") && s(&arow["quote"]).contains("NEVER run `git push`"));
+    assert!(s(&arow["quote"]).contains("Parallel Deep Review") && s(&arow["quote"]).contains("NEVER run `git push`"));
     let sub = hive.start_direct_session(&json!({"prompt": "Review CSS", "parent_task": aid_t})).unwrap();
     let srow = hive.db.get("select * from tasks where id=?", args!(sub["id"].clone())).unwrap();
     assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));

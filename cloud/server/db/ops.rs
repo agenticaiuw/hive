@@ -176,13 +176,12 @@ fn load_shared_rules(hive: &Hive, folder: &str) -> Vec<Value> {
 
 pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
     let eff_proj = resolve_project(hive, folder, project);
-    let mut rows: Vec<Value> = hive
-        .db
+    let proj_path = (!eff_proj.is_empty()).then(|| crate::db::project_paths(&hive.db).into_iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p)).flatten().unwrap_or_default();
+    let mut rows: Vec<Value> = hive.db
         .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides from rules where active=1 order by id", &[])
         .into_iter()
-        .filter(|r| scope_applies(r["scope"].as_str().unwrap_or(""), nodes, site, app, folder, &eff_proj))
-        .map(hydrate_rule)
-        .collect();
+        .filter(|r| { let sc = r["scope"].as_str().unwrap_or(""); scope_applies(sc, nodes, site, app, folder, &eff_proj) || (!proj_path.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&proj_path, v))) })
+        .map(hydrate_rule).collect();
     // Teammate-shared repo rules: optional tracked `.hive-rules.json` merges cleanly alongside personal rules.
     if !folder.trim().is_empty() {
         for (i, item) in load_shared_rules(hive, folder).into_iter().enumerate() {
@@ -208,55 +207,31 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
 
 pub use hive_protocol::rules::format_rules_organized;
 
-fn validate_scope(scope: &str) -> Result<String, String> {
-    let sc = scope.trim();
-    if !(sc.is_empty() || ["project:", "node:", "site:", "app:", "folder:"].iter().any(|p| sc.starts_with(p))) {
-        return Err("scope is project:<slug>, node:<kind>, site:<host>, app:<name>, folder:<path>, or empty".into());
-    }
-    if let Some(p) = sc.strip_prefix("project:") {
-        return Ok(format!("project:{}", p.trim().to_ascii_lowercase()));
-    }
-    Ok(sc
-        .strip_prefix("folder:")
-        .map(|f| format!("folder:{}", f.trim().trim_end_matches(&['/', '\\'][..])))
-        .unwrap_or_else(|| sc.into()))
+fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
+    hive_protocol::rules::canonical_scope_with_projects(scope, &crate::db::project_paths(&hive.db), &[])
 }
-
-pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> {
-    add_rule_replacing(hive, text, quote, scope, 0)
-}
-
+pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> { add_rule_replacing(hive, text, quote, scope, 0) }
 pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
     let (text, quote) = (text.trim(), quote.trim());
-    if text.is_empty() || quote.is_empty() {
-        return Err("give the rule and the owner's exact words".into());
-    }
-    let scope = validate_scope(scope)?;
-    if replaces > 0 {
-        hive.db.run("update rules set active=0 where id=?", args!(replaces));
-    }
-    for row in
-        hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope))
-    {
+    if text.is_empty() || quote.is_empty() { return Err("give the rule and the owner's exact words".into()); }
+    let scope = validate_scope(hive, scope)?;
+    if replaces > 0 { hive.db.run("update rules set active=0 where id=?", args!(replaces)); }
+    for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
         if is_duplicate_rule(&s(&row["text"]), text) {
             let id = row["id"].as_i64().unwrap_or(0);
             hive.db.run("update rules set text=?, quote=?, at=? where id=?", args!(text, quote, now(), id));
-            hive.bump();
-            return Ok(id);
+            hive.bump(); return Ok(id);
         }
     }
-    let rid =
-        hive.db.run("insert into rules(text, quote, scope, at) values(?,?,?,?)", args!(text, quote, scope, now()));
+    let rid = hive.db.run("insert into rules(text, quote, scope, at) values(?,?,?,?)", args!(text, quote, scope, now()));
     hive.log(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
-    hive.bump();
-    Ok(rid)
+    hive.bump(); Ok(rid)
 }
-
 pub fn update_rule(hive: &Hive, actor: Actor, id: i64, text: Option<&str>, scope: Option<&str>) -> Result<Value, String> {
     if !actor.is_control_plane() { return Err("Only the owner or orchestrator can edit rules.".into()); }
     let ex = hive.db.get("select * from rules where id=? and active=1", args!(id)).ok_or_else(|| format!("no active rule R{id}"))?;
     let next_text = text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&ex["text"]));
-    let next_scope = match scope { Some(sc) => validate_scope(sc)?, None => s(&ex["scope"]) };
+    let next_scope = match scope { Some(sc) => validate_scope(hive, sc)?, None => s(&ex["scope"]) };
     hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
     hive.bump();
     Ok(hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex))
@@ -1494,5 +1469,18 @@ mod tests {
         let hive2 = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
         let imp = sync_peer_import(&hive2, &exp);
         assert!(imp["added_rules"].as_u64().unwrap_or(0) >= 2 && imp["added_objects"].as_u64().unwrap_or(0) >= 1);
+
+        // Rule consolidation: rewrites project:<slug> & symlink aliases into canonical folder:<path>, dedups, merges metadata, cleans scratch projects.
+        hive.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','hive','','[]','active','/Users/u/hive',1),('/Users/u/Library/scratch-workspaces/x','x','','[]','active','',1)", &[]);
+        let d1 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','folder:/Users/u/hive',3,'',1)", &[]);
+        let d2 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','project:hive',2,'{\"event\":\"before_edit\"}',2)", &[]);
+        let _d3 = hive.db.run("insert into rules(text,quote,scope,at) values('Codec rule','c','folder:/Users/u/image_compression',1)", &[]);
+        let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"omni_codec":"/Users/u/omni_codec"},"aliases":{"/Users/u/image_compression":"/Users/u/omni_codec"}}));
+        assert!(cr["rescoped"].as_u64().unwrap_or(0) >= 2 && cr["deduped"].as_u64().unwrap_or(0) >= 1 && cr["projects_cleaned"].as_u64().unwrap_or(0) >= 1);
+        let kept_rust = hive.db.get("select id,scope,hits,when_json from rules where active=1 and text='Write Hive in Rust'", &[]).unwrap();
+        assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("folder:/Users/u/hive"), Some(5)));
+        assert_eq!(hive.db.get("select active from rules where id=?", args!(d1)).unwrap()["active"], 0);
+        // Folder-scoped rule still applies remotely on VM when project matches registered project path.
+        assert!(rules_for(&hive, &[], "", "", "/var/lib/hive/repo", "hive").iter().any(|r| r["id"] == d2));
     }
 }

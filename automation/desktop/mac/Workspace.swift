@@ -602,7 +602,7 @@ struct Composer: View {
     private var modelMenu: some View {
         Menu {
             Picker("AI", selection: Binding(get: { shownProviderId }, set: { v in
-                if editingTask { s.updateTaskConfig(provider: v) } else { s.provider = v }
+                if editingTask { s.updateTaskConfig(provider: v) } else { s.provider = v; if v != "codex" && s.effort == "ultra" { s.effort = "max" } }
             })) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
             Picker("Model", selection: Binding(get: { shownModel }, set: { v in
                 if editingTask { s.updateTaskConfig(model: v) } else { s.model = (v == s.defaultModel ? "" : v) }
@@ -620,13 +620,17 @@ struct Composer: View {
         }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor().help("AI and model")
     }
 
+    static func effortOptions(for provider: String) -> [String] {
+        provider == "codex" ? ["low", "medium", "high", "xhigh", "max", "ultra"] : ["low", "medium", "high", "xhigh", "max"]
+    }
+
     private var effortMenu: some View {
         Menu {
             Picker("Effort", selection: Binding(get: { shownEffort.isEmpty ? "default" : shownEffort }, set: { v in
                 if editingTask { s.updateTaskConfig(effort: v) } else { s.effort = (v == s.defaultEffort ? "default" : v) }
             })) {
                 if shownDefaultEffort.isEmpty { Text("Default").tag("default") }
-                ForEach(["low", "medium", "high", "xhigh", "max", "ultra"], id: \.self) { id in
+                ForEach(Self.effortOptions(for: shownProviderId), id: \.self) { id in
                     Text(Self.effortOptionLabel(id, defaultEffort: shownDefaultEffort)).tag(id)
                 }
             }.pickerStyle(.inline)

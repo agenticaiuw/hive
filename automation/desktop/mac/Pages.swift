@@ -39,7 +39,7 @@ struct RulesPage: View {
     }
 
     static func scopeSummary(_ rules: [RuleItem]) -> [(scope: String, count: Int)] {
-        Dictionary(grouping: rules, by: \.scope).map { ($0.key, $0.value.count) }.sorted { a, b in
+        Dictionary(grouping: rules, by: { IdeStore.rootScope($0.scope) }).map { ($0.key, $0.value.count) }.sorted { a, b in
             if a.0.isEmpty != b.0.isEmpty { return a.0.isEmpty }
             if a.1 != b.1 { return a.1 > b.1 }
             return IdeStore.scopeName(a.0).localizedCaseInsensitiveCompare(IdeStore.scopeName(b.0)) == .orderedAscending
@@ -49,7 +49,7 @@ struct RulesPage: View {
     static func organize(_ rules: [RuleItem], scope: String?, query: String) -> [(scope: String, rules: [RuleItem])] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = rules.filter { r in
-            if let sc = scope, r.scope != sc { return false }
+            if let sc = scope, IdeStore.rootScope(r.scope) != sc && r.scope != sc { return false }
             if q.isEmpty { return true }
             return r.text.lowercased().contains(q)
                 || IdeStore.scopeName(r.scope).lowercased().contains(q)
@@ -57,10 +57,16 @@ struct RulesPage: View {
                 || "r\(r.id)".contains(q)
                 || r.codeRefs.contains { $0.label.lowercased().contains(q) }
         }
+        let rootCounts = Dictionary(grouping: filtered, by: { IdeStore.rootScope($0.scope) }).mapValues(\.count)
         return Dictionary(grouping: filtered, by: \.scope).map { ($0.key, $0.value) }.sorted { a, b in
             if a.0.isEmpty != b.0.isEmpty { return a.0.isEmpty }
-            if a.1.count != b.1.count { return a.1.count > b.1.count }
-            return IdeStore.scopeName(a.0).localizedCaseInsensitiveCompare(IdeStore.scopeName(b.0)) == .orderedAscending
+            let (ra, rb) = (IdeStore.rootScope(a.0), IdeStore.rootScope(b.0))
+            if ra != rb {
+                let (ca, cb) = (rootCounts[ra] ?? 0, rootCounts[rb] ?? 0)
+                if ca != cb { return ca > cb }
+                return IdeStore.scopeName(ra).localizedCaseInsensitiveCompare(IdeStore.scopeName(rb)) == .orderedAscending
+            }
+            return a.0.localizedCaseInsensitiveCompare(b.0) == .orderedAscending
         }
     }
 

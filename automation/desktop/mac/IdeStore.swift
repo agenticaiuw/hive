@@ -756,8 +756,25 @@ extension IdeStore {
         if chatFolder.isEmpty { return planning }
         return planningFolders.contains(chatFolder)
     }
-    // A rule's exact scope: Global, a folder's full path, or the scope as stored (project:…, site:…, app:…).
+    // Clean display name for a rule scope: Global, ~/folder/sub, or non-folder scope (site:…, app:…, node:…).
     static func scopeName(_ scope: String) -> String {
-        scope.isEmpty ? "Global" : scope.hasPrefix("folder:") ? String(scope.dropFirst(7)) : scope
+        if scope.isEmpty { return "Global" }
+        guard scope.hasPrefix("folder:") else { return scope }
+        let p = String(scope.dropFirst(7))
+        let parts = p.split(separator: "/", omittingEmptySubsequences: true)
+        if parts.count >= 3 && (parts[0] == "Users" || parts[0] == "home") {
+            return "~/" + parts.dropFirst(2).joined(separator: "/")
+        }
+        return (p as NSString).abbreviatingWithTildeInPath
+    }
+    // Group subfolder rules cleanly under their top-level repo folder pill (e.g. ~/agenticaiuw/hub -> ~/agenticaiuw).
+    static func rootScope(_ scope: String) -> String {
+        guard scope.hasPrefix("folder:") else { return scope }
+        let p = String(scope.dropFirst(7))
+        let parts = p.split(separator: "/", omittingEmptySubsequences: true)
+        if parts.count >= 3 && (parts[0] == "Users" || parts[0] == "home") {
+            return "folder:/\(parts[0])/\(parts[1])/\(parts[2])"
+        }
+        return scope
     }
 }

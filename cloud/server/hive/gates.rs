@@ -361,11 +361,17 @@ impl Hive {
         Ok(diff_stat)
     }
 
-    fn needs_action_for(err: &str) -> &'static str {
+    pub(crate) fn needs_action_for(err: &str) -> &'static str {
         let low = err.to_ascii_lowercase();
-        if ["limit", "quota", "429", "rate_limit", "overloaded", "billing"].iter().any(|k| low.contains(k)) { "Wait for the usage limit reset, switch model/provider, or reply to retry." }
-        else if ["auth", "login", "sign in", "unauthorized", "401", "token", "expired", "api key"].iter().any(|k| low.contains(k)) { "Sign in to this provider again in Devices, or switch provider and reply to retry." }
-        else { "Review the error above and reply to retry, switch model/provider, or drop this task." }
+        if ["cybersecurity risk", "flagged for possible", "content policy", "safety filter", "daybreak", "try rephrasing"].iter().any(|k| low.contains(k)) {
+            "The provider's safety filter blocked that prompt phrasing — rephrase the request or switch provider and reply to retry."
+        } else if ["limit", "quota", "429", "rate_limit", "overloaded", "billing"].iter().any(|k| low.contains(k)) {
+            "Wait for the usage limit reset, switch model/provider, or reply to retry."
+        } else if ["authentication", "unauthenticated", "unauthorized", "sign in", "logged out", "login", "401", "invalid token", "token expired", "api key"].iter().any(|k| low.contains(k)) {
+            "Sign in to this provider again in Devices, or switch provider and reply to retry."
+        } else {
+            "Review the error above and reply to retry, switch model/provider, or drop this task."
+        }
     }
 
     pub(crate) fn parse_quota_reset_secs(err: &str, now_ms: i64) -> Option<u64> {

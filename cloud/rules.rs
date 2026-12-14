@@ -901,17 +901,17 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
         "findings_total": findings.len(),
         "findings": findings.into_iter().take(40).collect::<Vec<_>>(),
         "steps": [
-            {"id": "security_invariants", "title": "Hunt security, auth & implicit-invariant counterexamples", "detail": "Audit every route/API/auth/CSRF/IDOR boundary, XSS/HTML/SQL/SSRF/traversal sink, and state-machine invariant for concrete file:line repros", "enabled": true},
-            {"id": "property_tests", "title": "Mine git history & add randomized property/fuzz tests", "detail": prop_lbl, "enabled": true},
+            {"id": "security_invariants", "title": "Verify authorization, input validation & state invariants", "detail": "Review every backend & frontend handler for missing access checks, unescaped HTML rendering, unparameterized queries, untrusted URL/path handling, and broken state invariants (file:line repros)", "enabled": true},
+            {"id": "property_tests", "title": "Mine git history & add randomized property tests", "detail": prop_lbl, "enabled": true},
             {"id": "perf_bottlenecks", "title": "Find hot-path performance & query bottlenecks", "detail": "Hunt N+1 loops, serial await waterfalls, unbounded scans, missing indexes, and heavy allocations across backend & frontend", "enabled": true},
             {"id": "dead_code", "title": "Purge AI slop, dead code, bloat & duplicate logic", "detail": spot_lbl, "enabled": true},
             {"id": "intent_cleanup", "title": "Clean suppressions, dangling rule tags & stale markers", "detail": clean_lbl, "enabled": true},
-            {"id": "workspace", "title": "Publish interactive Audit Workspace", "detail": "Live counterexample catalog, property-test fuzz coverage, perf fixes, and net LOC removed", "enabled": true},
+            {"id": "workspace", "title": "Publish interactive Audit Workspace", "detail": "Live defect catalog, property-test invariant coverage, perf fixes, and net LOC removed", "enabled": true},
         ]
     })
 }
 
-/// Authoritative multi-track adversarial audit prompt (single source of truth across Mac, Windows, and Web).
+/// Authoritative multi-track codebase audit prompt (single source of truth across Mac, Windows, and Web).
 pub fn audit_session_prompt(plan: &Value) -> String {
     let name = plan["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("project");
     let (cf, loc, tf, gc) = (plan["code_files"].as_u64().unwrap_or(0), plan["total_loc"].as_u64().unwrap_or(0), plan["test_files"].as_u64().unwrap_or(0), plan["git_commits"].as_u64().unwrap_or(0));
@@ -922,23 +922,65 @@ pub fn audit_session_prompt(plan: &Value) -> String {
     let has = |id: &str| enabled.is_empty() || enabled.contains(&id);
     let mut tracks = Vec::new();
     if has("security_invariants") {
-        tracks.push("1) Security & Implicit-Invariant Counterexample Hunter — audit EVERY backend & frontend route, auth/session/CSRF/IDOR check, XSS/HTML/SVG/SQL/SSRF/path-traversal sink, and state-machine/data-integrity invariant. Return concrete file:line repros only (no fluff).");
+        tracks.push("1) Correctness, Access-Control & Implicit-Invariant Reviewer — review EVERY backend & frontend handler in this repository for missing authorization/session checks, unescaped HTML rendering, unparameterized database queries, unvalidated URLs or file paths, and broken state-machine/data-integrity invariants. Report concrete file:line repros only.");
     }
     if has("property_tests") {
-        tracks.push("2) Git-History Bug Catalog & Randomized Property-Test Designer — mine git log for every recurring bug class, cross-check existing tests, and specify REAL seeded randomized property/invariant/state-machine tests (proptest / fast-check / deterministic seeded PRNG with PROP_SEED hammering hundreds of random inputs per invariant — NEVER 1-5 static examples).");
+        tracks.push("2) Git-History Regression & Randomized Property-Test Designer — mine git log for recurring bug classes, cross-check existing tests, and design REAL seeded randomized property/invariant/state-machine tests (proptest / fast-check / deterministic seeded PRNG with PROP_SEED generating hundreds of random test cases per invariant — NEVER 1-5 static examples).");
     }
     if has("perf_bottlenecks") {
-        tracks.push("3) Hot-Path Performance & Query Bottleneck Auditor — hunt N+1 DB/API loops, serial await waterfalls, unbounded SELECT/scans, missing indexes, and heavy hot-path allocations with exact file:line & expected speedup.");
+        tracks.push("3) Hot-Path Performance & Query Bottleneck Reviewer — locate N+1 DB/API loops, serial await waterfalls, unbounded queries/scans, missing indexes, and heavy hot-path allocations with exact file:line & expected speedup.");
     }
     if has("dead_code") || has("intent_cleanup") {
-        tracks.push("4) Dead Code, AI Slop & Bloat Deletion Auditor — measure baseline LOC per top-level directory, grep-verify unused files/routes/exports/CSS/helpers/suppressions, and list duplicated logic to collapse for major net-negative LOC.");
+        tracks.push("4) Dead Code, AI Slop & Bloat Deletion Reviewer — measure baseline LOC per top-level directory, grep-verify unused files/routes/exports/CSS/helpers/suppressions, and list duplicated logic to collapse for major net-negative LOC.");
     }
     let hot = if spots.is_empty() { String::new() } else { format!("; code hotspots: {}", spots.join(", ")) };
     let subs = if dirs.is_empty() { String::new() } else { format!("\nSubsystems to cover: {}.", dirs.join(", ")) };
     format!(
-        "Audit codebase: {name}\nBaseline: {cf} code files, {loc} LOC, {gc} git commits, {tf} test files, property tests: {prop}{hot}.{subs}\n\nPhase 1 — Parallel Adversarial Discovery (MANDATORY): Immediately spawn parallel subagents using the SAME model and reasoning effort — one per enabled track below — covering ALL subsystems above (never skip backend or frontend):\n{}\n\nPhase 2 — Fix, Fuzz & Delete (2 full passes):\n- Fix EVERY code-verified security, logic, auth, and data-integrity counterexample (replace fragile regex/ad-hoc guards with proper parsers/state machines).\n- Add REAL seeded randomized property-based / state-machine fuzz tests (`proptest` for Rust, `fast-check` or zero-dep seeded PRNG with `PROP_SEED` for TS/JS/Python), then run fresh-seed fuzz runs (`PROP_SEED=$RANDOM`) to uncover and fix ADDITIONAL live bugs.\n- Delete verified dead code, obsolete generators/styles, unused exports, and duplicated helpers (report real net LOC delta per directory).\n- Verify with full build, typecheck, unit + randomized property tests, and real runtime/browser checks.\n\nPhase 3 — Local Branch Only & Audit Workspace:\n- Keep all commits on a dedicated local audit branch (leave main/production and unrelated dirty edits untouched). NEVER run `git push` without explicit owner approval.\n- Publish & refresh the live interactive Audit Workspace showing every bug class & file:line counterexample fixed, fuzz seed & property-test coverage, perf wins, and net LOC removed.",
+        "Codebase quality & formal-verification audit (first-party owner repository): {name}\nBaseline: {cf} code files, {loc} LOC, {gc} git commits, {tf} test files, property tests: {prop}{hot}.{subs}\n\nPhase 1 — Parallel Deep Review (MANDATORY): Immediately spawn parallel subagents using the SAME model and reasoning effort — one per enabled track below — covering ALL subsystems above (never skip backend or frontend):\n{}\n\nPhase 2 — Fix, Property-Test & Delete (2 full passes):\n- Fix EVERY code-verified correctness, authorization, input-validation, and data-integrity defect (replace fragile regex/ad-hoc checks with proper parsers/state machines).\n- Add REAL seeded randomized property-based / state-machine test suites (`proptest` for Rust, `fast-check` or zero-dep seeded PRNG with `PROP_SEED` for TS/JS/Python), then run fresh random seeds (`PROP_SEED=$RANDOM`) to uncover and fix ADDITIONAL edge-case bugs.\n- Delete verified dead code, obsolete generators/styles, unused exports, and duplicated helpers (report real net LOC delta per directory).\n- Verify with full build, typecheck, unit + randomized property tests, and real runtime/browser checks.\n\nPhase 3 — Local Branch Only & Audit Workspace:\n- Keep all commits on a dedicated local audit branch (leave main/production and unrelated dirty edits untouched). NEVER run `git push` without explicit owner approval.\n- Publish & refresh the live interactive Audit Workspace showing every defect class & file:line fix, random seed & property-test coverage, perf wins, and net LOC removed.",
         tracks.join("\n")
     )
+}
+
+fn norm_slug_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Canonicalize a rule scope to prefer `folder:<canonical_path>` over fragmented `project:<slug>` or symlink paths.
+pub fn canonical_scope_with_projects(raw: &str, projects: &[(String, String)], aliases: &[(String, String)]) -> Result<String, String> {
+    let sc = raw.trim();
+    if sc.is_empty() { return Ok(String::new()); }
+    if !["project:", "node:", "site:", "app:", "folder:"].iter().any(|p| sc.starts_with(p)) {
+        return Err("scope is project:<slug>, node:<kind>, site:<host>, app:<name>, folder:<path>, or empty".into());
+    }
+    if let Some(p) = sc.strip_prefix("project:") {
+        let slug = p.trim().to_ascii_lowercase();
+        let key = norm_slug_key(&slug);
+        if !key.is_empty() {
+            for (pslug, ppath) in projects {
+                let cp = ppath.trim().trim_end_matches(&['/', '\\'][..]);
+                if cp.is_empty() { continue; }
+                let base = Path::new(cp).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if norm_slug_key(pslug) == key || norm_slug_key(base) == key {
+                    return Ok(format!("folder:{}", crate::canonical_folder(cp)));
+                }
+            }
+        }
+        return Ok(format!("project:{slug}"));
+    }
+    if let Some(f) = sc.strip_prefix("folder:") {
+        let mut p = f.trim().trim_end_matches(&['/', '\\'][..]).to_string();
+        for (old, new) in aliases {
+            let o = old.trim().trim_end_matches(&['/', '\\'][..]);
+            let n = new.trim().trim_end_matches(&['/', '\\'][..]);
+            if !o.is_empty() && !n.is_empty() && (p == o || p.strip_prefix(o).is_some_and(|r| r.starts_with('/') || r.starts_with('\\'))) {
+                p = format!("{n}{}", &p[o.len()..]);
+                break;
+            }
+        }
+        let canon = crate::canonical_folder(&p);
+        return Ok(format!("folder:{}", if canon.is_empty() { p } else { canon }));
+    }
+    Ok(sc.into())
 }
 
 fn html_esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
@@ -1329,7 +1371,12 @@ mod tests {
         assert_eq!(plan["dirs"][0]["dir"].as_str(), Some("src"));
         assert_eq!(plan["steps"].as_array().map(Vec::len), Some(6));
         let p = audit_session_prompt(&plan);
-        assert!(p.contains("Security & Implicit-Invariant Counterexample Hunter") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
+        assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
+        let projs = vec![("hive".into(), "/Users/evanliu/hive".into()), ("omni_codec".into(), "/Users/evanliu/omni_codec".into())];
+        let aliases = vec![("/Users/evanliu/image_compression".into(), "/Users/evanliu/omni_codec".into())];
+        assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/evanliu/hive");
+        assert_eq!(canonical_scope_with_projects("project:omnicodec", &projs, &aliases).unwrap(), "folder:/Users/evanliu/omni_codec");
+        assert_eq!(canonical_scope_with_projects("folder:/Users/evanliu/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/evanliu/omni_codec/sub");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

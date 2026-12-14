@@ -231,9 +231,9 @@ pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> Strin
         _ => fallback,
     };
     match eng {
-        Engine::Codex { .. } => if eff == "ultra" { "max" } else { eff }.into(),
+        Engine::Codex { .. } => match eff { "none" | "minimal" => "low", _ => eff }.into(),
         Engine::Claude { .. } => match eff { "ultra" => "max", "none" | "minimal" => "low", _ => eff }.into(),
-        Engine::Antigravity { .. } => match eff { "none" | "minimal" => "low", _ => eff }.into(),
+        Engine::Antigravity { .. } => match eff { "ultra" => "max", "minimal" => "low", _ => eff }.into(),
     }
 }
 

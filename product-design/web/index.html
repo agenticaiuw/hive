@@ -598,8 +598,18 @@ async function loadOlder() {
 }
 $('#scroll').onscroll = () => loadOlder();
 
-// A rule's exact scope: Global, a folder's full path, or the canonical project:/site:/app:/node: key.
-const scopeName = s => !s ? 'Global' : s.startsWith('folder:') ? s.slice(7) : s;
+// Clean display name + top-level folder root grouping for Rules tab.
+const scopeName = s => {
+  if (!s) return 'Global';
+  if (!s.startsWith('folder:')) return s;
+  const p = s.slice(7), parts = p.split('/').filter(Boolean);
+  return parts.length >= 3 && (parts[0] === 'Users' || parts[0] === 'home') ? `~/${parts.slice(2).join('/')}` : p;
+};
+const rootScope = s => {
+  if (!s || !s.startsWith('folder:')) return s || '';
+  const parts = s.slice(7).split('/').filter(Boolean);
+  return parts.length >= 3 && (parts[0] === 'Users' || parts[0] === 'home') ? `folder:/${parts[0]}/${parts[1]}/${parts[2]}` : s;
+};
 const PHONE_ICON = '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><path d="M8 13.6h2"/>';
 const KIND = { phone: PHONE_ICON, android: PHONE_ICON, browser: '<circle cx="9" cy="9" r="7"/><path d="M2 9h14M9 2c2.2 2 2.2 12 0 14M9 2c-2.2 2-2.2 12 0 14"/>' };
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
@@ -719,7 +729,17 @@ function taskProof(t) {
   return { line: parts.join(' · '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
 }
 const groupRules = list => list.reduce((g,r) => ((g[r.scope || ''] ??= []).push(r), g), Object.create(null));
-const scopeOrder = g => Object.keys(g).sort((a,b) => !!a - !!b || g[b].length - g[a].length || scopeName(a).localeCompare(scopeName(b)));
+const groupRootRules = list => list.reduce((g,r) => ((g[rootScope(r.scope || '')] ??= []).push(r), g), Object.create(null));
+const scopeOrder = g => {
+  const rc = Object.create(null);
+  for (const [k, v] of Object.entries(g)) { const rk = rootScope(k); rc[rk] = (rc[rk] || 0) + v.length; }
+  return Object.keys(g).sort((a,b) => {
+    if (!!a !== !!b) return !!a - !!b;
+    const ra = rootScope(a), rb = rootScope(b);
+    if (ra !== rb) return (rc[rb] - rc[ra]) || scopeName(ra).localeCompare(scopeName(rb));
+    return a.localeCompare(b);
+  });
+};
 const refLabel = ref => ref.kind === 'tag' && Number(ref.line) > 0 ? `${ref.path}:${ref.line}` : String(ref.path || '');
 function auditPlanHtml() {
   if (!auditPlan) return '';
@@ -728,7 +748,7 @@ function auditPlanHtml() {
   return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan · ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="font-size:12px;color:var(--muted);margin-bottom:10px">${p.code_files} files · ${loc} LOC · ${p.git_commits} commits · ${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'}) · ${(p.hotspots || []).length} hotspots · ${p.findings_total || 0} flags</div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
 }
 function ruleListHtml() {
-  const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === rulesTab && (rulesScope === null || (r.scope || '') === rulesScope)
+  const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === rulesTab && (rulesScope === null || rootScope(r.scope || '') === rulesScope || (r.scope || '') === rulesScope)
     && [r.text, r.scope, scopeName(r.scope), `R${r.id}`, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].some(v => String(v || '').toLowerCase().includes(q))));
   const scopes = scopeOrder(groups);
   if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser Meta-extensions yet.')}</div>`;
@@ -770,12 +790,12 @@ function renderExtra() {
   let html = '';
   if (view === 'rules') {
     const agent = extra.filter(r => ruleTab(r) === 'agent'), tweaks = extra.filter(r => ruleTab(r) === 'tweaks');
-    const list = rulesTab === 'agent' ? agent : tweaks, groups = groupRules(list), summary = scopeOrder(groups);
-    if (rulesScope !== null && !(rulesScope in groups)) rulesScope = null;
+    const list = rulesTab === 'agent' ? agent : tweaks, rGroups = groupRootRules(list), summary = scopeOrder(rGroups);
+    if (rulesScope !== null && !(rulesScope in rGroups)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
     const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>`;
     const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
-    const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${groups[s].length}</b></button>`).join('')}</div>` : '';
+    const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${rGroups[s].length}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
     const entries = Object.entries(dataRows(extra)).filter(([,rows]) => rows.length), objs = state.objects || [], kinds = state.object_kinds || [];
@@ -1192,9 +1212,15 @@ function copyLink(btn, slug) {
 
 let catalog = {}, syncingPickers = false;
 const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
+function populateEfforts(p) {
+  const prev = effortSel.value, opts = p === 'codex' ? ['low','medium','high','xhigh','max','ultra'] : ['low','medium','high','xhigh','max'];
+  effortSel.replaceChildren(new Option('Effort',''), ...opts.map(v => new Option(v === 'xhigh' ? 'extra high' : v, v)));
+  effortSel.value = opts.includes(prev) ? prev : (prev === 'ultra' ? 'max' : '');
+}
 function populateModels(p) {
   model.dataset.provider = p;
   model.replaceChildren(new Option('Model',''), ...(catalog[p] || []).map(m => new Option(m,m)));
+  populateEfforts(p);
 }
 function syncTaskPickers(t) {
   syncingPickers = true;
