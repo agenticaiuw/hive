@@ -39,7 +39,8 @@ sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "") {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "") {
+    public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
     private static readonly string[][] Harnesses = [["antigravity", "Antigravity"], ["claude", "Claude Code"], ["codex", "Codex"], ["cursor", "Cursor"], ["gemini", "Gemini CLI"]];
@@ -105,9 +106,14 @@ sealed record ObjectKindCount(string Kind, int Count);
 sealed record RuleCodeRef(string Path, int Line, string Kind) {
     public string Label => Kind == "tag" && Line > 0 ? $"{Path}:{Line}" : Path;
 }
-sealed record AuditFinding(string Kind, string Path, int Line, string Detail, int RuleId = 0) {
-    public string Location => Line > 0 ? $"{Path}:{Line}" : Path;
-    public string Badge => Kind == "orphan" && RuleId > 0 ? $"orphan · R{RuleId}" : (Kind.Length > 0 ? Kind.Replace('_', ' ') : "finding");
+sealed class AuditStep(string id, string title, string detail, bool enabled = true) {
+    public string Id { get; } = id; public string Title { get; } = title; public string Detail { get; } = detail; public bool Enabled { get; set; } = enabled;
+}
+sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int totalLoc, int testFiles, int gitCommits, int findingsTotal, bool hasPropertyTests, List<(string Path, int Loc)> hotspots, List<AuditStep> steps) {
+    public string Folder { get; } = folder; public string Name { get; } = name;
+    public int CodeFiles { get; } = codeFiles; public int TotalLoc { get; } = totalLoc; public int TestFiles { get; } = testFiles;
+    public int GitCommits { get; } = gitCommits; public int FindingsTotal { get; } = findingsTotal; public bool HasPropertyTests { get; } = hasPropertyTests;
+    public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
 }
 sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null) {
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
@@ -155,23 +161,19 @@ public sealed partial class MainWindow : Window {
         IcoBoard = "M2.3,4.3 L3.6,5.6 L5.9,3.3 M2.3,10.3 L3.6,11.6 L5.9,9.3 M8.5,4.5 H13.7 M8.5,10.5 H13.7",
         IcoCamera = "M2.2,5.2 H5 L6.2,3.4 H9.8 L11,5.2 H13.8 A1.2,1.2 0 0 1 15,6.4 V12.4 A1.2,1.2 0 0 1 13.8,13.6 H2.2 A1.2,1.2 0 0 1 1,12.4 V6.4 A1.2,1.2 0 0 1 2.2,5.2 Z M8,7 A2.2,2.2 0 1 1 8,11.4 A2.2,2.2 0 1 1 8,7 Z";
 
-    private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0)),
-        _tabChanges = Lbl("Changes", Fg, 13, true), _tabFiles = Lbl("Files", Muted, 13, true);
+    private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0));
     private readonly StackPanel _chatStack = new() { MaxWidth = 760, Margin = new(28, 18, 28, 12) },
-        _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0), _changesStack = new(), _filesStack = new(),
+        _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0),
         _composerHost = new() { MaxWidth = 760, Margin = new(28, 0, 28, 20) }, _banners = new() { MaxWidth = 760, Margin = new(28, 0, 28, 0) }, _ideaHead = new(), _ideaList = new(), _home = new();
     private readonly TextBox _ideaIn = Edit(15, true);
     private readonly Border _ideaBox = new() { Background = Card, CornerRadius = new(16), Padding = new(16, 14, 16, 14), Margin = new(0, 0, 0, 10), Cursor = Cursors.IBeam };
     private readonly DockPanel _headLeft = new(), _pageHost = new();
-    private readonly TextBox _composer = Edit(14.5, true), _ruleIn = Edit(14), _checkIn = Edit(12.5), _termIn = Edit(12.5), _commitIn = Edit(13);
-    private readonly TextBox _termOut = ReadBox(Muted, 130), _filePreview = ReadBox(Muted, double.NaN);
+    private readonly TextBox _composer = Edit(14.5, true), _ruleIn = Edit(14), _checkIn = Edit(12.5), _termIn = Edit(12.5);
+    private readonly TextBox _termOut = ReadBox(Muted, 130);
     private readonly ScrollViewer _chatScroll = Scroller(), _pageScroll = Scroller();
     private readonly Border _termPanel = new() { Background = Hex("#0E0C0A"), BorderBrush = Line, BorderThickness = new(0, 1, 0, 0) };
-    private readonly Border _rightPane = new() { Width = 380, Background = Side, BorderBrush = Line, BorderThickness = new(1, 0, 0, 0) };
-    private readonly Grid _changesGrid = new(), _filesGrid = new() { Visibility = Visibility.Collapsed };
-    private readonly RichTextBox _diffView = new() { IsReadOnly = true, Background = Brushes.Transparent, Foreground = Fg, BorderThickness = new(0), FontFamily = Mono, FontSize = 11.5, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden };
     private readonly Popup _menu = new() { StaysOpen = false, AllowsTransparency = true, Placement = PlacementMode.Top, VerticalOffset = -6 };
-    private Button _send = null!, _optionsBtn = null!, _branchBtn = null!, _folderBtn = null!;
+    private Button _send = null!, _optionsBtn = null!, _folderBtn = null!;
     private readonly StackPanel _ruleAdd = new() { MaxWidth = 720, Margin = new(28, 6, 28, 0) };
 
     private readonly List<ProjectItem> _projects = [];
@@ -191,21 +193,18 @@ public sealed partial class MainWindow : Window {
     private readonly List<LocalThread> _localThreads = [];
     private readonly Dictionary<string, string> _authCodes = [];
     private readonly HashSet<int> _openSteps = [], _openRefs = [];
-    private List<AuditFinding>? _auditFindings;
-    private List<string> _files = [];
+    private CodebaseAuditPlan? _auditPlan;
     private List<ProviderInfo> _providers = [new("codex", "Codex", true, false, false, "Checking…"), new("claude", "Claude Code", true, false, false, "Checking…"), new("antigravity", "Antigravity", true, false, false, "Checking…")];
     private List<ChatEntry> _log = [];
-    private List<(string Code, string Path)> _gitChanges = [];
 
-    private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _gitBranch = "", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
+    private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "", _voiceRunOn = "auto", _voiceModel = "";
     private int? _selectedChat, _rawTarget, _selectedNoteId;
-    private bool _suppressNoteSave, _creatingNote, _flushingNotes, _auditingIntent, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving;
+    private bool _suppressNoteSave, _creatingNote, _flushingNotes, _loadingAuditPlan, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving;
     private readonly DispatcherTimer _noteSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(550) };
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
-    private string? _selectedChange, _selectedFile;
-    private bool _pollingState, _pollingChat, _quitting, _showRight, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen;
+    private bool _pollingState, _pollingChat, _quitting, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen;
     private string _pairTicket = "";
     private readonly List<JsonNode> _rawRows = [];
     private Process? _daemon;
@@ -236,7 +235,7 @@ public sealed partial class MainWindow : Window {
     private IEnumerable<TaskItem> BoardTasks => _tasks.Where(t => t.Status != "dropped");
     private string ApprovalKey(ApprovalItem a) => BoardTasks.FirstOrDefault(t => t.Id == a.Task)?.SessionKey ?? "approval:" + a.Id;
     private int NeedsCount => BoardTasks.Where(t => t.Status == "needs").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
-    private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.Title ?? $"Objective #{id}")
+    private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.DisplayTitle ?? $"Objective #{id}")
             : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : _direct ? "New agent" : "Hive";
 
     private void BuildUi() {
@@ -248,7 +247,6 @@ public sealed partial class MainWindow : Window {
         AddDock(head, Dock.Right, _headTools); head.Children.Add(_headLeft);
         AddDock(root, Dock.Top, head); AddDock(root, Dock.Top, Hair());
         _note.Visibility = Visibility.Collapsed; _note.HorizontalAlignment = HorizontalAlignment.Center; AddDock(root, Dock.Top, _note);
-        BuildRightPane(); AddDock(root, Dock.Right, _rightPane);
         var center = new DockPanel { Background = Bg };
         var notices = Scroller(); notices.MaxHeight = 300; notices.Content = _banners; AddDock(center, Dock.Top, notices);
 
@@ -304,52 +302,15 @@ public sealed partial class MainWindow : Window {
         Content = root; UpdateSend(); Render();
     }
 
-    private void BuildRightPane() {
-        var dock = new DockPanel();
-        var tabs = new DockPanel { Margin = new(8, 10, 12, 6) };
-        _branchBtn = Pill("", OpenBranchDialog); _branchBtn.Visibility = Visibility.Collapsed; AddDock(tabs, Dock.Right, _branchBtn);
-        var tabRow = Row(0, 0, 0, 0);
-        AddChildren(tabRow, Plain(_tabChanges, () => ShowFiles(false), pad: new(8, 5, 8, 5)), Plain(_tabFiles, () => ShowFiles(true), pad: new(8, 5, 8, 5)));
-        tabs.Children.Add(tabRow); AddDock(dock, Dock.Top, tabs);
-
-        _changesGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); _changesGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); _changesGrid.RowDefinitions.Add(new() { Height = new(1, GridUnitType.Star) });
-        var gitCtrl = new StackPanel { Margin = new(12, 2, 12, 8) };
-        _commitIn.KeyDown += async (_, a) => { if (a.Key == Key.Enter) await CommitAsync(); };
-        var commit = Pill("Commit", CommitAsync, true); commit.Margin = new(8, 0, 0, 0);
-        var gitBtns = Row(0, 8, 0, 0);
-        foreach (var (label, op) in new[] { ("Push", "push"), ("Pull", "pull"), ("Draft PR", "pr"), ("Revert", "revert") }) {
-            var b = Pill(label, () => RunGitAsync(op, op == "revert" ? _selectedChange ?? "" : "")); b.Margin = new(0, 0, 6, 0); gitBtns.Children.Add(b);
-        }
-        AddChildren(gitCtrl, DockPair(commit, Dock.Right, Field(_commitIn, "Commit message", 32)), gitBtns);
-        var changes = Scroller(); changes.Content = _changesStack; changes.Margin = new(6, 0, 6, 8); changes.MaxHeight = 170;
-        PlaceRows(_changesGrid, gitCtrl, changes, _diffView);
-
-        _filesGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); _filesGrid.RowDefinitions.Add(new() { Height = new(1, GridUnitType.Star) });
-        var files = Scroller(); files.Content = _filesStack; files.Margin = new(6, 0, 6, 0); files.MaxHeight = 240;
-        _filePreview.Margin = new(14, 8, 14, 8);
-        PlaceRows(_filesGrid, files, _filePreview);
-
-        var host = new Grid(); host.Children.Add(_changesGrid); host.Children.Add(_filesGrid);
-        dock.Children.Add(host); _rightPane.Child = dock;
-    }
-
-    private Task ShowFiles(bool files) {
-        _changesGrid.Visibility = files ? Visibility.Collapsed : Visibility.Visible; _filesGrid.Visibility = files ? Visibility.Visible : Visibility.Collapsed;
-        _tabChanges.Foreground = files ? Muted : Fg; _tabFiles.Foreground = files ? Fg : Muted;
-        return Task.CompletedTask;
-    }
-
-    private async Task CommitAsync() { var m = _commitIn.Text.Trim(); _commitIn.Text = ""; await RunGitAsync("commit", m); }
-
     // Where you are.
-    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _direct = false; }
+    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _direct = false; _auditPlan = null; }
     private Task OpenHiveAsync() => OpenHomeAsync(true);
     private Task OpenHomeAsync(bool board, bool direct = false) {
         _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _dashboard = board;
         ResetRemoteChat(); _direct = direct; Render(); if (board) _chatScroll.ScrollToTop(); return direct ? Task.CompletedTask : RefreshChatAsync();
     }
     private async Task OpenTaskAsync(int id) { _page = "chat"; _runTarget = "all"; _selectedChat = id; _dashboard = true; ResetRemoteChat(); Render(); _chatScroll.ScrollToTop(); await RefreshChatAsync(); }
-    private async Task OpenFolderAsync(string slug, bool direct = false) { _page = "chat"; _runTarget = "local"; _selectedProject = slug; _selectedChat = null; _dashboard = true; ResetRemoteChat(); _direct = direct; Render(); await RefreshWorkspaceAsync(); }
+    private Task OpenFolderAsync(string slug, bool direct = false) { _page = "chat"; _runTarget = "local"; _selectedProject = slug; _selectedChat = null; _dashboard = true; ResetRemoteChat(); _direct = direct; Render(); return Task.CompletedTask; }
     private Task FolderPillAsync() => _runTarget == "local" ? OpenHiveAsync() : AddProjectFolderAsync(true);   // + Folder attaches, × detaches
     private Task OpenLocal(LocalThread lt) {
         _page = "chat"; _runTarget = "local"; _dashboard = false; _provider = lt.Provider; _selectedProject = _projects.FirstOrDefault(x => x.Path == lt.Cwd)?.Slug ?? _selectedProject;
@@ -359,7 +320,6 @@ public sealed partial class MainWindow : Window {
         _page = page; _confirmRule = 0; _confirmApp = ""; _pageSig = ""; Render(); await RefreshStateAsync();
         if (page == "devices") await Task.WhenAll(DetectHarnessesAsync(), LoadChangelogAsync(), LoadVoiceStatusAsync());
     }
-    private async Task ToggleChangesAsync() { _showRight = !_showRight; Render(false); if (_showRight) await RefreshWorkspaceAsync(); }
     private Task ToggleTerminal() { _showTerm = !_showTerm; _termHdr.Text = ActiveCwd; Render(false); if (_showTerm) _termIn.Focus(); return Task.CompletedTask; }
 
     private void SetupShortcuts() => PreviewKeyDown += async (_, a) => {
@@ -368,7 +328,6 @@ public sealed partial class MainWindow : Window {
             case Key.K: a.Handled = true; await SearchAsync(); break;
             case Key.N: a.Handled = true; await OpenHiveAsync(); break;
             case Key.O: a.Handled = true; await AddProjectFolderAsync(); break;
-            case Key.D when InFolder: a.Handled = true; await ToggleChangesAsync(); break;
             case Key.J when InFolder: a.Handled = true; await ToggleTerminal(); break;
             case Key.R: a.Handled = true; await RefreshAllAsync(); break;
         }
@@ -504,7 +463,7 @@ public sealed partial class MainWindow : Window {
             Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
-            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"));
+            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"));
     }
 
     private static ObjectItem ParseObjItem(JsonNode? n) {
@@ -783,45 +742,6 @@ public sealed partial class MainWindow : Window {
         } finally { _voiceSaving = false; if (_page == "devices") RenderPage(); }
     }
 
-    private async Task RefreshWorkspaceAsync() {
-        var (cwd, sel) = (ActiveCwd, _selectedChange);
-        var (br, ch, diff, fls) = await Task.Run(() => {
-            var (gitOk, st) = RunGitCmd(["status", "--porcelain=v1", "-b"], cwd);
-            var b = ""; var c = new List<(string, string)>();
-            if (gitOk) foreach (var raw in st.Split('\n', StringSplitOptions.RemoveEmptyEntries)) { var l = raw.TrimEnd('\r'); if (l.StartsWith("## ")) b = l[3..].Split("...")[0]; else if (l.Length >= 4) c.Add((l[..2].Trim(), l[3..].Trim())); }
-            string d;
-            if (!string.IsNullOrEmpty(sel)) { (_, d) = gitOk ? RunGitCmd(["diff", "--no-color", "HEAD", "--", sel], cwd) : (false, ""); if (string.IsNullOrWhiteSpace(d)) { var f = Path.Combine(cwd, sel); d = File.Exists(f) ? string.Join("\n", File.ReadLines(f).Take(250).Select(x => "+ " + x)) : ""; } }
-            else if (gitOk && c.Count > 0) { (_, d) = RunGitCmd(["diff", "--no-color"], cwd); if (d.Length > 100_000) d = d[..100_000]; }
-            else { d = ""; }
-            var (okLs, ls) = RunGitCmd(["ls-files", "--cached", "--others", "--exclude-standard"], cwd);
-            var fs = okLs ? ls.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(x => x.TrimEnd('\r')).Take(300).ToList() : Directory.EnumerateFiles(cwd).Select(x => Path.GetFileName(x)).Where(x => x != null).Cast<string>().Take(200).ToList();
-            return (b, c, d, fs);
-        });
-        (_gitBranch, _gitChanges, _files) = (br, ch, fls);
-        _branchBtn.Content = br; _branchBtn.Visibility = br.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        _tabChanges.Text = ch.Count > 0 ? $"Changes  {ch.Count}" : "Changes";
-        if (ch.Count > 0 && !_showRight) { _showRight = true; Render(false); } else RenderHeader();
-        RenderChanges(); RenderFiles();
-        var doc = new FlowDocument { PageWidth = 2000 }; var para = new Paragraph { Margin = new(8, 6, 8, 6), LineHeight = 16 };
-        foreach (var raw in (string.IsNullOrWhiteSpace(diff) ? "No changes." : diff).Split('\n')) { var l = raw.TrimEnd('\r'); para.Inlines.Add(new Run(l + "\n") { Foreground = l.StartsWith('+') ? Good : l.StartsWith('-') ? Alert : l.StartsWith("@@") ? Link : Muted }); }
-        doc.Blocks.Add(para); _diffView.Document = doc;
-    }
-
-    private void RenderChanges() {
-        _changesStack.Children.Clear();
-        foreach (var (code, file) in _gitChanges) _changesStack.Children.Add(FileRow($"{code,-2} {file}", file == _selectedChange, async () => { _selectedChange = file; await RefreshWorkspaceAsync(); }));
-    }
-    private void RenderFiles() {
-        _filesStack.Children.Clear();
-        foreach (var file in _files) _filesStack.Children.Add(FileRow(file, file == _selectedFile, () => OpenFileAsync(file)));
-    }
-
-    private async Task OpenFileAsync(string rel) {
-        _selectedFile = rel; RenderFiles(); var full = Path.Combine(ActiveCwd, rel);
-        var text = await Task.Run(() => { try { var r = File.ReadAllText(full); return r.Length > 60_000 ? r[..60_000] : r; } catch { return "(unreadable)"; } });
-        if (_selectedFile == rel) _filePreview.Text = text;
-    }
-
     // Pick a folder to work in; with `attach` it goes on the session being started. A known folder is reused, a new one remembered once.
     private async Task AddProjectFolderAsync(bool attach = false) {
         var dlg = new OpenFolderDialog { Title = attach ? "Work in a folder" : "Open a folder" }; if (dlg.ShowDialog() != true) return;
@@ -834,48 +754,11 @@ public sealed partial class MainWindow : Window {
         await RefreshStateAsync();
     }
 
-    private Task OpenBranchDialog() {
-        var win = new Window { Title = "Branch", Width = 360, SizeToContent = SizeToContent.Height, Background = Side, Foreground = Fg, FontFamily = Sans, WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false };
-        win.SourceInitialized += (_, _) => DarkTitle(win);
-        var name = Edit(13.5); name.Text = _gitBranch;
-        var go = Pill("Switch", async () => { var raw = name.Text.Trim(); win.Close(); if (raw.StartsWith('+')) await RunGitAsync("checkout", raw[1..], true); else if (raw.Length > 0) await RunGitAsync("checkout", raw); }, true); go.Margin = new(8, 0, 0, 0);
-        var row = Row(0, 14, 0, 0); row.HorizontalAlignment = HorizontalAlignment.Right;
-        AddChildren(row, Pill("Cancel", () => { win.Close(); return Task.CompletedTask; }), go);
-        var stack = new StackPanel { Margin = new(18) };
-        AddChildren(stack, Field(name, "Branch name"), Lbl("Start with + to create a new branch.", Faint, 12, m: new(2, 8, 0, 0)), row);
-        win.Content = stack; win.ShowDialog(); return Task.CompletedTask;
-    }
-
-    private static (bool Ok, string Out) RevertFile(string arg, string cwd) {
-        var r = RunGitCmd(["checkout", "--", arg], cwd);
-        if (r.Ok) return r;
-        var root = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var full = Path.GetFullPath(Path.Combine(cwd, arg));
-        if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(full)) { File.Delete(full); return (true, ""); }
-        return r;
-    }
-    private async Task RunGitAsync(string op, string arg = "", bool create = false) {
-        if ((op is "commit" or "revert" or "checkout" && string.IsNullOrWhiteSpace(arg)) || op is not ("commit" or "push" or "pull" or "pr" or "revert" or "checkout")) {
-            SetStatus(op == "commit" ? "Write a commit message first." : op == "revert" ? "Pick a changed file first." : "Nothing to do.");
-            return;
-        }
-        var cwd = ActiveCwd; SetStatus($"git {op}…");
-        var (ok, outp) = await Task.Run(() => op switch {
-            "commit" => RunGitCmd(["add", "-A"], cwd) is { Ok: false } add ? add : RunGitCmd(["commit", "-m", arg], cwd),
-            "push" => RunGitCmd(["push"], cwd), "pull" => RunGitCmd(["pull", "--rebase"], cwd),
-            "pr" => RunSync(FindCli("gh") ?? "gh", ["pr", "create", "--draft", "--fill"], cwd),
-            "revert" => RevertFile(arg, cwd), "checkout" => RunGitCmd(create ? ["checkout", "-b", arg] : ["checkout", arg], cwd),
-            _ => (false, "Nothing to do.")
-        });
-        var b = outp.Trim().Replace('\n', ' '); if (b.Length > 80) b = b[..80];
-        SetStatus($"git {op} {(ok ? "done" : "failed")}: {b}"); await RefreshWorkspaceAsync();
-    }
-
     private async Task RunTerminalCommandAsync() {
         var cmd = _termIn.Text.Trim(); if (string.IsNullOrEmpty(cmd)) return;
         var cwd = ActiveCwd; _termIn.Text = ""; _termOut.AppendText($"{(_termOut.Text.Length > 0 ? "\n" : "")}$ {cmd}\n");
         var (_, outp) = await Task.Run(() => RunSync("powershell.exe", ["-NoProfile", "-Command", cmd], cwd));
-        _termOut.AppendText(outp + (outp.EndsWith('\n') ? "" : "\n")); _termOut.ScrollToEnd(); await RefreshWorkspaceAsync();
+        _termOut.AppendText(outp + (outp.EndsWith('\n') ? "" : "\n")); _termOut.ScrollToEnd();
     }
 
     private static string? HiveExe => new[] { Path.Combine(AppContext.BaseDirectory, "hive.exe"), Path.Combine(AppContext.BaseDirectory, "hive-windows.exe"), FindCli("hive") }.FirstOrDefault(x => x != null && File.Exists(x));
@@ -1009,7 +892,7 @@ public sealed partial class MainWindow : Window {
             await proc.WaitForExitAsync(); var errText = (await errTask).Trim();
             await Dispatcher.InvokeAsync(() => {
                 if (proc.ExitCode != 0 && !saw) AppendLocal(lt, "needs you", string.IsNullOrEmpty(errText) ? $"{prov} stopped with an error." : errText, true);
-                else { lt.Running = false; Render(false); _ = RefreshWorkspaceAsync(); }
+                else { lt.Running = false; Render(false); }
             });
         });
     }
@@ -1055,7 +938,7 @@ public sealed partial class MainWindow : Window {
 
     private void AppendLocal(LocalThread lt, string who, string text, bool done = false) {
         lt.Log.Add(new(who, text));
-        if (done) { lt.Running = false; RenderHeader(); _ = RefreshWorkspaceAsync(); }
+        if (done) { lt.Running = false; RenderHeader(); }
         if (_selectedChat == lt.Id) { _log = [.. lt.Log]; RenderChat(); }
     }
 
@@ -1077,17 +960,31 @@ public sealed partial class MainWindow : Window {
         await RefreshStateAsync();
     }
 
-    private async Task RunIntentAuditAsync() {
-        if (_auditingIntent) return;
-        _auditingIntent = true; if (_page == "rules") RenderPage();
+    private async Task LoadAuditPlanAsync() {
+        if (!InFolder || _loadingAuditPlan) return;
+        _loadingAuditPlan = true; Render(false);
         try {
-            var audit = await ApiAsync("POST", "/api/audit/intent", new { }, 30);
-            if (audit == null) return;
-            var list = new List<AuditFinding>();
-            if (audit["findings"] is JsonArray findings) foreach (var f in findings)
-                list.Add(new(Str(f, "kind") is { Length: > 0 } fk ? fk : "finding", Str(f, "path"), (int)Num(f, "line"), Str(f, "detail"), (int)Num(f, "rule_id")));
-            _auditFindings = list;
-        } finally { _auditingIntent = false; if (_page == "rules") RenderPage(); }
+            JsonNode? raw = null;
+            if (Directory.Exists(ActiveCwd) && HiveExe is { } bin) {
+                var (ok, outp) = await Task.Run(() => RunSync(bin, ["audit", ActiveCwd], ActiveCwd));
+                if (ok) try { raw = JsonNode.Parse(outp); } catch { }
+            }
+            raw ??= await ApiAsync("POST", "/api/audit/plan", new { folder = ActiveCwd, project = _selectedProject }, 30);
+            if (raw == null) { SetStatus("Couldn't scan this folder for an audit plan."); return; }
+            var spots = (raw["hotspots"] as JsonArray)?.Select(h => (Str(h, "path"), (int)Num(h, "loc"))).Where(x => x.Item1.Length > 0).ToList() ?? [];
+            var steps = (raw["steps"] as JsonArray)?.Select(s => new AuditStep(Str(s, "id"), Str(s, "title"), Str(s, "detail"), Flag(s, "enabled"))).ToList() ?? [];
+            _auditPlan = new(Str(raw, "folder"), Str(raw, "name"), (int)Num(raw, "code_files"), (int)Num(raw, "total_loc"), (int)Num(raw, "test_files"), (int)Num(raw, "git_commits"), (int)Num(raw, "findings_total"), Flag(raw, "has_property_tests"), spots, steps);
+        } finally { _loadingAuditPlan = false; Render(false); }
+    }
+
+    private async Task StartAuditAsync() {
+        if (_auditPlan is not { } p) return;
+        var chosen = p.Steps.Where(s => s.Enabled).ToList();
+        if (chosen.Count == 0) { SetStatus("Select at least one audit step."); return; }
+        var spots = string.Join(", ", p.Hotspots.Take(5).Select(h => $"{h.Path} ({h.Loc} LOC)"));
+        var lines = string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"));
+        _composer.Text = $"Audit codebase `{p.Name}` ({p.CodeFiles} files, {p.TotalLoc} LOC, {p.GitCommits} commits, {p.TestFiles} tests, property tests: {(p.HasPropertyTests ? "present" : "missing")}{(spots.Length > 0 ? "; hotspots: " + spots : "")}).\nExecute these selected steps and verify with full build & tests:\n{lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.";
+        _auditPlan = null; Render(false); await SendAsync();
     }
 
     private async Task SettleTaskAsync(int id) {
@@ -1104,7 +1001,6 @@ public sealed partial class MainWindow : Window {
         _pageHost.Visibility = chat ? Visibility.Collapsed : Visibility.Visible;
         if (_page != "rules") _ruleAdd.Visibility = Visibility.Collapsed;
         _banners.MaxWidth = chat ? 760 : 720; UpdateFolderPill(chat && _selectedChat == null);
-        _rightPane.Visibility = InFolder && _showRight ? Visibility.Visible : Visibility.Collapsed;
         _termPanel.Visibility = InFolder && _showTerm ? Visibility.Visible : Visibility.Collapsed;
         _hint.Text = _selectedChat != null ? "Steer or reply…" : InFolder ? $"Ask or delegate in {HeaderTitle()}…" : "Ask or delegate anything…";
         RenderNeeds(); UpdateOptions();
@@ -1155,6 +1051,20 @@ public sealed partial class MainWindow : Window {
         _chatStack.MaxWidth = OnBoard ? 720 : _dashboard ? 840 : 760;
         if (OnBoard) { RenderBoard(); return; }
         _chatStack.Children.Clear();
+        if (InFolder && _auditPlan is { } ap) {
+            var box = new StackPanel { Margin = new(16, 14, 16, 14) };
+            box.Children.Add(DockPair(Remove(false, "Close audit plan", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }), Dock.Right, Lbl($"Codebase Audit Plan · {ap.Name}", Fg, 15, true)));
+            box.Children.Add(Lbl($"{ap.CodeFiles} files · {ap.TotalLoc} LOC · {ap.GitCommits} commits · {ap.TestFiles} tests ({(ap.HasPropertyTests ? "property tests present" : "0 property tests")}) · {ap.Hotspots.Count} hotspots · {ap.FindingsTotal} flags", Muted, 12.5, m: new(0, 6, 0, 10)));
+            foreach (var st in ap.Steps) {
+                var row = new StackPanel(); row.Children.Add(Lbl((st.Enabled ? "✓ " : "○ ") + st.Title, st.Enabled ? Fg : Muted, 13.5, true));
+                row.Children.Add(Lbl(st.Detail, Muted, 12, m: new(0, 2, 0, 0)));
+                box.Children.Add(Plain(row, () => { st.Enabled = !st.Enabled; RenderChat(false); return Task.CompletedTask; }, () => st.Enabled, new(10, 8, 10, 8), 10));
+            }
+            var acts = Row(0, 12, 0, 0);
+            var start = Pill("Start audit", StartAuditAsync, true); start.Margin = new(0, 0, 8, 0);
+            AddChildren(acts, start, Pill("Close", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }));
+            box.Children.Add(acts); _chatStack.Children.Add(CardBox(box)); return;
+        }
         if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } obj) {
             var hero = new StackPanel { Margin = new(16, 14, 16, 14) };
             var meta = Row(0, 0, 0, 8);
@@ -1209,7 +1119,12 @@ public sealed partial class MainWindow : Window {
         }
         _wasWaiting = Waiting;
         if (_wasWaiting) { var sp = Spinner(); sp.HorizontalAlignment = HorizontalAlignment.Left; sp.Margin = new(0, 2, 0, 16); _chatStack.Children.Add(sp); }
-        else if (_log.Count == 0 && _direct) _chatStack.Children.Add(new TextBlock { Text = "Straight to one agent, no Orchestrator", Foreground = Faint, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center, Margin = new(0, 48, 0, 0) });
+        else if (_log.Count == 0 && (_direct || InFolder)) {
+            var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new(0, 48, 0, 0) };
+            empty.Children.Add(new TextBlock { Text = "Start a new agent", Foreground = Faint, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center });
+            if (InFolder) { var ab = Pill(_loadingAuditPlan ? "Scanning…" : "Audit codebase", LoadAuditPlanAsync); ab.Margin = new(0, 10, 0, 0); ab.IsEnabled = !_loadingAuditPlan; empty.Children.Add(ab); }
+            _chatStack.Children.Add(empty);
+        }
         else if (_log.Count == 0 && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur) {
             var st = Lbl(cur.Status == "open" ? "Waiting to start…" : cur.Status.Length > 0 ? char.ToUpperInvariant(cur.Status[0]) + cur.Status[1..] : "", Faint, 13);
             st.HorizontalAlignment = HorizontalAlignment.Center; st.Margin = new(0, 48, 0, 0);
@@ -1316,7 +1231,6 @@ public sealed partial class MainWindow : Window {
         gap();
         s.Children.Add(Lbl("Effort", Faint, 11.5, true, new(10, 4, 10, 3)));
         foreach (var (id, label) in new[] { ("fast", "Fast"), ("default", "Default"), ("deep", "Deep") }) item(label, _effort == id, () => _effort = id);
-        if (InFolder && (_selectedFile ?? _selectedChange) is { Length: > 0 } file) { gap(); item($"Mention {Path.GetFileName(file)}", false, () => _composer.Text += (_composer.Text.Length == 0 ? "" : " ") + $"@{file} "); }
         _menu.Child = new Border { Background = Card, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(12), Padding = new(6), Child = s };
         _menu.PlacementTarget = _optionsBtn; _menu.IsOpen = true;
         return Task.CompletedTask;
@@ -1353,7 +1267,6 @@ public sealed partial class MainWindow : Window {
         return psi;
     }
 
-    private static (bool Ok, string Out) RunGitCmd(IReadOnlyList<string> args, string cwd) => RunSync("git", args, cwd);
     private static (bool Ok, string Out) RunSync(string exe, IReadOnlyList<string> args, string cwd) {
         try {
             using var p = Process.Start(MakeCliStartInfo(exe, args, cwd)); if (p == null) return (false, "Failed to start process.");
@@ -1462,8 +1375,6 @@ public sealed partial class MainWindow : Window {
         b.Click += async (_, _) => await tap(); AutomationProperties.SetName(b, sure ? "Delete" : name);
         return b;
     }
-    private static Button FileRow(string text, bool on, Func<Task> tap) =>
-        Plain(new TextBlock { Text = text, FontFamily = Mono, FontSize = 12, Foreground = on ? Fg : Muted, TextTrimming = TextTrimming.CharacterEllipsis }, tap, () => on, new(10, 4, 10, 4), 6);
 
     // Text fields carry no frame of their own; the frame is drawn once around them, so focus never adds a second outline.
     private static TextBox Edit(double size, bool multi = false) => new() {

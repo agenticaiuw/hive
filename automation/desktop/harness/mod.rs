@@ -197,6 +197,8 @@ pub mod hook_state {
         str_list(&doc["sessions"][sid_key(session)]["offline_open"])
             .into_iter().take(10).map(|s| format!("- [ ] {s}")).collect::<Vec<_>>().join("\n")
     }
+    pub fn set_flag(p: &Path, session: &str, key: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert(key.into(), json!(true)); }); } }
+    pub fn has_flag(p: &Path, session: &str, key: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)][key] == true }
 }
 
 pub mod connect {
@@ -701,11 +703,14 @@ pub mod hook {
         }
         clean.chars().count() >= 16 && clean.split_whitespace().count() >= 3
     }
-    fn task_tracking_call(e: &Value, tname: &str) -> Option<bool> {
-        let inner = if tname.contains("mcp_tool") {
+    fn inner_mcp_tool(e: &Value, tname: &str) -> String {
+        let raw = if tname.contains("mcp_tool") {
             tool_roots(e).into_iter().find_map(|o| o["ToolName"].as_str().or(o["tool_name"].as_str())).unwrap_or(tname)
         } else { tname };
-        let low = inner.to_ascii_lowercase();
+        raw.to_ascii_lowercase()
+    }
+    fn task_tracking_call(e: &Value, tname: &str) -> Option<bool> {
+        let low = inner_mcp_tool(e, tname);
         if low == "add_task" || low.ends_with("__add_task") || low == "hand_off" || low.ends_with("__hand_off") { return Some(true); }
         if low == "end_task" || low.ends_with("__end_task") { return Some(false); }
         if low == "task_status" || low.ends_with("__task_status") {
@@ -717,6 +722,17 @@ pub mod hook {
             if has_id { return Some(false); }
         }
         None
+    }
+    fn is_ws_publish(e: &Value, tname: &str) -> bool {
+        let low = inner_mcp_tool(e, tname);
+        if low == "ui" || low.ends_with("__ui") {
+            return tool_roots(e).into_iter().any(|o| matches!(o["action"].as_str().or(o["Arguments"]["action"].as_str()).or(o["arguments"]["action"].as_str()), Some("task_view" | "use_interface")));
+        }
+        shell_cmd(e).is_some_and(|c| c.contains("hive view ") || c.contains("/hive view "))
+    }
+    fn is_done_end(e: &Value, tname: &str) -> bool {
+        let low = inner_mcp_tool(e, tname);
+        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true)
     }
     fn is_work_tool(e: &Value, tname: &str, is_edit: bool) -> bool {
         if (is_edit && !tname.contains("todo")) || shell_cmd(e).is_some() { return true; }
@@ -841,6 +857,8 @@ pub mod hook {
             if let Some(allow_prepay) = task_tracking_call(e, &tname) {
                 hook_state::mark_task_recorded(&state_path, session, allow_prepay);
             }
+            if is_ws_publish(e, &tname) { hook_state::set_flag(&state_path, session, "ws_nudged"); }
+            if is_edit { hook_state::set_flag(&state_path, session, "edited"); }
             if is_edit && !target.is_empty() && is_protected_path(&target) {
                 return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
             }
@@ -878,7 +896,6 @@ pub mod hook {
                     }
                 }
             }
-            // @hive-rule:R3
             let target_low = target.to_ascii_lowercase();
             let non_code = target_low.ends_with(".lock") || target_low.ends_with(".md") || target_low.contains("/.gemini/");
             if write_lines > 250 && !target.is_empty() && !non_code {
@@ -887,6 +904,18 @@ pub mod hook {
             if is_edit && write_lines > 0 && !folder.is_empty() && !non_code {
                 if let Some(msg) = bloat_report_from(&folder, &base_head, write_lines, &target) {
                     return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard before adding {write_lines} more lines: {msg}")));
+                }
+            }
+            let is_commit = shell_cmd(e).and_then(|c| git_commit_target(c, &folder)).is_some();
+            if (is_done_end(e, &tname) || is_commit) && hook_state::has_flag(&state_path, session, "edited") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
+                if let Ok(tasks) = hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None) {
+                    let arr = tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    if !arr.is_empty() && !arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) {
+                        let tid = arr[0]["id"].as_i64().unwrap_or(0);
+                        hook_state::set_flag(&state_path, session, "ws_nudged");
+                        let cli = if cfg!(target_os = "macos") { format!(" (or if `ui` isn't loaded yet, write HTML to a file and run `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or run `hive view {tid} <file.html>`)") };
+                        return Some(deny_pretool(agy, format!("Hive Workspace required: publish a project-native interactive HTML Workspace (never a static text/table dump) via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` (`ui(action=\"kit_guide\")` for primitives){cli}, then retry.")));
+                    }
                 }
             }
             if is_work_tool(e, &tname, is_edit) {
@@ -1453,6 +1482,15 @@ pub mod hook {
                 proptest::prop_assert!(!dir.join(".hive").exists());
                 std::fs::remove_dir_all(&dir).ok();
             }
+        }
+        #[test] fn external_workspace_gate_nudges_once_after_edit() {
+            let dir = std::env::temp_dir().join(format!("hive-ws-gate-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("s.json"));
+            let hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":77,"has_view":0}]) } else { json!([]) });
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
+            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace required"));
+            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none()); std::fs::remove_dir_all(&dir).ok();
         }
     }
 }

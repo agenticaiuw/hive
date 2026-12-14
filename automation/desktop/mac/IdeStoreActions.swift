@@ -13,14 +13,10 @@ extension IdeStore {
         page = .chat; selectedChat = id
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
-        showRight = false; showTerm = false; rightTab = 0; selectedChange = nil; selectedFile = nil
-        gitChanges = []; diffText = ""; gitBranch = ""; files = []; termLog = ""; termInput = ""; commitMsg = ""
+        showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
         resetRemoteChat(); direct = fresh || (id == nil && inFolder); dashboard = !fresh && !inFolder
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
-        if inFolder {
-            if provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
-            refreshWorkspace()
-        }
+        if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
         refreshChat()
     }
     // A note in the top bar that clears itself.
@@ -29,61 +25,10 @@ extension IdeStore {
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
     func newChat() { openHive() }
-    func toggleChanges() { showRight.toggle(); if showRight { rightTab = 0; refreshWorkspace() } }
     func show(_ p: Page, result: String = "") { searchResult = result; page = p; refreshState() }
     static func ago(_ now: Int64, _ at: Int64) -> String {
         let m = (now - at) / 60_000
         return at <= 0 ? "" : m < 1 ? "now" : m < 60 ? "\(m)m" : m < 1440 ? "\(m / 60)h" : "\(m / 1440)d"
-    }
-
-    func refreshWorkspace(force: Bool = true) {
-        guard inFolder, FileManager.default.fileExists(atPath: activeCwd), !pollingWorkspace else { return }
-        if !force, Date().timeIntervalSince(lastWorkspaceRefresh) < (showRight || local?.process != nil ? 9 : 15) { return }
-        pollingWorkspace = true; lastWorkspaceRefresh = Date()
-        let cwd = activeCwd, pe = loginPath, sel = selectedChange, needFiles = force || files.isEmpty || rightTab == 1, me = self
-        Task.detached {
-            let git = Self.findCli("git", pathEnv: pe) ?? "/usr/bin/git"
-            let (gitOk, stOut) = Self.runSync(git, ["status", "--porcelain=v1", "-b"], cwd: cwd, pathEnv: pe)
-            var br = ""; var ch: [(String, String)] = []
-            if gitOk {
-                for l in stOut.split(separator: "\n") {
-                    if l.hasPrefix("## ") { br = String(l.dropFirst(3)).components(separatedBy: "...").first ?? "" }
-                    else if l.count >= 4 { ch.append((String(l.prefix(2)).trimmingCharacters(in: .whitespaces), String(l.dropFirst(3)).trimmingCharacters(in: .whitespaces))) }
-                }
-            }
-            let diff: String = {
-                if let sel {
-                    if gitOk {
-                        let (ok, d) = Self.runSync(git, ["diff", "--no-color", "HEAD", "--", sel], cwd: cwd, pathEnv: pe)
-                        if ok && !d.isEmpty { return String(d.prefix(100_000)) }
-                    }
-                    return (try? String(contentsOfFile: (cwd as NSString).appendingPathComponent(sel), encoding: .utf8))?.split(separator: "\n", omittingEmptySubsequences: false).prefix(250).map { "+ \($0)" }.joined(separator: "\n") ?? ""
-                }
-                return (!gitOk || ch.isEmpty) ? "" : String(Self.runSync(git, ["diff", "--no-color"], cwd: cwd, pathEnv: pe).1.prefix(100_000))
-            }()
-            let fFl: [String]? = {
-                guard needFiles else { return nil }
-                let (ok, ls) = Self.runSync(git, ["ls-files", "--cached", "--others", "--exclude-standard"], cwd: cwd, pathEnv: pe)
-                if ok { return ls.split(separator: "\n").prefix(300).map(String.init) }
-                return Self.runSync("/usr/bin/find", [".", "-maxdepth", "3", "-not", "-path", "*/.*", "-not", "-path", "./target/*"], cwd: cwd, pathEnv: pe).1.split(separator: "\n").prefix(300).map { $0.hasPrefix("./") ? String($0.dropFirst(2)) : String($0) }
-            }()
-            let (fBr, fCh) = (br, ch)
-            await MainActor.run {
-                me.pollingWorkspace = false
-                guard me.inFolder, me.activeCwd == cwd, me.selectedChange == sel else { return }
-                if !fCh.isEmpty && (!me.gitChanges.elementsEqual(fCh, by: ==) || me.diffText != diff) { me.showRight = true; me.rightTab = 0 }
-                me.gitBranch = fBr; me.gitChanges = fCh; me.diffText = diff; if let fFl { me.files = fFl }
-            }
-        }
-    }
-
-    func openFile(_ rel: String) {
-        selectedFile = rel
-        let full = (activeCwd as NSString).appendingPathComponent(rel), me = self
-        Task.detached {
-            let text = (try? String(contentsOfFile: full, encoding: .utf8)).map { String($0.prefix(60_000)) } ?? "(unreadable)"
-            await MainActor.run { if me.selectedFile == rel { me.filePreview = text } }
-        }
     }
 
     func addProjectFolder() {
@@ -93,23 +38,6 @@ extension IdeStore {
         openSession(nil, project: slug, path: url.path)
     }
 
-    func runGit(_ op: String, arg: String = "", create: Bool = false) {
-        let q = { (x: String) in "'\(x.replacingOccurrences(of: "'", with: "'\\''"))'" }
-        let cmd: String? = switch op {
-        case "commit": arg.isEmpty ? nil : "git add -A && git commit -m \(q(arg))"
-        case "push": "git push"; case "pull": "git pull --rebase"; case "pr": "gh pr create --draft --fill"
-        case "revert": arg.isEmpty ? nil : "git checkout -- \(q(arg)) 2>/dev/null || rm -f \(q(arg))"
-        case "checkout": arg.isEmpty ? nil : "git checkout \(create ? "-b " : "")\(q(arg))"
-        default: nil
-        }
-        guard let cmd else { return }
-        let cwd = activeCwd, pe = loginPath, me = self; statusNote = "\(op)…"
-        Task.detached {
-            let (ok, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
-            await MainActor.run { me.statusNote = ""; if !ok { me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))) }; me.refreshWorkspace() }
-        }
-    }
-
     func runTerminalCommand() {
         let cmd = termInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !cmd.isEmpty else { return }
         termInput = ""; if cmd == "clear" { termLog = ""; return }
@@ -117,7 +45,7 @@ extension IdeStore {
         let cwd = activeCwd, pe = loginPath, me = self
         Task.detached {
             let (_, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
-            await MainActor.run { me.termLog += out + (out.hasSuffix("\n") ? "" : "\n"); me.refreshWorkspace() }
+            await MainActor.run { me.termLog += out + (out.hasSuffix("\n") ? "" : "\n") }
         }
     }
 
@@ -223,7 +151,6 @@ extension IdeStore {
             }
             thread.task.updated = Int64(Date().timeIntervalSince1970 * 1000)
             displayLocal(thread)
-            if local === thread { refreshWorkspace() }
         }
         return true
     }
@@ -344,20 +271,39 @@ extension IdeStore {
             refreshState()
         }
     }
-    func dismissIntentAudit() { intentAuditFindings = nil }
-    func runIntentAudit() {
-        guard !auditingIntent else { return }; auditingIntent = true
+    func dismissAuditPlan() { auditPlan = nil }
+    func toggleAuditStep(_ id: String) {
+        guard var plan = auditPlan, let i = plan.steps.firstIndex(where: { $0.id == id }) else { return }
+        plan.steps[i].enabled.toggle(); auditPlan = plan
+    }
+    func loadAuditPlan() {
+        guard inFolder, !loadingAuditPlan else { return }
+        loadingAuditPlan = true
+        let cwd = activeCwd, proj = selectedProject, bin = Self.hiveBin, pe = loginPath, me = self
         Task {
-            defer { auditingIntent = false }
-            guard let audit = await api("POST", "/api/audit/intent", body: [:], timeout: 30) as? [String: Any] else { return }
-            let folder = audit["folder"] as? String ?? ""
-            let scope = folder.isEmpty ? "" : "folder:\(folder)"
-            intentAuditFindings = (audit["findings"] as? [[String: Any]] ?? []).map { item in
-                IntentAuditFinding(kind: item["kind"] as? String ?? "finding", path: item["path"] as? String ?? "",
-                                   line: (item["line"] as? NSNumber)?.intValue ?? 0, detail: item["detail"] as? String ?? "",
-                                   ruleId: (item["rule_id"] as? NSNumber)?.intValue ?? 0, scope: scope)
+            defer { me.loadingAuditPlan = false }
+            if FileManager.default.fileExists(atPath: cwd) {
+                let raw = await Task.detached { Self.runSync(bin, ["audit", cwd], cwd: cwd, pathEnv: pe) }.value
+                if raw.0, let obj = try? JSONSerialization.jsonObject(with: Data(raw.1.utf8)) as? [String: Any] {
+                    me.auditPlan = CodebaseAuditPlan.parse(obj); return
+                }
+            }
+            if let obj = await me.api("POST", "/api/audit/plan", body: ["folder": cwd, "project": proj], timeout: 30) as? [String: Any] {
+                me.auditPlan = CodebaseAuditPlan.parse(obj)
+            } else {
+                me.flash("Couldn’t scan this folder for an audit plan.")
             }
         }
+    }
+    func startCodebaseAudit() {
+        guard let plan = auditPlan else { return }
+        let chosen = plan.steps.filter(\.enabled)
+        guard !chosen.isEmpty else { flash("Select at least one audit step."); return }
+        let spots = plan.hotspots.prefix(5).map { "\($0.path) (\($0.loc) LOC)" }.joined(separator: ", ")
+        let lines = chosen.enumerated().map { "\($0.offset + 1). \($0.element.title) — \($0.element.detail)" }.joined(separator: "\n")
+        let prompt = "Audit codebase `\(plan.name)` (\(plan.codeFiles) files, \(plan.totalLoc) LOC, \(plan.gitCommits) commits, \(plan.testFiles) tests, property tests: \(plan.hasPropertyTests ? "present" : "missing")\(spots.isEmpty ? "" : "; hotspots: \(spots)")).\nExecute these selected steps and verify with full build & tests:\n\(lines)\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed."
+        auditPlan = nil
+        Task { _ = await send(prompt, files: []) }
     }
     func resolveTargetPath(_ raw: String, scope: String = "") -> String? {
         let p = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath

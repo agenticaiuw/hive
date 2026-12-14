@@ -587,6 +587,15 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     assert_eq!(task_device_label(&json!({"mode":"external","nodes":"[\"mac\"]"}), &dev_nodes), "MacBook Air");
     assert!(!task_device_label(&json!({"mode":"direct","nodes":"[\"vm\"]"}), &dev_nodes).is_empty());
 
+    // Multi-task external sessions keep a stable founding session_title and inherit the session's live Workspace across follow-up prompts.
+    let s1 = hive.add_task(0, &json!({"title":"Neural Network Codec","mode":"external","agent":"antigravity:conv-1"}));
+    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<svg></svg><button onclick=\"hive.action({kind:'x'})\">Go</button>","enforce":true})).status, 200);
+    let s2 = hive.add_task(0, &json!({"title":"Fix muffled audio","mode":"external","agent":"antigravity:conv-1"}));
+    let st_tasks = json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().cloned().unwrap_or_default();
+    let t2 = st_tasks.iter().find(|t| t["id"] == s2).unwrap();
+    assert_eq!(t2["session_title"].as_str(), Some("Neural Network Codec"), "follow-up task keeps founding session_title");
+    assert_eq!(t2["has_view"].as_i64(), Some(1), "follow-up task inherits session Workspace HTML");
+
     // A mini-app opened on its own gets the same kit; with no task to steer, its actions become requests for the orchestrator.
     let app = call("GET", "/app/disk-space-cleaner", &[], Value::Null);
     assert!(text(&app).contains("<script id=\"hive-sdk\">") && text(&app).contains("\"app\":\"disk-space-cleaner\""));

@@ -194,6 +194,21 @@ fn main() {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
+        Some("view") => {
+            let (tid, file) = (args.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), args.get(2).map(String::as_str).unwrap_or(""));
+            if tid <= 0 || file.is_empty() { fail("usage: hive view <task_id> <file.html>".into()); }
+            let html = std::fs::read_to_string(file).unwrap_or_else(|e| fail(format!("read {file}: {e}")));
+            match mcp::call("POST", &format!("/api/tasks/{tid}/view"), Some(&serde_json::json!({"html": html, "enforce": true})), 30) {
+                Ok(v) => println!("{}", v["message"].as_str().unwrap_or("Updated Workspace view.")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("audit") => {
+            let dir = args.get(1).cloned().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+            if dir.trim().is_empty() || !std::path::Path::new(&dir).is_dir() { fail("Give an existing folder path to audit.".into()); }
+            let rules = mcp::call("GET", "/api/rules", None, 5).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            println!("{}", hive_protocol::rules::audit_plan(&dir, &rules));
+        }
         Some("addon") => match args.get(1).map(|s| s.as_str()) {
             Some("install") => match hive_protocol::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
                 Ok(m) => println!("{m}"),

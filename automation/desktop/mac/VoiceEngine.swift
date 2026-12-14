@@ -327,7 +327,7 @@ final class VoiceEngine: ObservableObject {
             phase = .notice("Transcription failed")
             return
         }
-        guard !words.isEmpty else { phase = .notice("No speech detected"); return }
+        guard !words.isEmpty else { showNotice("No speech detected", dismissAfter: 5.0); return }
         saveTranscript(words, target: destination)
         switch destination {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
@@ -506,6 +506,15 @@ final class VoiceEngine: ObservableObject {
         let ok = board.setString(words, forType: .string)
         if !ok { phase = .manual(words) }
         return ok
+    }
+
+    private func showNotice(_ message: String, dismissAfter seconds: Double? = nil) {
+        phase = .notice(message)
+        guard let seconds else { return }
+        work = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled { cancel() }
+        }
     }
 
     private func finish(_ label: String) {

@@ -22,7 +22,6 @@ using Microsoft.Win32;
 
 namespace HiveIDE;
 
-// @hive-rule:R3
 public sealed partial class MainWindow {
     private static Border StatusChip(string status) => status switch {
         "needs" => Chip("Needs You", Alert, AlertBg), "working" => Chip("Working", Honey, HoneyBg),
@@ -59,6 +58,10 @@ public sealed partial class MainWindow {
                 Plain("Activity", ShowActivity, () => !_dashboard, radius: 14));
             _headTools.Children.Add(CardBox(panes));
         }
+        if (InFolder) {
+            var ab = Pill(_loadingAuditPlan ? "Scanning…" : (_auditPlan == null ? "Audit codebase" : "Hide audit"), () => _auditPlan == null ? LoadAuditPlanAsync() : Task.Run(() => Dispatcher.Invoke(() => { _auditPlan = null; Render(false); })));
+            ab.IsEnabled = !_loadingAuditPlan; ab.Margin = new(0, 0, 6, 0); _headTools.Children.Add(ab);
+        }
         var options = new StackPanel { Margin = new(6), MinWidth = 150 };
         var menu = new Popup { Child = CardBox(options), Placement = PlacementMode.Bottom, AllowsTransparency = true, StaysOpen = false };
         void item(string title, Func<Task> action) => options.Children.Add(Plain(Lbl(title, Fg, 13), () => { menu.IsOpen = false; return action(); }));
@@ -68,7 +71,7 @@ public sealed partial class MainWindow {
         if (task != null && _projects.FirstOrDefault(p => p.Slug == task.Project && Directory.Exists(p.Path)) is { } project)
             item("Open Folder", () => OpenFolderAsync(project.Slug));
         else item("Open Folder…", () => AddProjectFolderAsync());
-        if (InFolder) { item("Changes", ToggleChangesAsync); item("Terminal", ToggleTerminal); }
+        if (InFolder) { item("Terminal", ToggleTerminal); }
         item("Apps", () => ShowPageAsync("apps"));
         item("Accounts", () => ShowPageAsync("accounts"));
         var shot = IconButton(IcoCamera, "Take full-screen screenshot", false, CaptureScreenshotAsync);
@@ -327,7 +330,7 @@ public sealed partial class MainWindow {
     private void RenderAgents() {
         int rank(TaskItem t) => t.Status switch { "needs" => 0, "working" => 1, "idle" or "open" or "queued" => 2, "done" => 3, _ => 4 };
         var sessions = BoardTasks.OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(rank)!).ToLookup(rank);
-        Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.Title, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
+        Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
         var add = Row(0, 18, 0, 0);
         AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }), Quiet("+ Folder", () => AddProjectFolderAsync(true)));
         _pageStack.Children.Add(add);
@@ -340,17 +343,18 @@ public sealed partial class MainWindow {
         if (sessions[1].Any() || running.Count > 0) {
             _pageStack.Children.Add(Section("Active Now"));
             foreach (var t in sessions[1]) {
-                var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.Title, Fg, 13.5, true));
+                var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.DisplayTitle, Fg, 13.5, true));
                 var badges = Row(0, 4, 0, 0); badges.Children.Add(Chip(t.Badge, Fg, HoverBg));
                 if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); badges.Children.Add(d); }
                 if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 150; badges.Children.Add(p); }
                 info.Children.Add(badges);
-                var outcome = new[] { t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);
+                var sub = t.Title != t.DisplayTitle ? t.Title : "";
+                var outcome = new[] { sub, t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);
                 if (outcome != null) info.Children.Add(Lbl(Regex.Replace(outcome, @"\s+", " "), Muted, 12, m: new(0, 4, 0, 0)));
                 if (t.ProofStrip is { Line.Length: > 0 } proof) { var pl = Lbl(proof.Line, proof.Warn ? Alert : Faint, 11.5, m: new(0, 3, 0, 0)); pl.ToolTip = proof.Help; info.Children.Add(pl); }
                 var spin = Spinner(); spin.VerticalAlignment = VerticalAlignment.Top; spin.Margin = new(0, 3, 0, 0);
                 var b = Plain(DockPair(spin, Dock.Left, info), () => OpenTaskAsync(t.Id), pad: new(10, 8, 10, 8), radius: 12);
-                b.ToolTip = t.Title; AutomationProperties.SetName(b, t.Title); _pageStack.Children.Add(b);
+                b.ToolTip = t.DisplayTitle; AutomationProperties.SetName(b, t.DisplayTitle); _pageStack.Children.Add(b);
             }
             foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
         }
@@ -410,32 +414,7 @@ public sealed partial class MainWindow {
                 b.Margin = new(0, 0, 6, 0); return b;
             }
             AddChildren(tabs, tabBtn("Agent rules", agentRules.Count, 0), tabBtn("Meta-extension", siteTweaks.Count, 1));
-            var auditBtn = Pill(_auditingIntent ? "Auditing…" : "Audit codebase", RunIntentAuditAsync);
-            auditBtn.IsEnabled = !_auditingIntent; auditBtn.Margin = new(8, 6, 0, 0);
-            auditBtn.ToolTip = "Scan for orphaned @hive-rule tags and stale code leftovers";
-            _pageStack.Children.Add(DockPair(auditBtn, Dock.Right, tabs));
-            if (_auditFindings != null) {
-                var dismiss = Remove(false, "Dismiss audit", () => { _auditFindings = null; RenderPage(); return Task.CompletedTask; });
-                if (_auditFindings.Count == 0) {
-                    _pageStack.Children.Add(new Border { Background = GoodBg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 10, 8), Margin = new(0, 6, 0, 4), Child = DockPair(dismiss, Dock.Right, Lbl("Codebase clean — no orphaned rule tags or audit findings.", Good, 12.5)) });
-                } else {
-                    var box = new StackPanel { Margin = new(12, 10, 10, 10) };
-                    box.Children.Add(DockPair(dismiss, Dock.Right, Lbl($"Intent audit · {_auditFindings.Count} finding{(_auditFindings.Count == 1 ? "" : "s")}", Honey, 12.5, true, new(0, 0, 0, 6))));
-                    var list = new StackPanel();
-                    foreach (var f in _auditFindings) {
-                        var line = Row(0, 3, 0, 3); line.Children.Add(Chip(f.Badge, Honey, HoneyBg));
-                        if (f.Location.Length > 0) {
-                            var locTxt = Lbl(f.Location, Link, 11.5); locTxt.FontFamily = Mono;
-                            var copyLoc = Plain(locTxt, () => { Clipboard.SetText(f.Location); SetStatus($"Copied {f.Location}"); return Task.CompletedTask; }, pad: new(6, 2, 6, 2), radius: 6);
-                            copyLoc.Margin = new(6, 0, 0, 0); copyLoc.ToolTip = $"Copy {f.Location}"; line.Children.Add(copyLoc);
-                        }
-                        if (f.Detail.Length > 0) line.Children.Add(Lbl(f.Detail, Muted, 12, m: new(6, 0, 0, 0)));
-                        list.Children.Add(line);
-                    }
-                    if (_auditFindings.Count > 6) { var sc = Scroller(); sc.MaxHeight = 180; sc.Content = list; box.Children.Add(sc); } else box.Children.Add(list);
-                    var card = CardBox(box); card.Margin = new(0, 6, 0, 4); _pageStack.Children.Add(card);
-                }
-            }
+            _pageStack.Children.Add(tabs);
             var activeList = _rulesTab == 0 ? agentRules : siteTweaks;
             if (activeList.Count == 0) _pageStack.Children.Add(Lbl(_rulesTab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet.", Faint, 13.5, m: new(2, 16, 0, 0)));
             foreach (var g in activeList.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {

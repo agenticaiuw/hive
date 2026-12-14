@@ -22,7 +22,9 @@ private func hiveTriggerLabel(_ raw: String) -> String {
 }
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
+    var sessionTitle = ""
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
+    var displayTitle: String { sessionTitle.isEmpty ? title : sessionTitle }
     var hasView = false, viewRev: Int64 = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0, tokens = 0
@@ -148,11 +150,27 @@ struct RuleCodeRef: Identifiable, Equatable, Hashable {
     var id: String { "\(kind):\(path):\(line)" }
     var label: String { kind == "tag" && line > 0 ? "\(path):\(line)" : path }
 }
-struct IntentAuditFinding: Identifiable, Equatable {
-    let kind, path: String; let line: Int; let detail: String; var ruleId = 0; var scope = ""
-    var id: String { "\(kind):\(ruleId):\(path):\(line):\(detail)" }
-    var location: String { line > 0 ? "\(path):\(line)" : path }
-    var badgeLabel: String { kind == "orphan" && ruleId > 0 ? "orphan · R\(ruleId)" : (kind.isEmpty ? "finding" : kind.replacingOccurrences(of: "_", with: " ")) }
+struct AuditHotspot: Identifiable, Equatable { var id: String { path }; let path: String; let loc: Int }
+struct AuditStep: Identifiable, Equatable { let id, title, detail: String; var enabled: Bool }
+struct CodebaseAuditPlan: Equatable {
+    let folder, name: String
+    let codeFiles, totalLoc, testFiles, gitCommits, findingsTotal: Int
+    let hasPropertyTests: Bool
+    let hotspots: [AuditHotspot]
+    var steps: [AuditStep]
+    static func parse(_ r: [String: Any]) -> CodebaseAuditPlan {
+        let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
+        let spots = (r["hotspots"] as? [[String: Any]] ?? []).compactMap { h -> AuditHotspot? in
+            let p = h["path"] as? String ?? ""; return p.isEmpty ? nil : AuditHotspot(path: p, loc: (h["loc"] as? NSNumber)?.intValue ?? 0)
+        }
+        let steps = (r["steps"] as? [[String: Any]] ?? []).map { s in
+            AuditStep(id: s["id"] as? String ?? "", title: s["title"] as? String ?? "", detail: s["detail"] as? String ?? "", enabled: (s["enabled"] as? Bool) ?? true)
+        }
+        return CodebaseAuditPlan(folder: r["folder"] as? String ?? "", name: r["name"] as? String ?? "project",
+                                 codeFiles: num("code_files"), totalLoc: num("total_loc"), testFiles: num("test_files"),
+                                 gitCommits: num("git_commits"), findingsTotal: num("findings_total"),
+                                 hasPropertyTests: (r["has_property_tests"] as? Bool) ?? false, hotspots: spots, steps: steps)
+    }
 }
 struct RuleItem: Identifiable, Equatable {
     let id: Int; let text, scope, code: String
@@ -219,6 +237,7 @@ struct BoardSession: Identifiable {
     let tasks: [TaskItem]
     let focus: TaskItem
     var id: String { focus.groupKey }
+    var title: String { focus.displayTitle }
     init(_ group: [TaskItem]) {
         tasks = group
         focus = group.first { $0.status == "needs" } ?? group.first { $0.status == "working" }

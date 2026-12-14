@@ -90,10 +90,7 @@ struct ContentView: View {
             if !s.serverOnline || s.tccNotice { ConnectionBanner(s: s) }
             switch s.page {
             case .chat:
-                HStack(spacing: 0) {
-                    Workspace(s: s)
-                    if s.inFolder && s.showRight { Rectangle().fill(Ink.line).frame(width: 1); FolderPane(s: s).frame(width: 370) }
-                }
+                Workspace(s: s)
             case .agents: AgentsPage(s: s)
             case .rules: RulesPage(s: s).id(s.searchResult)
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
@@ -110,7 +107,6 @@ struct ContentView: View {
             }
         }
         .foregroundStyle(Ink.text).font(inter(14)).tint(Ink.honey).preferredColorScheme(.dark).ignoresSafeArea()
-        .sheet(isPresented: $s.showBranchSheet) { BranchSheet(s: s) }
     }
 }
 
@@ -136,8 +132,8 @@ struct WorkspaceSearch: View {
             Hair()
             ScrollView {
                 LazyVStack(alignment: .leading) {
-                    ForEach(sessions.filter { matches("\($0.focus.title) \($0.focus.agentName) \($0.focus.project) \($0.focus.sourceLabel)") }) { g in
-                        hit("Session", g.focus.title) { s.open(task: g.focus.id) }
+                    ForEach(sessions.filter { matches("\($0.title) \($0.focus.title) \($0.focus.agentName) \($0.focus.project) \($0.focus.sourceLabel)") }) { g in
+                        hit("Session", g.title) { s.open(task: g.focus.id) }
                     }
                     if !query.isEmpty {
                         ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
@@ -168,7 +164,7 @@ struct TopBar: View {
             Logo(size: 20).padding(.trailing, 4)
             if chat && (s.selectedChat != nil || s.inFolder || s.direct) {
                 Button("← Agents") { s.show(.agents) }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
-                Text(t?.title ?? (s.inFolder ? s.folderTitle : s.direct ? "New agent" : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
+                Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : s.direct ? "New agent" : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
                 tabButton("Ideas", on: s.onHome) { s.openHive() }
@@ -185,13 +181,17 @@ struct TopBar: View {
                     tabButton("Activity", on: !s.dashboard) { s.dashboard = false; if s.log.isEmpty { s.refreshChat() } }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
+            if s.inFolder {
+                Button { s.auditPlan == nil ? s.loadAuditPlan() : s.dismissAuditPlan() } label: {
+                    HStack(spacing: 5) { if s.loadingAuditPlan { Spinner() }; Text(s.loadingAuditPlan ? "Scanning…" : (s.auditPlan == nil ? "Audit codebase" : "Hide audit")) }
+                }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
+            }
             Menu {
                 if let t, t.status == "needs" || IdeStore.active.contains(t.status) {
                     Button("Drop") { s.dropSelectedTask() }
                 }
                 if t == nil && !s.inFolder { Button("Activity") { s.openHive(); s.dashboard = false } }
                 if s.inFolder {
-                    Button("Changes (\(s.gitChanges.count))") { s.toggleChanges() }
                     Button("Terminal") { s.showTerm.toggle() }
                     if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
                 }
@@ -542,7 +542,6 @@ struct HiveIDEApp: App {
                 CommandGroup(after: .toolbar) {
                     Button("Ideas") { IdeStore.shared.openHive() }.keyboardShortcut("1")
                     Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("2")
-                    Button("Changes") { IdeStore.shared.toggleChanges() }.keyboardShortcut("d")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
                     Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")
                 }

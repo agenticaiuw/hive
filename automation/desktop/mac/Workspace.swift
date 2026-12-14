@@ -39,7 +39,9 @@ struct Workspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if s.dashboard && !s.inFolder {
+            if s.inFolder, let plan = s.auditPlan {
+                CodebaseAuditView(plan: plan, s: s)
+            } else if s.dashboard && !s.inFolder {
                 if let t = s.task {
                     ObjectiveDashboardView(t: t, s: s).id(t.id)
                 } else {
@@ -501,7 +503,6 @@ struct Composer: View {
                     Text(Self.modelOptionLabel(m, defaultModel: s.defaultModel)).tag(m)
                 }
             }.pickerStyle(.inline)
-            if s.inFolder, let f = s.selectedFile ?? s.selectedChange { Divider(); Button("Mention \((f as NSString).lastPathComponent)") { s.input += (s.input.isEmpty ? "" : " ") + "@\(f) " } }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
@@ -526,78 +527,56 @@ struct Composer: View {
         }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor().help("Reasoning effort")
     }
 }
-// MARK: - Folder tools (only when working in a folder, and only when opened)
+// MARK: - Folder Audit Plan & Terminal
 
-struct FolderPane: View {
+struct CodebaseAuditView: View {
+    let plan: CodebaseAuditPlan
     @ObservedObject var s: IdeStore
-
-    private func tab(_ title: String, _ i: Int) -> some View { tabButton(title, on: s.rightTab == i) { s.rightTab = i } }
-    private func tone(_ line: Substring) -> Color {
-        if ["@@", "+++", "---", "diff ", "index "].contains(where: line.hasPrefix) { return Ink.faint }
-        return line.hasPrefix("+") ? Ink.good : line.hasPrefix("-") ? Ink.alert : Ink.muted
+    private func kpi(_ label: String, _ value: String, warn: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(inter(11)).foregroundStyle(Ink.faint)
+            Text(value).font(inter(14, .semibold)).foregroundStyle(warn ? Ink.honey : Ink.text).lineLimit(1)
+        }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
     }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 2) {
-                tab(s.gitChanges.isEmpty ? "Changes" : "Changes \(s.gitChanges.count)", 0); tab("Files", 1)
-                Spacer()
-                Menu {
-                    Button("Pull") { s.runGit("pull") }; Button("Push") { s.runGit("push") }; Button("Open pull request") { s.runGit("pr") }
-                    Divider(); Button("Switch branch…") { s.branchInput = ""; s.showBranchSheet = true }
-                } label: {
-                    HStack(spacing: 5) { Image(systemName: "arrow.triangle.branch").font(.system(size: 11.5, weight: .medium)); Text(s.gitBranch.isEmpty ? "Branch" : s.gitBranch).font(inter(12.5)).lineLimit(1) }
-                        .foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-                }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
-            }.padding(.horizontal, 12).frame(height: 44)
-            if s.rightTab == 0 { changes } else { files }
-        }.background(Ink.side)
-    }
-
-    @ViewBuilder private var changes: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                ForEach(s.gitChanges, id: \.1) { kind, path in
+        PageColumn(maxWidth: 780) {
+            Card {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 8) {
-                        Text(kind == "??" ? "A" : kind).font(mono(11.5)).foregroundStyle(kind.contains("D") ? Ink.alert : kind == "??" || kind.contains("A") ? Ink.good : Ink.honey).frame(width: 16)
-                        Text(path).font(inter(13)).lineLimit(1).truncationMode(.head)
-                        Spacer(minLength: 4)
-                        if s.selectedChange == path { IconButton(icon: "arrow.uturn.backward", help: "Discard this change") { s.runGit("revert", arg: path); s.selectedChange = nil } }
+                        Text("Codebase Audit Plan · \(plan.name)").font(inter(15.5, .semibold))
+                        Spacer()
+                        IconButton(icon: "xmark", help: "Close audit plan") { s.dismissAuditPlan() }
                     }
-                    .padding(.horizontal, 10).frame(height: 32).background(s.selectedChange == path ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                    .onTapGesture { s.selectedChange = path; s.refreshWorkspace() }.handCursor()
-                }
-            }.padding(.horizontal, 8)
-        }.frame(maxHeight: 190)
-        Hair()
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                ForEach(Array(s.diffText.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                    Text(line).font(mono(11.5)).foregroundStyle(tone(line)).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }.padding(12).textSelection(.enabled)
-        }.frame(maxHeight: .infinity)
-        Hair()
-        HStack(spacing: 8) {
-            Field(prompt: "What changed?", text: $s.commitMsg) { commit() }
-            Button("Commit") { commit() }.buttonStyle(Pill(primary: true))
-        }.padding(12)
-    }
-    private func commit() { s.runGit("commit", arg: s.commitMsg); s.commitMsg = "" }
-
-    @ViewBuilder private var files: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                ForEach(s.files, id: \.self) { f in
-                    Text(f).font(inter(13)).lineLimit(1).truncationMode(.head).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10).frame(height: 30).background(s.selectedFile == f ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                        .onTapGesture { s.openFile(f) }.handCursor()
-                }
-            }.padding(.horizontal, 8)
-        }.frame(maxHeight: s.selectedFile == nil ? .infinity : 220)
-        if s.selectedFile != nil {
-            Hair()
-            ScrollView { Text(s.filePreview).font(mono(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(12) }.frame(maxHeight: .infinity)
+                    HStack(spacing: 8) {
+                        kpi("Codebase", "\(plan.codeFiles) files · \(plan.totalLoc >= 1000 ? String(format: "%.1fk", Double(plan.totalLoc) / 1000) : "\(plan.totalLoc)") LOC")
+                        kpi("Git history", "\(plan.gitCommits) commits")
+                        kpi("Tests", "\(plan.testFiles) files · \(plan.hasPropertyTests ? "property" : "0 property")", warn: !plan.hasPropertyTests)
+                        kpi("Hotspots", "\(plan.hotspots.count) large · \(plan.findingsTotal) flags", warn: plan.findingsTotal > 0 || !plan.hotspots.isEmpty)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(plan.steps) { step in
+                            Button { s.toggleAuditStep(step.id) } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: step.enabled ? "checkmark.circle.fill" : "circle").font(.system(size: 16))
+                                        .foregroundStyle(step.enabled ? Ink.honey : Ink.faint).padding(.top, 1)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(step.title).font(inter(13.5, .semibold)).foregroundStyle(step.enabled ? Ink.text : Ink.muted)
+                                        Text(step.detail).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
+                                    }
+                                    Spacer(minLength: 0)
+                                }.padding(10).background(step.enabled ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain())
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("Start audit") { s.startCodebaseAudit() }.buttonStyle(Pill(primary: true)).disabled(!plan.steps.contains(where: \.enabled))
+                        Button("Close") { s.dismissAuditPlan() }.buttonStyle(Pill())
+                        Spacer()
+                        Text("Runs via your active agent and opens an interactive Audit Workspace.").font(inter(11.5)).foregroundStyle(Ink.faint)
+                    }
+                }.padding(18)
+            }
         }
     }
 }
@@ -615,26 +594,5 @@ struct TerminalPane: View {
                 TextField("", text: $s.termInput).textFieldStyle(.plain).font(mono(12.5)).focused($focus).onSubmit { s.runTerminalCommand() }
             }.padding(.horizontal, 18).padding(.vertical, 11)
         }.background(Ink.side).onAppear { focus = true }
-    }
-}
-
-struct BranchSheet: View {
-    @ObservedObject var s: IdeStore
-    private func go(create: Bool) {
-        let b = s.branchInput.trimmingCharacters(in: .whitespaces)
-        if !b.isEmpty { s.runGit("checkout", arg: b, create: create) }
-        s.showBranchSheet = false
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Switch branch").font(inter(16, .semibold))
-            Field(prompt: "Branch name", text: $s.branchInput) { go(create: false) }.frame(width: 320)
-            HStack(spacing: 8) {
-                Button("Cancel") { s.showBranchSheet = false }.buttonStyle(Pill())
-                Spacer()
-                Button("New branch") { go(create: true) }.buttonStyle(Pill())
-                Button("Switch") { go(create: false) }.buttonStyle(Pill(primary: true))
-            }
-        }.padding(22).background(Ink.bg).foregroundStyle(Ink.text).preferredColorScheme(.dark)
     }
 }

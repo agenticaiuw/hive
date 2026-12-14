@@ -344,6 +344,20 @@ impl Hive {
                 else if risk_tier == 2 { self.log(agent, task, 0, "cite", &format!("warn: Tier-2 diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", "))); }
             }
         }
+        if !is_external && !self.is_stub() && s(&task_row["view_html"]).trim().is_empty() {
+            let tool_calls = self.db.get("select count(*) as n from calls where agent_id=?", args!(agent)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+            if !diff_files.is_empty() || edited || tool_calls >= 2 {
+                let mut m = self.evidence.lock().unwrap();
+                let ev = m.entry(agent).or_default();
+                if !ev.workspace_nudged {
+                    ev.workspace_nudged = true;
+                    return Err((
+                        "missing workspace",
+                        "Publish a project-native interactive visual Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` (call `ui(action=\"kit_guide\")` for Hive's offline visual primitives — never a static text/table dump), then end again.".into(),
+                    ));
+                }
+            }
+        }
         Ok(diff_stat)
     }
 

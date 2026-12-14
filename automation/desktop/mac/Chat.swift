@@ -597,7 +597,14 @@ struct ChatView: View {
                     } else {
                         Logo(size: 52)
                         if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
-                        else if s.direct { Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint) }
+                        else if s.direct {
+                            Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint)
+                            if s.inFolder {
+                                Button { s.loadAuditPlan() } label: {
+                                    HStack(spacing: 6) { if s.loadingAuditPlan { Spinner() }; Text(s.loadingAuditPlan ? "Scanning codebase…" : "Audit codebase") }
+                                }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).padding(.top, 4)
+                            }
+                        }
                     }
                 }
             }

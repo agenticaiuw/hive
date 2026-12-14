@@ -149,49 +149,6 @@ struct RulesPage: View {
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
     }
 
-    private var dismissAuditButton: some View {
-        Button { s.dismissIntentAudit() } label: {
-            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 22, height: 22).contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).help("Dismiss")
-    }
-
-    @ViewBuilder private func intentAuditStrip(_ findings: [IntentAuditFinding]) -> some View {
-        let clean = findings.isEmpty
-        VStack(alignment: .leading, spacing: clean ? 0 : 6) {
-            HStack(spacing: 8) {
-                if clean {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 12.5)).foregroundStyle(Ink.good)
-                    Text("Codebase clean — no orphaned rule tags or audit findings.").font(inter(12.5)).foregroundStyle(Ink.good)
-                } else {
-                    Text("Intent audit · \(findings.count) finding\(findings.count == 1 ? "" : "s")").font(inter(12.5, .semibold)).foregroundStyle(Ink.honey)
-                }
-                Spacer(minLength: 4)
-                dismissAuditButton
-            }
-            if !clean {
-                let rows = VStack(alignment: .leading, spacing: 5) {
-                    ForEach(findings) { f in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Tag(text: f.badgeLabel, color: Ink.honey, fill: Ink.honeyBg).fixedSize()
-                            if !f.path.isEmpty {
-                                Button { s.openTarget(f.path, scope: f.scope) } label: {
-                                    Text(f.location).font(mono(11.5)).foregroundStyle(Ink.link).lineLimit(1).truncationMode(.head)
-                                }.buttonStyle(HandPlain()).help("Open \(f.location)")
-                            }
-                            if !f.detail.isEmpty { Text(f.detail).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-                if findings.count > 6 { ScrollView { rows }.frame(height: 180) } else { rows }
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, clean ? 8 : 12)
-        .background(clean ? Ink.goodBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(clean ? Ink.line : Ink.strong))
-        .padding(.bottom, 10)
-    }
-
     private let gridColumns = [GridItem(.adaptive(minimum: 290, maximum: .infinity), spacing: 12, alignment: .top)]
 
     var body: some View {
@@ -200,12 +157,8 @@ struct RulesPage: View {
                 tabBtn("Agent rules", agentRules.count, 0)
                 tabBtn("Meta-extension", siteTweaks.count, 1)
                 Spacer(minLength: 8)
-                Button { s.runIntentAudit() } label: {
-                    HStack(spacing: 6) { if s.auditingIntent { Spinner() }; Text(s.auditingIntent ? "Auditing…" : "Audit codebase") }
-                }.buttonStyle(Pill()).disabled(s.auditingIntent).help("Scan for orphaned @hive-rule tags and stale code leftovers")
                 FilterField(prompt: "Filter rules…", text: $query)
             }.padding(.bottom, 12)
-            if let findings = s.intentAuditFindings { intentAuditStrip(findings) }
             if tab == 0 {
                 HStack(spacing: 8) {
                     Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? "") }
@@ -341,7 +294,6 @@ struct HomeView: View {
                     Hair()
                 }
                 VoiceStatus(target: .idea).padding(.horizontal, 24)
-                // @hive-rule:R5
                 TextEditor(text: $s.idea)
                     .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
                     .padding(.horizontal, 28).padding(.vertical, 18)
@@ -415,26 +367,28 @@ struct AgentsPage: View {
         HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
                 HStack(spacing: 8) {
-                    Text(t.title).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
+                    Text(t.displayTitle).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer(minLength: 6)
                     Tag(text: t.harness).fixedSize()
                     if !t.device.isEmpty { Tag(text: t.device).fixedSize() }
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                 }.frame(minHeight: 34).contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.title : t.outcome)
+            }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.displayTitle : t.outcome)
             if paused { Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)") }
         }.padding(.horizontal, 10)
     }
 
     // One live agent: harness, project and a single line of what it is doing; one that needs you says both why and what it needs.
     private func agentRow(_ t: TaskItem) -> some View {
-        let warn = t.status == "needs", line = [t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
+        let warn = t.status == "needs"
+        let sub = t.title != t.displayTitle ? t.title : ""
+        let line = [sub, t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
         let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24)))
         return Button { s.open(task: t.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if t.status == "working" { Spinner() }
-                    Text(t.title).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
+                    Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer(minLength: 4)
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint)
                 }

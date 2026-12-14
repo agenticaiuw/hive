@@ -121,7 +121,6 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .rules-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin:2px 0 12px; }
 .rules-bar .tabs { margin:0; }
 .rules-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.rules-audit { min-height:32px; height:32px; gap:6px; padding:0 13px; font-size:13px; border-color:var(--line-strong); background:var(--surface); } .rules-audit:hover:not(:disabled) { background:var(--surface-2); }
 .rules-find { display:flex; align-items:center; gap:6px; height:32px; width:min(240px,100%); padding:0 12px; border-radius:999px; background:var(--surface); border:1px solid var(--line); }
 .rules-find:focus-within { border-color:var(--honey); }
 .rules-find input { flex:1; min-width:0; border:0; background:none; font-size:13px; color:var(--fg); }
@@ -144,14 +143,7 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 button.ref-pill { flex:none; padding:0 7px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--muted); background:var(--surface-2); } button.ref-pill:hover, button.ref-pill.on { color:var(--fg); background:var(--surface-3); }
 .rule-refs { display:flex; flex-direction:column; gap:4px; padding-top:2px; }
 .rule-ref { display:flex; align-items:center; gap:6px; width:100%; padding:4px 7px; border-radius:6px; background:var(--surface-2); font:11.5px/1.35 var(--mono); color:var(--link); text-align:left; } .rule-ref:hover { background:var(--surface-3); }
-.rule-ref span, .audit-path span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.audit-strip { margin:0 0 12px; padding:10px 12px; border-radius:12px; background:var(--surface); border:1px solid var(--line-strong); }
-.audit-strip.clean { display:flex; align-items:center; gap:8px; padding:8px 12px; background:var(--good-surface); border-color:var(--line); color:var(--good); font-size:12.5px; }
-.audit-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; font-size:12.5px; font-weight:600; color:var(--honey); }
-.audit-strip .x { opacity:1; margin-left:auto; } .audit-strip .x:hover { color:var(--fg); background:var(--surface-2); }
-.audit-list { display:flex; flex-direction:column; gap:5px; max-height:200px; overflow-y:auto; }
-.audit-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 8px; font-size:12.5px; }
-.audit-path { display:inline-flex; max-width:100%; font:11.5px/1.35 var(--mono); color:var(--link); } .audit-detail { color:var(--muted); overflow-wrap:anywhere; }
+.rule-ref span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #view > img { display:block; width:100%; border-radius:16px; border:1px solid var(--line); }
 #view.wide, #bar.wide { max-width:1180px; }
 .badge { flex:none; padding:0 6px; border:1px solid var(--line-strong); border-radius:6px; font:500 11px/17px var(--sans); color:var(--faint); white-space:nowrap; }
@@ -296,7 +288,6 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
         </div>
         <div id="nudge-bar" class="nudge-bar" hidden></div>
         <div id="idea-note" role="status"></div>
-        <!-- @hive-rule:R5 -->
         <textarea id="idea-text" aria-label="Note"></textarea>
       </div>
     </section>
@@ -304,7 +295,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   </div>
   <form id="ask">
     <div id="need" hidden></div>
-    <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist>
+    <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
       <select id="provider" aria-label="Provider"><option value="">Provider</option></select><select id="effort" aria-label="Effort"><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select><select id="model" aria-label="Model"><option value="">Model</option></select>
     </div><input id="files" type="file" multiple hidden>
     <div class="box">
@@ -343,7 +334,8 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, intentAudit = null, auditingIntent = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
 const task = () => byId.get(chat), openChat = id => go('chat', id);
@@ -390,7 +382,7 @@ function renderTop() {
   $('#count').hidden = !count; $('#count').textContent = count;
   document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', !chat && b.dataset.view === view && (view !== 'chat' || p === 'dashboard')));
   $('#nav').hidden = !!chat; $('#objective').hidden = $('#panes').hidden = !chat;
-  $('#title').textContent = t?.title || `Objective #${chat}`;
+  $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
   $('#harness').textContent = t ? harness(t) : '';
   $('#history').hidden = !!chat;
   const folder = t && state.projects?.find(x => x.slug === t.project)?.path;
@@ -540,7 +532,7 @@ function renderChat(stick) {
 }
 
 async function loadChat(stick) {
-  if (!chat && freshAgent) { paint('<div class="empty">Start a new agent</div>'); return; }
+  if (!chat && freshAgent) { paint(auditPlan ? auditPlanHtml() : '<div class="empty">Start a new agent</div>'); return; }
   if (busy) return; busy = true;
   const g = gen, after = rows.at(-1)?.id || 0;
   try {
@@ -709,16 +701,11 @@ function taskProof(t) {
 const groupRules = list => list.reduce((g,r) => ((g[r.scope || ''] ??= []).push(r), g), Object.create(null));
 const scopeOrder = g => Object.keys(g).sort((a,b) => !!a - !!b || g[b].length - g[a].length || scopeName(a).localeCompare(scopeName(b)));
 const refLabel = ref => ref.kind === 'tag' && Number(ref.line) > 0 ? `${ref.path}:${ref.line}` : String(ref.path || '');
-function auditStripHtml() {
-  if (!intentAudit) return '';
-  if (!intentAudit.length) {
-    return `<div class="audit-strip clean"><span>Codebase clean — no orphaned rule tags or audit findings.</span><button type="button" class="x" onclick="dismissAudit()" aria-label="Dismiss">✕</button></div>`;
-  }
-  return `<div class="audit-strip"><div class="audit-head"><span>Intent audit · ${esc(plural(intentAudit.length, 'finding'))}</span><button type="button" class="x" onclick="dismissAudit()" aria-label="Dismiss">✕</button></div><div class="audit-list">${intentAudit.map(f => {
-    const loc = Number(f.line) > 0 ? `${f.path}:${f.line}` : String(f.path || '');
-    const badgeText = f.kind === 'orphan' && Number(f.rule_id) > 0 ? `orphan · R${f.rule_id}` : String(f.kind || 'finding').replace(/_/g, ' ');
-    return `<div class="audit-row"><i class="badge warn">${esc(badgeText)}</i>${loc ? `<button type="button" class="audit-path" data-copy="${esc(loc)}" onclick="copyText(this,this.dataset.copy)" title="Copy ${esc(loc)}"><span>${esc(loc)}</span></button>` : ''}${f.detail ? `<span class="audit-detail">${esc(f.detail)}</span>` : ''}</div>`;
-  }).join('')}</div></div>`;
+function auditPlanHtml() {
+  if (!auditPlan) return '';
+  const p = auditPlan, loc = p.total_loc >= 1000 ? `${(p.total_loc / 1000).toFixed(1)}k` : String(p.total_loc || 0);
+  const steps = (p.steps || []).map((st, i) => `<label class="row session" style="cursor:pointer;padding:8px 10px"><input type="checkbox"${st.enabled ? ' checked' : ''} onchange="toggleAuditStep(${i})"><span><strong>${esc(st.title)}</strong><small>${esc(st.detail)}</small></span></label>`).join('');
+  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan · ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="font-size:12px;color:var(--muted);margin-bottom:10px">${p.code_files} files · ${loc} LOC · ${p.git_commits} commits · ${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'}) · ${(p.hotspots || []).length} hotspots · ${p.findings_total || 0} flags</div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
 }
 function ruleListHtml() {
   const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === rulesTab && (rulesScope === null || (r.scope || '') === rulesScope)
@@ -766,10 +753,10 @@ function renderExtra() {
     const list = rulesTab === 'agent' ? agent : tweaks, groups = groupRules(list), summary = scopeOrder(groups);
     if (rulesScope !== null && !(rulesScope in groups)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
-    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><button type="button" class="btn rules-audit" onclick="runIntentAudit()" ${auditingIntent ? 'disabled' : ''} title="Scan for orphaned @hive-rule tags and stale code leftovers">${auditingIntent ? '<i class="spin"></i>Auditing…' : 'Audit codebase'}</button><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>`;
+    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>`;
     const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${groups[s].length}</b></button>`).join('')}</div>` : '';
-    html = bar + auditStripHtml() + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
+    html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
     const entries = Object.entries(dataRows(extra)).filter(([,rows]) => rows.length), objs = state.objects || [], kinds = state.object_kinds || [];
     const name = k => k[0].toUpperCase() + k.slice(1);
@@ -940,14 +927,15 @@ function renderHome() {
     return renderNotesPane();
   }
   const agent = ([t]) => {
-    const [why, need] = [t.why, t.need].map(x => (x || '').trim()), line = t.progress || t.last_log || t.quote || '';
+    const title = sessionTitle(t), sub = t.title && t.title !== title ? t.title : '';
+    const [why, need] = [t.why, t.need].map(x => (x || '').trim()), line = sub || t.progress || t.last_log || t.quote || '';
     const showNeed = need && (!why || !need.toLowerCase().includes(why.slice(0, 24).toLowerCase()));
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
-    return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(t.title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(t.title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
+    return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
   };
   const noteRow = o => `<div class="note done"><p>${esc(firstLine(noteText(o), noteText(o)))}</p><div class="note-meta">${when(o.updated)}<span class="note-acts"><button class="btn" onclick="noteSet(this,${o.id},'open')">Reopen</button><button class="x" onclick="delObj(this,${o.id})" aria-label="Remove note">✕</button></span></div></div>`;
-  const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(t.title)}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
+  const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
   const nNeeds = aps.length + needs.length;
   const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'note')} done`].filter(Boolean).join(' · ');
@@ -1113,18 +1101,26 @@ async function overrideRule(btn, id) {
   } catch (e) { alert(e.message); }
   finally { if (btn && btn.isConnected) btn.disabled = false; }
 }
-async function runIntentAudit() {
-  if (auditingIntent) return;
-  auditingIntent = true; viewSig = null; if (extra && view === 'rules') renderExtra();
+async function loadAuditPlan() {
+  if (loadingAudit) return;
+  const folder = ($('#s-folder')?.value || '').trim();
+  loadingAudit = true; const b = $('#audit-btn'); if (b) { b.disabled = true; b.textContent = 'Scanning…'; }
   try {
-    const audit = await api('/api/audit/intent', {});
-    intentAudit = (Array.isArray(audit?.findings) ? audit.findings : []).map(f => ({
-      kind: f.kind || 'finding', rule_id: Number(f.rule_id || 0), path: f.path || '', line: Number(f.line || 0), detail: f.detail || '',
-    }));
-  } catch (e) { alert(e.message); }
-  finally { auditingIntent = false; viewSig = null; if (extra && view === 'rules') renderExtra(); }
+    auditPlan = await api('/api/audit/plan', { folder });
+    viewSig = null; if (!chat && freshAgent) paint(auditPlanHtml());
+  } catch (e) { note(e.message); }
+  finally { loadingAudit = false; if (b) { b.disabled = false; b.textContent = 'Audit codebase'; } }
 }
-function dismissAudit() { intentAudit = null; viewSig = null; if (extra && view === 'rules') renderExtra(); }
+function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; paint(auditPlanHtml()); } }
+function dismissAudit() { auditPlan = null; viewSig = null; if (!chat && freshAgent) paint('<div class="empty">Start a new agent</div>'); }
+function startAudit(btn) {
+  const p = auditPlan; if (!p) return;
+  const chosen = (p.steps || []).filter(s => s.enabled); if (!chosen.length) return note('Select at least one audit step.');
+  const spots = (p.hotspots || []).slice(0, 5).map(h => `${h.path} (${h.loc} LOC)`).join(', ');
+  const lines = chosen.map((s, i) => `${i + 1}. ${s.title} — ${s.detail}`).join('\n');
+  $('#prompt').value = `Audit codebase \`${p.name}\` (${p.code_files} files, ${p.total_loc} LOC, ${p.git_commits} commits, ${p.test_files} tests, property tests: ${p.has_property_tests ? 'present' : 'missing'}${spots ? '; hotspots: ' + spots : ''}).\nExecute these selected steps and verify with full build & tests:\n${lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.`;
+  auditPlan = null; if (btn) btn.disabled = true; $('#ask').requestSubmit();
+}
 async function delApp(btn, slug) { if (sure(btn)) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); } }
 async function importApp(input) {
   const file = input.files[0]; input.value = ''; if (!file) return;
@@ -1273,7 +1269,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, runIntentAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

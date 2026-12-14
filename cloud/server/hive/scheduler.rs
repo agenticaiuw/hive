@@ -460,6 +460,9 @@ impl Hive {
         );
         if let Some(aid) = init_agent {
             self.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+            if let Some(prev) = self.db.get("select view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where agent_id=? and id!=? and length(coalesce(view_html,''))>0 order by updated desc, id desc limit 1", args!(aid, tid)) {
+                self.db.run("update tasks set view_html=?, view_state=?, view_rev=? where id=?", args!(s(&prev["view_html"]), s(&prev["view_state"]), prev["view_rev"].as_i64().unwrap_or(1).max(1), tid));
+            }
             let quote = s(&t["quote"]);
             if !quote.trim().is_empty() {
                 self.log(aid, tid, request, "owner", &quote);

@@ -441,6 +441,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let planning_folders = hive.planning_folders();
             let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
+                coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
@@ -696,6 +697,18 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let _ = ops::put_object(hive, &obj);
             Res::json(&json!({"ok": true, "folder": folder, "findings": findings}))
+        }
+        ("POST", ["api", "audit", "plan"]) => {
+            let req_folder = s(&b["folder"]);
+            let proj = s(&b["project"]);
+            let folder = audit_folder(hive, &req_folder, &proj)
+                .or_else(|| (!proj.is_empty()).then(|| hive.project_dir(&proj).ok()).flatten().filter(|d| d.is_dir()).map(|d| d.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            if folder.is_empty() || !std::path::Path::new(&folder).is_dir() {
+                return Res::err(400, "Folder is not accessible on Hive Server.");
+            }
+            let all_rules = hive.db.all("select id, active from rules order by id", &[]);
+            Res::json(&hive_protocol::rules::audit_plan(&folder, &all_rules))
         }
         ("GET", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_export(hive, req.q("since").parse::<i64>().unwrap_or(0))),
         ("POST", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_import(hive, &b)),

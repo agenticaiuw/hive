@@ -773,7 +773,17 @@ pub fn set_task_view_checked(hive: &Hive, task_id: i64, html: &str, state: &Valu
     if state.is_object() {
         hive.db.run("update tasks set view_state=? where id=?", args!(state.to_string(), task_id));
     }
-    hive.db.run("update tasks set view_html=?, view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(html, now(), task_id));
+    let ts = now();
+    hive.db.run("update tasks set view_html=?, view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(html, ts, task_id));
+    if let Some(row) = hive.db.get("select agent_id, view_state, coalesce(view_rev,1) as view_rev from tasks where id=?", args!(task_id)) {
+        let aid = row["agent_id"].as_i64().unwrap_or(0);
+        if aid > 0 {
+            hive.db.run(
+                "update tasks set view_html=?, view_state=?, view_rev=?, updated=? where agent_id=? and id!=? and status in ('open','working','queued','needs','idle')",
+                args!(html, s(&row["view_state"]), row["view_rev"].as_i64().unwrap_or(1), ts, aid, task_id),
+            );
+        }
+    }
     hive.bump();
     Ok(format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view)."))
 }

@@ -79,8 +79,6 @@ final class IdeStore: ObservableObject {
         if !model.isEmpty && !list.contains(model) { list.append(model) }
         return list
     }
-    @Published var rightTab = 0
-    @Published var showRight = false
     @Published var showTerm = false
     @Published var log: [ChatEntry] = []
     @Published var loadingChat = false
@@ -95,22 +93,12 @@ final class IdeStore: ObservableObject {
     @Published var pairTicket = ""
     @Published var composer = ""
     @Published var statusNote = ""
-    @Published var gitBranch = ""
-    @Published var gitChanges: [(String, String)] = []
-    @Published var selectedChange: String? = nil
-    @Published var diffText = ""
-    @Published var files: [String] = []
-    @Published var selectedFile: String? = nil
-    @Published var filePreview = ""
-    @Published var commitMsg = ""
     @Published var termInput = ""
     @Published var termLog = ""
     @Published var ruleInput = ""
-    @Published var showBranchSheet = false
-    @Published var branchInput = ""
     @Published var ruleCheck = ""
-    @Published var intentAuditFindings: [IntentAuditFinding]? = nil
-    @Published var auditingIntent = false
+    @Published var auditPlan: CodebaseAuditPlan? = nil
+    @Published var loadingAuditPlan = false
     // Whether Hive Server answers (from /api/state and the daemon's ~/.config/hive/status.json), and macOS permission resets.
     @Published var serverOnline = true
     @Published var connectionError = ""
@@ -133,8 +121,6 @@ final class IdeStore: ObservableObject {
     private var pollingState = false
     private var pollingProviders = false
     private var pollingChat: Int?? = nil
-    var pollingWorkspace = false
-    var lastWorkspaceRefresh: Date = .distantPast
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
     private var rawActive = false
@@ -220,7 +206,7 @@ final class IdeStore: ObservableObject {
         refreshState(); refreshChat()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
-            Task { @MainActor in me.refreshState(); me.refreshChat(); if me.inFolder { me.refreshWorkspace(force: false) } }
+            Task { @MainActor in me.refreshState(); me.refreshChat() }
         }
     }
 
@@ -290,7 +276,7 @@ final class IdeStore: ObservableObject {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
-    func refreshAll() { refreshProviders(); refreshState(); refreshChat(); if inFolder { refreshWorkspace() } }
+    func refreshAll() { refreshProviders(); refreshState(); refreshChat() }
 
     func applyAccounts(_ v: Any?) {
         guard let j = v as? [String: Any], let arr = j["accounts"] as? [[String: Any]] else { return }
@@ -368,6 +354,7 @@ final class IdeStore: ObservableObject {
                             id: tid, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
                             need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
+                            sessionTitle: r["session_title"] as? String ?? "",
                             why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",

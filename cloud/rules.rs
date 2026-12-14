@@ -803,6 +803,59 @@ pub fn intent_audit(folder: &str, rules: &[Value]) -> Vec<Value> {
     findings
 }
 
+const CODE_EXTS: &[&str] = &["rs", "swift", "cs", "ts", "tsx", "js", "jsx", "mjs", "py", "go", "lean", "html", "css", "c", "cpp", "h", "java", "kt"];
+const PROP_CUES: &[&str] = &["proptest!", "fast-check", "fast_check", "hypothesis", "quickcheck", "fscheck", "jqwik"];
+
+pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
+    let files = tracked_text_files(folder);
+    let findings = intent_audit(folder, rules);
+    let (mut code_files, mut total_loc, mut test_files, mut has_prop) = (0usize, 0usize, 0usize, false);
+    let mut hotspots: Vec<(String, usize)> = Vec::new();
+    for (rel, txt) in &files {
+        let low = rel.to_ascii_lowercase();
+        let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_code = CODE_EXTS.contains(&ext.as_str());
+        let is_test = low.contains("test") || low.contains("spec.") || low.contains(".spec.");
+        if is_code {
+            let loc = txt.lines().count();
+            code_files += 1;
+            total_loc += loc;
+            if is_test { test_files += 1; } else if loc > 400 { hotspots.push((rel.clone(), loc)); }
+        } else if is_test {
+            test_files += 1;
+        }
+        if !has_prop && PROP_CUES.iter().any(|c| txt.contains(c)) { has_prop = true; }
+    }
+    hotspots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hotspots.truncate(5);
+    let git_commits = Command::new("git").args(["-C", folder, "rev-list", "--count", "HEAD"]).output()
+        .ok().filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok()).unwrap_or(0);
+    let name = Path::new(folder).file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
+    let spot_lbl = if hotspots.is_empty() { "No files over 400 LOC; scan for unused modules & duplicate helpers".into() }
+        else { format!("Top hotspots: {}", hotspots.iter().take(3).map(|(p, l)| format!("{p} ({l} LOC)")).collect::<Vec<_>>().join(", ")) };
+    let prop_lbl = format!(
+        "{git_commits} git commits, {test_files} test file{}, {}",
+        if test_files == 1 { "" } else { "s" },
+        if has_prop { "property tests detected — expand invariants for uncovered bug classes" } else { "0 property-test suites — add randomized/state-machine invariant tests" }
+    );
+    let clean_lbl = if findings.is_empty() { "No dangling rule tags or suppression hacks detected".into() }
+        else { format!("{} static finding{} (dangling rule tags, suppression hacks, or stale markers)", findings.len(), if findings.len() == 1 { "" } else { "s" }) };
+    json!({
+        "folder": folder, "name": name, "code_files": code_files, "total_loc": total_loc,
+        "test_files": test_files, "has_property_tests": has_prop, "git_commits": git_commits,
+        "hotspots": hotspots.iter().map(|(p, l)| json!({"path": p, "loc": l})).collect::<Vec<_>>(),
+        "findings_total": findings.len(),
+        "findings": findings.into_iter().take(40).collect::<Vec<_>>(),
+        "steps": [
+            {"id": "property_tests", "title": "Mine git history & add property/invariant tests", "detail": prop_lbl, "enabled": true},
+            {"id": "dead_code", "title": "Prune AI slop, dead code & oversized files", "detail": spot_lbl, "enabled": true},
+            {"id": "intent_cleanup", "title": "Clean dangling rule tags & stale markers", "detail": clean_lbl, "enabled": true},
+            {"id": "workspace", "title": "Publish interactive Audit Workspace", "detail": "Live bug-class catalog, invariant coverage matrix, and net LOC removed", "enabled": true},
+        ]
+    })
+}
+
 pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
     let mut files = Vec::new();
     let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
@@ -1139,5 +1192,26 @@ mod tests {
             let safe_swap = format!("{prefix}killall{ws}HiveIDE{ws}&&{ws}open -g -a /Applications/Hive.app --args --background");
             prop_assert!(is_one_way_shell(&safe_swap).is_none(), "blocked atomic swap: {safe_swap:?}");
         }
+    }
+
+    #[test]
+    fn audit_plan_reports_metrics_hotspots_and_property_test_gap() {
+        let dir = std::env::temp_dir().join(format!("hive-audit-plan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let big = (0..450).map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}\n")).collect::<String>();
+        std::fs::write(dir.join("src/big.rs"), big).unwrap();
+        std::fs::write(dir.join("src/app_test.rs"), "fn unit() {}\n").unwrap();
+        let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "init", "-q"]).status();
+        let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "add", "."]).status();
+        let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).status();
+        let plan = audit_plan(&dir.to_string_lossy(), &[]);
+        assert_eq!(plan["code_files"].as_u64(), Some(2));
+        assert_eq!(plan["test_files"].as_u64(), Some(1));
+        assert_eq!(plan["has_property_tests"].as_bool(), Some(false));
+        assert_eq!(plan["git_commits"].as_u64(), Some(1));
+        assert_eq!(plan["hotspots"][0]["path"].as_str(), Some("src/big.rs"));
+        assert_eq!(plan["steps"].as_array().map(Vec::len), Some(4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

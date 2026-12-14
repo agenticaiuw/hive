@@ -152,7 +152,10 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 mark_recorded(&sess_id, true);
                 let list: Vec<String> = res["tasks"].as_array().into_iter().flatten().map(|t| format!("#{} {}", t["id"], t["title"].as_str().unwrap_or(""))).collect();
                 let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
-                return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task immediately as soon as each deliverable is completed, rendered/delivered, and verified (never wait for session end).", items.len()));
+                let has_view = hive("GET", &format!("/api/tasks?session={}", super::urlencode(&sess_id)), None).ok()
+                    .and_then(|v| v.as_array().map(|a| a.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true))).unwrap_or(false);
+                let ws_note = if has_view { "" } else { " Also publish a project-native interactive HTML Workspace for this session via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives)." };
+                return ok(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task immediately as soon as each deliverable is completed, rendered/delivered, and verified (never wait for session end).{ws_note}", items.len()));
             }
             let title = text("title");
             if title.trim().is_empty() { return Err("Give title (or tasks: [{title, quote}, ...]).".into()); }
@@ -166,7 +169,10 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             if !a["depends_on"].is_null() { body["depends_on"] = a["depends_on"].clone(); }
             let t = hive("POST", "/api/tasks", Some(&body))?;
             mark_recorded(&sess_id, true);
-            ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.", t["id"]))
+            let has_view = hive("GET", &format!("/api/tasks?session={}", super::urlencode(&sess_id)), None).ok()
+                .and_then(|v| v.as_array().map(|a| a.iter().any(|x| x["has_view"].as_i64().unwrap_or(0) > 0 || x["has_view"] == true))).unwrap_or(false);
+            let ws_note = if has_view { "" } else { " Publish a project-native interactive HTML Workspace for this session via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives)." };
+            ok(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.{ws_note}", t["id"]))
         }
         "hand_off" => {
             let (folder, project, sess_id, _) = resolve_ctx();
