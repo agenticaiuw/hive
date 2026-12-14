@@ -110,11 +110,11 @@ sealed record RuleCodeRef(string Path, int Line, string Kind) {
 sealed class AuditStep(string id, string title, string detail, bool enabled = true) {
     public string Id { get; } = id; public string Title { get; } = title; public string Detail { get; } = detail; public bool Enabled { get; set; } = enabled;
 }
-sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int totalLoc, int testFiles, int gitCommits, int findingsTotal, bool hasPropertyTests, List<(string Path, int Loc)> hotspots, List<AuditStep> steps) {
+sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int totalLoc, int testFiles, int gitCommits, int findingsTotal, bool hasPropertyTests, List<(string Dir, int Files, int Loc)> dirs, List<(string Path, int Loc)> hotspots, List<AuditStep> steps) {
     public string Folder { get; } = folder; public string Name { get; } = name;
     public int CodeFiles { get; } = codeFiles; public int TotalLoc { get; } = totalLoc; public int TestFiles { get; } = testFiles;
     public int GitCommits { get; } = gitCommits; public int FindingsTotal { get; } = findingsTotal; public bool HasPropertyTests { get; } = hasPropertyTests;
-    public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
+    public List<(string Dir, int Files, int Loc)> Dirs { get; } = dirs; public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
 }
 sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null) {
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
@@ -994,9 +994,10 @@ public sealed partial class MainWindow : Window {
             }
             raw ??= await ApiAsync("POST", "/api/audit/plan", new { folder = ActiveCwd, project = _selectedProject }, 30);
             if (raw == null) { SetStatus("Couldn't scan this folder for an audit plan."); return; }
+            var dirs = (raw["dirs"] as JsonArray)?.Select(d => (Str(d, "dir"), (int)Num(d, "files"), (int)Num(d, "loc"))).Where(x => x.Item1.Length > 0).ToList() ?? [];
             var spots = (raw["hotspots"] as JsonArray)?.Select(h => (Str(h, "path"), (int)Num(h, "loc"))).Where(x => x.Item1.Length > 0).ToList() ?? [];
             var steps = (raw["steps"] as JsonArray)?.Select(s => new AuditStep(Str(s, "id"), Str(s, "title"), Str(s, "detail"), Flag(s, "enabled"))).ToList() ?? [];
-            _auditPlan = new(Str(raw, "folder"), Str(raw, "name"), (int)Num(raw, "code_files"), (int)Num(raw, "total_loc"), (int)Num(raw, "test_files"), (int)Num(raw, "git_commits"), (int)Num(raw, "findings_total"), Flag(raw, "has_property_tests"), spots, steps);
+            _auditPlan = new(Str(raw, "folder"), Str(raw, "name"), (int)Num(raw, "code_files"), (int)Num(raw, "total_loc"), (int)Num(raw, "test_files"), (int)Num(raw, "git_commits"), (int)Num(raw, "findings_total"), Flag(raw, "has_property_tests"), dirs, spots, steps);
         } finally { _loadingAuditPlan = false; Render(false); }
     }
 
@@ -1006,7 +1007,7 @@ public sealed partial class MainWindow : Window {
         if (chosen.Count == 0) { SetStatus("Select at least one audit step."); return; }
         var prompt = $"Audit codebase: {p.Name}";
         if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt + "\n" + string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"))); return; }
-        var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
+        var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, dirs = p.Dirs.Select(d => new { dir = d.Dir, files = d.Files, loc = d.Loc }).ToArray(), hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
         var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
         var res = await ApiAsync("POST", "/api/sessions", new { prompt = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{prompt}" : prompt, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);
         if (res == null) { SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Can't reach Hive Server."); return; }

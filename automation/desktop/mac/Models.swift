@@ -176,20 +176,26 @@ struct RuleCodeRef: Identifiable, Equatable, Hashable {
 }
 struct AuditHotspot: Identifiable, Equatable { var id: String { path }; let path: String; let loc: Int }
 struct AuditStep: Identifiable, Equatable { let id, title, detail: String; var enabled: Bool }
+struct AuditDir: Identifiable, Equatable { var id: String { dir }; let dir: String; let files, loc: Int }
 struct CodebaseAuditPlan: Equatable {
     let folder, name: String
     let codeFiles, totalLoc, testFiles, gitCommits, findingsTotal: Int
     let hasPropertyTests: Bool
+    let dirs: [AuditDir]
     let hotspots: [AuditHotspot]
     var steps: [AuditStep]
     var payload: [String: Any] {
         ["folder": folder, "name": name, "code_files": codeFiles, "total_loc": totalLoc, "test_files": testFiles,
          "git_commits": gitCommits, "findings_total": findingsTotal, "has_property_tests": hasPropertyTests,
+         "dirs": dirs.map { ["dir": $0.dir, "files": $0.files, "loc": $0.loc] },
          "hotspots": hotspots.map { ["path": $0.path, "loc": $0.loc] },
          "steps": steps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "enabled": $0.enabled] }]
     }
     static func parse(_ r: [String: Any]) -> CodebaseAuditPlan {
         let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
+        let dirs = (r["dirs"] as? [[String: Any]] ?? []).compactMap { d -> AuditDir? in
+            let n = d["dir"] as? String ?? ""; return n.isEmpty ? nil : AuditDir(dir: n, files: (d["files"] as? NSNumber)?.intValue ?? 0, loc: (d["loc"] as? NSNumber)?.intValue ?? 0)
+        }
         let spots = (r["hotspots"] as? [[String: Any]] ?? []).compactMap { h -> AuditHotspot? in
             let p = h["path"] as? String ?? ""; return p.isEmpty ? nil : AuditHotspot(path: p, loc: (h["loc"] as? NSNumber)?.intValue ?? 0)
         }
@@ -199,7 +205,7 @@ struct CodebaseAuditPlan: Equatable {
         return CodebaseAuditPlan(folder: r["folder"] as? String ?? "", name: r["name"] as? String ?? "project",
                                  codeFiles: num("code_files"), totalLoc: num("total_loc"), testFiles: num("test_files"),
                                  gitCommits: num("git_commits"), findingsTotal: num("findings_total"),
-                                 hasPropertyTests: (r["has_property_tests"] as? Bool) ?? false, hotspots: spots, steps: steps)
+                                 hasPropertyTests: (r["has_property_tests"] as? Bool) ?? false, dirs: dirs, hotspots: spots, steps: steps)
     }
 }
 struct RuleItem: Identifiable, Equatable {
