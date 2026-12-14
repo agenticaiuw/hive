@@ -1471,14 +1471,14 @@ mod tests {
         assert!(imp["added_rules"].as_u64().unwrap_or(0) >= 2 && imp["added_objects"].as_u64().unwrap_or(0) >= 1);
 
         // Rule consolidation: rewrites project:<slug> & symlink aliases into canonical folder:<path>, dedups, merges metadata, cleans scratch projects.
-        hive.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','hive','','[]','active','/Users/u/hive',1),('/Users/u/Library/scratch-workspaces/x','x','','[]','active','',1)", &[]);
-        let d1 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','folder:/Users/u/hive',3,'',1)", &[]);
+        hive.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','hive','','[]','active','/Users/you/hive',1),('/Users/you/Library/scratch-workspaces/x','x','','[]','active','',1)", &[]);
+        let d1 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','folder:/Users/you/hive',3,'',1)", &[]);
         let d2 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','project:hive',2,'{\"event\":\"before_edit\"}',2)", &[]);
-        let _d3 = hive.db.run("insert into rules(text,quote,scope,at) values('Codec rule','c','folder:/Users/u/image_compression',1)", &[]);
-        let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"omni_codec":"/Users/u/omni_codec"},"aliases":{"/Users/u/image_compression":"/Users/u/omni_codec"}}));
+        let _d3 = hive.db.run("insert into rules(text,quote,scope,at) values('Codec rule','c','folder:/Users/you/image_compression',1)", &[]);
+        let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"omni_codec":"/Users/you/omni_codec"},"aliases":{"/Users/you/image_compression":"/Users/you/omni_codec"}}));
         assert!(cr["rescoped"].as_u64().unwrap_or(0) >= 2 && cr["deduped"].as_u64().unwrap_or(0) >= 1 && cr["projects_cleaned"].as_u64().unwrap_or(0) >= 1);
         let kept_rust = hive.db.get("select id,scope,hits,when_json from rules where active=1 and text='Write Hive in Rust'", &[]).unwrap();
-        assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("folder:/Users/u/hive"), Some(5)));
+        assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("folder:/Users/you/hive"), Some(5)));
         assert_eq!(hive.db.get("select active from rules where id=?", args!(d1)).unwrap()["active"], 0);
         // Folder-scoped rule still applies remotely on VM when project matches registered project path.
         assert!(rules_for(&hive, &[], "", "", "/var/lib/hive/repo", "hive").iter().any(|r| r["id"] == d2));

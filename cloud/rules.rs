@@ -1372,11 +1372,11 @@ mod tests {
         assert_eq!(plan["steps"].as_array().map(Vec::len), Some(6));
         let p = audit_session_prompt(&plan);
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
-        let projs = vec![("hive".into(), "/Users/evanliu/hive".into()), ("omni_codec".into(), "/Users/evanliu/omni_codec".into())];
-        let aliases = vec![("/Users/evanliu/image_compression".into(), "/Users/evanliu/omni_codec".into())];
-        assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/evanliu/hive");
-        assert_eq!(canonical_scope_with_projects("project:omnicodec", &projs, &aliases).unwrap(), "folder:/Users/evanliu/omni_codec");
-        assert_eq!(canonical_scope_with_projects("folder:/Users/evanliu/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/evanliu/omni_codec/sub");
+        let projs = vec![("hive".into(), "/Users/you/hive".into()), ("omni_codec".into(), "/Users/you/omni_codec".into())];
+        let aliases = vec![("/Users/you/image_compression".into(), "/Users/you/omni_codec".into())];
+        assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/you/hive");
+        assert_eq!(canonical_scope_with_projects("project:omnicodec", &projs, &aliases).unwrap(), "folder:/Users/you/omni_codec");
+        assert_eq!(canonical_scope_with_projects("folder:/Users/you/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/you/omni_codec/sub");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
