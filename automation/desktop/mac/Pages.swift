@@ -434,11 +434,27 @@ struct KnowledgePage: View {
     @State private var tab: String
     init(s: IdeStore) { self.s = s; _tab = State(initialValue: s.searchResult.isEmpty ? "all" : s.searchResult) }
     @State private var confirmObj: Int? = nil
+    @State private var confirmCred: String? = nil
+    @State private var showLearn = false
+    @State private var learnFocus = ""
+    @State private var learnSteps: [(id: String, title: String, detail: String, on: Bool)] = [
+        ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
+        ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
+        ("people_calendar", "Map people, calendar & commitments", "Read Calendar, Reminders, Contacts, and recent threads for schedules & key people", true),
+        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and site playbooks into Memory + live Profile Workspace", true),
+    ]
+    @State private var showAddLogin = false
+    @State private var loginSite = ""
+    @State private var loginUser = ""
+    @State private var loginPass = ""
+    @State private var savingLogin = false
+    @State private var showMacPw = false
+    @State private var macPw = ""
     var body: some View {
         let baseSecs = ["Facts", "Contacts", "Playbooks"].filter { sec in s.facts.contains { $0.section == sec } }
-        let pills = [("all", "All")] + baseSecs.map { ($0.lowercased(), $0) } + s.objectKinds.map { ("obj:\($0.kind)", $0.kind.replacingOccurrences(of: "_", with: " ")) }
+        let pills = [("all", "All"), ("vault", "Saved Logins")] + baseSecs.map { ($0.lowercased(), $0) } + s.objectKinds.map { ("obj:\($0.kind)", $0.kind.replacingOccurrences(of: "_", with: " ")) }
         PageColumn(maxWidth: 1040) {
-            if pills.count > 1 {
+            HStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(pills, id: \.0) { k, lbl in
@@ -449,6 +465,128 @@ struct KnowledgePage: View {
                             }.buttonStyle(HandPlain())
                         }
                     }.padding(.vertical, 2)
+                }
+                Button { showLearn.toggle() } label: {
+                    HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Learn About Me") }
+                }.buttonStyle(Pill(primary: true)).help("Launch agents to learn about you across your browser, projects, and calendar")
+            }.padding(.bottom, 6)
+            if showLearn {
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Learn About Me").font(inter(15, .semibold))
+                            Spacer()
+                            Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
+                        }
+                        Text("Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build a rich knowledge base for all future work.")
+                            .font(inter(12.5)).foregroundStyle(Ink.muted)
+                        ForEach(learnSteps.indices, id: \.self) { idx in
+                            Button { learnSteps[idx].on.toggle() } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint).padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(learnSteps[idx].title).font(inter(13, .medium)).foregroundStyle(Ink.text)
+                                        Text(learnSteps[idx].detail).font(inter(12)).foregroundStyle(Ink.muted)
+                                    }
+                                    Spacer()
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain())
+                        }
+                        TextField("Optional focus (e.g. classes, startups, key people…)", text: $learnFocus)
+                            .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                        HStack(spacing: 8) {
+                            Button("Start learning") {
+                                let payload = learnSteps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "enabled": $0.on] as [String: Any] }
+                                showLearn = false; let f = learnFocus; learnFocus = ""
+                                s.startPersonalAudit(steps: payload, focus: f)
+                            }.buttonStyle(Pill(primary: true)).disabled(!learnSteps.contains { $0.on })
+                            Button("Close") { showLearn = false }.buttonStyle(Pill())
+                        }
+                    }.padding(14)
+                }.padding(.bottom, 8)
+            }
+            if tab == "all" || tab == "vault" {
+                HStack {
+                    SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
+                    Spacer()
+                    Button(showAddLogin ? "Cancel" : "+ Add login") { showAddLogin.toggle() }.buttonStyle(Pill())
+                }
+                Card {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Circle().fill(s.macPasswordSaved ? Ink.good : Ink.faint).frame(width: 7, height: 7)
+                                    Text("Mac login password").font(inter(14, .medium))
+                                }
+                                Text(s.macPasswordSaved ? "Saved locally in macOS Keychain — agents can blind-type it for macOS prompts without seeing it." : "Save in macOS Keychain so agents can authenticate macOS prompts blindly.")
+                                    .font(inter(12)).foregroundStyle(Ink.muted)
+                            }
+                            Spacer()
+                            Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
+                            if s.macPasswordSaved { Button("Remove") { s.deleteMacPassword() }.buttonStyle(Pill()) }
+                        }.padding(.horizontal, 14).padding(.vertical, 11)
+                        if showMacPw {
+                            Hair()
+                            HStack(spacing: 8) {
+                                SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw)
+                                    .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                Button("Save to Keychain") {
+                                    let pw = macPw; macPw = ""
+                                    if s.saveMacPassword(pw) { showMacPw = false }
+                                }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
+                            }.padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                        if showAddLogin {
+                            Hair()
+                            VStack(spacing: 8) {
+                                HStack(spacing: 8) {
+                                    TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                }
+                                HStack(spacing: 8) {
+                                    SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    Button(savingLogin ? "Saving…" : "Save login") {
+                                        let (st, us, pw) = (loginSite, loginUser, loginPass)
+                                        savingLogin = true; loginPass = ""
+                                        Task {
+                                            if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }
+                                            savingLogin = false
+                                        }
+                                    }.buttonStyle(Pill(primary: true)).disabled(savingLogin || loginSite.trimmingCharacters(in: .whitespaces).isEmpty || loginPass.isEmpty)
+                                }
+                            }.padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                        if s.credentials.isEmpty {
+                            Hair()
+                            Text("No website logins in your encrypted vault yet. Add a login above so agents can sign into websites automatically without ever seeing your password.")
+                                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).padding(.vertical, 11)
+                        } else {
+                            ForEach(s.credentials) { c in
+                                Hair()
+                                HStack(spacing: 12) {
+                                    if c.kind == "card" {
+                                        Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
+                                        Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted)
+                                        Spacer()
+                                    } else {
+                                        Text(c.site).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
+                                        Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted)
+                                        Spacer()
+                                        DeleteButton(armed: confirmCred == c.id) {
+                                            if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id }
+                                        }
+                                    }
+                                }.padding(.horizontal, 14).padding(.vertical, 10)
+                            }
+                        }
+                    }
                 }.padding(.bottom, 6)
             }
             ForEach(["Facts", "Contacts", "Playbooks"], id: \.self) { section in

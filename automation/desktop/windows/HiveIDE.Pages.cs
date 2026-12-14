@@ -12,6 +12,32 @@ using System.Windows.Threading;
 namespace HiveIDE;
 
 public sealed partial class MainWindow {
+    private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
+    private readonly List<SavedCred> _creds = [];
+    private bool _showLearn, _showAddLogin;
+    private string _learnFocus = "", _confirmCred = "";
+    private readonly List<(string Id, string Title, string Detail, bool On)> _learnSteps = [
+        ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
+        ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
+        ("people_calendar", "Map people, calendar & commitments", "Read calendar, reminders, contacts, and recent threads for schedules & key people", true),
+        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and playbooks into Memory + live Profile Workspace", true),
+    ];
+    private async Task LoadCredentialsAsync() {
+        if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
+            _creds.Clear();
+            foreach (var c in arr) _creds.Add(new(Str(c, "kind"), Str(c, "site"), Str(c, "username"), Str(c, "label"), Str(c, "brand"), Str(c, "last4")));
+        }
+    }
+    private async Task StartPersonalAuditAsync() {
+        var steps = new JsonArray();
+        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["detail"] = s.Detail, ["enabled"] = s.On });
+        var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["focus"] = _learnFocus.Trim() } };
+        if (_provider.Length > 0) body["provider"] = _provider;
+        if (_effort != "default") body["effort"] = _effort;
+        if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
+            _showLearn = false; _learnFocus = ""; SetStatus("Started Learn About Me audit"); await RefreshStateAsync(); await OpenTaskAsync(tid);
+        }
+    }
     private static Border StatusChip(string status) => status switch {
         "needs" => Chip("Needs You", Alert, AlertBg), "working" => Chip("Working", Honey, HoneyBg),
         "done" => Chip("Done", Good, GoodBg), _ => Chip(status, Muted, HoverBg)
@@ -588,17 +614,74 @@ public sealed partial class MainWindow {
             }
         } else if (_page == "knowledge") {
             var baseSecs = new[] { "Facts", "Contacts", "Playbooks" }.Where(n => _facts.Any(x => x.Section == n)).ToList();
-            var pills = new List<(string Key, string Label)> { ("all", "All") };
+            var pills = new List<(string Key, string Label)> { ("all", "All"), ("vault", "Saved Logins") };
             foreach (var n in baseSecs) pills.Add((n.ToLowerInvariant(), n));
             foreach (var k in _objectKinds) pills.Add(($"obj:{k.Kind}", $"{k.Kind.Replace('_', ' ')} ({k.Count})"));
-            if (pills.Count > 1) {
-                var bar = new WrapPanel { Margin = new(0, 10, 0, 0) };
-                foreach (var (k, lbl) in pills) {
-                    var on = _dataTab == k;
-                    var b = Plain(Lbl(lbl, on ? Fg : Muted, 13, on), () => { _dataTab = k; RenderPage(); return Task.CompletedTask; }, () => on, new(12, 6, 12, 6), 14);
-                    b.Margin = new(0, 0, 6, 6); bar.Children.Add(b);
+            var bar = new DockPanel { Margin = new(0, 10, 0, 0) };
+            AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
+            var pillWrap = new WrapPanel();
+            foreach (var (k, lbl) in pills) {
+                var on = _dataTab == k;
+                var b = Plain(Lbl(lbl, on ? Fg : Muted, 13, on), () => { _dataTab = k; RenderPage(); return Task.CompletedTask; }, () => on, new(12, 6, 12, 6), 14);
+                b.Margin = new(0, 0, 6, 6); pillWrap.Children.Add(b);
+            }
+            bar.Children.Add(pillWrap);
+            _pageStack.Children.Add(bar);
+            if (_showLearn) {
+                var box = new StackPanel { Margin = new(14, 12, 14, 12) };
+                box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
+                box.Children.Add(new TextBlock { Text = "Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build your knowledge base.", Foreground = Muted, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 10) });
+                for (var i = 0; i < _learnSteps.Count; i++) {
+                    var idx = i; var st = _learnSteps[idx];
+                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = new StackPanel { Children = { Lbl(st.Title, Fg, 13, true), Lbl(st.Detail, Muted, 12) } } };
+                    cb.Checked += (_, _) => _learnSteps[idx] = (st.Id, st.Title, st.Detail, true);
+                    cb.Unchecked += (_, _) => _learnSteps[idx] = (st.Id, st.Title, st.Detail, false);
+                    box.Children.Add(cb);
                 }
-                _pageStack.Children.Add(bar);
+                var focusBox = new TextBox { Text = _learnFocus, Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 6, 8, 6), Margin = new(0, 4, 0, 10) };
+                focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
+                box.Children.Add(focusBox);
+                var acts = Row(0, 0, 0, 0);
+                var start = Pill("Start learning", StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
+                AddChildren(acts, start, Pill("Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
+                box.Children.Add(acts);
+                _pageStack.Children.Add(CardBox(box));
+            }
+            if (_dataTab is "all" or "vault") {
+                var vh = new DockPanel { Margin = new(0, 14, 0, 4) };
+                AddDock(vh, Dock.Right, Pill(_showAddLogin ? "Cancel" : "+ Add login", () => { _showAddLogin = !_showAddLogin; RenderPage(); return Task.CompletedTask; }));
+                vh.Children.Add(Section("Saved Logins", _creds.Count));
+                _pageStack.Children.Add(vh);
+                var vrows = new StackPanel();
+                if (_showAddLogin) {
+                    var form = new StackPanel { Margin = new(14, 10, 14, 10) };
+                    var siteBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Website (e.g. github.com)" };
+                    var userBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Username or email" };
+                    var pwBox = new PasswordBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 8) };
+                    AddChildren(form, Lbl("Website (e.g. github.com)", Muted, 11.5), siteBox, Lbl("Username or email", Muted, 11.5), userBox, Lbl("Password (encrypted; never shown to agents)", Muted, 11.5), pwBox,
+                        Pill("Save login", async () => {
+                            var pw = pwBox.Password; pwBox.Clear();
+                            if (string.IsNullOrWhiteSpace(siteBox.Text) || string.IsNullOrEmpty(pw)) return;
+                            if (await ApiAsync("POST", "/api/credentials", new JsonObject { ["site"] = siteBox.Text.Trim(), ["username"] = userBox.Text.Trim(), ["password"] = pw }) != null) {
+                                _showAddLogin = false; await LoadCredentialsAsync(); SetStatus($"Saved login for {siteBox.Text.Trim()}"); RenderPage();
+                            }
+                        }, primary: true));
+                    vrows.Children.Add(form);
+                }
+                if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
+                foreach (var c in _creds) {
+                    if (vrows.Children.Count > 0) vrows.Children.Add(Hair());
+                    if (c.Kind == "card") vrows.Children.Add(Listing(c.Label, $"{c.Brand} •••• {c.Last4}", Row(0, 0, 0, 0), 34));
+                    else {
+                        var sure = _confirmCred == c.Id;
+                        var del = Remove(sure, "Remove login", async () => {
+                            if (sure) { _confirmCred = ""; await ApiAsync("DELETE", "/api/credentials", new JsonObject { ["site"] = c.Site, ["username"] = c.User }); await LoadCredentialsAsync(); RenderPage(); }
+                            else { _confirmCred = c.Id; RenderPage(); }
+                        });
+                        vrows.Children.Add(Listing(c.Site, c.User.Length > 0 ? c.User : "(no username)", del, 34));
+                    }
+                }
+                _pageStack.Children.Add(CardBox(vrows));
             }
             foreach (var name in new[] { "Facts", "Contacts", "Playbooks" }) {
                 if (_dataTab != "all" && _dataTab != name.ToLowerInvariant()) continue;

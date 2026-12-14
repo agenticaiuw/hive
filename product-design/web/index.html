@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, personalAuditCardHtml, vaultSectionHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', creds = [], learnOpen = false, learnFocus = '', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -810,9 +810,9 @@ function renderExtra() {
   } else {
     const entries = Object.entries(dataRows(extra)).filter(([,rows]) => rows.length), objs = state.objects || [], kinds = state.object_kinds || [];
     const name = k => k[0].toUpperCase() + k.slice(1);
-    const pills = [['all','All',entries.reduce((n,[,rows]) => n + rows.length, objs.length)], ...entries.map(([k,rows]) => [k,name(k),rows.length]), ...kinds.map(k => [`obj:${k.kind}`, k.kind.replace(/[_-]/g,' '), k.count])];
+    const pills = [['all','All',entries.reduce((n,[,rows]) => n + rows.length, objs.length + creds.length)], ['vault','Saved Logins',creds.length], ...entries.map(([k,rows]) => [k,name(k),rows.length]), ...kinds.map(k => [`obj:${k.kind}`, k.kind.replace(/[_-]/g,' '), k.count])];
     if (dataTab !== 'all' && !pills.some(p => p[0] === dataTab)) dataTab = 'all';
-    const nav = pills.length > 1 ? `<div class="rules-pills">${pills.map(([k, lbl, n]) => `<button class="rules-pill${dataTab === k ? ' on' : ''}" onclick="setDataTab(${JSON.stringify(k).replace(/"/g, '&quot;')})">${esc(lbl)}<b>${n}</b></button>`).join('')}</div>` : '';
+    const nav = `<div class="rules-bar"><div class="rules-pills">${pills.map(([k, lbl, n]) => `<button class="rules-pill${dataTab === k ? ' on' : ''}" onclick="setDataTab(${JSON.stringify(k).replace(/"/g, '&quot;')})">${esc(lbl)}<b>${n}</b></button>`).join('')}</div><button type="button" class="btn primary end" onclick="toggleLearn()">Learn About Me</button></div>` + personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc);
     const objSection = (kind, list) => !list.length ? '' : `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div><div class="rules-grid">`
       + list.map(o => {
         if (kind === 'transcript') {
@@ -823,14 +823,22 @@ function renderExtra() {
         return `<div class="rule-card" id="obj-${o.id}"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<button class="x end" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a></div>` : ''}</div>`;
       }).join('') + '</div>';
     const visible = k => dataTab === 'all' || dataTab === k;
-    const body = entries.filter(([k]) => visible(k)).map(([k,rows]) => `<div class="label">${name(k)}</div><div class="card">${rows.map(([key,v],i) => `<div id="${k}-${i}" class="row"><b>${esc(key)}</b><span>${esc(v)}</span></div>`).join('')}</div>`).join('')
+    const body = (visible('vault') ? vaultSectionHtml(creds, addCredOpen, esc) : '')
+      + entries.filter(([k]) => visible(k)).map(([k,rows]) => `<div class="label">${name(k)}</div><div class="card">${rows.map(([key,v],i) => `<div id="${k}-${i}" class="row"><b>${esc(key)}</b><span>${esc(v)}</span></div>`).join('')}</div>`).join('')
       + kinds.filter(k => visible(`obj:${k.kind}`)).map(k => objSection(k.kind,objs.filter(o => o.kind === k.kind))).join('');
     html = nav + (body || '<div class="empty"><img src="icon.png" alt=""></div>');
   }
-  const typing = $('#view').contains(document.activeElement) && (document.activeElement.id === 'rule-find' || document.activeElement.value);
+  const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && !typing) $('#view').innerHTML = viewSig = html;
 }
 function setDataTab(t) { dataTab = t; viewSig = null; if (extra) renderExtra(); }
+function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(); }
+function toggleLearnStep(i) { if (learnSteps[i]) { learnSteps[i].enabled = !learnSteps[i].enabled; viewSig = null; renderExtra(); } }
+function setLearnFocus(v) { learnFocus = v; }
+async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me — Personal Knowledge Audit', node: 'dashboard', personal_audit: { steps: learnSteps, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(); }
+async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; viewSig = null; renderExtra(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+async function delCred(btn, site, username) { if (!sure(btn)) return; await api('/api/credentials', { site, username }, 'DELETE').catch(e => alert(e.message)); creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; viewSig = null; renderExtra(); }
 async function delObj(btn, id) { if (!sure(btn)) return; await api(`/api/objects/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
 function setRulesTab(tab) { rulesTab = tab; rulesScope = null; viewSig = null; if (extra) renderExtra(); }
 function setRulesScope(scope) { rulesScope = rulesScope === scope ? null : scope; viewSig = null; if (extra) renderExtra(); }
@@ -1148,7 +1156,7 @@ async function refresh(stick) {
   if (view === 'apps') return renderApps();
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
-  try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (g === gen) { extra = got; renderExtra(); } }
+  try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
@@ -1397,7 +1405,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, toggleLearn, toggleLearnStep, setLearnFocus, startLearn, toggleAddCred, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

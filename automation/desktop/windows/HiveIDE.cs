@@ -577,6 +577,7 @@ public sealed partial class MainWindow : Window {
                             _facts.Add(new(name, key, value));
                         }
                 }
+                await LoadCredentialsAsync();
             }
             var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}|{string.Join("|", _notes)}|{string.Join("|", _nudges)}";
             if (boardSig != _boardSig) {
@@ -585,12 +586,12 @@ public sealed partial class MainWindow : Window {
             }
             var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.RefsKey}"),
-                "knowledge" => _facts.Select(x => x.Key + x.Value).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}")),
+                "knowledge" => _facts.Select(x => x.Key + x.Value).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
                 "apps" => _apps.Select(x => x.Slug + x.Title + x.Description), "agents" => new[] { boardSig }, _ => Enumerable.Empty<string>()
             });
             // An approval being answered on Agents keeps its typing; the page redraws once focus leaves.
-            if (pageSig != _pageSig && !(_page == "agents" && _pageStack.IsKeyboardFocusWithin && Keyboard.FocusedElement is TextBox)) { _pageSig = pageSig; if (_page is "agents" or "rules" or "knowledge" or "devices" or "apps") RenderPage(); }
+            if (pageSig != _pageSig && !((_page is "agents" or "knowledge") && _pageStack.IsKeyboardFocusWithin && Keyboard.FocusedElement is TextBox or PasswordBox)) { _pageSig = pageSig; if (_page is "agents" or "rules" or "knowledge" or "devices" or "apps") RenderPage(); }
         } finally { _pollingState = false; }
     }
 

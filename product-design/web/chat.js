@@ -42,3 +42,25 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
     restore(batch) { add(batch.map(x => x.file)); },
   };
 }
+
+export const DEFAULT_LEARN_STEPS = [
+  { id: 'browser_platforms', title: 'Explore browser & saved platforms', detail: 'Sign into saved websites via the encrypted vault and read open tabs & active services (strictly read-only)', enabled: true },
+  { id: 'local_workspace', title: 'Scan local projects, repos & notes', detail: 'Inspect active folders, git history, writing voice, and Hive notes', enabled: true },
+  { id: 'people_calendar', title: 'Map people, calendar & commitments', detail: 'Read Calendar, Reminders, Contacts, and recent threads for schedules & key people', enabled: true },
+  { id: 'knowledge_synthesis', title: 'Synthesize personal knowledge base', detail: 'Save durable facts, contacts, and playbooks into Memory + live Profile Workspace', enabled: true },
+];
+
+export function personalAuditCardHtml(open, steps, focus, esc) {
+  if (!open) return '';
+  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b><small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build your knowledge base.</p>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. classes, startups, key contacts…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">Start learning</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+}
+
+export function vaultSectionHtml(creds, showAdd, esc) {
+  const form = showAdd ? `<div class="row" style="flex-direction:column;align-items:stretch;gap:8px"><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cred-site" placeholder="Website (e.g. github.com)" autocomplete="off" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><input id="cred-user" placeholder="Username or email" autocomplete="username" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"></div><div style="display:flex;gap:8px"><input id="cred-pass" type="password" placeholder="Password (encrypted; never shown to agents)" autocomplete="new-password" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><button type="button" class="btn primary" onclick="saveCred(this)">Save login</button></div></div>` : '';
+  const list = creds.length ? creds.map(c => c.kind === 'card'
+    ? `<div class="row"><b>${esc(c.label)}</b><span>${esc(c.brand)} •••• ${esc(c.last4)}</span></div>`
+    : `<div class="row"><b>${esc(c.site)}</b><span>${esc(c.username || '(no username)')}</span><button type="button" class="x end" onclick="delCred(this,${JSON.stringify(c.site).replace(/"/g, '&quot;')},${JSON.stringify(c.username || '').replace(/"/g, '&quot;')})" aria-label="Remove">✕</button></div>`).join('')
+    : (!showAdd ? '<div class="row"><span style="color:var(--faint)">No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.</span></div>' : '');
+  return `<div class="label">Saved Logins<span class="count">${creds.length}</span><button type="button" class="btn end" onclick="toggleAddCred()">${showAdd ? 'Cancel' : '+ Add login'}</button></div><div class="card">${form}${list}</div>`;
+}

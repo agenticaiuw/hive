@@ -254,6 +254,14 @@ struct RuleItem: Identifiable, Equatable {
 }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
+struct SavedCredential: Identifiable, Equatable {
+    let kind, site, username, label, brand, last4: String
+    var id: String { kind == "card" ? "card:\(label)" : "login:\(site):\(username)" }
+    init(_ r: [String: Any]) {
+        kind = r["kind"] as? String ?? "login"; site = r["site"] as? String ?? ""; username = r["username"] as? String ?? ""
+        label = r["label"] as? String ?? ""; brand = r["brand"] as? String ?? ""; last4 = r["last4"] as? String ?? ""
+    }
+}
 // An installed app or a Marketplace entry: the server gives both the same shape.
 struct AppItem: Identifiable, Equatable {
     var id: String { slug }

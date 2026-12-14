@@ -2,6 +2,7 @@ import AppKit
 import EventKit
 import Foundation
 import SafariServices
+import Security
 import SwiftUI
 import UniformTypeIdentifiers
 // MARK: - Store Actions
@@ -306,6 +307,74 @@ extension IdeStore {
         let prompt = "Audit codebase: \(plan.name)", payload = plan.payload
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
+    }
+    func startPersonalAudit(steps: [[String: Any]], focus: String) {
+        var body: [String: Any] = [
+            "title": "Learn About Me — Personal Knowledge Audit",
+            "node": "mac",
+            "personal_audit": ["steps": steps, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
+        ]
+        if !provider.isEmpty { body["provider"] = provider }
+        if !activeModel.isEmpty { body["model"] = activeModel }
+        if !activeEffort.isEmpty && activeEffort != "default" { body["effort"] = activeEffort }
+        Task {
+            guard let r = await api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
+                  let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { return }
+            flash("Started Learn About Me audit")
+            refreshState()
+            open(task: tid)
+        }
+    }
+    func refreshMacPasswordStatus() {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.personal-agent.authentication",
+            kSecAttrAccount as String: "mac",
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        let saved = SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+        if saved != macPasswordSaved { macPasswordSaved = saved }
+    }
+    func saveMacPassword(_ pw: String) -> Bool {
+        let data = Data(pw.utf8)
+        guard !data.isEmpty else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.personal-agent.authentication",
+            kSecAttrAccount as String: "mac",
+        ]
+        var st = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if st == errSecItemNotFound {
+            var add = query; add[kSecValueData as String] = data
+            st = SecItemAdd(add as CFDictionary, nil)
+        }
+        refreshMacPasswordStatus()
+        if st == errSecSuccess { flash("Saved Mac password in Keychain."); return true }
+        flash("Couldn’t save Mac password (status \(st))."); return false
+    }
+    func deleteMacPassword() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.personal-agent.authentication",
+            kSecAttrAccount as String: "mac",
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+        refreshMacPasswordStatus(); flash("Removed Mac password from Keychain.")
+    }
+    func addCredential(site: String, username: String, password: String) async -> Bool {
+        guard await api("POST", "/api/credentials", body: ["site": site, "username": username, "password": password]) != nil else { return false }
+        flash("Saved login for \(site)")
+        if let c = await api("GET", "/api/credentials") as? [String: Any], let rows = c["credentials"] as? [[String: Any]] {
+            credentials = rows.map(SavedCredential.init)
+        }
+        return true
+    }
+    func removeCredential(_ cred: SavedCredential) {
+        Task {
+            guard await api("DELETE", "/api/credentials", body: ["site": cred.site, "username": cred.username]) != nil else { return }
+            credentials.removeAll { $0.id == cred.id }
+            flash("Removed saved login for \(cred.site)")
+        }
     }
     func updateTaskConfig(provider: String? = nil, model: String? = nil, effort: String? = nil) {
         guard let tid = selectedChat, tid > 0 else { return }

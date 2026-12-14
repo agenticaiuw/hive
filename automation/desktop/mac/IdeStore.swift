@@ -16,6 +16,8 @@ final class IdeStore: ObservableObject {
     @Published var planningFolders: Set<String> = []
     @Published var rules: [RuleItem] = []
     @Published var facts: [Fact] = []
+    @Published var credentials: [SavedCredential] = []
+    @Published var macPasswordSaved = false
     @Published var objects: [ObjectItem] = []
     @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note", cached locally for offline use)
     @Published var nudges: [ObjectItem] = []    // 1-tap actionable follow-ups from Reflect
@@ -447,6 +449,13 @@ final class IdeStore: ObservableObject {
                     }
                 }
                 if next != facts { facts = next }
+            }
+            if page == .knowledge {
+                refreshMacPasswordStatus()
+                if let c = await api("GET", "/api/credentials") as? [String: Any], let rows = c["credentials"] as? [[String: Any]] {
+                    let next = rows.map(SavedCredential.init)
+                    if next != credentials { credentials = next }
+                }
             }
             if page == .accounts { applyAccounts(await api("GET", "/api/accounts")) }
             if models.isEmpty || providers.allSatisfy({ $0.defaultModel.isEmpty }) { refreshProviders() }
