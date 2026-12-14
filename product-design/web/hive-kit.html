@@ -41,14 +41,25 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
 .hive-clip[aria-selected="true"] { border-color:var(--honey); } .hive-clip.dragging { opacity:.4; }
 .hive-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .hive-tag { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; background:var(--surface-2); color:var(--muted); font:500 11.5px var(--mono); white-space:nowrap; }
-/* ⌖ Point & tweak, drawn by the SDK below. */
-#hive-point > * { position:fixed; z-index:2147483647; font-family:var(--sans); }
-#hive-point > button { right:14px; bottom:14px; width:34px; min-height:34px; padding:0; font-size:17px; background:var(--surface); opacity:.6; } #hive-point > button:hover { opacity:1; color:var(--honey); }
-#hive-point > i { display:none; pointer-events:none; border:1.5px solid var(--honey); border-radius:6px; background:var(--honey-surface); }
-#hive-point > form { display:flex; gap:6px; width:min(340px, calc(100vw - 24px)); padding:6px; border-radius:999px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 12px 40px #000a; }
-#hive-point input { flex:1; min-width:0; min-height:32px; border:0; background:none; font-size:13.5px; }
-#hive-point > output { left:50%; bottom:16px; translate:-50%; padding:7px 14px; border-radius:999px; background:var(--surface-2); color:var(--fg); font-size:13px; white-space:nowrap; } #hive-point > output:empty { display:none; }
-.hive-pointing, .hive-pointing * { cursor:crosshair !important; } .hive-pointing #hive-point > button { opacity:1; border-color:var(--honey); background:var(--honey); color:var(--ink); }
+.hive-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px; }
+.hive-split { display:grid; grid-template-columns:minmax(0,1fr) minmax(240px,330px); gap:14px; align-items:start; }
+@media (max-width:740px) { .hive-split { grid-template-columns:1fr; } }
+.hive-stage, .hive-inspector { padding:14px; border-radius:var(--radius); background:var(--surface); border:1px solid var(--line); min-width:0; }
+.hive-stage { overflow:auto; } .hive-inspector { position:sticky; top:12px; }
+.hive-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:10px; margin-bottom:12px; }
+.hive-kpi { padding:11px 13px; border-radius:12px; background:var(--surface); border:1px solid var(--line); }
+.hive-kpi .k { font-size:11.5px; color:var(--faint); display:block; } .hive-kpi .v { font:650 19px/1.25 var(--sans); font-variant-numeric:tabular-nums; color:var(--fg); }
+.hive-kpi[data-status="ok"] .v { color:var(--good); } .hive-kpi[data-status="warn"] .v { color:var(--honey); } .hive-kpi[data-status="fail"] .v { color:var(--alert); }
+.hive-matrix { display:grid; gap:6px; }
+.hive-cell { padding:8px 10px; border-radius:10px; border:1px solid var(--line); background:var(--surface-2); text-align:left; cursor:pointer; transition:border-color .12s, transform .1s; }
+.hive-cell:hover { border-color:var(--line-strong); transform:translateY(-1px); } .hive-cell[aria-selected="true"] { border-color:var(--honey); box-shadow:0 0 0 1px var(--honey); }
+.hive-cell[data-status="ok"] { border-color:rgb(134 199 155 / .45); background:rgb(134 199 155 / .09); } .hive-cell[data-status="warn"] { border-color:rgb(235 184 82 / .45); background:var(--honey-surface); } .hive-cell[data-status="fail"] { border-color:rgb(236 138 112 / .45); background:rgb(236 138 112 / .1); }
+.hive-prog { height:6px; border-radius:999px; background:var(--surface-2); overflow:hidden; } .hive-prog > i { display:block; height:100%; border-radius:999px; background:var(--honey); }
+.hive-viz svg { display:block; max-width:100%; height:auto; } .hive-node { cursor:pointer; } .hive-node:hover rect { stroke:var(--honey); } .hive-node[data-selected="1"] rect { stroke:var(--honey); stroke-width:2; }
+.hive-tl-track { display:grid; grid-template-columns:110px minmax(0,1fr); gap:10px; align-items:center; padding:6px 0; border-bottom:1px solid var(--line); }
+.hive-tl-lane { position:relative; height:26px; background:var(--surface-2); border-radius:7px; }
+.hive-tl-bar { position:absolute; top:3px; bottom:3px; border-radius:5px; padding:0 7px; font-size:11.5px; line-height:20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:1px solid var(--line-strong); background:var(--surface); color:var(--fg); cursor:pointer; }
+.hive-tl-bar[data-status="ok"] { border-color:var(--good); background:rgb(134 199 155 / .18); } .hive-tl-bar[data-status="warn"] { border-color:var(--honey); background:var(--honey-surface); } .hive-tl-bar[data-status="fail"] { border-color:var(--alert); background:rgb(236 138 112 / .18); }
 </style>
 <script id="hive-sdk">
 // Hive SDK: the one door between this page and its agent. Controls call hive.action(...); ⌖ lets anyone point at a part and say what should change.
@@ -62,53 +73,105 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
   // Control positions are saved a beat after the last change; an action carries any still unsaved, so the agent reads what the person sees.
   let unsaved = null, timer = 0;
   const save = () => { clearTimeout(timer); if (unsaved) send('state', unsaved); unsaved = null; };
+  /*hive-viz-start*/
+  const NS = 'http://www.w3.org/2000/svg';
+  const elSvg = (tag, attrs = {}, txt = '') => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); if (txt) n.textContent = txt; return n; };
+  const toneKey = s => { const k = String(s || '').toLowerCase(); return /^(ok|done|pass|proved|verified|green)$/.test(k) ? 'ok' : /^(warn|work|active|progress|running|partial|pending)$/.test(k) ? 'warn' : /^(fail|err|block|refut|false|counter)/.test(k) ? 'fail' : 'open'; };
+  const tone = s => ({ ok: 'var(--good)', warn: 'var(--honey)', fail: 'var(--alert)', open: 'var(--faint)' }[toneKey(s)]);
+  const viz = {
+    graph(host, { nodes = [], edges = [], selected = null, onSelect } = {}) {
+      const box = typeof host === 'string' ? document.querySelector(host) : host; if (!box) return;
+      box.classList.add('hive-viz'); box.innerHTML = '';
+      const normE = edges.map(e => Array.isArray(e) ? { from: e[0], to: e[1], label: e[2] || '' } : e);
+      const byId = new Map(nodes.map(n => [String(n.id), n])), adj = new Map(nodes.map(n => [String(n.id), []])), deg = new Map(nodes.map(n => [String(n.id), 0]));
+      for (const e of normE) { const a = String(e.from), b = String(e.to); if (byId.has(a) && byId.has(b)) { adj.get(a).push(b); deg.set(b, (deg.get(b) || 0) + 1); } }
+      const layer = new Map(), seen = new Set(); let q = [...byId.keys()].filter(id => !deg.get(id)), lv = 0; if (!q.length && nodes.length) q = [String(nodes[0].id)];
+      while (seen.size < byId.size) {
+        if (!q.length) q = [[...byId.keys()].find(id => !seen.has(id))];
+        const next = [];
+        for (const id of q) { if (seen.has(id)) continue; seen.add(id); layer.set(id, lv); for (const t of adj.get(id) || []) { deg.set(t, (deg.get(t) || 1) - 1); if (deg.get(t) <= 0 && !seen.has(t)) next.push(t); } }
+        q = next; lv++;
+      }
+      const cols = []; for (const n of nodes) (cols[layer.get(String(n.id)) || 0] ||= []).push(n);
+      const nw = 176, nh = 54, gx = 54, gy = 18, pad = 16, W = Math.max(320, cols.length * (nw + gx) - gx + pad * 2), H = Math.max(120, Math.max(1, ...cols.map(c => c ? c.length : 0)) * (nh + gy) - gy + pad * 2), pos = new Map();
+      cols.forEach((col, ci) => col?.forEach((n, ri) => pos.set(String(n.id), { x: pad + ci * (nw + gx), y: (H - (col.length * nh + (col.length - 1) * gy)) / 2 + ri * (nh + gy) })));
+      const svg = elSvg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H }), defs = elSvg('defs'), mk = elSvg('marker', { id: 'hv-arr', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+      mk.append(elSvg('path', { d: 'M0,1.5 L9,5 L0,8.5 Z', fill: 'var(--faint)' })); defs.append(mk); svg.append(defs);
+      let sel = selected != null ? String(selected) : null; const edgeEls = [], nodeEls = new Map();
+      for (const e of normE) {
+        const a = pos.get(String(e.from)), b = pos.get(String(e.to)); if (!a || !b) continue;
+        const x1 = a.x + nw, y1 = a.y + nh / 2, x2 = b.x - 2, y2 = b.y + nh / 2, dx = Math.max(24, Math.abs(x2 - x1) * 0.45);
+        const path = elSvg('path', { d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`, fill: 'none', stroke: 'var(--line-strong)', 'stroke-width': 1.5, 'marker-end': 'url(#hv-arr)' });
+        svg.append(path); edgeEls.push({ el: path, from: String(e.from), to: String(e.to) });
+        if (e.label) svg.append(elSvg('text', { x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 5, 'text-anchor': 'middle', fill: 'var(--faint)', 'font-size': 10.5 }, String(e.label).slice(0, 22)));
+      }
+      const paintSel = () => {
+        for (const [id, g] of nodeEls) g.dataset.selected = sel === id ? '1' : '0';
+        for (const e of edgeEls) { const hi = sel && (e.from === sel || e.to === sel); e.el.setAttribute('stroke', hi ? 'var(--honey)' : 'var(--line-strong)'); e.el.setAttribute('stroke-width', hi ? '2.2' : '1.5'); }
+      };
+      for (const n of nodes) {
+        const id = String(n.id), p = pos.get(id), g = elSvg('g', { class: 'hive-node', transform: `translate(${p.x},${p.y})`, tabindex: 0, role: 'button' });
+        g.append(elSvg('rect', { width: nw, height: nh, rx: 11, fill: 'var(--surface-2)', stroke: 'var(--line-strong)', 'stroke-width': 1.2 }), elSvg('circle', { cx: 14, cy: 19, r: 4.5, fill: tone(n.status) }));
+        const lbl = String(n.label || id), sub = String(n.sub || n.status || '');
+        g.append(elSvg('text', { x: 26, y: 23, fill: 'var(--fg)', 'font-size': 12.5, 'font-weight': 600 }, lbl.length > 20 ? lbl.slice(0, 19) + '…' : lbl));
+        if (sub) g.append(elSvg('text', { x: 26, y: 40, fill: 'var(--muted)', 'font-size': 11 }, sub.length > 24 ? sub.slice(0, 23) + '…' : sub));
+        const pick = () => { sel = id; paintSel(); onSelect?.(n); };
+        g.addEventListener('click', pick); g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } });
+        svg.append(g); nodeEls.set(id, g);
+      }
+      paintSel(); box.append(svg);
+    },
+    timeline(host, { items = [], onSelect } = {}) {
+      const box = typeof host === 'string' ? document.querySelector(host) : host; if (!box || !items.length) return;
+      box.innerHTML = '';
+      const min = Math.min(...items.map(i => Number(i.start) || 0)), max = Math.max(min + 1, ...items.map(i => Number(i.end) || (Number(i.start) || 0) + 1)), tracks = new Map();
+      for (const it of items) (tracks.get(it.track || 'Timeline') || tracks.set(it.track || 'Timeline', []).get(it.track || 'Timeline')).push(it);
+      for (const [name, list] of tracks) {
+        const row = document.createElement('div'); row.className = 'hive-tl-track';
+        const lbl = document.createElement('span'); lbl.style.cssText = 'font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; lbl.textContent = name;
+        const lane = document.createElement('div'); lane.className = 'hive-tl-lane';
+        for (const it of list) {
+          const b = document.createElement('button'), s = ((Number(it.start) || 0) - min) / (max - min) * 100, e = Math.max(s + 3, ((Number(it.end) || 0) - min) / (max - min) * 100);
+          b.type = 'button'; b.className = 'hive-tl-bar'; b.dataset.status = toneKey(it.status); b.style.left = s + '%'; b.style.width = Math.min(100 - s, e - s) + '%'; b.textContent = it.label || it.id || ''; b.title = it.detail || b.textContent;
+          b.onclick = () => onSelect?.(it); lane.append(b);
+        }
+        row.append(lbl, lane); box.append(row);
+      }
+    },
+    chart(host, { type = 'bar', data = [], onSelect } = {}) {
+      const box = typeof host === 'string' ? document.querySelector(host) : host; if (!box || !data.length) return;
+      box.classList.add('hive-viz'); box.innerHTML = '';
+      const vals = data.map(d => Number(d.value) || 0), max = Math.max(1e-9, ...vals), min = Math.min(0, ...vals);
+      if (type === 'line') {
+        const W = 520, H = 170, pad = 28, svg = elSvg('svg', { viewBox: `0 0 ${W} ${H}` }), pts = data.map((d, i) => [pad + (data.length > 1 ? i * (W - pad * 2) / (data.length - 1) : (W - pad * 2) / 2), H - pad - ((Number(d.value) || 0) - min) / (max - min || 1) * (H - pad * 2)]);
+        svg.append(elSvg('polyline', { fill: 'none', stroke: 'var(--honey)', 'stroke-width': 2.2, points: pts.map(p => p.join(',')).join(' ') }));
+        pts.forEach(([x, y], i) => {
+          const c = elSvg('circle', { cx: x, cy: y, r: 4.5, fill: tone(data[i].status || 'warn'), stroke: 'var(--bg)', 'stroke-width': 1.5, style: 'cursor:pointer' });
+          c.onclick = () => onSelect?.(data[i]); svg.append(c);
+          if (data.length <= 10) svg.append(elSvg('text', { x, y: H - 8, 'text-anchor': 'middle', fill: 'var(--faint)', 'font-size': 10.5 }, String(data[i].label || '').slice(0, 10)));
+        });
+        box.append(svg); return;
+      }
+      for (const d of data) {
+        const row = document.createElement('button'), l = document.createElement('span'), tr = document.createElement('div'), fl = document.createElement('i'), v = document.createElement('span');
+        row.type = 'button'; row.style.cssText = 'display:grid;grid-template-columns:130px minmax(0,1fr) 56px;gap:10px;align-items:center;width:100%;padding:6px 4px;border:0;border-radius:8px;background:none;text-align:left';
+        l.style.cssText = 'font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; l.textContent = d.label || '';
+        tr.className = 'hive-prog'; fl.style.width = Math.max(2, (Number(d.value) || 0) / max * 100) + '%'; fl.style.background = tone(d.status || 'warn'); tr.append(fl);
+        v.style.cssText = 'font:600 12px var(--mono);text-align:right;color:var(--fg)'; v.textContent = d.display ?? String(d.value);
+        row.append(l, tr, v); row.onclick = () => onSelect?.(d); box.append(row);
+      }
+    }
+  };
+  /*hive-viz-end*/
   const hive = window.hive = {
     taskId: about.task || 0,
     state: about.state || {},
     action: payload => { const state = { ...unsaved, ...payload.state }; unsaved = null; clearTimeout(timer); return send('action', Object.keys(state).length ? { ...payload, state } : payload); },
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
     openNative: target => send('openNative', { kind: 'open_native', target }),
-    point,
+    point: () => {},
+    viz,
   };
   addEventListener('pagehide', save);
-
-  const ui = document.createElement('div'); ui.id = 'hive-point';
-  ui.innerHTML = '<button type="button" title="Point & tweak" aria-label="Point and tweak">⌖</button><i></i><form hidden><input placeholder="What should change here?" aria-label="What should change here?" autocomplete="off"><button class="primary">Send</button></form><output></output>';
-  const [button, ring, form, said] = ui.children, words = form.firstChild, root = document.documentElement;
-  let picking = false, target = null;
-  const selector = el => {
-    const parts = [];
-    for (; el?.parentElement && el !== document.body; el = el.parentElement) {
-      if (el.id) { parts.unshift('#' + CSS.escape(el.id)); break; }
-      const twins = [...el.parentElement.children].filter(c => c.localName === el.localName);
-      parts.unshift(el.localName + (twins.length > 1 ? `:nth-of-type(${twins.indexOf(el) + 1})` : ''));
-    }
-    return parts.join(' > ') || 'body';
-  };
-  const outline = el => { const r = el.getBoundingClientRect(); Object.assign(ring.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' }); return r; };
-  const stop = () => { picking = false; target = null; ring.style.display = ''; form.hidden = true; root.classList.remove('hive-pointing'); };
-  function point() { stop(); picking = true; root.classList.add('hive-pointing'); }
-  // While pointing, the page's own controls stay still: the next click picks an element instead of using it.
-  for (const type of ['pointermove', 'pointerdown', 'mousedown', 'click']) addEventListener(type, e => {
-    if (!picking || ui.contains(e.target)) return;
-    if (type === 'pointermove') { if (!target) outline(e.target); return; }
-    e.stopPropagation(); e.preventDefault();
-    if (type !== 'click') return;
-    target = e.target;
-    const r = outline(target); form.hidden = false;
-    form.style.left = Math.max(12, Math.min(r.left, innerWidth - form.offsetWidth - 12)) + 'px';
-    form.style.top = (r.bottom + 8 + form.offsetHeight > innerHeight ? Math.max(12, r.top - form.offsetHeight - 8) : r.bottom + 8) + 'px';
-    words.value = ''; words.focus();
-  }, true);
-  addEventListener('keydown', e => { if (picking && e.key === 'Escape') stop(); }, true);
-  form.onsubmit = e => {
-    e.preventDefault();
-    const prompt = words.value.trim(), r = target?.getBoundingClientRect(); if (!prompt || !r) return;
-    hive.action({ kind: 'point', selector: selector(target), text: (target.innerText || target.value || target.alt || '').trim().slice(0, 200), rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }, prompt });
-    stop(); said.textContent = 'Sent to your agent'; setTimeout(() => { said.textContent = ''; }, 2400);
-  };
-  button.onclick = () => picking ? stop() : point();
-  // Beside <body>, not inside it, so a page that redraws its whole body keeps the button.
-  addEventListener('DOMContentLoaded', () => root.append(ui));
 })();
 </script>

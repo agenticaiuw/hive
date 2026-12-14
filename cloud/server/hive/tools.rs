@@ -763,7 +763,8 @@ impl Hive {
 
     fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
         match s(&a["action"]).trim() {
-            "task_view" => ops::set_task_view(self, task_id, &s(&a["html"]), &a["state"]),
+            "task_view" => ops::set_task_view_checked(self, task_id, &s(&a["html"]), &a["state"], true),
+            "kit_guide" => Ok(ops::KIT_GUIDE.into()),
             "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
             "publish_app" => ops::save_app(self, a)
                 .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
@@ -771,7 +772,7 @@ impl Hive {
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon).")),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon).")),
         }
     }
 
@@ -789,7 +790,7 @@ pub mod schema {
     }
     fn ui_tool() -> Value {
         let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
-        tool("ui", "Give the owner something to see and directly manipulate instead of chat. Let terminal commands and open-source engines (ffmpeg, ImageMagick, DuckDB, any CLI or GitHub tool) do the work underneath, and put an interactive HTML view on top. Search the community Marketplace first (`search_addons`, ranked by votes) and put a fitting interface on the task in one step with `use_interface` (slug + this task's `state`); write HTML with `task_view` when nothing fits, and share what you build with `publish_app`. Every view gets Hive's Design Kit (tokens --bg --surface --line --fg --muted --honey; classes hive-card hive-clip hive-pill hive-trim hive-row hive-tag; styled buttons, range sliders, checkboxes) and `window.hive` {taskId, state, action(payload), setState(patch), openNative(target), point()}: wire every control to `hive.action({kind, ...values})`, which reaches you as a message with the exact values to re-run, and remember control positions with `hive.setState`. Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"html":s("self-contained HTML"),"state":{"type":"object","description":"what the view's controls start from (task_view, use_interface)"},"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, files, decisions"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
+        tool("ui", "Build a project-native interactive Workspace for this task so the owner can visually see structure, inspect details on demand, and directly manipulate/steer the work (drag clips, explore dependency graphs, scrub timelines, compare metrics, inspect matrices) instead of reading chat or static text tables. Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise design a bespoke visual view with `task_view` (commit to `idiom` and `controls` before `html`; call `kit_guide` for zero-dependency offline primitives). Hive injects Design Kit tokens + layouts (`.hive-split`, `.hive-stage`, `.hive-inspector`, `.hive-kpis`, `.hive-matrix`, `.hive-clip`, `.hive-trim`), inline-SVG helpers (`hive.viz.graph`, `hive.viz.timeline`, `hive.viz.chart`), and `window.hive` `{taskId, state, action(payload), setState(patch), openNative(target)}`. Wire controls to `hive.action({kind, ...values})` so clicks/drags drive your underlying commands/code, and save UI state with `hive.setState`. Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":list("Interactive controls/manipulations wired in this Workspace (task_view)"),"html":s("Self-contained offline HTML (no external CDNs; include visual encoding + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
     }
     fn history_tool() -> Value {
         tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])

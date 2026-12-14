@@ -692,7 +692,7 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     }
     let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
     let sql = format!(
-        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by t.id desc limit 100"
+        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by t.id desc limit 100"
     );
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
@@ -711,13 +711,61 @@ pub fn list_sessions(hive: &Hive) -> Vec<Value> {
     )
 }
 
+pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, everything runs inline):
+Tokens: --bg --surface --surface-2 --line --line-strong --fg --muted --faint --honey --good --alert
+Layout: .hive-bar (filters/actions), .hive-kpis > .hive-kpi[data-status="ok|warn|fail"] (.k + .v), .hive-split (.hive-stage + .hive-inspector), .hive-matrix > .hive-cell[data-status="ok|warn|fail|open"], .hive-prog > i, .hive-clip (draggable), .hive-trim (range handles)
+Visualizers (zero-dependency interactive SVG/HTML):
+- hive.viz.graph(el, { nodes: [{id, label, sub, status}], edges: [[from, to, label]], selected, onSelect })
+- hive.viz.timeline(el, { items: [{id, label, track, start, end, status, detail}], onSelect })
+- hive.viz.chart(el, { type: 'bar'|'line', data: [{label, value, display, status, detail}], onSelect })
+Custom visuals: inline <svg>, <canvas>, draggable .hive-clip timelines, <video>/<audio> from /api/files/<id>.
+Steering: wire controls to hive.action({ kind, ...values }) (reaches you immediately) and persist view filters/selection via hive.setState(patch)."#;
+
+/// Deterministic structural gate for agent-authored task workspaces (blocks broken external CDNs, malformed tags, and flat static text/table dumps).
+pub fn validate_task_view(html: &str) -> Result<(), String> {
+    let low = html.to_ascii_lowercase();
+    if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http"))
+        || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http")))
+    {
+        return Err("Workspace rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS, inline <svg>/<canvas>, or Hive's built-in `hive.viz.{graph,timeline,chart}` (call ui(action=\"kit_guide\")).".into());
+    }
+    for tag in ["script", "style", "svg"] {
+        let open = low.matches(&format!("<{tag}")).count();
+        let close = low.matches(&format!("</{tag}>")).count();
+        if open != close {
+            return Err(format!("Workspace rejected: mismatched <{tag}> tags ({open} open vs {close} close). Fix markup and republish."));
+        }
+    }
+    let has_visual = ["<svg", "<canvas", "<video", "<audio", "<img", "hive.viz.", "hive-stage", "hive-split", "hive-matrix", "hive-trim", "hive-clip", "hive-prog", "hive-kpi", "<progress", "<meter", "linear-gradient"]
+        .iter().any(|k| low.contains(k));
+    let has_interactive = ["hive.action", "<button", "<input", "<select", "addeventlistener", "onselect", "onclick", "oninput", "onchange", "draggable"]
+        .iter().any(|k| low.contains(k));
+    if !has_visual || !has_interactive {
+        let missing = match (has_visual, has_interactive) {
+            (false, false) => "a domain-native visual/spatial structure AND interactive controls",
+            (false, true) => "a domain-native visual/spatial structure (not just text, tables, or accordions)",
+            (true, false) => "interactive controls/selection so the owner can inspect, filter, or steer the work",
+            (true, true) => "",
+        };
+        return Err(format!("Workspace rejected: missing {missing}. Build the project's native visual interface using `hive.viz.{{graph,timeline,chart}}`, inline `<svg>`/`<canvas>`, `.hive-split` + `.hive-stage` + `.hive-inspector`, or interactive `.hive-matrix`/`.hive-clip` controls wired to `hive.action(...)` (call `ui(action=\"kit_guide\")` for primitives)."));
+    }
+    Ok(())
+}
+
 /// Publish a task's live view. A given `state` replaces what the view's controls start from (e.g. this task's clips).
 pub fn set_task_view(hive: &Hive, task_id: i64, html: &str, state: &Value) -> Result<String, String> {
+    set_task_view_checked(hive, task_id, html, state, false)
+}
+
+pub fn set_task_view_checked(hive: &Hive, task_id: i64, html: &str, state: &Value, enforce: bool) -> Result<String, String> {
     if task_id <= 0 || hive.db.get("select id from tasks where id=?", args!(task_id)).is_none() {
         return Err(format!("no task #{task_id}"));
     }
     if html.len() > 512 * 1024 {
         return Err("Task dashboard HTML must be under 512 KB.".into());
+    }
+    if enforce {
+        validate_task_view(html)?;
     }
     if state.is_object() {
         hive.db.run("update tasks set view_state=? where id=?", args!(state.to_string(), task_id));

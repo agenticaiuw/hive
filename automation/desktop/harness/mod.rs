@@ -1056,7 +1056,7 @@ pub mod hook {
                 if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
                 let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
                 if need_full {
-                    out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
+                    out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; for substantive/multi-step work, publish a project-native interactive visual Workspace via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives); save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
                 } else {
                     out += &format!("Hive: log asks via `add_task{scope_arg}`; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
                 }

@@ -496,6 +496,7 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     let served = call("GET", &view, &[], Value::Null);
     let page = text(&served);
     assert!(page.starts_with("<!doctype html><style id=\"hive-kit\">") && page.contains("<script id=\"hive-sdk\">") && page.contains("window.hive = {"), "kit and SDK lead the page");
+    assert!(page.contains("hive.viz") || page.contains("viz,"), "built-in zero-dep viz helpers ship in kit");
     assert!(page.contains(&format!("\"task\":{tid}")) && page.contains("\"clips\":[{") && page.contains("\\u003c/script>") && !page.contains("\"note\":\"</script>"), "state rides in the SDK without breaking out of it");
     let pass = file_key(&hash(&token));
     assert!(page.contains(&format!("<video src=\"/api/files/{pass}/7\">")) && !page.contains(&token), "media links carry the file pass, never the token");
@@ -571,6 +572,17 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     assert_eq!((s(&tweak["title"]).as_str(), s(&tweak["mode"]).as_str()), ("Tweak Video Clip Studio", "direct"));
     assert!(text(&call("GET", &format!("/api/tasks/{}/view", tweak["id"]), &[], Value::Null)).contains("<title>Video Clip Studio</title>"));
     assert_eq!(call("POST", "/api/apps/nope/tweak", &[], Value::Null).status, 404);
+
+    // Strict task_view gate blocks external CDNs, broken tags, and flat static text/table dumps, while allowing visual + interactive views.
+    assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-card\"><table><tr><td>k</td><td>v</td></tr></table></div>","enforce":true})).status, 400);
+    assert_eq!(call("POST", &view, &[], json!({"html":"<script src=\"https://cdn.example/d3.js\"></script><svg></svg><button>Go</button>","enforce":true})).status, 400);
+    assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-split\"><div class=\"hive-stage\" id=\"g\"></div><div class=\"hive-inspector\"><button onclick=\"hive.action({kind:'focus'})\">Focus</button></div></div><script>hive.viz.graph('#g',{nodes:[{id:'a',label:'A',status:'ok'}],edges:[]});</script>","enforce":true})).status, 200);
+    let raw_v = json(&handle(&hive, req("GET", &view, &[("raw", "1")], &[("authorization", auth.as_str())], &[], "127.0.0.1")));
+    assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 4);
+    assert!(json(&call("GET", "/api/ui/kit-guide", &[], Value::Null))["guide"].as_str().unwrap_or("").contains("hive.viz.graph"));
+    let dev_nodes = vec![json!({"id":"mac-1","kind":"mac","name":"MacBook Air"})];
+    assert_eq!(task_device_label(&json!({"mode":"external","nodes":"[\"mac\"]"}), &dev_nodes), "MacBook Air");
+    assert!(!task_device_label(&json!({"mode":"direct","nodes":"[\"vm\"]"}), &dev_nodes).is_empty());
 
     // A mini-app opened on its own gets the same kit; with no task to steer, its actions become requests for the orchestrator.
     let app = call("GET", "/app/disk-space-cleaner", &[], Value::Null);

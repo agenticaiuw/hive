@@ -459,12 +459,14 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 where coalesce(t.quote,'')!='Imported session' and (t.status!='done' or t.id in
                     (select id from tasks where status='done' and coalesce(quote,'')!='Imported session' order by updated desc, id desc limit 40))
                 order by t.id desc"#, &[]);
+            let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]);
             for task in &mut tasks {
                 for key in ["progress", "last_log", "need", "outcome"] {
                     if let Some(text) = task[key].as_str() {
                         task[key] = json!(ops::summary_text(text));
                     }
                 }
+                task["device"] = json!(task_device_label(task, &nodes));
                 task["context_inject"] = task["context_inject"]
                     .as_str()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -481,7 +483,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 "object_kinds": ops::object_kinds_summary(hive),
                 "apps": ops::list_apps(hive),
                 "agents": hive.db.all("select a.*, t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and q.status='queued')) order by a.id desc", &[]),
-                "nodes": hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]),
+                "nodes": nodes,
                 "requests": if dash { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
             })).header("ETag", &etag)
         }
@@ -506,11 +508,16 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
             hive_protocol::sync::pack(&target)
         }), 400),
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")), 400),
-        ("GET", ["api", "tasks"]) => Res::json(&json!(if !req.q("session").is_empty() {
-            ops::session_tasks(hive, req.q("session"), req.q("open") == "1")
-        } else {
-            hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") }))
-        })),
+        ("GET", ["api", "tasks"]) => {
+            let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]);
+            let mut rows = if !req.q("session").is_empty() {
+                ops::session_tasks(hive, req.q("session"), req.q("open") == "1")
+            } else {
+                hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") }))
+            };
+            for r in &mut rows { r["device"] = json!(task_device_label(r, &nodes)); }
+            Res::json(&json!(rows))
+        }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
             let task = hive.db.get("select t.*, a.name as agent_name, a.role as agent_role, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
@@ -583,16 +590,21 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
         // The agent's own page, locked down: it reaches nothing but Hive's stored files, Hive's font, and this task's action and state.
-        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select view_html, view_state from tasks where id=?", args!(id(2))) {
+        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select title, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
             Some(r) if !s(&r["view_html"]).trim().is_empty() => {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
+                let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
+                if req.q("raw") == "1" {
+                    return Res::json(&json!({"task": tid, "title": s(&r["title"]), "html": s(&r["view_html"]), "state": st, "rev": r["view_rev"].as_i64().unwrap_or(0)}));
+                }
                 let html = s(&r["view_html"]).replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
-                Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}))})))
+                Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":st})))
                     .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
-        ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view(hive, id(2), &s(&b["html"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
+        ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view_checked(hive, id(2), &s(&b["html"]), &b["state"], b["enforce"].as_bool().unwrap_or(false)).map(|m| json!({"ok":true,"message":m})), 400),
+        ("GET", ["api", "ui", "kit-guide"]) => Res::json(&json!({"guide": ops::KIT_GUIDE})),
         ("GET", ["api", "sessions"]) => Res::json(&json!(ops::list_sessions(hive))),
         ("POST", ["api", "sessions"]) => ok_or(hive.start_direct_session(&b), 400),
         ("GET", ["api", "addons", "marketplace"]) => Res::json(&ops::search_addons(req.q("q"))),
@@ -938,6 +950,48 @@ fn focus_page_code(site: &str, secs: i64) -> (String, String) {
         "(() => {{ if (sessionStorage.getItem('hive_focus_ok')) return; const site={site_js}; const d=document.createElement('div'); d.style='position:fixed;inset:0;z-index:2147483647;background:#14110f;color:#f6f1e6;display:grid;place-items:center;font:500 18px/1.5 -apple-system,sans-serif;text-align:center;padding:24px'; let n={secs}; const b=document.createElement('button'); b.disabled=true; b.style='margin-top:16px;padding:10px 18px;border-radius:99px;border:1px solid #48413a;background:#1c1916;color:#f6f1e6;font:600 14px -apple-system,sans-serif;cursor:pointer'; const t=document.createElement('div'); const wrap=document.createElement('div'); wrap.append(t,b); d.append(wrap); document.documentElement.append(d); const tick=()=>{{ t.textContent=n>0?`Take a breath (${{n}}s) — still want to open ${{site}}?`:`Still want to open ${{site}}?`; b.textContent=n>0?`Wait ${{n}}s`:'Continue intentionally'; b.disabled=n>0; if(n-->0) setTimeout(tick,1000); }}; b.onclick=()=>{{ sessionStorage.setItem('hive_focus_ok','1'); d.remove(); }}; tick(); }})();"
     );
     (css, js)
+}
+
+fn server_host_label() -> String {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let raw = std::process::Command::new("hostname").output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().split('.').next().unwrap_or("").to_string())
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
+            .unwrap_or_default();
+        if cfg!(target_os = "linux") {
+            if raw.is_empty() { "Cloud VM".into() } else { format!("Cloud VM · {raw}") }
+        } else if cfg!(target_os = "macos") {
+            if raw.is_empty() { "This Mac".into() } else { raw }
+        } else if cfg!(windows) {
+            if raw.is_empty() { "This PC".into() } else { raw }
+        } else if raw.is_empty() { "Hive Server".into() } else { raw }
+    }).clone()
+}
+
+pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
+    let kinds = crate::hive::list(&task["nodes"]);
+    let dev_name = |kind: &str| -> String {
+        nodes.iter().find(|n| s(&n["kind"]).eq_ignore_ascii_case(kind))
+            .map(|n| s(&n["name"])).filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| match kind { "mac" => "Mac", "windows" => "Windows", "phone" | "android" => "Phone", "browser" => "Browser", _ => kind }.into())
+    };
+    let is_ext = s(&task["mode"]) == "external" || s(&task["agent_role"]) == "external";
+    if is_ext {
+        for k in ["mac", "windows", "phone", "android"] {
+            if kinds.iter().any(|n| n == k) { return dev_name(k); }
+        }
+        return nodes.iter().find(|n| matches!(s(&n["kind"]).as_str(), "mac" | "windows"))
+            .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "Local device".into());
+    }
+    let srv = server_host_label();
+    if cfg!(target_os = "linux") {
+        for k in ["mac", "windows"] {
+            if kinds.iter().any(|n| n == k) { return format!("{srv} → {}", dev_name(k)); }
+        }
+    }
+    srv
 }
 
 fn id_q(req: &Req, k: &str) -> i64 {
