@@ -175,7 +175,10 @@ struct ChatTests {
         let one = externalTask(10, "antigravity:conv-hive"), two = externalTask(11, "antigravity:conv-hive")
         let other = externalTask(12, "antigravity:conv-omni")
         precondition(one.groupKey == two.groupKey && one.groupKey != other.groupKey, "Only tasks from the same external session should share a group key")
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation")
+        precondition(IdeStore.isVmConnected(nodeServer: "iroh://abc123", statusServer: "http://127.0.0.1:8791", serverOnline: true, nodes: [], now: 1000), "Connected P2P Oracle VM must report vmConnected=true even when status.json writes 127.0.0.1:8791")
+        precondition(!IdeStore.isVmConnected(nodeServer: "http://127.0.0.1:8790", statusServer: "http://127.0.0.1:8790", serverOnline: true, nodes: [], now: 1000), "Local Mac server must report vmConnected=false")
+        precondition(!IdeStore.isVmConnected(nodeServer: "iroh://abc123", statusServer: "http://127.0.0.1:8791", serverOnline: false, nodes: [], now: 1000), "Offline VM must fall back to vmConnected=false")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing")
     }
 }
 SWIFT

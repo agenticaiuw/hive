@@ -766,6 +766,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(!s(&t2["nodes"]).contains("mac") && !hive.instructions(&t2).contains("mac_put_file"));
 
     // Auto-update blocks while a non-external worker task is working, and allows when idle (even with external tasks).
+    hive.db.run("update tasks set status='working' where id=?", args!(d2["id"].clone()));
     assert!(!hive.can_auto_update());
     hive.db.run("update tasks set status='done' where coalesce(mode,'')!='external'", &[]);
     assert!(hive.can_auto_update());

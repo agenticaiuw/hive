@@ -37,7 +37,14 @@ final class IdeStore: ObservableObject {
     var transferredWorkspaces: [String: String] = [:]
     @Published var localSessions: [Int: LocalSession] = [:]
     var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
-    var vmConnected: Bool { serverAddress.hasPrefix("iroh://") || nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 } }
+    nonisolated static func isVmConnected(nodeServer: String, statusServer: String, serverOnline: Bool, nodes: [NodeItem], now: Int64) -> Bool {
+        guard serverOnline else { return false }
+        if nodeServer.hasPrefix("iroh://") || statusServer == "http://127.0.0.1:8791" { return true }
+        return nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 }
+    }
+    var vmConnected: Bool {
+        Self.isVmConnected(nodeServer: Self.config("node")["server"] as? String ?? "", statusServer: serverAddress, serverOnline: serverOnline, nodes: nodes, now: now)
+    }
     @Published var direct = false      // writing the first message of a new Direct Session
     @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
     @Published var page = Page.chat
