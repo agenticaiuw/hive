@@ -884,5 +884,37 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let subs = tv["subagents"].as_array().unwrap();
     assert!(subs.iter().any(|x| x["kind"] == "inner" && x["id"] == "th-9" && x["name"] == "CSS reviewer"));
     assert!(subs.iter().any(|x| x["kind"] == "child_task" && x["task_id"] == child));
+
+    // POST /api/tasks/:id/config updates model & normalized effort on both tasks and agents; /api/state exposes agent_model/agent_effort and excludes dropped tasks while preserving distinct completed sessions.
+    let (cf_st, cf_v) = call("POST", &format!("/api/tasks/{parent}/config"), &[], json!({"model":"gpt-6.3-astra","effort":"max"}));
+    assert_eq!((cf_st, cf_v["model"].as_str(), cf_v["effort"].as_str()), (200, Some("gpt-6.3-astra"), Some("max")));
+    let dropped_t = hive.add_task(0, &json!({"title":"Dropped task"}));
+    hive.db.run("update tasks set status='dropped' where id=?", args!(dropped_t));
+    let (_s2, st2) = call("GET", "/api/state", &[], Value::Null);
+    let st_tasks = st2["tasks"].as_array().unwrap();
+    assert!(!st_tasks.iter().any(|t| t["id"] == dropped_t), "dropped tasks must be excluded from /api/state");
+    let p_row = st_tasks.iter().find(|t| t["id"] == parent).unwrap();
+    assert_eq!((p_row["agent_model"].as_str(), p_row["agent_effort"].as_str()), (Some("gpt-6.3-astra"), Some("max")));
+
+    // Codex SQLite thread_spawn_edges discovery + GET /api/tasks/:id/subagent/:sub_id full session transcript parsing.
+    let cdir = state.join("codex");
+    std::fs::create_dir_all(&cdir).unwrap();
+    let rollout = cdir.join("rollout-sub-1.jsonl");
+    std::fs::write(&rollout, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"Review CSS\"}]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"Found 3 unused rules.\"}]}}\n").unwrap();
+    let cdb = rusqlite::Connection::open(cdir.join("state_5.sqlite")).unwrap();
+    cdb.execute_batch("CREATE TABLE threads(id TEXT,agent_nickname TEXT,agent_role TEXT,title TEXT,first_user_message TEXT,preview TEXT,model TEXT,reasoning_effort TEXT,updated_at INTEGER,updated_at_ms INTEGER,rollout_path TEXT,source TEXT); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT,status TEXT);").unwrap();
+    cdb.execute("INSERT INTO threads VALUES('sub-uuid-1','Hubble','worker','','Review CSS','Found 3 unused rules.','gpt-6.3-astra','max',1797214000,1797214000000,?,'{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"parent-uuid-1\"}}}')", [rollout.to_string_lossy().as_ref()]).unwrap();
+    cdb.execute("INSERT INTO thread_spawn_edges VALUES('parent-uuid-1','sub-uuid-1','closed')", []).unwrap();
+    drop(cdb);
+    let paid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Audit','worker','gpt-6.3-astra','max','idle','parent-uuid-1',?,?,?)", args!(parent, 1, 1));
+    hive.db.run("update tasks set agent_id=?, provider='codex' where id=?", args!(paid, parent));
+    let (ts2, tv2) = call("GET", &format!("/api/tasks/{parent}"), &[], Value::Null);
+    assert_eq!(ts2, 200);
+    assert!(tv2["subagents"].as_array().unwrap().iter().any(|x| x["id"] == "sub-uuid-1" && x["name"] == "Hubble · worker" && x["model"] == "gpt-6.3-astra" && x["effort"] == "max" && x["has_history"] == true));
+    let (hs, hv) = call("GET", &format!("/api/tasks/{parent}/subagent/sub-uuid-1"), &[], Value::Null);
+    assert_eq!(hs, 200);
+    let hlog = hv["log"].as_array().unwrap();
+    assert!(hlog.iter().any(|r| r["who"] == "owner" && r["text"] == "Review CSS"));
+    assert!(hlog.iter().any(|r| r["who"] == "worker" && r["text"] == "Found 3 unused rules."));
     std::fs::remove_dir_all(state).ok();
 }

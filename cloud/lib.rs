@@ -1129,7 +1129,7 @@ fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>
                 }
             }
         }
-        "codex" if line.contains("\"message\"") || line.contains("\"function_call\"") => {
+        "codex" if line.contains("\"message\"") || line.contains("\"function_call\"") || line.contains("\"custom_tool_call\"") => {
             let Ok(v) = serde_json::from_str::<Value>(line) else { return };
             let p = &v["payload"];
             if v["type"] == "response_item" && p["type"] == "message" {
@@ -1137,15 +1137,35 @@ fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>
                 let role = p["role"].as_str().unwrap_or("");
                 if role == "user" && !t.trim_start().starts_with("# AGENTS.md") && !t.trim_start().starts_with("<environment_context>") { push(out, "owner", &t, 12_000); }
                 else if role == "assistant" { push(out, "worker", &t, 16_000); }
-            } else if v["type"] == "response_item" && p["type"] == "function_call" {
+            } else if v["type"] == "response_item" && matches!(p["type"].as_str(), Some("function_call" | "custom_tool_call")) {
                 if let Some(n) = p["name"].as_str() {
-                    let a: Value = p["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
+                    let raw = p["arguments"].as_str().or_else(|| p["input"].as_str()).unwrap_or("");
+                    let a: Value = serde_json::from_str(raw).unwrap_or_else(|_| if raw.is_empty() { json!({}) } else { json!({"input": short(raw.trim(), 200)}) });
                     out.push(("tool".into(), compact_tool_json(n, &a)));
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Reads an entire local transcript JSONL file (`codex`, `claude`, or `antigravity`) into Hive log rows.
+pub fn parse_transcript_file(kind: &str, path: &std::path::Path, task_id: i64, after: i64) -> Vec<Value> {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
+    let (mut r, mut line, mut parsed, mut rows, mut next_id) = (BufReader::new(f), String::new(), Vec::new(), Vec::new(), 0i64);
+    while r.read_line(&mut line).unwrap_or(0) > 0 {
+        parsed.clear();
+        parse_transcript_line(kind, &line, &mut parsed);
+        for (who, text) in parsed.drain(..) {
+            next_id += 1;
+            if next_id > after {
+                rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text}));
+            }
+        }
+        line.clear();
+    }
+    rows
 }
 
 /// Incrementally reads new transcript rows from `byte_offset` with IDs starting at `start_id + 1`.

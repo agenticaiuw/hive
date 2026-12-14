@@ -816,10 +816,13 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.reconcile_statuses();
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "done");
 
-    // StreamParser captures Codex collab_agent_tool_call & Claude Agent subagents as structured subagent events.
+    // StreamParser captures Codex collab_agent_tool_call & Claude Agent subagents as structured subagent events,
+    // and formats Codex file_change items as readable file actions (never raw JSON).
     let mut sp = runner::StreamParser::default();
     let evs = sp.parse(&json!({"type":"item.completed","item":{"type":"collab_agent_tool_call","tool":"spawn_agent","prompt":"Audit CSS","agents_states":{"th-1":{"status":"running","message":"Checking styles"}}}}));
     assert!(evs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("th-1") && t.contains("Checking styles"))));
+    let fevs = sp.parse(&json!({"type":"item.completed","item":{"id":"item_112","type":"file_change","status":"completed","changes":[{"kind":"update","path":"/var/lib/hive/work/pnp/lean/PnpLean/PortTour.lean"}]}}));
+    assert!(fevs.iter().any(|e| matches!(e, runner::Ev::Log("files", t) if t == "Updated PnpLean/PortTour.lean")), "got: {fevs:?}");
     let cevs = sp.parse(&json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"tu-9","name":"Agent","input":{"description":"Test reviewer","prompt":"Check tests"}}]}}));
     assert!(cevs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("tu-9") && t.contains("Test reviewer"))));
 }

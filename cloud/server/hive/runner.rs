@@ -144,6 +144,33 @@ pub struct StreamParser {
     subagents: HashMap<String, String>,
 }
 
+fn file_change_summary(it: &Value) -> String {
+    let tail = |p: &str| {
+        let segs: Vec<&str> = p.split(['/', '\\']).filter(|x| !x.is_empty()).collect();
+        if segs.len() >= 2 { format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]) } else { segs.last().copied().unwrap_or(p).into() }
+    };
+    if let Some(arr) = it["changes"].as_array().filter(|a| !a.is_empty()) {
+        let mut parts = Vec::new();
+        for ch in arr.iter().take(6) {
+            let p = s(&ch["path"]);
+            if p.is_empty() { continue; }
+            let verb = match s(&ch["kind"]).to_ascii_lowercase().as_str() {
+                "add" | "create" | "created" => "Created",
+                "delete" | "remove" | "deleted" => "Deleted",
+                "move" | "rename" | "renamed" => "Moved",
+                _ => "Updated",
+            };
+            parts.push(format!("{verb} {}", tail(&p)));
+        }
+        if !parts.is_empty() {
+            let more = if arr.len() > 6 { format!(" (+{} more)", arr.len() - 6) } else { String::new() };
+            return format!("{}{more}", parts.join(", "));
+        }
+    }
+    let p = ["path", "file_path", "filePath"].iter().map(|k| s(&it[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+    if p.is_empty() { String::new() } else { format!("Updated {}", tail(&p)) }
+}
+
 fn subagent_status(raw: &str) -> &'static str {
     let low = raw.trim().to_ascii_lowercase();
     if matches!(low.as_str(), "completed" | "done" | "closed" | "shutdown" | "succeeded") { "done" }
@@ -199,7 +226,10 @@ impl StreamParser {
                             failed,
                         });
                     }
-                    "file_change" | "fileChange" if is_done => out.push(Ev::Log("files", short(&it.to_string(), 400))),
+                    "file_change" | "fileChange" if is_done => {
+                        let summary = file_change_summary(it);
+                        if !summary.is_empty() { out.push(Ev::Log("files", summary)); }
+                    }
                     "collab_agent_tool_call" | "collabToolCall" | "collab_tool_call" => {
                         let (tool, prompt, iid) = (s(&it["tool"]), short(s(&it["prompt"]).trim(), 320), s(&it["id"]));
                         let mut label = |tid: &str| self.subagents.entry(tid.into()).or_insert_with(|| {
@@ -652,7 +682,7 @@ impl Hive {
         };
         self.log(agent, tid, 0, "model input", text);
         self.db
-            .run("update agents set tools=?, status='working', updated=? where id=?", args!(want_tools, now(), agent));
+            .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, model, effort, now(), agent));
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));
