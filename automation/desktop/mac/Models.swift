@@ -26,7 +26,7 @@ struct TaskItem: Identifiable, Equatable {
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
     var displayTitle: String { sessionTitle.isEmpty ? title : sessionTitle }
     var hasView = false, viewRev: Int64 = 0, parentTaskId = 0
-    var agentId = 0, agentRole = "", agentKind = "", agentName = ""
+    var agentId = 0, agentRole = "", agentKind = "", agentName = "", provider = "", agentModel = "", agentEffort = ""
     var toolCalls = 0, toolErrors = 0, tokens = 0
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
     var needsSummary: String {
@@ -123,14 +123,16 @@ struct ApprovalItem: Identifiable, Equatable {
     var rescue: Bool { tool == "human_rescue" }
 }
 struct SubagentItem: Identifiable, Equatable {
-    let id, kind, name, status, prompt, summary, device: String
-    let taskId: Int; let updated: Int64
+    let id, kind, name, status, prompt, summary, device, model, effort: String
+    let taskId: Int; let updated: Int64; let hasHistory: Bool
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
         id = s("id"); kind = s("kind"); name = s("name"); status = s("status")
         prompt = s("prompt"); summary = s("summary"); device = s("device")
+        model = s("model"); effort = s("effort")
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
     }
 }
 struct ObjectItem: Identifiable, Equatable {

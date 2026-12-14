@@ -311,6 +311,36 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
+    func updateTaskConfig(provider: String? = nil, model: String? = nil, effort: String? = nil) {
+        guard let tid = selectedChat, tid > 0 else { return }
+        var body: [String: Any] = [:]
+        if let provider, !provider.isEmpty { body["provider"] = provider }
+        if let model { body["model"] = model }
+        if let effort { body["effort"] = effort }
+        guard !body.isEmpty else { return }
+        Task {
+            guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15) as? [String: Any] else { return }
+            if let idx = tasks.firstIndex(where: { $0.id == tid }) {
+                if let p = res["provider"] as? String, !p.isEmpty { tasks[idx].provider = p; tasks[idx].agentKind = p }
+                if let m = res["model"] as? String { tasks[idx].agentModel = m }
+                if let e = res["effort"] as? String { tasks[idx].agentEffort = e }
+                if tasks[idx].status == "working" { flash("Updated — applies on next turn") }
+            }
+            refreshState()
+        }
+    }
+    func openSubagentHistory(_ sub: SubagentItem) {
+        if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
+        guard let tid = selectedChat, tid > 0 else { return }
+        inspectedSubagent = sub; subagentLog = []; loadingSubagent = true
+        let enc = sub.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sub.id
+        Task {
+            defer { if inspectedSubagent?.id == sub.id { loadingSubagent = false } }
+            guard let resp = await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30) as? [String: Any],
+                  inspectedSubagent?.id == sub.id else { return }
+            subagentLog = Self.entries(resp["log"] as? [[String: Any]] ?? [], inTask: true)
+        }
+    }
     func checkInSubagent(_ sub: SubagentItem) {
         if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
         guard let tid = selectedChat, tid > 0 else { return }

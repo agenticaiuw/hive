@@ -54,6 +54,7 @@ struct Workspace: View {
             if s.inFolder && s.showTerm { TerminalPane(s: s) }
         }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
         .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
+        .sheet(item: $s.inspectedSubagent) { sub in SubagentHistorySheet(sub: sub, s: s) }
     }
 }
 
@@ -135,6 +136,86 @@ struct TaskDashboard: NSViewRepresentable {
         }
     }
 }
+struct SubagentsBar: View {
+    @ObservedObject var s: IdeStore
+    var body: some View {
+        if !s.subagents.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                SectionLabel(text: "Subagents", count: s.subagents.count).padding(.leading, -6)
+                Card {
+                    ForEach(Array(s.subagents.enumerated()), id: \.element.id) { i, sub in
+                        if i > 0 { Hair() }
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
+                                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
+                                    let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+                                    if !spec.isEmpty { Tag(text: spec) }
+                                    if !sub.device.isEmpty { Tag(text: sub.device) }
+                                }
+                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
+                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
+                            }
+                            Spacer(minLength: 6)
+                            Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
+                            if sub.kind != "child_task" { Button("Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill()) }
+                        }.padding(.horizontal, 14).padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SubagentHistorySheet: View {
+    let sub: SubagentItem
+    @ObservedObject var s: IdeStore
+    @State private var opened: Set<Int> = []
+    private enum Row: Identifiable { case msg(ChatEntry), steps(Int, [ChatEntry]); var id: Int { switch self { case .msg(let e): e.id; case .steps(let i, _): i } } }
+    private var rows: [Row] {
+        var out: [Row] = []
+        for e in s.subagentLog {
+            if e.who != "tool" { out.append(.msg(e)) }
+            else if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
+            else { out.append(.steps(e.id, [e])) }
+        }
+        return out
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(15, .semibold)).lineLimit(1)
+                if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
+                let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !spec.isEmpty { Tag(text: spec) }
+                Spacer()
+                Button("Close") { s.inspectedSubagent = nil }.buttonStyle(Pill())
+            }.padding(.horizontal, 18).padding(.vertical, 12)
+            Hair()
+            if s.loadingSubagent {
+                VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
+                VStack(spacing: 8) {
+                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 480)
+                    if !sub.summary.isEmpty { Text(sub.summary).font(inter(13)).foregroundStyle(Ink.text).multilineTextAlignment(.center).frame(maxWidth: 480) }
+                }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(rows) { row in
+                            switch row {
+                            case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                            case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                            }
+                        }
+                    }.padding(20)
+                }
+            }
+        }.frame(minWidth: 640, minHeight: 500).background(Ink.bg)
+    }
+}
+
 struct ObjectiveDashboardView: View {
     let t: TaskItem
     @State private var loading = true
@@ -154,6 +235,7 @@ struct ObjectiveDashboardView: View {
         let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
         let proof = t.proofStrip
         PageColumn(maxWidth: t.hasView ? 1180 : 840) {
+            SubagentsBar(s: s)
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
@@ -190,27 +272,6 @@ struct ObjectiveDashboardView: View {
                         }.help(proof.help)
                     }
                 }.padding(18)
-            }
-            if !s.subagents.isEmpty {
-                SectionLabel(text: "Subagents", count: s.subagents.count).padding(.leading, -6)
-                Card {
-                    ForEach(Array(s.subagents.enumerated()), id: \.element.id) { i, sub in
-                        if i > 0 { Hair() }
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
-                                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
-                                    if !sub.device.isEmpty { Tag(text: sub.device) }
-                                }
-                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
-                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
-                            }
-                            Spacer(minLength: 6)
-                            Button(sub.kind == "child_task" ? "Open ›" : "Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill())
-                        }.padding(.horizontal, 14).padding(.vertical, 10)
-                    }
-                }
             }
             if !sessionTasks.isEmpty {
                 SectionLabel(text: "Session tasks", count: sessionTasks.count).padding(.leading, -6)
@@ -364,8 +425,31 @@ struct Composer: View {
         return s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…"
     }
     private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
+    private var editingTask: Bool { (s.selectedChat ?? 0) > 0 && s.task != nil }
+    private var shownProviderId: String {
+        if let t = s.task { let p = t.provider.isEmpty ? t.agentKind : t.provider; if !p.isEmpty { return p } }
+        return s.provider
+    }
+    private var shownProviderInfo: ProviderInfo? { s.providers.first { $0.id == shownProviderId } }
+    private var shownDefaultModel: String { shownProviderInfo?.defaultModel ?? s.defaultModel }
+    private var shownDefaultEffort: String { shownProviderInfo?.defaultEffort ?? s.defaultEffort }
+    private var shownModel: String {
+        if let t = s.task, !t.agentModel.isEmpty { return t.agentModel }
+        return s.activeModel
+    }
+    private var shownEffort: String {
+        if let t = s.task, !t.agentEffort.isEmpty && t.agentEffort != "default" { return t.agentEffort }
+        return editingTask ? shownDefaultEffort : s.activeEffort
+    }
+    private var shownModelChoices: [String] {
+        var list = s.models[shownProviderId] ?? []
+        if !shownDefaultModel.isEmpty && !list.contains(shownDefaultModel) { list.insert(shownDefaultModel, at: 0) }
+        if !shownModel.isEmpty && !list.contains(shownModel) { list.append(shownModel) }
+        return list
+    }
     private var modelSummary: String {
-        [s.currentProvider?.label, s.activeModel.isEmpty ? nil : s.activeModel, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
+        let label = shownProviderInfo?.label ?? (shownProviderId.isEmpty ? nil : shownProviderId.capitalized)
+        return [label, shownModel.isEmpty ? nil : shownModel, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " · ")
     }
     static func effortLabel(_ id: String) -> String {
         switch id {
@@ -385,7 +469,7 @@ struct Composer: View {
         let label = effortLabel(id)
         return id == defaultEffort && !defaultEffort.isEmpty ? "\(label) (default)" : label
     }
-    private var effortSummary: String { Self.effortLabel(s.activeEffort) }
+    private var effortSummary: String { Self.effortLabel(shownEffort) }
     static func mergeRestoredDraft(_ failed: String, current: String) -> String {
         guard !failed.isEmpty else { return current }
         return current.isEmpty ? failed : "\(failed)\n\(current)"
@@ -517,11 +601,15 @@ struct Composer: View {
 
     private var modelMenu: some View {
         Menu {
-            Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
-            Picker("Model", selection: Binding(get: { s.activeModel }, set: { s.model = ($0 == s.defaultModel ? "" : $0) })) {
-                if s.modelChoices.isEmpty { Text("Loading models…").tag("") }
-                ForEach(s.modelChoices, id: \.self) { m in
-                    Text(Self.modelOptionLabel(m, defaultModel: s.defaultModel)).tag(m)
+            Picker("AI", selection: Binding(get: { shownProviderId }, set: { v in
+                if editingTask { s.updateTaskConfig(provider: v) } else { s.provider = v }
+            })) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline).disabled((s.selectedChat ?? 0) < 0)
+            Picker("Model", selection: Binding(get: { shownModel }, set: { v in
+                if editingTask { s.updateTaskConfig(model: v) } else { s.model = (v == s.defaultModel ? "" : v) }
+            })) {
+                if shownModelChoices.isEmpty { Text("Loading models…").tag("") }
+                ForEach(shownModelChoices, id: \.self) { m in
+                    Text(Self.modelOptionLabel(m, defaultModel: shownDefaultModel)).tag(m)
                 }
             }.pickerStyle(.inline)
         } label: {
@@ -534,10 +622,12 @@ struct Composer: View {
 
     private var effortMenu: some View {
         Menu {
-            Picker("Effort", selection: Binding(get: { s.activeEffort.isEmpty ? "default" : s.activeEffort }, set: { s.effort = ($0 == s.defaultEffort ? "default" : $0) })) {
-                if s.defaultEffort.isEmpty { Text("Default").tag("default") }
+            Picker("Effort", selection: Binding(get: { shownEffort.isEmpty ? "default" : shownEffort }, set: { v in
+                if editingTask { s.updateTaskConfig(effort: v) } else { s.effort = (v == s.defaultEffort ? "default" : v) }
+            })) {
+                if shownDefaultEffort.isEmpty { Text("Default").tag("default") }
                 ForEach(["low", "medium", "high", "xhigh", "max", "ultra"], id: \.self) { id in
-                    Text(Self.effortOptionLabel(id, defaultEffort: s.defaultEffort)).tag(id)
+                    Text(Self.effortOptionLabel(id, defaultEffort: shownDefaultEffort)).tag(id)
                 }
             }.pickerStyle(.inline)
         } label: {

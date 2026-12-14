@@ -187,7 +187,11 @@ struct ChatTests {
         precondition(BoardSession.grouped([parentT, childT]).map(\.focus.id) == [50], "Child tasks must not inflate Agents board when parent exists")
         let subEntries = IdeStore.entries([["id": 9, "who": "subagent", "text": "{\"name\":\"CSS reviewer\",\"status\":\"working\",\"summary\":\"Checking styles\"}"]], inTask: true)
         precondition(subEntries.count == 1 && subEntries[0].text == "Subagent · CSS reviewer · working" && subEntries[0].detail.contains("Checking styles"), "Subagent activity rows must format cleanly")
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents")
+        let fileEntries = IdeStore.entries([["id": 10, "who": "files", "text": "{\"changes\":[{\"kind\":\"update\",\"path\":\"/var/lib/hive/work/pnp/lean/PnpLean/PortTour.lean\"}],\"id\":\"item_112\",\"status\":\"completed\",\"type\":\"file_change\"}"]], inTask: true)
+        precondition(fileEntries.count == 1 && fileEntries[0].who == "tool" && fileEntries[0].text == "Updated PnpLean/PortTour.lean" && !fileEntries[0].text.contains("{"), "Codex file_change JSON must format cleanly as a step")
+        let subMeta = SubagentItem(["id": "u-1", "kind": "inner", "name": "Hubble", "status": "done", "model": "gpt-6.3-astra", "effort": "max", "has_history": true])
+        precondition(subMeta.model == "gpt-6.3-astra" && subMeta.effort == "max" && subMeta.hasHistory, "SubagentItem must preserve model, effort, and hasHistory")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting")
     }
 }
 SWIFT

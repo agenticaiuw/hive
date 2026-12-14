@@ -20,6 +20,9 @@ final class IdeStore: ObservableObject {
     @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note", cached locally for offline use)
     @Published var nudges: [ObjectItem] = []    // 1-tap actionable follow-ups from Reflect
     @Published var subagents: [SubagentItem] = []
+    @Published var inspectedSubagent: SubagentItem? = nil
+    @Published var subagentLog: [ChatEntry] = []
+    @Published var loadingSubagent = false
     @Published var reflecting = false
     @Published var reflectNote = ""
     @Published var busyNudgeIds: Set<Int> = []
@@ -340,9 +343,11 @@ final class IdeStore: ObservableObject {
                     let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "") }
                     if next != projects { projects = next }
                 }
+                var agentMeta: [Int: (kind: String, model: String, effort: String)] = [:]
                 let usageMap = (v["agents"] as? [[String: Any]] ?? []).reduce(into: [Int: Int]()) { acc, a in
-                    guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0,
-                          let raw = a["usage"] as? String, let d = raw.data(using: .utf8),
+                    guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0 else { return }
+                    agentMeta[aid] = (a["kind"] as? String ?? "", a["model"] as? String ?? "", a["effort"] as? String ?? "")
+                    guard let raw = a["usage"] as? String, let d = raw.data(using: .utf8),
                           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: [String: Any]] else { return }
                     let sum = obj.values.reduce(0) { $0 + (($1["total"] as? NSNumber)?.intValue ?? 0) }
                     if sum > 0 { acc[aid] = sum }
@@ -373,6 +378,9 @@ final class IdeStore: ObservableObject {
                             parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
                             agentId: aid, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
+                            provider: (r["provider"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (r["agent_kind"] as? String ?? ""),
+                            agentModel: (r["agent_model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.model ?? ""),
+                            agentEffort: (r["agent_effort"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.effort ?? ""),
                             toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
                             checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
                             diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -475,7 +483,7 @@ final class IdeStore: ObservableObject {
     }
 
     func resetRemoteChat() {
-        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0; subagents = []
+        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0; subagents = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
         hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false
         applyLog(target: selectedChat, folder: chatFolder)
     }
@@ -647,7 +655,7 @@ final class IdeStore: ObservableObject {
             // Older summaries may also contain the entire task brief as their title.
             if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }
             let rowId = (row["id"] as? Int) ?? (out.count + 1)
-            guard ["tool-item", "tool", "gate", "image", "command", "subagent"].contains(who) else {
+            guard ["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) else {
                 var e = ChatEntry(id: rowId, who: who, text: text)
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "
@@ -656,6 +664,11 @@ final class IdeStore: ObservableObject {
                     e.task = tid; e.tag = title.isEmpty ? "Task #\(tid)" : title
                 }
                 out.append(e); continue
+            }
+            if who == "files" {
+                let (label, detail) = formatFilesStep(text)
+                if !label.isEmpty { out.append(ChatEntry(id: rowId, who: "tool", text: label, detail: detail)) }
+                continue
             }
             if who == "subagent" {
                 let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
@@ -681,6 +694,35 @@ final class IdeStore: ObservableObject {
             out.append(ChatEntry(id: rowId, who: "tool", text: label, detail: detail))
         }
         return out
+    }
+
+    nonisolated static func formatFilesStep(_ text: String) -> (String, String) {
+        let tail: (String) -> String = { p in
+            let segs = p.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
+            return segs.count >= 2 ? "\(segs[segs.count - 2])/\(segs[segs.count - 1])" : (segs.last ?? p)
+        }
+        if text.hasPrefix("{"), let v = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
+            if let changes = v["changes"] as? [[String: Any]], !changes.isEmpty {
+                let labels = changes.prefix(6).compactMap { ch -> String? in
+                    guard let p = ch["path"] as? String, !p.isEmpty else { return nil }
+                    let verb = switch (ch["kind"] as? String ?? "").lowercased() {
+                    case "add", "create", "created": "Created"
+                    case "delete", "remove", "deleted": "Deleted"
+                    case "move", "rename", "renamed": "Moved"
+                    default: "Updated"
+                    }
+                    return "\(verb) \(tail(p))"
+                }
+                let paths = changes.compactMap { $0["path"] as? String }.filter { !$0.isEmpty }
+                let more = changes.count > 6 ? " (+\(changes.count - 6) more)" : ""
+                return (labels.isEmpty ? "" : labels.joined(separator: ", ") + more, paths.joined(separator: "\n"))
+            }
+            if let p = (v["path"] ?? v["file_path"]) as? String, !p.isEmpty { return ("Updated \(tail(p))", p) }
+            return ("", "")
+        }
+        let first = String(text.split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if first.hasPrefix("/") || first.hasPrefix("~") { return ("Updated \(tail(first))", first) }
+        return (String(first.prefix(130)), "")
     }
 
     nonisolated static var hiveBin: String { ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "/Applications/Hive.app/Contents/MacOS") + "/hive" }
