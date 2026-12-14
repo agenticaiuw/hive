@@ -1025,7 +1025,7 @@ const engines = a => { const tags = [a.kind === 'interface' ? 'Interface' : '', 
 function marketHtml() {
   if (!market) return '<p class="sub-note">Looking…</p>';
   const have = new Set((state.apps || []).map(a => a.slug));
-  return market.map(a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
+  return market.map(a => `<div class="rule-card">${a.preview_url ? `<img src="${esc(a.preview_url)}" alt="${esc(a.title || a.slug)}" loading="lazy" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px;border:1px solid var(--line);margin-bottom:8px">` : ''}<div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<div style="margin:8px 0 6px;font-size:12px;color:var(--muted)"><b style="display:block;font-size:11px;color:var(--faint);margin-bottom:3px">How to use after installing</b>${a.how_to_use.map((s,i)=>`<div>${i+1}. ${esc(s)}</div>`).join('')}</div>` : ''}`
     + `<div class="acts">${have.has(a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}${a.author ? `<small>by ${esc(a.author)}</small>` : ''}</div></div>`).join('') || '<p class="sub-note">Nothing matches yet.</p>';
 }
 function findMarket(q) {

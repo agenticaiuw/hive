@@ -536,11 +536,13 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     // Marketplace: name, tag and engine matches outrank a mention in the description, votes order the rest, and metadata defaults are filled in.
     let ranked = ops::rank_addons(vec![
         json!({"slug":"notes","description":"Keep notes on a video","votes":900}),
+        json!({"slug":"parakeet-voice","description":"video voice","votes":9999}),
         json!({"slug":"clip-lite","tags":["video"],"votes":3}),
-        json!({"slug":"studio","oss_engines":["ffmpeg"],"category":"video","kind":"interface","votes":40}),
+        json!({"slug":"studio","oss_engines":["ffmpeg"],"category":"video","kind":"interface","votes":40,"preview_url":"https://example.org/p.png","how_to_use":["Ask agent"]}),
         json!({"slug":"weather","votes":5000}),
     ], "video");
     assert_eq!(ranked.iter().map(|a| s(&a["slug"])).collect::<Vec<_>>(), ["studio", "clip-lite", "notes"]);
+    assert_eq!((&ranked[0]["preview_url"], &ranked[0]["how_to_use"]), (&json!("https://example.org/p.png"), &json!(["Ask agent"])));
     assert_eq!((&ranked[0]["kind"], &ranked[1]["kind"], &ranked[1]["tweakable"]), (&json!("interface"), &json!("addon"), &json!(true)));
     assert_eq!(s(&ops::rank_addons(vec![json!({"slug":"a","votes":1}), json!({"slug":"b","votes":7})], "")[0]["slug"]), "b");
 
@@ -576,6 +578,7 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     // Strict task_view gate blocks external CDNs, broken tags, and flat static text/table dumps, while allowing visual + interactive views.
     assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-card\"><table><tr><td>k</td><td>v</td></tr></table></div>","enforce":true})).status, 400);
     assert_eq!(call("POST", &view, &[], json!({"html":"<script src=\"https://cdn.example/d3.js\"></script><svg></svg><button>Go</button>","enforce":true})).status, 400);
+    assert_eq!(call("POST", &view, &[], json!({"html":"<style>body{color-scheme:light;background:#fff}</style><svg></svg><button>Go</button>","enforce":true})).status, 400);
     assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-split\"><div class=\"hive-stage\" id=\"g\"></div><div class=\"hive-inspector\"><button onclick=\"hive.action({kind:'focus'})\">Focus</button></div></div><script>hive.viz.graph('#g',{nodes:[{id:'a',label:'A',status:'ok'}],edges:[]});</script>","enforce":true})).status, 200);
     let raw_v = json(&handle(&hive, req("GET", &view, &[("raw", "1")], &[("authorization", auth.as_str())], &[], "127.0.0.1")));
     assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 4);

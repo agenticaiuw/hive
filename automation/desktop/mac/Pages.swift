@@ -573,16 +573,32 @@ struct AppsPage: View {
     @State private var confirm: String? = nil
     @State private var query = ""
     private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
-    private func row(_ a: AppItem, @ViewBuilder actions: () -> some View) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(a.name).font(inter(14, .medium)).lineLimit(1)
-                if !a.description.isEmpty { Text(a.description).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(2) }
-                if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+    private func row(_ a: AppItem, preview: Bool = false, @ViewBuilder actions: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                if preview, let url = URL(string: a.previewUrl), !a.previewUrl.isEmpty {
+                    AsyncImage(url: url) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color(Ink.hover) }
+                        .frame(width: 176, height: 99).clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                } else {
+                    Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(a.name).font(inter(14, .medium)).lineLimit(1)
+                    if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3) }
+                    if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+                    if preview && !a.howToUse.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("How to use after installing").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).padding(.top, 3)
+                            ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
+                                Text("\(idx + 1). \(step)").font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+                actions()
             }
-            Spacer()
-            actions()
         }.padding(.horizontal, 14).padding(.vertical, 12)
     }
     var body: some View {
@@ -616,7 +632,7 @@ struct AppsPage: View {
                 if found.isEmpty { note(s.market == nil ? "Looking…" : "Nothing matches yet.") }
                 ForEach(Array(found.enumerated()), id: \.element.id) { i, a in
                     if i > 0 { Hair() }
-                    row(a) {
+                    row(a, preview: true) {
                         if a.votes > 0 { Text("▲ \(a.votes)").font(inter(12)).foregroundStyle(Ink.faint) }
                         if s.apps.contains(where: { $0.slug == a.slug }) { Tag(text: "Installed") } else { Button("Install") { s.installAddon(a.slug) }.buttonStyle(Pill()) }
                     }

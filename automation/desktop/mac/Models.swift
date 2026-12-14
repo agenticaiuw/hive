@@ -203,10 +203,11 @@ struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: Str
 // An installed app or a Marketplace entry: the server gives both the same shape.
 struct AppItem: Identifiable, Equatable {
     var id: String { slug }
-    let slug, title, description, kind: String, engines: [String], tweakable: Bool, votes: Int
+    let slug, title, description, kind, previewUrl: String, engines, howToUse: [String], tweakable: Bool, votes: Int
     init(_ r: [String: Any]) {
         slug = r["slug"] as? String ?? ""; title = r["title"] as? String ?? ""; description = r["description"] as? String ?? ""
-        kind = r["kind"] as? String ?? "addon"; engines = r["oss_engines"] as? [String] ?? []
+        kind = r["kind"] as? String ?? "addon"; previewUrl = r["preview_url"] as? String ?? ""
+        engines = r["oss_engines"] as? [String] ?? []; howToUse = r["how_to_use"] as? [String] ?? []
         tweakable = r["tweakable"] as? Bool ?? true; votes = (r["votes"] as? NSNumber)?.intValue ?? 0
     }
     var name: String { title.isEmpty ? slug : title }

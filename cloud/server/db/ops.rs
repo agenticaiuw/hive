@@ -711,7 +711,7 @@ pub fn list_sessions(hive: &Hive) -> Vec<Value> {
     )
 }
 
-pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, everything runs inline):
+pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, everything runs inline; dark theme only — use var(--bg)/var(--surface)/var(--fg), never light/white backgrounds):
 Tokens: --bg --surface --surface-2 --line --line-strong --fg --muted --faint --honey --good --alert
 Layout: .hive-bar (filters/actions), .hive-kpis > .hive-kpi[data-status="ok|warn|fail"] (.k + .v), .hive-split (.hive-stage + .hive-inspector), .hive-matrix > .hive-cell[data-status="ok|warn|fail|open"], .hive-prog > i, .hive-clip (draggable), .hive-trim (range handles)
 Visualizers (zero-dependency interactive SVG/HTML):
@@ -735,6 +735,9 @@ pub fn validate_task_view(html: &str) -> Result<(), String> {
         if open != close {
             return Err(format!("Workspace rejected: mismatched <{tag}> tags ({open} open vs {close} close). Fix markup and republish."));
         }
+    }
+    if low.contains("color-scheme:light") || low.contains("color-scheme: light") || low.contains("background:#fff") || low.contains("background: #fff") || low.contains("background:white") || low.contains("background: white") {
+        return Err("Workspace rejected: Hive is dark-only. Use Hive's injected dark tokens (`var(--bg)`, `var(--surface)`, `var(--surface-2)`, `var(--fg)`, `var(--muted)`, `var(--honey)`, `var(--good)`, `var(--alert)`) instead of light/white backgrounds.".into());
     }
     let has_visual = ["<svg", "<canvas", "<video", "<audio", "<img", "hive.viz.", "hive-stage", "hive-split", "hive-matrix", "hive-trim", "hive-clip", "hive-prog", "hive-kpi", "<progress", "<meter", "linear-gradient"]
         .iter().any(|k| low.contains(k));
@@ -822,7 +825,7 @@ fn clean_slug(raw: &str) -> Result<String, String> {
     clean_ident(raw, "", "Give a short app slug (1-64 letters, digits, or dashes).")
 }
 
-const META: [&str; 8] = ["kind", "category", "tags", "oss_engines", "votes", "author", "repo_url", "tweakable"];
+const META: [&str; 10] = ["kind", "category", "tags", "oss_engines", "votes", "author", "repo_url", "tweakable", "preview_url", "how_to_use"];
 
 /// Marketplace metadata of an interface or add-on: what `item` states wins over what is already `known`;
 /// anything unstated is an add-on the owner's agent may tweak.
@@ -935,6 +938,7 @@ pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
     let mut ranked: Vec<(i64, i64, Value)> = items
         .into_iter()
         .filter_map(|mut it| {
+            if s(&it["slug"]).eq_ignore_ascii_case("parakeet-voice") { return None; }
             let (name, rest) = (text(&it, &["slug", "title", "tags", "category", "oss_engines"]), text(&it, &["description", "author"]));
             let hits: i64 = terms.iter().map(|t| if name.contains(t) { 3 } else { rest.contains(t) as i64 }).sum();
             let meta = addon_meta(&it, &Value::Null);
