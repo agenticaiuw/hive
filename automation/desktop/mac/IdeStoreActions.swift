@@ -159,7 +159,7 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
-    func send(_ draft: String, files: [URL]) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil) async -> Bool {
         let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = selectedChat == nil && (direct || !folder.isEmpty)
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var previewParts = trimmed.isEmpty ? [] : [trimmed]
@@ -209,9 +209,13 @@ extension IdeStore {
             let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
             statusNote = ""
             let reqEff = eff == "default" ? "" : eff
-            let ok = if let tid { await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-                     else if fresh { await api("POST", "/api/sessions", body: ["prompt": bodyText, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": reqEff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"]], timeout: 30) }
-                     else { await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30) }
+            let ok: Any?
+            if let tid { ok = await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
+            else if fresh {
+                var sb: [String: Any] = ["prompt": bodyText, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": reqEff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"]]
+                if let auditPlan { sb["audit_plan"] = auditPlan }
+                ok = await api("POST", "/api/sessions", body: sb, timeout: 30)
+            } else { ok = await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30) }
             if ok == nil {
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
@@ -303,8 +307,17 @@ extension IdeStore {
         let spots = plan.hotspots.prefix(5).map { "\($0.path) (\($0.loc) LOC)" }.joined(separator: ", ")
         let lines = chosen.enumerated().map { "\($0.offset + 1). \($0.element.title) — \($0.element.detail)" }.joined(separator: "\n")
         let prompt = "Audit codebase: \(plan.name)\nMetrics: \(plan.codeFiles) files, \(plan.totalLoc) LOC, \(plan.gitCommits) commits, \(plan.testFiles) tests, property tests: \(plan.hasPropertyTests ? "present" : "missing")\(spots.isEmpty ? "" : "; hotspots: \(spots)").\nExecute these selected steps and verify with full build & tests:\n\(lines)\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed."
+        let payload = plan.payload
         auditPlan = nil
-        Task { _ = await send(prompt, files: []) }
+        Task { _ = await send(prompt, files: [], auditPlan: payload) }
+    }
+    func checkInSubagent(_ sub: SubagentItem) {
+        if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
+        guard let tid = selectedChat, tid > 0 else { return }
+        Task {
+            _ = await api("POST", "/api/tasks/\(tid)/message", body: ["text": "Quick check-in on subagent \(sub.name): give a 2-sentence status update on what it found or finished so far."], timeout: 30)
+            flash("Checked in with \(sub.name)"); refreshChat()
+        }
     }
     func resolveTargetPath(_ raw: String, scope: String = "") -> String? {
         let p = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
@@ -406,7 +419,25 @@ extension IdeStore {
             catch { flash("Open Safari → Settings → Extensions and turn on Hive.") }
         }
     }
-    func getChromeExtension() { if let url = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) } }
+    func getChromeExtension() {
+        let dest = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/browser-extension")
+        if let src = Bundle.main.resourceURL?.appendingPathComponent("browser-ext"), FileManager.default.fileExists(atPath: src.path) {
+            try? FileManager.default.removeItem(at: dest)
+            try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: src, to: dest)
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+            for app in ["Google Chrome", "Brave Browser", "Microsoft Edge"] {
+                if NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == app }) {
+                    let s = "tell application \"\(app)\" to open location \"chrome://extensions\""
+                    Task.detached { _ = Self.runSync("/usr/bin/osascript", ["-e", s], cwd: NSHomeDirectory(), pathEnv: "") }
+                    break
+                }
+            }
+            flash("Extension folder revealed — click Load unpacked in Chrome (auto-connects).")
+            return
+        }
+        if let url = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) }
+    }
 
     // Start Hive Server on this Mac (no VM); `hive local-start` rewrites the node config the app reads on every call.
     func runLocally() {
@@ -482,25 +513,14 @@ extension IdeStore {
 // Notes: plain auto-saving notes (objects of kind "note"); an agent steps in only when a note is handed over.
 extension IdeStore {
     var onHome: Bool { page == .chat && dashboard && selectedChat == nil && !inFolder }
-    func openNoteEditor(_ id: Int) {
-        guard selectedNoteId != id else { return }
+    private func switchNoteEditor(to id: Int?, text: String) {
         let prevId = selectedNoteId, prevText = idea
         noteSaveTask?.cancel(); noteSaveTask = nil
-        suppressNoteAutosave = true
-        selectedNoteId = id
-        idea = notes.first { $0.id == id }?.text ?? ""
-        suppressNoteAutosave = false
+        suppressNoteAutosave = true; selectedNoteId = id; idea = text; suppressNoteAutosave = false
         Task { await persistNote(id: prevId, text: prevText, selectIfCreated: false) }
     }
-    func newNote() {
-        let prevId = selectedNoteId, prevText = idea
-        noteSaveTask?.cancel(); noteSaveTask = nil
-        suppressNoteAutosave = true
-        selectedNoteId = nil
-        idea = ""
-        suppressNoteAutosave = false
-        Task { await persistNote(id: prevId, text: prevText, selectIfCreated: false) }
-    }
+    func openNoteEditor(_ id: Int) { if selectedNoteId != id { switchNoteEditor(to: id, text: notes.first { $0.id == id }?.text ?? "") } }
+    func newNote() { switchNoteEditor(to: nil, text: "") }
     func scheduleNoteSave(_ text: String) {
         guard !suppressNoteAutosave else { return }
         noteSaveTask?.cancel()
@@ -698,49 +718,80 @@ extension IdeStore {
         }
     }
     func reflectOnNotes() {
+        guard !reflecting else { return }
         let recent = notes.filter { $0.status != "done" }.prefix(20).map { "- #\($0.id): \($0.text.prefix(400))" }.joined(separator: "\n")
+        let beforeIds = Set(nudges.map(\.id))
+        reflecting = true; reflectNote = "Reviewing your notes, calendar & sleep rhythm…"
         Task {
-            _ = await api("POST", "/api/requests", body: ["text": "Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n\(recent)", "node": "mac"])
-            flash("Reflecting on your notes & rhythm…")
+            defer { reflecting = false }
+            let tz = TimeZone.current.identifier
+            guard let req = await api("POST", "/api/requests", body: ["text": "Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Local timezone: \(tz). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions. Use action=\"reminder\" with ISO-8601 `due` (with local offset) for single-moment cues like bedtime/wake; use action=\"calendar_block\" ONLY for real duration work/study blocks with ISO-8601 `start` & `end` and `calendar:\"Hive\"`; use `focus_rule` with `sites` array; `task` with `prompt`; `collapse_notes` with `note_ids`+`merged_text`. Zero long essays.\n\n\(recent)", "node": "mac"]) as? [String: Any],
+                  let rid = (req["id"] as? NSNumber)?.intValue else {
+                reflectNote = lastFailure.isEmpty ? "Couldn’t reach Hive to reflect." : lastFailure; return
+            }
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .seconds(2))
+                refreshState()
+                let fresh = nudges.filter { !beforeIds.contains($0.id) }
+                if !fresh.isEmpty { reflectNote = "Suggested \(fresh.count) next action\(fresh.count == 1 ? "" : "s") below."; return }
+                if let r = await api("GET", "/api/requests/\(rid)") as? [String: Any], (r["status"] as? String) == "done" {
+                    refreshState(); try? await Task.sleep(for: .milliseconds(300))
+                    let added = nudges.filter { !beforeIds.contains($0.id) }.count
+                    reflectNote = added > 0 ? "Suggested \(added) next action\(added == 1 ? "" : "s") below." : "Checked your notes & rhythm — nothing urgent to add right now."
+                    return
+                }
+            }
+            reflectNote = "Still reflecting in the background — suggestions will appear here shortly."
         }
     }
     func actOnNudge(_ n: ObjectItem, dismiss: Bool) {
+        guard !busyNudgeIds.contains(n.id) else { return }
+        busyNudgeIds.insert(n.id)
         nudges.removeAll { $0.id == n.id }
         Task {
-            if dismiss { _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "dismiss"]); refreshState(); return }
+            defer { busyNudgeIds.remove(n.id); refreshState() }
+            if dismiss { _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "dismiss"]); return }
             let d = n.dataDict
             if n.action == "calendar_block" || n.action == "reminder" {
-                let ok = await projectNudgeToApple(n.action, title: (d["event_title"] as? String) ?? n.title, data: d)
-                if !ok { flash("Allow Calendar/Reminders access in System Settings"); refreshState(); return }
+                let res = await projectNudgeToApple(n.action, title: (d["event_title"] as? String) ?? (d["title"] as? String) ?? n.title, data: d)
+                if !res.ok { nudges.insert(n, at: 0); flash(res.message); return }
                 _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "done"])
-                flash(n.action == "calendar_block" ? "Scheduled in Apple Calendar" : "Added to Apple Reminders")
+                reflectNote = res.message; flash(res.message)
                 lastCalendarSync = .distantPast; syncAppleCalendarOverlay()
+            } else if let r = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "do", "node": "mac"]) as? [String: Any] {
+                let msg = (r["summary"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Applied"
+                reflectNote = msg; flash(msg)
             } else {
-                _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "do", "node": "mac"])
-                flash("Done")
+                nudges.insert(n, at: 0)
+                flash(lastFailure.isEmpty ? "Couldn’t apply that suggestion." : lastFailure)
             }
-            refreshState()
         }
     }
-    private func projectNudgeToApple(_ kind: String, title: String, data: [String: Any]) async -> Bool {
-        let store = EKEventStore(), ent: EKEntityType = kind == "calendar_block" ? .event : .reminder
+    private func projectNudgeToApple(_ kind: String, title: String, data: [String: Any]) async -> (ok: Bool, message: String) {
+        let store = EKEventStore(), iso = ISO8601DateFormatter(), isoF = ISO8601DateFormatter()
+        isoF.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let parseDate = { (k: String) -> Date? in (data[k] as? String).flatMap { isoF.date(from: $0) ?? iso.date(from: $0) } }
+        let start = parseDate("start"), end = parseDate("end")
+        let useEvent = kind == "calendar_block" && start != nil && end != nil && end! > start!
+        let ent: EKEntityType = useEvent ? .event : .reminder
         if EKEventStore.authorizationStatus(for: ent) != .fullAccess {
             let granted = (try? await (ent == .event ? store.requestFullAccessToEvents() : store.requestFullAccessToReminders())) ?? false
-            guard granted else { return false }
+            guard granted else { return (false, "Allow Calendar/Reminders access in System Settings") }
         }
-        let iso = ISO8601DateFormatter()
-        if kind == "calendar_block", let cal = store.defaultCalendarForNewEvents {
-            let ev = EKEvent(eventStore: store); ev.title = title; ev.calendar = cal
-            let st = (data["start"] as? String).flatMap { iso.date(from: $0) } ?? Date().addingTimeInterval(3600)
-            let en = (data["end"] as? String).flatMap { iso.date(from: $0) } ?? st.addingTimeInterval(3600)
-            ev.startDate = st; ev.endDate = en; ev.notes = data["why"] as? String
-            return (try? store.save(ev, span: .thisEvent, commit: true)) != nil
-        } else if let cal = store.defaultCalendarForNewReminders() {
-            let rem = EKReminder(eventStore: store); rem.title = title; rem.calendar = cal; rem.notes = data["why"] as? String
-            if let due = (data["due"] as? String).flatMap({ iso.date(from: $0) }) { rem.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due) }
-            return (try? store.save(rem, commit: true)) != nil
+        let notesTxt = (data["why"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (data["suggestion"] as? String)
+        if useEvent, let st = start, let en = end, let cal = hiveEventCalendar(in: store, preferred: data["calendar"] as? String ?? "") {
+            let dup = store.events(matching: store.predicateForEvents(withStart: st.addingTimeInterval(-300), end: en.addingTimeInterval(300), calendars: [cal]))
+                .contains { ($0.title ?? "").caseInsensitiveCompare(title) == .orderedSame }
+            if dup { return (true, "Already in \(cal.title) calendar") }
+            let ev = EKEvent(eventStore: store); ev.title = title; ev.calendar = cal; ev.startDate = st; ev.endDate = en; ev.notes = notesTxt
+            return (try? store.save(ev, span: .thisEvent, commit: true)) != nil ? (true, "Added to \(cal.title) calendar") : (false, "Couldn’t save calendar event")
         }
-        return false
+        if let cal = store.defaultCalendarForNewReminders() {
+            let rem = EKReminder(eventStore: store); rem.title = title; rem.calendar = cal; rem.notes = notesTxt
+            if let due = parseDate("due") ?? start { rem.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due) }
+            return (try? store.save(rem, commit: true)) != nil ? (true, "Added as single-line Reminder") : (false, "Couldn’t save reminder")
+        }
+        return (false, "No writable calendar or reminders list found")
     }
     func handActiveNote() {
         Task {
@@ -762,35 +813,22 @@ extension IdeStore {
         let saved = await api("POST", "/api/objects", body: ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]) != nil
         refreshState(); return saved
     }
-    func setNote(_ n: ObjectItem, status: String? = nil, data: [String: Any]? = nil) async {
-        var body: [String: Any] = [:]; body["status"] = status; body["data"] = data
-        _ = await api("PATCH", "/api/objects/\(n.id)", body: body); refreshState()
-    }
     func handNote(_ n: ObjectItem) {
         Task {
             let project = n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : ""
             guard let r = await api("POST", "/api/requests", body: ["text": n.text, "node": "mac", "context": ["project": project]]) as? [String: Any] else { return }
-            await setNote(n, status: "handed", data: ["text": n.text, "request_id": r["id"] ?? 0])
+            _ = await api("PATCH", "/api/objects/\(n.id)", body: ["status": "handed", "data": ["text": n.text, "request_id": r["id"] ?? 0]]); refreshState()
         }
     }
-    // A handed note opens its agent; until Hive has made the task, the Orchestrator's Activity shows it being picked up.
     func openNote(_ n: ObjectItem) {
         Task {
             var tid = n.taskId
             if tid == 0, n.requestId > 0, let r = await api("GET", "/api/requests/\(n.requestId)") as? [String: Any],
                let id = ((r["tasks"] as? [[String: Any]])?.first?["id"] as? NSNumber)?.intValue {
                 tid = id
-                await setNote(n, data: ["text": n.text, "request_id": n.requestId, "task_id": id])
+                _ = await api("PATCH", "/api/objects/\(n.id)", body: ["data": ["text": n.text, "request_id": n.requestId, "task_id": id]]); refreshState()
             }
             if tid > 0 { open(task: tid) } else { openHive(); dashboard = false }
-        }
-    }
-    func organizeNotes() {
-        let open = notes.filter { $0.status == "open" }
-        let list = open.map { "- #\($0.id) \($0.text)" }.joined(separator: "\n")
-        Task {
-            _ = await api("POST", "/api/requests", body: ["text": "Organize my Idea Space: cluster these \(open.count) open notes (Hive objects of kind \"note\"), surface connections between them, and save the result as clean structured objects. Keep my original notes.\n\n\(list)", "node": "mac"])
-            refreshState()
         }
     }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).

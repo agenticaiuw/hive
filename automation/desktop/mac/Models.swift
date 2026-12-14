@@ -25,7 +25,7 @@ struct TaskItem: Identifiable, Equatable {
     var sessionTitle = ""
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
     var displayTitle: String { sessionTitle.isEmpty ? title : sessionTitle }
-    var hasView = false, viewRev: Int64 = 0
+    var hasView = false, viewRev: Int64 = 0, parentTaskId = 0
     var agentId = 0, agentRole = "", agentKind = "", agentName = ""
     var toolCalls = 0, toolErrors = 0, tokens = 0
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
@@ -122,25 +122,47 @@ struct ApprovalItem: Identifiable, Equatable {
     }
     var rescue: Bool { tool == "human_rescue" }
 }
+struct SubagentItem: Identifiable, Equatable {
+    let id, kind, name, status, prompt, summary, device: String
+    let taskId: Int; let updated: Int64
+    init(_ r: [String: Any]) {
+        let s = { (k: String) in r[k] as? String ?? "" }
+        id = s("id"); kind = s("kind"); name = s("name"); status = s("status")
+        prompt = s("prompt"); summary = s("summary"); device = s("device")
+        taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+    }
+}
 struct ObjectItem: Identifiable, Equatable {
     let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
-    let text: String, taskId, requestId: Int, updated: Int64   // a note's own words and the agent it was handed to
-    let why, action, dataJson: String
+    let text: String, taskId, requestId: Int, updated: Int64
+    let why, action, actionLabel, actionSummary, dataJson: String
     init(_ r: [String: Any]) {
-        let data = r["data"] as? [String: Any] ?? [:], number = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }
-        id = number(r["id"]); kind = r["kind"] as? String ?? ""; scope = r["scope"] as? String ?? ""; status = r["status"] as? String ?? "open"
-        title = r["title"] as? String ?? ""; hasView = (r["has_view"] as? NSNumber)?.boolValue ?? false
-        summary = data.sorted { $0.key < $1.key }.prefix(5).map { "\($0.key): \($0.value)" }.joined(separator: " · ")
-        text = data["text"] as? String ?? title; taskId = number(data["task_id"]); requestId = number(data["request_id"])
+        let data = r["data"] as? [String: Any] ?? [:], num = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }, str = { (k: String) in r[k] as? String ?? "" }
+        id = num(r["id"]); kind = str("kind"); scope = str("scope"); status = str("status").isEmpty ? "open" : str("status")
+        title = str("title"); hasView = (r["has_view"] as? NSNumber)?.boolValue ?? false
+        summary = Self.cleanSummary(kind: kind, server: str("summary"), data: data)
+        text = data["text"] as? String ?? title; taskId = num(data["task_id"]); requestId = num(data["request_id"])
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
         why = data["why"] as? String ?? ""; action = data["action"] as? String ?? ""
+        actionLabel = str("action_label"); actionSummary = str("action_summary")
         dataJson = (try? JSONSerialization.data(withJSONObject: data)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+    static func cleanSummary(kind: String, server: String, data: [String: Any]) -> String {
+        if kind == "transcript" { return "" }
+        if !server.isEmpty { return server }
+        return data.sorted { $0.key < $1.key }.compactMap { k, v -> String? in
+            if let s = v as? String, !s.isEmpty { return "\(k.replacingOccurrences(of: "_", with: " ")): \(String(s.prefix(100)))" }
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return "\(k.replacingOccurrences(of: "_", with: " ")): \(n)" }
+            if let a = v as? [Any] { return "\(a.count) \(k.replacingOccurrences(of: "_", with: " "))" }
+            return nil
+        }.prefix(3).joined(separator: " · ")
     }
     init(localNote id: Int, text: String, scope: String = "", status: String = "open", updated: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         self.id = id; kind = "note"; self.scope = scope; self.status = status
         title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
         summary = ""; hasView = false; self.text = text; taskId = 0; requestId = 0; self.updated = updated
-        why = ""; action = ""; dataJson = "{}"
+        why = ""; action = ""; actionLabel = ""; actionSummary = ""; dataJson = "{}"
     }
     var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
@@ -158,6 +180,12 @@ struct CodebaseAuditPlan: Equatable {
     let hasPropertyTests: Bool
     let hotspots: [AuditHotspot]
     var steps: [AuditStep]
+    var payload: [String: Any] {
+        ["folder": folder, "name": name, "code_files": codeFiles, "total_loc": totalLoc, "test_files": testFiles,
+         "git_commits": gitCommits, "findings_total": findingsTotal, "has_property_tests": hasPropertyTests,
+         "hotspots": hotspots.map { ["path": $0.path, "loc": $0.loc] },
+         "steps": steps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "enabled": $0.enabled] }]
+    }
     static func parse(_ r: [String: Any]) -> CodebaseAuditPlan {
         let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
         let spots = (r["hotspots"] as? [[String: Any]] ?? []).compactMap { h -> AuditHotspot? in
@@ -244,7 +272,10 @@ struct BoardSession: Identifiable {
             ?? group.first { IdeStore.pending.contains($0.status) } ?? group[0]
     }
     static func grouped(_ tasks: [TaskItem]) -> [BoardSession] {
-        let newest = tasks.filter { $0.status != "dropped" }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        let nonDrop = tasks.filter { $0.status != "dropped" }
+        let ids = Set(nonDrop.map(\.id))
+        let newest = nonDrop.filter { !($0.parentTaskId > 0 && ids.contains($0.parentTaskId) && $0.status != "needs") }
+            .sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
         return Dictionary(grouping: newest, by: \.groupKey).values.map(BoardSession.init).sorted {
             ($0.tasks[0].updated, $0.tasks[0].id) > ($1.tasks[0].updated, $1.tasks[0].id)
         }

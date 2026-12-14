@@ -719,7 +719,7 @@ Visualizers (zero-dependency interactive SVG/HTML):
 - hive.viz.timeline(el, { items: [{id, label, track, start, end, status, detail}], onSelect })
 - hive.viz.chart(el, { type: 'bar'|'line', data: [{label, value, display, status, detail}], onSelect })
 Custom visuals: inline <svg>, <canvas>, draggable .hive-clip timelines, <video>/<audio> from /api/files/<id>.
-Steering: wire controls to hive.action({ kind, ...values }) (reaches you immediately) and persist view filters/selection via hive.setState(patch)."#;
+Steering: local view filters/tabs use local JS + hive.setState(patch); controls calling hive.action({ kind, label, ...values }) prompt the agent (style as .primary with an explicit verb; Hive shows a confirmation before prompting)."#;
 
 /// Deterministic structural gate for agent-authored task workspaces (blocks broken external CDNs, malformed tags, and flat static text/table dumps).
 pub fn validate_task_view(html: &str) -> Result<(), String> {
@@ -1145,11 +1145,68 @@ fn index_object_fts(db: &crate::db::Db, id: i64, kind: &str, scope: &str, title:
     );
 }
 
+fn object_summary(kind: &str, d: &Value) -> String {
+    let hu = |k: &str| k.replace('_', " ");
+    if kind == "transcript" { return String::new(); }
+    if kind == "calendar_sync" {
+        let (ev, rm) = (d["events"].as_array().map(Vec::len).unwrap_or(0), d["reminders"].as_array().map(Vec::len).unwrap_or(0));
+        let nxt = d["events"].get(0).or_else(|| d["reminders"].get(0)).and_then(|x| x["title"].as_str()).unwrap_or("").trim();
+        let mut s = format!("{ev} upcoming event{} · {rm} open reminder{}", if ev == 1 { "" } else { "s" }, if rm == 1 { "" } else { "s" });
+        if !nxt.is_empty() { s.push_str(&format!(" · Next: {}", short(nxt, 60))); }
+        return s;
+    }
+    if kind == "life_pulse" {
+        let n = d["events"].as_array().map(Vec::len).unwrap_or(0);
+        let last = d["events"].as_array().and_then(|a| a.last()).and_then(|x| x["event"].as_str()).map(hu).unwrap_or_default();
+        return if last.is_empty() { format!("{n} activity events") } else { format!("{n} activity events · Latest: {last}") };
+    }
+    if kind == "intent_audit" {
+        if let Some(m) = d["counts"].as_object().filter(|m| !m.is_empty()) {
+            return m.iter().filter_map(|(k, v)| v.as_i64().map(|n| format!("{n} {}", hu(k)))).collect::<Vec<_>>().join(" · ");
+        }
+        let n = d["findings"].as_array().map(Vec::len).or_else(|| d["total"].as_u64().map(|x| x as usize)).unwrap_or(0);
+        return format!("{n} finding{}", if n == 1 { "" } else { "s" });
+    }
+    let Some(m) = d.as_object() else { return String::new() };
+    m.iter().filter(|(k, _)| !matches!(k.as_str(), "at" | "ts" | "updated" | "synced_at" | "target" | "mac_synced" | "cloud_snapshots"))
+        .filter_map(|(k, v)| match v {
+            Value::String(t) if !t.trim().is_empty() => Some(format!("{}: {}", hu(k), short(t.trim(), 100))),
+            Value::Number(n) => Some(format!("{}: {n}", hu(k))),
+            Value::Bool(true) => Some(hu(k)),
+            Value::Array(a) => Some(format!("{} {}", a.len(), hu(k))),
+            Value::Object(o) => Some(format!("{} {}", o.len(), hu(k))),
+            _ => None,
+        }).take(3).collect::<Vec<_>>().join(" · ")
+}
+
+fn nudge_action_meta(d: &Value) -> (&'static str, String) {
+    match s(&d["action"]).as_str() {
+        "focus_rule" => {
+            let secs = d["pause_seconds"].as_i64().or_else(|| d["delay_seconds"].as_i64()).unwrap_or(10).clamp(3, 30);
+            let sites = d["sites"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .filter(|x| !x.is_empty()).unwrap_or_else(|| { let st = s(&d["site"]); if st.is_empty() { "distracting sites".into() } else { st } });
+            ("Add Focus Rule", format!("Adds {secs}s pause + strips feeds on {sites} (editable in Rules)"))
+        }
+        "calendar_block" => ("Add to Calendar", "Creates a time block in your Hive calendar".into()),
+        "reminder" => ("Add Reminder", "Adds a single-line reminder at that time".into()),
+        "task" => ("Start Agent", "Starts a Hive agent to handle this".into()),
+        "collapse_notes" => ("Merge Notes", "Combines duplicate notes into one".into()),
+        _ => ("Apply", String::new()),
+    }
+}
+
 fn hydrate_object(mut row: Value) -> Value {
     let raw_when = s(&row["when_json"]);
     row["data"] = serde_json::from_str::<Value>(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
     row["when"] = if raw_when.trim().is_empty() { Value::Null } else { serde_json::from_str::<Value>(&raw_when).unwrap_or(Value::Null) };
     row["has_view"] = json!(!s(&row["view_html"]).trim().is_empty());
+    let kind = s(&row["kind"]);
+    row["summary"] = json!(object_summary(&kind, &row["data"]));
+    if kind == "nudge" {
+        let (lbl, sum) = nudge_action_meta(&row["data"]);
+        row["action_label"] = json!(lbl);
+        row["action_summary"] = json!(sum);
+    }
     if let Some(m) = row.as_object_mut() { m.remove("view_html"); }
     row
 }

@@ -191,6 +191,27 @@ struct ObjectiveDashboardView: View {
                     }
                 }.padding(18)
             }
+            if !s.subagents.isEmpty {
+                SectionLabel(text: "Subagents", count: s.subagents.count).padding(.leading, -6)
+                Card {
+                    ForEach(Array(s.subagents.enumerated()), id: \.element.id) { i, sub in
+                        if i > 0 { Hair() }
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
+                                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
+                                    if !sub.device.isEmpty { Tag(text: sub.device) }
+                                }
+                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
+                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
+                            }
+                            Spacer(minLength: 6)
+                            Button(sub.kind == "child_task" ? "Open ›" : "Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill())
+                        }.padding(.horizontal, 14).padding(.vertical, 10)
+                    }
+                }
+            }
             if !sessionTasks.isEmpty {
                 SectionLabel(text: "Session tasks", count: sessionTasks.count).padding(.leading, -6)
                 Card {

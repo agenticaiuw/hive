@@ -209,7 +209,6 @@ struct HomeView: View {
     }
 
     var body: some View {
-        let openCount = s.notes.filter { $0.status == "open" }.count
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
@@ -249,10 +248,6 @@ struct HomeView: View {
                         }
                     }.padding(6)
                 }.scrollIndicators(.never)
-                if openCount >= 4 {
-                    Hair()
-                    Button("Organize") { s.organizeNotes() }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted).padding(.vertical, 8)
-                }
             }.frame(width: 220).background(Ink.side)
             Rectangle().fill(Ink.line).frame(width: 1)
             VStack(spacing: 0) {
@@ -271,7 +266,12 @@ struct HomeView: View {
                         }.buttonStyle(HandPlain()).help("Grant Calendar & Reminders access for Reflect nudges")
                     }
                     if !s.notes.isEmpty {
-                        Button("Reflect") { s.reflectOnNotes() }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted).help("Suggest 1-tap actions from your notes, sleep rhythm & calendar")
+                        Button { s.reflectOnNotes() } label: {
+                            HStack(spacing: 5) {
+                                if s.reflecting { Spinner() }
+                                Text(s.reflecting ? "Reflecting…" : "Reflect").font(inter(12))
+                            }.foregroundStyle(s.reflecting ? Ink.honey : Ink.muted)
+                        }.buttonStyle(HandPlain()).disabled(s.reflecting).help("Review your notes, calendar & sleep rhythm to suggest 1-tap next actions")
                     }
                     if let n = activeNote, n.status == "handed" {
                         Button { s.openNote(n) } label: { Text(n.taskId > 0 ? "Agent #\(n.taskId) ›" : "Handed ›").font(inter(12)).foregroundStyle(Ink.link) }.buttonStyle(HandPlain())
@@ -280,15 +280,29 @@ struct HomeView: View {
                     }
                 }.padding(.horizontal, 16).frame(height: 38)
                 Hair()
+                if s.reflecting || !s.reflectNote.isEmpty {
+                    HStack(spacing: 8) {
+                        if s.reflecting { Spinner() }
+                        Text(s.reflectNote.isEmpty ? "Reviewing your notes, calendar & sleep rhythm…" : s.reflectNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
+                        Spacer(minLength: 6)
+                        if !s.reflecting { Button { s.reflectNote = "" } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
+                    }.padding(.horizontal, 16).padding(.vertical, 7).background(Ink.side)
+                    Hair()
+                }
                 if let nudge = s.nudges.first {
+                    let busy = s.busyNudgeIds.contains(nudge.id)
+                    let sub = [nudge.actionSummary, nudge.why].filter { !$0.isEmpty }.joined(separator: " · ")
                     HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(nudge.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                            if !nudge.why.isEmpty { Text(nudge.why).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(nudge.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                if s.nudges.count > 1 { Text("1/\(s.nudges.count)").font(inter(11)).foregroundStyle(Ink.faint) }
+                            }
+                            if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
                         }
                         Spacer(minLength: 6)
-                        Button("Do") { s.actOnNudge(nudge, dismiss: false) }.buttonStyle(Pill(primary: true))
-                        Button("Skip") { s.actOnNudge(nudge, dismiss: true) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint)
+                        Button(busy ? "Working…" : (nudge.actionLabel.isEmpty ? "Apply" : nudge.actionLabel)) { s.actOnNudge(nudge, dismiss: false) }.buttonStyle(Pill(primary: true)).disabled(busy)
+                        Button("Skip") { s.actOnNudge(nudge, dismiss: true) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint).disabled(busy)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
                     Hair()
@@ -296,8 +310,8 @@ struct HomeView: View {
                 VoiceStatus(target: .idea).padding(.horizontal, 24)
                 TextEditor(text: $s.idea)
                     .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
-                    .padding(.horizontal, 28).padding(.vertical, 18)
-                    .frame(maxWidth: 740, maxHeight: .infinity).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 24).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .onChange(of: s.idea) { _, next in s.scheduleNoteSave(next) }
             }.background(Ink.bg)
         }
@@ -334,15 +348,14 @@ struct AgentsPage: View {
                 if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
                     Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
-                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" }, checked: s.notes.filter { $0.status == "done" })
+                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" })
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
     }
 
-    @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession], checked: [ObjectItem]) -> some View {
-        let parts = [paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished",
-                     checked.isEmpty ? nil : "\(checked.count) idea\(checked.count == 1 ? "" : "s") done"].compactMap { $0 }
+    @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession]) -> some View {
+        let parts = [paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished"].compactMap { $0 }
         if !parts.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 Hair()
@@ -356,7 +369,6 @@ struct AgentsPage: View {
                 if digest {
                     if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, paused: true) } }
                     if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done.prefix(12)) { digestRow($0.focus, paused: false) } }
-                    if !checked.isEmpty { SectionLabel(text: "Checked-off ideas"); ForEach(checked.prefix(20)) { NoteRow(n: $0, s: s) } }
                 }
             }.padding(.top, 28)
         }
@@ -410,44 +422,6 @@ struct AgentsPage: View {
         }.buttonStyle(HandPlain()).help(t.title)
     }
 }
-
-// One informal note: its words, when, and three quiet actions on hover (Done, Hand to Agent, Remove).
-struct NoteRow: View {
-    let n: ObjectItem
-    @ObservedObject var s: IdeStore
-    @State private var over = false
-    @State private var armed = false
-    var body: some View {
-        let done = n.status == "done", handed = n.status == "handed"
-        VStack(alignment: .leading, spacing: 5) {
-            Text(n.text).font(inter(15)).foregroundStyle(done || handed ? Ink.muted : Ink.text).strikethrough(done, color: Ink.faint)
-                .lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
-                Text(IdeStore.ago(s.now, n.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
-                if !n.scope.isEmpty { Tag(text: n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : IdeStore.scopeName(n.scope)) }
-                if handed {
-                    Button { s.openNote(n) } label: { Text("Handed to Hive ›").font(inter(12, .medium)).foregroundStyle(Ink.link).contentShape(Rectangle()) }.buttonStyle(HandPlain())
-                }
-                Spacer(minLength: 8)
-                if over || armed {
-                    if done { action("Reopen") { Task { await s.setNote(n, status: "open") } } }
-                    else { action("✓ Done") { Task { await s.setNote(n, status: "done") } } }
-                    if !done && !handed { action("→ Hand to Agent") { s.handNote(n) } }
-                    DeleteButton(armed: armed) {
-                        if armed { s.deleteObject(n.id) } else { armed = true; Task { try? await Task.sleep(for: .seconds(3)); armed = false } }
-                    }.help("Remove note")
-                }
-            }.frame(height: 26)
-        }
-        .padding(.vertical, 11).padding(.horizontal, 4).contentShape(Rectangle()).onHover { over = $0 }
-        .overlay(alignment: .top) { Hair() }
-    }
-    private func action(_ title: String, _ tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).padding(.horizontal, 9).frame(height: 24).background(Ink.hover, in: Capsule()).contentShape(Capsule())
-        }.buttonStyle(HandPlain())
-    }
-}
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
     @State private var tab: String
@@ -494,13 +468,18 @@ struct KnowledgePage: View {
                             if i > 0 { Hair() }
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
-                                        if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
-                                        Tag(text: o.status)
+                                    if o.kind == "transcript" {
+                                        Text(o.text.isEmpty ? o.title : o.text).font(inter(14)).foregroundStyle(Ink.text).lineSpacing(2).lineLimit(4).textSelection(.enabled)
+                                        let when = IdeStore.ago(s.now, o.updated)
+                                        if !when.isEmpty { Text(when).font(inter(11.5)).foregroundStyle(Ink.faint) }
+                                    } else {
+                                        HStack(spacing: 6) {
+                                            Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
+                                            if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
+                                            if o.status != "open" { Tag(text: o.status) }
+                                        }
+                                        if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
                                     }
-                                    let body = o.kind == "transcript" ? o.text : o.summary
-                                    if !body.isEmpty { Text(body).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(o.kind == "transcript" ? 4 : 2).textSelection(.enabled) }
                                 }
                                 Spacer()
                                 if o.kind == "transcript" {
@@ -700,7 +679,7 @@ struct DevicesPage: View {
                     Image(systemName: "safari").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Safari").font(inter(14, .medium))
-                        Text("Comes inside Hive; turn it on once.").font(inter(12)).foregroundStyle(Ink.faint)
+                        Text("Built into Hive — turn on once; connects automatically.").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                     Spacer()
                     Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill())
@@ -710,10 +689,10 @@ struct DevicesPage: View {
                     Image(systemName: "globe").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Chrome, Edge, or Brave").font(inter(14, .medium))
-                        Text("Unzip Hive-Browser.zip, then Load unpacked in Extensions.").font(inter(12)).foregroundStyle(Ink.faint)
+                        Text("Bundled inside Hive — click Set Up, then Load unpacked (connects automatically).").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                     Spacer()
-                    Button("Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill())
+                    Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }
             SectionLabel(text: "Hive Server").padding(.leading, -6)

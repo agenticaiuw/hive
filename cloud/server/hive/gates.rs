@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words, `data`: `{why, action: calendar_block|reminder|focus_rule|task|collapse_notes}`) — zero long essays, zero streak guilt. Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness and creative exploration in off-peak troughs; cut social jetlag. Prefer `focus_rule` (`page_code` feed-strip + 10s pause) and Calendar blocks over nag timers; archive originals on `collapse_notes`.\n";
+const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words) — zero long essays, zero streak guilt. Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness, creative exploration in troughs, cut social jetlag. Required `data` fields by `action`: `reminder` (USE THIS for single moments like bedtime/wake/pings — shows as one line, NEVER a 1h block): `{action:\"reminder\", title, due:\"<ISO-8601 with local TZ>\", why}`; `calendar_block` (ONLY real duration blocks): `{action:\"calendar_block\", title, start:\"<ISO-8601 with TZ>\", end:\"<ISO-8601 with TZ>\", calendar:\"Hive\", why}`; `focus_rule`: `{action:\"focus_rule\", sites:[\"instagram.com\",\"tiktok.com\",...], pause_seconds:10, why}`; `task`: `{action:\"task\", prompt, why}`; `collapse_notes`: `{action:\"collapse_notes\", note_ids:[...], merged_text, why}`.\n";
 
 pub(super) fn life_kernel_for(text: &str) -> &'static str {
     let low = text.to_ascii_lowercase();

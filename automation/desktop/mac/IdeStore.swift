@@ -19,6 +19,10 @@ final class IdeStore: ObservableObject {
     @Published var objects: [ObjectItem] = []
     @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note", cached locally for offline use)
     @Published var nudges: [ObjectItem] = []    // 1-tap actionable follow-ups from Reflect
+    @Published var subagents: [SubagentItem] = []
+    @Published var reflecting = false
+    @Published var reflectNote = ""
+    @Published var busyNudgeIds: Set<Int> = []
     @Published var idea = ""
     @Published var selectedNoteId: Int? = nil
     var noteSaveTask: Task<Void, Never>? = nil
@@ -366,6 +370,7 @@ final class IdeStore: ObservableObject {
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",
                             hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
+                            parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
                             agentId: aid, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
                             toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
@@ -399,7 +404,7 @@ final class IdeStore: ObservableObject {
                     if hasPendingOfflineNotes() { Task { await flushOfflineNotes() } }
                 }
                 if let rows = v["nudges"] as? [[String: Any]] {
-                    let next = rows.map(ObjectItem.init)
+                    let next = rows.map(ObjectItem.init).filter { !busyNudgeIds.contains($0.id) }
                     if next != nudges { nudges = next }
                 }
                 if let rows = v["object_kinds"] as? [[String: Any]] {
@@ -470,7 +475,7 @@ final class IdeStore: ObservableObject {
     }
 
     func resetRemoteChat() {
-        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0
+        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0; subagents = []
         hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false
         applyLog(target: selectedChat, folder: chatFolder)
     }
@@ -514,6 +519,8 @@ final class IdeStore: ObservableObject {
             }
             if !usedLocal, let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
                 got = resp["log"] as? [[String: Any]]
+                let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
+                if selectedChat == tid && subs != subagents { subagents = subs }
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
                    let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
                     tasks[idx].tokens = tok
@@ -640,7 +647,7 @@ final class IdeStore: ObservableObject {
             // Older summaries may also contain the entire task brief as their title.
             if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }
             let rowId = (row["id"] as? Int) ?? (out.count + 1)
-            guard ["tool-item", "tool", "gate", "image", "command"].contains(who) else {
+            guard ["tool-item", "tool", "gate", "image", "command", "subagent"].contains(who) else {
                 var e = ChatEntry(id: rowId, who: who, text: text)
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "
@@ -649,6 +656,14 @@ final class IdeStore: ObservableObject {
                     e.task = tid; e.tag = title.isEmpty ? "Task #\(tid)" : title
                 }
                 out.append(e); continue
+            }
+            if who == "subagent" {
+                let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+                let name = (v["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent"
+                let st = v["status"] as? String ?? ""
+                let det = [v["prompt"] as? String, v["summary"] as? String].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: "\n\n")
+                out.append(ChatEntry(id: rowId, who: "tool", text: st.isEmpty ? "Subagent · \(name)" : "Subagent · \(name) · \(st)", detail: det))
+                continue
             }
             if who == "command" {
                 let first = String(text.split(separator: "\n").first ?? "").prefix(120)

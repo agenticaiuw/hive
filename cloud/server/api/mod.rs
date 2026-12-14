@@ -822,20 +822,31 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let mut result = json!({"ok": true, "action": act});
             match act.as_str() {
                 "focus_rule" => {
-                    let site = s(&data["site"]).trim().trim_start_matches("site:").to_string();
-                    if site.is_empty() { return Res::err(400, "focus_rule nudge needs site."); }
-                    let secs = data["pause_seconds"].as_i64().unwrap_or(10).clamp(3, 30);
-                    let (css, js) = focus_page_code(&site, secs);
-                    let rtext = format!("Focus mode on {site}: strip infinite feed/reels + {secs}s breath pause");
-                    match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) {
-                        Ok(rid) => { let _ = ops::set_page_code(hive, rid, &css, &js); result["rule_id"] = json!(rid); }
-                        Err(e) => return Res::err(400, &e),
+                    let mut sites: Vec<String> = data["sites"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).map(|x| x.trim().trim_start_matches("site:").to_string()).filter(|x| !x.is_empty()).collect();
+                    if sites.is_empty() {
+                        sites = s(&data["site"]).split(',').map(|x| x.trim().trim_start_matches("site:").to_string()).filter(|x| !x.is_empty()).collect();
                     }
+                    if sites.is_empty() { sites = ["instagram.com", "tiktok.com", "youtube.com", "x.com", "reddit.com"].into_iter().map(String::from).collect(); }
+                    let secs = data["pause_seconds"].as_i64().or_else(|| data["delay_seconds"].as_i64()).unwrap_or(10).clamp(3, 30);
+                    let mut rids = Vec::new();
+                    for site in &sites {
+                        let (css, js) = focus_page_code(site, secs);
+                        let rtext = format!("Focus mode on {site}: strip infinite feed/reels + {secs}s breath pause");
+                        let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
+                        let _ = ops::set_page_code(hive, rid, &css, &js);
+                        rids.push(rid);
+                    }
+                    result["rule_id"] = json!(rids[0]);
+                    result["rule_ids"] = json!(rids);
+                    result["summary"] = json!(format!("Added browser focus rule{} for {} (manage in Rules → Meta-extension)", if sites.len() == 1 { "" } else { "s" }, sites.join(", ")));
                 }
                 "task" => {
-                    let txt = { let t = s(&data["prompt"]); if t.is_empty() { s(&row["title"]) } else { t } };
+                    let items: Vec<String> = data["items"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|x| format!("- {x}")).collect();
+                    let txt = { let t = s(&data["prompt"]); if !t.is_empty() { t } else if !items.is_empty() { format!("{}:\n{}", s(&row["title"]), items.join("\n")) } else { s(&row["title"]) } };
                     let req_id = hive.owner_request(&s(&b["node"]), &txt, &json!({}));
                     result["request_id"] = json!(req_id);
+                    result["summary"] = json!("Started a Hive agent (view in Agents)");
                 }
                 "collapse_notes" => {
                     let merged = s(&data["merged_text"]);
@@ -848,24 +859,30 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                             hive.db.run("update objects set status='done', updated=? where id=? and kind='note'", args!(now(), old_id));
                         }
                         hive.bump();
+                        result["summary"] = json!("Merged notes into one");
                     }
                 }
                 "calendar_block" | "reminder" => {
-                    let apple_act = if act == "calendar_block" { "add_event" } else { "add_reminder" };
+                    let has_span = act == "calendar_block" && !s(&data["start"]).is_empty() && !s(&data["end"]).is_empty();
+                    let apple_act = if has_span { "create_event" } else { "create_reminder" };
                     let title = { let t = s(&data["title"]); if t.is_empty() { s(&row["title"]) } else { t } };
-                    let mut a_args = json!({"action": apple_act, "title": title, "notes": s(&data["why"])});
-                    if act == "calendar_block" {
-                        if !s(&data["start"]).is_empty() { a_args["start"] = json!(s(&data["start"])); }
-                        if !s(&data["end"]).is_empty() { a_args["end"] = json!(s(&data["end"])); }
+                    let notes = { let w = s(&data["why"]); if w.is_empty() { s(&data["suggestion"]) } else { w } };
+                    let mut a_args = json!({"action": apple_act, "title": title, "notes": notes});
+                    if has_span {
+                        a_args["start"] = json!(s(&data["start"]));
+                        a_args["end"] = json!(s(&data["end"]));
+                        let cal = s(&data["calendar"]);
+                        a_args["calendar"] = json!(if cal.is_empty() { "Hive" } else { &cal });
                     } else if !s(&data["due"]).is_empty() {
                         a_args["due"] = json!(s(&data["due"]));
                     }
                     match hive.call_device_tool("mac_apple", &a_args, "life-nudge") {
-                        Ok((txt, _)) => { result["apple"] = json!(txt); }
+                        Ok((txt, _)) => { result["apple"] = json!(txt); result["summary"] = json!(if has_span { "Added to Hive calendar" } else { "Added to Apple Reminders" }); }
                         Err(e) => {
                             let _ = ops::put_object(hive, &json!({"kind": "calendar_pending", "scope": "", "status": "open", "title": title, "data": a_args}));
                             result["queued_for_mac"] = json!(true);
                             result["note"] = json!(e);
+                            result["summary"] = json!("Queued for Apple Calendar/Reminders when Mac connects");
                         }
                     }
                 }

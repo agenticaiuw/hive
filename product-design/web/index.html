@@ -184,8 +184,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .proof { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:12.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
 .proof.card { margin:0 0 10px; padding:9px 14px; border-radius:14px; }
 .proof.warn { color:var(--alert); }
-.obj-kv { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:6px; font-size:12.5px; color:var(--muted); }
-.obj-kv span b { font-weight:550; color:var(--faint); margin-right:4px; }
+.obj-sum { margin:6px 0 0; font-size:12.5px; color:var(--muted); line-height:1.45; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
 /* Notes: plain Apple Notes two-pane layout — single font/size, Enter adds a line, quiet auto-save. */
@@ -210,7 +209,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .nudge-bar > span { flex:1; min-width:0; display:flex; flex-direction:column; gap:1px; }
 .nudge-bar b { font-size:12.5px; font-weight:550; color:var(--fg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .nudge-bar small { font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#idea-text { flex:1; width:100%; max-width:740px; margin:0 auto; padding:20px 28px; border:0; resize:none; background:none; outline:none; font:400 15px/1.6 var(--sans); color:var(--fg); }
+#idea-text { flex:1; width:100%; margin:0; padding:20px 28px; border:0; resize:none; background:none; outline:none; font:400 15px/1.6 var(--sans); color:var(--fg); }
 #idea-note { padding:0 28px; font-size:12px; color:var(--faint); }
 .notes-back-mob { display:none; }
 .empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
@@ -241,7 +240,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .approval input { font-size:16px; }
   #choices { flex-wrap:wrap; } #choices select { flex:1; } #choices > :is(select,input) { padding:0 5px; font-size:12px; }
   #s-folder:is(:focus,:not(:placeholder-shown)) { flex-basis:100%; font-size:16px; } #model { max-width:32%; }
-  .label { flex-wrap:wrap; } .rules-pill, .obj-kv span, .label { max-width:100%; overflow-wrap:anywhere; height:auto; min-height:28px; }
+  .label { flex-wrap:wrap; } .rules-pill, .label { max-width:100%; overflow-wrap:anywhere; height:auto; min-height:28px; }
   #spot > .row { gap:4px; padding:10px 12px; } #spot .tab { padding:0 6px; } #find::placeholder { font-size:13px; }
   .session { gap:8px; padding:0 10px; }
 }
@@ -315,7 +314,7 @@ import('./chat.js').then(({ attachments, sendsOnEnter }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
-const STEPS = new Set(['tool-item', 'tool', 'gate', 'command']);
+const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent']);
 const PENDING = ['open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
 const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
@@ -334,7 +333,8 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
@@ -354,7 +354,7 @@ const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.device ? `<i class
 
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
-  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
+  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; subagents = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
   panes[id] = freshAgent ? 'chat' : mode;
   $('#dash').classList.remove('ready');
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); await refresh(true);
@@ -366,13 +366,14 @@ const sessionKey = t => t.agent_role === 'external' && t.agent_name ? 'x:' + t.a
 const recent = t => t.updated || t.at || 0;
 const waiting = t => PENDING.includes(t.status);
 function groupSessions(tasks) {
+  const live = tasks.filter(t => t.status !== 'dropped'), ids = new Set(live.map(t => t.id));
   const groups = new Map(), rank = t => t.status === 'needs' ? 0 : t.status === 'working' ? 1 : waiting(t) ? 2 : 3;
-  for (const t of tasks) if (t.status !== 'dropped') {
+  for (const t of live) {
+    if (t.parent_task_id > 0 && ids.has(t.parent_task_id) && t.status !== 'needs') continue;
     const key = sessionKey(t);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
   }
-  // The first task determines the session's single section and opens on click.
   return [...groups.values()].map(ts => ts.sort((a,b) => rank(a) - rank(b) || recent(b) - recent(a))).sort(([a],[b]) => recent(b) - recent(a));
 }
 const siblings = t => t && sessions.find(ts => ts.includes(t)) || [];
@@ -451,6 +452,10 @@ const md = t => esc(t.trim())
 
 // Messages as they read: internals dropped, and each run of tool calls folded into an expandable block with args & output.
 function stepInfo(r) {
+  if (r.who === 'subagent') try {
+    const v = JSON.parse(r.text), nm = v.name || 'Subagent', st = v.status ? ` · ${v.status}` : '';
+    return { key: v.id || null, label: `Subagent · ${nm}${st}`, detail: [v.prompt, v.summary].filter(Boolean).join('\n\n') };
+  } catch {}
   if (r.who === 'command') {
     const [first = '', ...rest] = String(r.text || '').split('\n');
     return { key: null, label: first.trim().slice(0, 130), detail: rest.join('\n').trim().slice(0, 800) };
@@ -540,6 +545,7 @@ async function loadChat(stick) {
     const got = chat ? (res.log || []) : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent');
     if (g !== gen) return;
     if (chat && res) {
+      if (Array.isArray(res.subagents)) subagents = res.subagents;
       const t = task();
       if (t) {
         const tot = Number(res.usage?.total || 0);
@@ -765,8 +771,12 @@ function renderExtra() {
     const nav = pills.length > 1 ? `<div class="rules-pills">${pills.map(([k, lbl, n]) => `<button class="rules-pill${dataTab === k ? ' on' : ''}" onclick="setDataTab(${JSON.stringify(k).replace(/"/g, '&quot;')})">${esc(lbl)}<b>${n}</b></button>`).join('')}</div>` : '';
     const objSection = (kind, list) => !list.length ? '' : `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div><div class="rules-grid">`
       + list.map(o => {
-        const kv = o.data && typeof o.data === 'object' ? Object.entries(o.data).slice(0, 6).map(([k, v]) => `<span><b>${esc(k)}</b>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('') : '';
-        return `<div class="rule-card" id="obj-${o.id}"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}<i class="pill">${esc(o.status || 'open')}</i><button class="x end" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${kv ? `<div class="obj-kv">${kv}</div>` : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a></div>` : ''}</div>`;
+        if (kind === 'transcript') {
+          const txt = String(o.data?.text || o.title || '').trim();
+          return `<div class="rule-card" id="obj-${o.id}"><p>${esc(txt)}</p><div class="rule-card-top"><small>${ago(state.now || Date.now(), o.updated)}</small><span class="rule-acts end"><button class="btn" data-copy="${esc(txt)}" onclick="copyText(this,this.dataset.copy)">Copy</button><button class="x" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></span></div></div>`;
+        }
+        const sum = o.summary || '';
+        return `<div class="rule-card" id="obj-${o.id}"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<button class="x end" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a></div>` : ''}</div>`;
       }).join('') + '</div>';
     const visible = k => dataTab === 'all' || dataTab === k;
     const body = entries.filter(([k]) => visible(k)).map(([k,rows]) => `<div class="label">${name(k)}</div><div class="card">${rows.map(([key,v],i) => `<div id="${k}-${i}" class="row"><b>${esc(key)}</b><span>${esc(v)}</span></div>`).join('')}</div>`).join('')
@@ -851,15 +861,22 @@ async function persistNote(id, text, selectIfCreated) {
   }
 }
 async function reflectNotes(btn) {
-  if (btn) btn.disabled = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'Reflecting…'; }
   const recent = (state.notes || []).filter(n => n.status !== 'done').slice(0, 20).map(n => `- #${n.id}: ${noteText(n).slice(0, 400)}`).join('\n');
-  await api('/api/requests', { text: `Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind="nudge", status="open") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n${recent}`, node: 'dashboard' }).then(() => note('Reflecting on your notes & rhythm…'), e => note(e.message));
-  if (btn) btn.disabled = false;
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  note('Reviewing your notes, calendar & sleep rhythm…');
+  await api('/api/requests', { text: `Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Local timezone: ${tz}. Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind="nudge", status="open") with <=12-word titles. Use action="reminder" for single-moment cues like bedtime/wake, action="calendar_block" ONLY for real duration blocks with start/end in calendar "Hive", focus_rule with sites array, task with prompt. Zero long essays.\n\n${recent}`, node: 'dashboard' }).then(() => note('Reflecting… suggestions will appear above shortly.'), e => note(e.message));
+  if (btn) { btn.disabled = false; btn.textContent = 'Reflect'; }
 }
 async function actNudge(id, dismiss) {
-  state.nudges = (state.nudges || []).filter(x => x.id !== id); renderNotesPane();
-  await api('/api/life/act', { id, mode: dismiss ? 'dismiss' : 'do', node: 'dashboard' }).catch(e => note(e.message));
-  tick();
+  if (busyNudges.has(id)) return;
+  const saved = (state.nudges || []).find(x => x.id === id);
+  busyNudges.add(id); state.nudges = (state.nudges || []).filter(x => x.id !== id); renderNotesPane();
+  try {
+    const r = await api('/api/life/act', { id, mode: dismiss ? 'dismiss' : 'do', node: 'dashboard' });
+    if (!dismiss) note(r?.summary || 'Applied');
+  } catch (e) { if (saved) state.nudges = [saved, ...(state.nudges || [])]; note(e.message); }
+  finally { busyNudges.delete(id); tick(); }
 }
 function selectNote(id) {
   const prevId = activeNoteId, prevText = $('#idea-text').value;
@@ -908,16 +925,17 @@ function renderNotesPane() {
   const reflectBtn = (state.notes || []).length ? `<button type="button" class="tab" onclick="reflectNotes(this)">Reflect</button>` : '';
   wrap.innerHTML = reflectBtn + (cur?.status === 'handed' ? `<button type="button" class="tab" onclick="openNote(${cur.id})">${cur.data?.task_id ? `Agent #${cur.data.task_id} ›` : 'Handed ›'}</button>`
     : draft.trim() ? `<button type="button" class="btn" onclick="handActiveNote(this)">→ Hand to Agent</button>` : '');
-  const nbar = $('#nudge-bar'), nd = (state.nudges || [])[0];
+  const nbar = $('#nudge-bar'), nd = (state.nudges || []).find(x => !busyNudges.has(x.id));
   if (nbar) {
     nbar.hidden = !nd;
-    if (nd) nbar.innerHTML = `<span><b>${esc(nd.title)}</b>${nd.data?.why ? `<small>${esc(nd.data.why)}</small>` : ''}</span><button type="button" class="btn primary" onclick="actNudge(${nd.id},false)">Do</button><button type="button" class="tab" onclick="actNudge(${nd.id},true)">Skip</button>`;
+    const sub = nd ? [nd.action_summary, nd.data?.why].filter(Boolean).join(' · ') : '';
+    if (nd) nbar.innerHTML = `<span><b>${esc(nd.title)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span><button type="button" class="btn primary" onclick="actNudge(${nd.id},false)">${esc(nd.action_label || 'Apply')}</button><button type="button" class="tab" onclick="actNudge(${nd.id},true)">Skip</button>`;
   }
 }
 function renderHome() {
   const aps = state.approvals || [], needs = [], active = [], paused = [], done = [], now = state.now || Date.now();
   for (const ts of sessions) ({ needs, working: active, done }[ts[0].status] || (waiting(ts[0]) ? paused : [])).push(ts);
-  const notes = state.notes || [], checked = notes.filter(o => o.status === 'done');
+  const notes = state.notes || [];
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
   if (view !== 'agents') {
     if (activeNoteId === null && !$('#idea-text').value && !noteEditingMob) {
@@ -934,21 +952,18 @@ function renderHome() {
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
   };
-  const noteRow = o => `<div class="note done"><p>${esc(firstLine(noteText(o), noteText(o)))}</p><div class="note-meta">${when(o.updated)}<span class="note-acts"><button class="btn" onclick="noteSet(this,${o.id},'open')">Reopen</button><button class="x" onclick="delObj(this,${o.id})" aria-label="Remove note">✕</button></span></div></div>`;
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
   const nNeeds = aps.length + needs.length;
-  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`, checked.length && `${plural(checked.length, 'note')} done`].filter(Boolean).join(' · ');
+  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
-    + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '')
-    + (checked.length ? `<div class="label">Done notes</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
+    + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '') + '</details>';
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
     + (nNeeds || active.length ? '' : '<p class="empty-note">No active agents</p>') + digest);
 }
-async function noteSet(btn, id, status) { btn.disabled = true; await api(`/api/objects/${id}`, { status }, 'PATCH').catch(e => note(e.message)); tick(); }
 // Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
 async function handNote(btn, id) {
   const o = noteById(id); if (!o) return;
@@ -984,7 +999,8 @@ function renderObjectiveDash() {
     const detail = x.id === chat && !t.has_view ? '' : x.outcome || x.progress;
     return `<div class="row session"><input type="checkbox" aria-label="Mark task #${x.id} done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id})"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><small>#${x.id}</small><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
   };
-  const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
+  const subHtml = !subagents.length ? '' : `<div class="label">Subagents<span class="count">${subagents.length}</span></div><div class="card">${subagents.map((s, i) => `<div class="row session"><div><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? ` <i class="pill">${esc(s.status)}</i>` : ''}${s.device ? ` <i class="badge">${esc(s.device)}</i>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}</div><button class="btn end" onclick="checkInSubagent(${i})">${s.kind === 'child_task' ? 'Open ›' : 'Check in'}</button></div>`).join('')}</div>`;
+  const checklist = subHtml + `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
   if (t.has_view) return paint(proofBar + checklist);
   const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done','hive'].includes(r.who))
@@ -1090,7 +1106,7 @@ function toggleRuleRefs(id) { if (!expandedRefs.delete(id)) expandedRefs.add(id)
 function copyText(btn, text) {
   if (!text) return;
   const span = btn.querySelector('span') || btn, prev = span.textContent;
-  navigator.clipboard?.writeText(text).then(() => { span.textContent = `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {});
+  navigator.clipboard?.writeText(text).then(() => { span.textContent = prev === 'Copy' ? 'Copied' : `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {});
 }
 async function overrideRule(btn, id) {
   if (btn) btn.disabled = true;
@@ -1113,13 +1129,23 @@ async function loadAuditPlan() {
 }
 function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; paint(auditPlanHtml()); } }
 function dismissAudit() { auditPlan = null; viewSig = null; if (!chat && freshAgent) paint('<div class="empty">Start a new agent</div>'); }
-function startAudit(btn) {
+async function checkInSubagent(i) {
+  const s = subagents[i]; if (!s) return;
+  if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
+  if (!chat) return;
+  await api(`/api/tasks/${chat}/message`, { text: `Quick check-in on subagent ${s.name || 'subagent'}: give a 2-sentence status update on what it found or finished so far.` }).then(() => { note(`Checked in with ${s.name || 'subagent'}`); loadChat(false); }, e => note(e.message));
+}
+async function startAudit(btn) {
   const p = auditPlan; if (!p) return;
   const chosen = (p.steps || []).filter(s => s.enabled); if (!chosen.length) return note('Select at least one audit step.');
   const spots = (p.hotspots || []).slice(0, 5).map(h => `${h.path} (${h.loc} LOC)`).join(', ');
   const lines = chosen.map((s, i) => `${i + 1}. ${s.title} — ${s.detail}`).join('\n');
-  $('#prompt').value = `Audit codebase \`${p.name}\` (${p.code_files} files, ${p.total_loc} LOC, ${p.git_commits} commits, ${p.test_files} tests, property tests: ${p.has_property_tests ? 'present' : 'missing'}${spots ? '; hotspots: ' + spots : ''}).\nExecute these selected steps and verify with full build & tests:\n${lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.`;
-  auditPlan = null; if (btn) btn.disabled = true; $('#ask').requestSubmit();
+  const prompt = `Audit codebase \`${p.name}\` (${p.code_files} files, ${p.total_loc} LOC, ${p.git_commits} commits, ${p.test_files} tests, property tests: ${p.has_property_tests ? 'present' : 'missing'}${spots ? '; hotspots: ' + spots : ''}).\nExecute these selected steps and verify with full build & tests:\n${lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.`;
+  auditPlan = null; if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/sessions', { prompt, folder: p.folder || ($('#s-folder')?.value || '').trim(), provider: provider.value, model: model.value, effort: $('#effort')?.value || '', audit_plan: p });
+    await tick(); if (r?.id) go('chat', r.id, 'dashboard');
+  } catch (e) { note(e.message); if (btn) btn.disabled = false; }
 }
 async function delApp(btn, slug) { if (sure(btn)) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); } }
 async function importApp(input) {
@@ -1269,7 +1295,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, noteSet, handNote, openNote, newAgent, closeSession, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

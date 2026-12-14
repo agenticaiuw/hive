@@ -680,9 +680,18 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"life_pulse","event":"wake","at":1000}).to_string().into_bytes(), "127.0.0.1")).status, 200);
     assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"calendar_sync","data":{"events":[{"title":"Standup"}]}}).to_string().into_bytes(), "127.0.0.1")).status, 200);
     let nd = handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"nudge","title":"Strip Instagram Reels + 10s pause","data":{"why":"CHI 2022 + PNAS 2023","action":"focus_rule","site":"instagram.com","pause_seconds":10}}).to_string().into_bytes(), "127.0.0.1"));
-    let nd_id = serde_json::from_slice::<Value>(&nd.body).unwrap()["id"].as_i64().unwrap();
+    let nd_body: Value = serde_json::from_slice(&nd.body).unwrap();
+    assert_eq!(nd_body["action_label"], json!("Add Focus Rule"));
+    let nd_id = nd_body["id"].as_i64().unwrap();
     let acted: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/life/act", &[], &[("authorization", &auth)], &json!({"id":nd_id,"mode":"do"}).to_string().into_bytes(), "127.0.0.1")).body).unwrap();
-    assert!(acted["rule_id"].as_i64().unwrap_or(0) > 0, "focus_rule nudge must install a real site page_code rule");
+    assert!(acted["rule_id"].as_i64().unwrap_or(0) > 0 && !acted["summary"].as_str().unwrap_or("").is_empty(), "focus_rule nudge must install a real site page_code rule");
+    // Regression: focus_rule without explicit site (like Reflect's "distracting sites" nudge) succeeds, marks done, and never bounces back; hydrated objects expose clean human summary.
+    let nd2: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"nudge","title":"Pause distracting sites","data":{"action":"focus_rule","delay_seconds":10,"why":"Finals"}}).to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+    let r2 = handle(&hive, req("POST", "/api/life/act", &[], &[("authorization", &auth)], &json!({"id":nd2["id"],"mode":"do"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(r2.status, 200);
+    assert!(ops::list_objects(&hive, "nudge", "", "open", "", 10).iter().all(|o| o["id"] != nd2["id"]));
+    let cal_sum = ops::list_objects(&hive, "calendar_sync", "", "", "", 5)[0]["summary"].as_str().unwrap().to_string();
+    assert!(cal_sum.contains("1 upcoming event") && cal_sum.contains("Standup") && !cal_sum.contains('{'), "bad summary: {cal_sum}");
     let fb = handle(&hive, req("POST", "/api/feedback", &[], &[("authorization", &auth)], &json!({"category":"bug","component":"hooks","summary":"Failed in /Users/you/repo for dev@example.com with sk-1234567890abcdefghij"}).to_string().into_bytes(), "127.0.0.1"));
     assert_eq!(fb.status, 200);
     let fbt = serde_json::from_slice::<Value>(&fb.body).unwrap()["title"].as_str().unwrap().to_string();

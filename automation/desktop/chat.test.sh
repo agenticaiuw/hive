@@ -178,7 +178,16 @@ struct ChatTests {
         precondition(IdeStore.isVmConnected(nodeServer: "iroh://abc123", statusServer: "http://127.0.0.1:8791", serverOnline: true, nodes: [], now: 1000), "Connected P2P Oracle VM must report vmConnected=true even when status.json writes 127.0.0.1:8791")
         precondition(!IdeStore.isVmConnected(nodeServer: "http://127.0.0.1:8790", statusServer: "http://127.0.0.1:8790", serverOnline: true, nodes: [], now: 1000), "Local Mac server must report vmConnected=false")
         precondition(!IdeStore.isVmConnected(nodeServer: "iroh://abc123", statusServer: "http://127.0.0.1:8791", serverOnline: false, nodes: [], now: 1000), "Offline VM must fall back to vmConnected=false")
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing")
+        let calObj = ObjectItem(["id": 1, "kind": "calendar_sync", "title": "Cal", "summary": "2 upcoming events · 1 open reminder", "data": ["events": [["title": "A"]]]])
+        precondition(calObj.summary == "2 upcoming events · 1 open reminder" && !calObj.summary.contains("("), "Data card summary must use clean server summary with zero NSArray dumps")
+        let trObj = ObjectItem(["id": 2, "kind": "transcript", "title": "Hello", "data": ["text": "Hello world"]])
+        precondition(trObj.summary.isEmpty && trObj.text == "Hello world", "Transcript cards must not duplicate text in summary")
+        let parentT = TaskItem(id: 50, title: "Parent", status: "working", project: "p", need: "", updated: 200)
+        let childT = TaskItem(id: 51, title: "Child", status: "idle", project: "p", need: "", updated: 199, parentTaskId: 50)
+        precondition(BoardSession.grouped([parentT, childT]).map(\.focus.id) == [50], "Child tasks must not inflate Agents board when parent exists")
+        let subEntries = IdeStore.entries([["id": 9, "who": "subagent", "text": "{\"name\":\"CSS reviewer\",\"status\":\"working\",\"summary\":\"Checking styles\"}"]], inTask: true)
+        precondition(subEntries.count == 1 && subEntries[0].text == "Subagent · CSS reviewer · working" && subEntries[0].detail.contains("Checking styles"), "Subagent activity rows must format cleanly")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents")
     }
 }
 SWIFT

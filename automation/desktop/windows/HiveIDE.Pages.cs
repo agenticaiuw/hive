@@ -1,24 +1,13 @@
 using System.Diagnostics;
-using System.IO;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Data;
-using System.Windows.Documents;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using Microsoft.Win32;
 
 namespace HiveIDE;
 
@@ -181,10 +170,12 @@ public sealed partial class MainWindow {
         foreach (var nd in _nudges.Take(3)) {
             var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             copy.Children.Add(Lbl(nd.Title, Fg, 13, true));
-            if (nd.Why.Length > 0) copy.Children.Add(Lbl(nd.Why, Faint, 11.5, m: new(0, 2, 0, 0)));
+            var sub = string.Join(" · ", new[] { nd.ActionSummary, nd.Why }.Where(x => x.Length > 0));
+            if (sub.Length > 0) copy.Children.Add(Lbl(sub, Faint, 11.5, m: new(0, 2, 0, 0)));
             var btns = Row(10, 0, 0, 0); btns.VerticalAlignment = VerticalAlignment.Center;
             var skip = Quiet("Skip", () => ActNudgeAsync(nd, true)); skip.Margin = new(6, 0, 0, 0); skip.VerticalAlignment = VerticalAlignment.Center;
-            AddChildren(btns, Pill("Do", () => ActNudgeAsync(nd, false), true), skip);
+            var actLbl = nd.ActionLabel.Length > 0 ? nd.ActionLabel : "Apply";
+            AddChildren(btns, Pill(actLbl, () => ActNudgeAsync(nd, false), true), skip);
             _ideaHead.Children.Add(new Border { Background = Side, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 12, 8), Margin = new(0, 0, 0, 8), Child = DockPair(btns, Dock.Right, copy) });
         }
         foreach (var n in open) {
@@ -328,8 +319,7 @@ public sealed partial class MainWindow {
 
     // Agents: + New Agent, what needs you (why and what it needs), what is running, and one quiet Digest line.
     private void RenderAgents() {
-        int rank(TaskItem t) => t.Status switch { "needs" => 0, "working" => 1, "idle" or "open" or "queued" => 2, "done" => 3, _ => 4 };
-        var sessions = BoardTasks.OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(rank)!).ToLookup(rank);
+        var sessions = GroupedSessions();
         Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
         var add = Row(0, 18, 0, 0);
         AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }));
@@ -359,9 +349,8 @@ public sealed partial class MainWindow {
             foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
         }
         if (_pageStack.Children.Count == 1) _pageStack.Children.Add(Lbl("No active agents", Faint, 12.5, m: new(10, 14, 0, 0)));
-        // Everything that no longer needs you folds into one line: Paused (one-click Done), Finished, and checked-off notes.
-        var paused = sessions[2].ToList(); var finished = sessions[3].ToList(); var checkedOff = _notes.Where(n => n.Status == "done").OrderByDescending(n => n.Updated).ToList();
-        if (paused.Count + finished.Count + checkedOff.Count == 0) return;
+        var paused = sessions[2].ToList(); var finished = sessions[3].ToList();
+        if (paused.Count + finished.Count == 0) return;
         var line = Row(0, 0, 0, 0); AddChildren(line, Lbl($"{paused.Count} paused · {finished.Count} finished", Faint, 12.5), Lbl(_digestOpen ? "Digest ▴" : "Digest ▾", Muted, 12.5, true, new(10, 0, 0, 0)));
         var toggle = Plain(line, () => { _digestOpen = !_digestOpen; RenderPage(); return Task.CompletedTask; }, pad: new(8, 5, 8, 5));
         toggle.HorizontalAlignment = HorizontalAlignment.Left; toggle.Margin = new(4, 24, 0, 6); _pageStack.Children.Add(toggle);
@@ -369,7 +358,6 @@ public sealed partial class MainWindow {
         var rows = new StackPanel { Margin = new(4) };
         foreach (var t in paused) { var done = Pill("Done", () => SettleTaskAsync(t.Id)); done.Margin = new(6, 0, 4, 0); rows.Children.Add(DockPair(done, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " · " + Ago(_now, t.Updated) : "")))); }
         foreach (var t in finished.Take(12)) rows.Children.Add(taskRow(t, Ago(_now, t.Updated)));
-        foreach (var n in checkedOff.Take(12)) rows.Children.Add(DockPair(DelNote(n), Dock.Right, Lbl("✓  " + Regex.Replace(n.Text, @"\s+", " "), Muted, 13, m: new(10, 7, 8, 7))));
         _pageStack.Children.Add(CardBox(rows));
     }
 
@@ -386,17 +374,67 @@ public sealed partial class MainWindow {
         if (rid <= 0) { SetStatus(_lastFailure); return; }
         await NoteAsync("PATCH", $"/api/objects/{n.Id}", new { status = "handed", data = new { text = n.Text, request_id = rid } });
     }
+    private static string FormatObjectSummary(string kind, JsonObject? d) {
+        if (kind == "transcript" || d == null) return "";
+        return string.Join(" · ", d.Where(kv => kv.Key is not ("at" or "ts" or "updated" or "synced_at" or "target")).Select(kv => kv.Value switch {
+            JsonValue v when v.TryGetValue<string>(out var s) && s.Trim().Length > 0 => $"{kv.Key.Replace('_', ' ')}: {(s.Trim().Length > 100 ? s.Trim()[..100] : s.Trim())}",
+            JsonValue v when v.TryGetValue<double>(out var num) => $"{kv.Key.Replace('_', ' ')}: {num}",
+            JsonArray a => $"{a.Count} {kv.Key.Replace('_', ' ')}",
+            JsonObject o => $"{o.Count} {kv.Key.Replace('_', ' ')}",
+            _ => ""
+        }).Where(x => x.Length > 0).Take(3));
+    }
+    private static string FormatSubagentLog(string raw) {
+        try {
+            var v = JsonNode.Parse(raw) as JsonObject;
+            var name = Str(v, "name"); if (name.Length == 0) name = "Subagent";
+            var st = Str(v, "status");
+            var info = Str(v, "summary") is { Length: > 0 } s ? s : Str(v, "prompt");
+            var head = st.Length > 0 ? $"Subagent · {name} · {st}" : $"Subagent · {name}";
+            return info.Length > 0 ? $"{head} — {info}" : head;
+        } catch { return raw.Length > 0 ? $"Subagent · {raw}" : ""; }
+    }
+    private void UpdateSubagents(int tid, JsonArray arr) {
+        if (_selectedChat != tid) return;
+        var next = arr.Select(x => new SubagentItem(Str(x, "id"), Str(x, "kind"), (int)Num(x, "task_id"), Str(x, "name"), Str(x, "status"), Str(x, "prompt"), Str(x, "summary"), Str(x, "device"), Num(x, "updated"))).ToList();
+        var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Status}:{x.Summary}"));
+        if (sig == _subSig) return;
+        _subSig = sig; _subagents.Clear(); _subagents.AddRange(next);
+        if (_page == "chat" && _dashboard) RenderChat(false);
+    }
+    private async Task CheckInSubagentAsync(SubagentItem sub) {
+        if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
+        if (_selectedChat is not { } tid || tid <= 0) return;
+        await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = $"Quick check-in on subagent {sub.Name}: give a 2-sentence status update on what it found or finished so far." }, 30);
+        SetStatus($"Checked in with {sub.Name}"); await RefreshChatAsync();
+    }
+    private void RenderSubagents(TaskItem _) {
+        if (_subagents.Count == 0) return;
+        _chatStack.Children.Add(Section("Subagents", _subagents.Count));
+        var rows = new StackPanel();
+        foreach (var sub in _subagents) {
+            if (rows.Children.Count > 0) rows.Children.Add(Hair());
+            var info = sub.Summary.Length > 0 ? sub.Summary : sub.Prompt;
+            var btn = Pill(sub.Kind == "child_task" ? "Open ›" : "Check in", () => CheckInSubagentAsync(sub));
+            var hdr = $"{(sub.Name.Length > 0 ? sub.Name : "Subagent")}{(sub.Status.Length > 0 ? $" · {sub.Status}" : "")}{(sub.Device.Length > 0 ? $" · {sub.Device}" : "")}";
+            rows.Children.Add(Listing(hdr, info, btn));
+        }
+        _chatStack.Children.Add(CardBox(rows));
+    }
     private async Task ReflectNotesAsync() {
         var recent = string.Join("\n", _notes.Where(n => n.Status != "done").Take(20).Select(n => $"- #{n.Id}: {(n.Text.Length > 400 ? n.Text[..400] : n.Text)}"));
         _ = ApiAsync("POST", "/api/life/sync", new { kind = "life_pulse", @event = "reflect", at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
-        if (await AskHiveAsync($"Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions (calendar_block, reminder, focus_rule, task, or collapse_notes). Zero long essays.\n\n{recent}") <= 0) {
+        SetStatus("Reviewing your notes & rhythm…");
+        if (await AskHiveAsync($"Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Calendar/Reminders overlay (calendar_sync). Local timezone: {TimeZoneInfo.Local.Id}. Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles. Use action=\"reminder\" for single-moment cues like bedtime/wake, action=\"calendar_block\" ONLY for real duration blocks with start/end, focus_rule with sites array, task with prompt. Zero long essays.\n\n{recent}") <= 0) {
             SetStatus(_lastFailure); return;
         }
-        SetStatus("Reflecting on your notes & rhythm…");
+        SetStatus("Reflecting on your notes & rhythm… suggestions will appear above shortly.");
     }
     private async Task ActNudgeAsync(ObjectItem n, bool dismiss) {
         _nudges.RemoveAll(x => x.Id == n.Id); if (OnBoard) RenderBoard();
-        if (await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" }) == null) SetStatus(_lastFailure);
+        var res = await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" });
+        if (res == null) { _nudges.Insert(0, n); SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Couldn't apply suggestion."); }
+        else if (!dismiss) SetStatus(Str(res, "summary") is { Length: > 0 } msg ? msg : "Applied");
         await RefreshStateAsync();
     }
 
@@ -506,9 +544,8 @@ public sealed partial class MainWindow {
                     if (o.HasView) acts.Children.Add(Pill("Open view", () => { OpenAuthed($"/api/objects/{o.Id}/view"); return Task.CompletedTask; }));
                     var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; RenderPage(); } });
                     del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
-                    var title = o.Title.Length > 0 ? o.Title : $"#{o.Id}";
-                    if (isTranscript && o.Updated > 0) title += $" · {Ago(_now, o.Updated)}";
-                    rows.Children.Add(Listing(title, body, acts, isTranscript ? 76 : 34));
+                    if (isTranscript) rows.Children.Add(Listing(body.Length > 0 ? body : o.Title, o.Updated > 0 ? Ago(_now, o.Updated) : "", acts, 76));
+                    else rows.Children.Add(Listing(o.Title.Length > 0 ? o.Title : $"#{o.Id}", o.Summary, acts, 34));
                 }
                 _pageStack.Children.Add(CardBox(rows));
             }

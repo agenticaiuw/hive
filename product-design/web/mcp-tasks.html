@@ -67,6 +67,10 @@ button:disabled{opacity:.45;cursor:default}
 .ws-head b{color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #ws-stage{min-height:120px}
 .sess-sel{max-width:150px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:3px 6px;font:11.5px/1.2 var(--font);outline:none;cursor:pointer}
+.ws-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px;padding:8px 10px;border-radius:10px;background:var(--hover);border:1px solid var(--honey);font-size:12px}
+.ws-confirm span{flex:1;min-width:140px;color:var(--fg)} .ws-confirm small{display:block;color:var(--muted);font-size:11px}
+.ws-confirm button{padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--line)}
+.ws-confirm button.go{background:var(--honey);color:#14110f;border-color:transparent}
 .err{margin-top:8px;font-size:11.5px;color:var(--alert)}
 </style>
 </head>
@@ -95,6 +99,7 @@ button:disabled{opacity:.45;cursor:default}
 </div>
 <div id="ws-pane" hidden>
   <div class="ws-head"><b id="ws-title">Workspace</b><span class="sp"></span><span id="ws-toast"></span></div>
+  <div id="ws-confirm" class="ws-confirm" hidden></div>
   <div id="ws-stage"></div>
 </div>
 <div id="err" class="err" hidden></div>
@@ -106,18 +111,27 @@ const flushWsState=()=>{clearTimeout(wsTimer);if(wsUnsaved&&activeView.task){con
 window.hive={
   get taskId(){return activeView.task||0;},
   state:{},
-  action:async payload=>{
-    if(!activeView.task)return;
-    const st=Object.assign({},wsUnsaved||{},payload&&payload.state||{});wsUnsaved=null;clearTimeout(wsTimer);
-    const body=Object.keys(st).length?Object.assign({},payload,{state:st}):(payload||{});
-    $('ws-toast').textContent='Sending…';
-    await callPanel({action:'view_action',task:activeView.task,payload:body},true);
-    if(hostCaps&&hostCaps.message){
-      const txt=`The owner used a control in this task's Hive Workspace. Apply this action and refresh the Workspace if state changed.\nAction: ${JSON.stringify(body)}`;
-      rpc('ui/message',{role:'user',content:[{type:'text',text:txt}]}).catch(()=>{});
-    }
-    $('ws-toast').textContent='Sent';setTimeout(()=>{if($('ws-toast').textContent==='Sent')$('ws-toast').textContent='';},1800);
-  },
+  action:payload=>new Promise(res=>{
+    if(!activeView.task)return res();
+    const p=payload||{},lbl=String(p.label||p.title||p.kind||'run action').replace(/[_-]+/g,' ').trim(),bar=$('ws-confirm');
+    bar.hidden=false;
+    bar.innerHTML=`<span>Send prompt to agent: <b>${esc(lbl)}</b>?<small>Clicking Send prompts your active agent.</small></span><button type="button" class="go" id="wsc-go">Send to agent</button><button type="button" id="wsc-no">Cancel</button>`;
+    $('wsc-no').onclick=()=>{bar.hidden=true;bar.innerHTML='';notifySize();res();};
+    $('wsc-go').onclick=async()=>{
+      bar.hidden=true;bar.innerHTML='';
+      const st=Object.assign({},wsUnsaved||{},p.state||{});wsUnsaved=null;clearTimeout(wsTimer);
+      const body=Object.keys(st).length?Object.assign({},p,{state:st}):p;
+      $('ws-toast').textContent='Sending…';
+      await callPanel({action:'view_action',task:activeView.task,payload:body},true);
+      if(hostCaps&&hostCaps.message){
+        const txt=`The owner used a control in this task's Hive Workspace. Apply this action and refresh the Workspace if state changed.\nAction: ${JSON.stringify(body)}`;
+        rpc('ui/message',{role:'user',content:[{type:'text',text:txt}]}).catch(()=>{});
+      }
+      $('ws-toast').textContent='Sent';setTimeout(()=>{if($('ws-toast').textContent==='Sent')$('ws-toast').textContent='';},1800);
+      res();
+    };
+    notifySize();
+  }),
   setState:patch=>{Object.assign(window.hive.state,patch||{});wsUnsaved=Object.assign({},wsUnsaved,patch||{});clearTimeout(wsTimer);wsTimer=setTimeout(flushWsState,300);},
   openNative:target=>{if(/^https?:/.test(String(target||'')))rpc('ui/open-link',{url:String(target)}).catch(()=>{});},
   point:()=>{},

@@ -4,6 +4,23 @@ import Foundation
 import SwiftUI
 // MARK: - EventKit Helper (`HiveIDE apple <json>`)
 
+// Picks an explicit calendar, or a dedicated "Hive" calendar (creating it once) so Hive never dumps blocks into specialized calendars like "Exam".
+func hiveEventCalendar(in store: EKEventStore, preferred: String = "") -> EKCalendar? {
+    let all = store.calendars(for: .event).filter(\.allowsContentModifications)
+    let want = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !want.isEmpty, let hit = all.first(where: { $0.title.caseInsensitiveCompare(want) == .orderedSame }) { return hit }
+    if let hive = all.first(where: { $0.title.caseInsensitiveCompare("Hive") == .orderedSame }) { return hive }
+    if let src = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .calDAV || $0.sourceType == .local }) {
+        let c = EKCalendar(for: .event, eventStore: store)
+        c.title = "Hive"; c.source = src
+        if (try? store.saveCalendar(c, commit: true)) != nil { return c }
+    }
+    for name in ["Personal", "Home", "Calendar", "Life"] {
+        if let hit = all.first(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame }) { return hit }
+    }
+    return store.defaultCalendarForNewEvents
+}
+
 func runAppleEventKit(_ raw: String) {
     let req = (try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]) ?? [:]
     let act = (req["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -65,7 +82,7 @@ func runAppleEventKit(_ raw: String) {
             }
             emit(["ok": true, "count": evs.count, "events": Array(evs)])
         case "create_event":
-            guard !s("title").isEmpty, let st = dt("start"), let en = dt("end"), let c = cal(.event, "calendar") ?? store.defaultCalendarForNewEvents else { emit(["error": "Missing title/start/end/calendar."]); return }
+            guard !s("title").isEmpty, let st = dt("start"), let en = dt("end"), let c = hiveEventCalendar(in: store, preferred: s("calendar")) else { emit(["error": "Missing title/start/end/calendar."]); return }
             let e = EKEvent(eventStore: store); e.title = s("title"); e.startDate = st; e.endDate = en; e.isAllDay = (req["all_day"] as? Bool) ?? false; e.calendar = c
             if let l = req["location"] as? String { e.location = l }
             if let n = req["notes"] as? String { e.notes = n }
@@ -473,6 +490,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !flag { showDesktopWindow() }
         return true
     }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first, url.scheme?.lowercased() == "hive" else { return }
+        showDesktopWindow()
+        let host = (url.host ?? "").lowercased()
+        let segs = url.pathComponents.filter { $0 != "/" }
+        Task { @MainActor in
+            if host == "task", let tid = segs.first.flatMap(Int.init), tid > 0 {
+                IdeStore.shared.open(task: tid)
+                IdeStore.shared.dashboard = segs.dropFirst().first?.lowercased() != "activity"
+            } else if host == "tasks" || host == "agents" {
+                IdeStore.shared.show(.agents)
+            } else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id {
+                IdeStore.shared.open(task: cur); IdeStore.shared.dashboard = true
+            }
+        }
+    }
     func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.shutdown() }
 }
 
@@ -549,6 +582,11 @@ struct HiveIDEApp: App {
         MenuBarExtra {
             Button("Dictate Everywhere (fn)") { VoiceEngine.shared.toggle(.superwhisper) }
             Button("Quick Bar (fn+Shift)") { QuickBar.shared.toggle() }
+            Button("Agents & Tasks") {
+                delegate.openMainWindowAction = { openWindow(id: "main") }
+                delegate.showDesktopWindow()
+                IdeStore.shared.show(.agents)
+            }
             Button("Open Hive") {
                 delegate.openMainWindowAction = { openWindow(id: "main") }
                 delegate.showDesktopWindow()

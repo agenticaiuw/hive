@@ -39,7 +39,7 @@ sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "") {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0) {
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
@@ -99,7 +99,8 @@ sealed record ApprovalItem(string Id, int Task, string Tool, string Action, stri
     public bool Rescue => Tool == "human_rescue";
     public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "install_addon" or "rescue"));
 }
-sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "");
+sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "");
+sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated);
 sealed record NoteItem(int Id, string Scope, string Status, string Text, int TaskId, long RequestId, long Updated);
 sealed record NoteQueueOp(string Op, int Id, string Text, string Scope, long Updated);
 sealed record ObjectKindCount(string Kind, int Count);
@@ -193,6 +194,9 @@ public sealed partial class MainWindow : Window {
     private readonly List<LocalThread> _localThreads = [];
     private readonly Dictionary<string, string> _authCodes = [];
     private readonly HashSet<int> _openSteps = [], _openRefs = [];
+    private readonly List<SubagentItem> _subagents = [];
+    private readonly HashSet<string> _openSubs = [];
+    private string _subSig = "";
     private CodebaseAuditPlan? _auditPlan;
     private List<ProviderInfo> _providers = [new("codex", "Codex", true, false, false, "Checking…"), new("claude", "Claude Code", true, false, false, "Checking…"), new("antigravity", "Antigravity", true, false, false, "Checking…")];
     private List<ChatEntry> _log = [];
@@ -233,6 +237,13 @@ public sealed partial class MainWindow : Window {
         : !_direct && _runTarget == "all" && _planning;
     private bool OnBoard => _page == "chat" && _dashboard && _selectedChat == null;
     private IEnumerable<TaskItem> BoardTasks => _tasks.Where(t => t.Status != "dropped");
+    private ILookup<int, TaskItem> GroupedSessions() {
+        var live = BoardTasks.ToList();
+        var ids = live.Select(t => t.Id).ToHashSet();
+        static int Rank(TaskItem t) => t.Status switch { "needs" => 0, "working" => 1, "idle" or "open" or "queued" => 2, "done" => 3, _ => 4 };
+        return live.Where(t => !(t.ParentTaskId > 0 && t.ParentTaskId != t.Id && ids.Contains(t.ParentTaskId) && t.Status != "needs"))
+            .OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(Rank)!).ToLookup(Rank);
+    }
     private string ApprovalKey(ApprovalItem a) => BoardTasks.FirstOrDefault(t => t.Id == a.Task)?.SessionKey ?? "approval:" + a.Id;
     private int NeedsCount => BoardTasks.Where(t => t.Status == "needs").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
     private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.DisplayTitle ?? $"Objective #{id}")
@@ -303,7 +314,7 @@ public sealed partial class MainWindow : Window {
     }
 
     // Where you are.
-    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _direct = false; _auditPlan = null; }
+    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _direct = false; _auditPlan = null; }
     private Task OpenHiveAsync() => OpenHomeAsync(true);
     private Task OpenHomeAsync(bool board, bool direct = false) {
         _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _dashboard = board;
@@ -463,14 +474,15 @@ public sealed partial class MainWindow : Window {
             Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
-            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"));
+            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"));
     }
 
     private static ObjectItem ParseObjItem(JsonNode? n) {
         var d = n?["data"] as JsonObject;
-        var pairs = d != null ? string.Join(" · ", d.OrderBy(kv => kv.Key, StringComparer.Ordinal).Take(5).Select(kv => $"{kv.Key}: {kv.Value}")) : "";
-        return new((int)Num(n, "id"), Str(n, "kind"), Str(n, "scope"), Str(n, "status"), Str(n, "title"), pairs, Flag(n, "has_view"),
-            Str(d, "text"), Num(n, "updated"), Str(d, "why"), Str(d, "action"));
+        var kind = Str(n, "kind");
+        var sum = kind == "transcript" ? "" : (Str(n, "summary") is { Length: > 0 } sv ? sv : FormatObjectSummary(kind, d));
+        return new((int)Num(n, "id"), kind, Str(n, "scope"), Str(n, "status"), Str(n, "title"), sum, Flag(n, "has_view"),
+            Str(d, "text"), Num(n, "updated"), Str(d, "why"), Str(d, "action"), Str(n, "action_label"), Str(n, "action_summary"));
     }
 
     private static List<RuleItem> ParseRules(JsonArray rs) {
@@ -613,6 +625,11 @@ public sealed partial class MainWindow : Window {
             var who = Str(r, "who"); var text = Regex.Replace(Str(r, "text"), "<!--[\\s\\S]*?-->", "").Trim();
             if (HiddenWho.Contains(who) || text.Length == 0) continue;
             if (who is ("agent" or "progress" or "needs you" or "done") && text.StartsWith('{') && Summary(text).Length == 0) continue;
+            if (who == "subagent") {
+                var subLine = FormatSubagentLog(text);
+                if (subLine.Length > 0) list.Add(new("subagent", subLine));
+                continue;
+            }
             if (who is not ("tool-item" or "tool" or "gate" or "image" or "command")) {
                 int tid = inTask ? 0 : (int)Num(r, "task_id"); var tag = "";
                 if (tid > 0) {
@@ -661,6 +678,7 @@ public sealed partial class MainWindow : Window {
             if (target is > 0) {
                 var resp = await ApiAsync("GET", $"/api/tasks/{target}?session=1&after={after}");
                 rows = resp?["log"] as JsonArray;
+                if (resp?["subagents"] is JsonArray sa) UpdateSubagents(target.Value, sa);
                 if (Num(resp?["usage"], "total") is > 0 and var tok && _tasks.FindIndex(x => x.Id == target) is >= 0 and var ti && tok > _tasks[ti].Tokens) {
                     _tasks[ti] = _tasks[ti] with { Tokens = tok };
                     if (_page == "chat" && _selectedChat == target && _dashboard) RenderChat(false);
@@ -982,8 +1000,14 @@ public sealed partial class MainWindow : Window {
         if (chosen.Count == 0) { SetStatus("Select at least one audit step."); return; }
         var spots = string.Join(", ", p.Hotspots.Take(5).Select(h => $"{h.Path} ({h.Loc} LOC)"));
         var lines = string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"));
-        _composer.Text = $"Audit codebase `{p.Name}` ({p.CodeFiles} files, {p.TotalLoc} LOC, {p.GitCommits} commits, {p.TestFiles} tests, property tests: {(p.HasPropertyTests ? "present" : "missing")}{(spots.Length > 0 ? "; hotspots: " + spots : "")}).\nExecute these selected steps and verify with full build & tests:\n{lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.";
-        _auditPlan = null; Render(false); await SendAsync();
+        var prompt = $"Audit codebase `{p.Name}` ({p.CodeFiles} files, {p.TotalLoc} LOC, {p.GitCommits} commits, {p.TestFiles} tests, property tests: {(p.HasPropertyTests ? "present" : "missing")}{(spots.Length > 0 ? "; hotspots: " + spots : "")}).\nExecute these selected steps and verify with full build & tests:\n{lines}\nPublish a live interactive Audit Workspace showing bug classes found, invariant/property-test coverage, and net LOC removed.";
+        if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt); return; }
+        var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
+        var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
+        var res = await ApiAsync("POST", "/api/sessions", new { prompt = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{prompt}" : prompt, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);
+        if (res == null) { SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Can't reach Hive Server."); return; }
+        _auditPlan = null; await RefreshStateAsync();
+        if (Num(res, "id") is > 0 and var id) await OpenTaskAsync((int)id); else Render(false);
     }
 
     private async Task SettleTaskAsync(int id) {
@@ -1047,7 +1071,7 @@ public sealed partial class MainWindow : Window {
     }
 
     private void RenderChat(bool toEnd = true) {
-        _chatStack.MaxWidth = OnBoard ? 720 : _dashboard ? 840 : 760;
+        _chatStack.MaxWidth = OnBoard ? double.PositiveInfinity : _dashboard ? 840 : 760;
         if (OnBoard) { RenderBoard(); return; }
         _chatStack.Children.Clear();
         if (InFolder && _auditPlan is { } ap) {
@@ -1085,6 +1109,7 @@ public sealed partial class MainWindow : Window {
                 AddChildren(hero, h, pl);
             }
             _chatStack.Children.Add(CardBox(hero));
+            if (_subagents.Count > 0) RenderSubagents(obj);
             var sessTasks = BoardTasks.Where(t => t.SessionKey == obj.SessionKey).ToList();
             if (sessTasks.Count > 0) {
                 var rows = new StackPanel { Margin = new(4) };
@@ -1133,6 +1158,8 @@ public sealed partial class MainWindow : Window {
     }
 
     private FrameworkElement Message(ChatEntry e) {
+        if (e.Who == "subagent")
+            return new TextBlock { Text = e.Text, FontFamily = Mono, FontSize = 12, Foreground = Muted, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 12) };
         if (e.Who is "session input" or "model input") {
             var input = ReadBox(Muted, double.NaN); input.Text = e.Text;
             return new Expander { Header = e.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = input, Margin = new(0, 0, 0, 16), Cursor = Cursors.Hand };

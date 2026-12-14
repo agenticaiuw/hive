@@ -60,6 +60,8 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
 .hive-tl-lane { position:relative; height:26px; background:var(--surface-2); border-radius:7px; }
 .hive-tl-bar { position:absolute; top:3px; bottom:3px; border-radius:5px; padding:0 7px; font-size:11.5px; line-height:20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:1px solid var(--line-strong); background:var(--surface); color:var(--fg); cursor:pointer; }
 .hive-tl-bar[data-status="ok"] { border-color:var(--good); background:rgb(134 199 155 / .18); } .hive-tl-bar[data-status="warn"] { border-color:var(--honey); background:var(--honey-surface); } .hive-tl-bar[data-status="fail"] { border-color:var(--alert); background:rgb(236 138 112 / .18); }
+.hive-confirm { position:fixed; left:14px; right:14px; bottom:14px; z-index:9999; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 12px; border-radius:12px; background:var(--surface-2); border:1px solid var(--honey); box-shadow:0 8px 24px #000b; font-size:12.5px; }
+.hive-confirm span { flex:1; min-width:160px; color:var(--fg); } .hive-confirm small { display:block; color:var(--muted); font-size:11.5px; }
 </style>
 <script id="hive-sdk">
 // Hive SDK: the one door between this page and its agent. Controls call hive.action(...); ⌖ lets anyone point at a part and say what should change.
@@ -163,10 +165,27 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     }
   };
   /*hive-viz-end*/
+  const actLabel = p => String(p?.label || p?.title || p?.kind || 'run action').replace(/[_-]+/g, ' ').trim();
+  let confirmEl = null;
+  const confirmAct = (payload, run) => {
+    confirmEl?.remove();
+    const b = confirmEl = document.createElement('div'); b.className = 'hive-confirm';
+    const info = document.createElement('span'); info.textContent = `Send prompt to agent: ${actLabel(payload)}?`;
+    const sub = document.createElement('small'); sub.textContent = 'This sends an instruction directly to the active agent.'; info.append(sub);
+    const go = document.createElement('button'); go.type = 'button'; go.className = 'primary'; go.textContent = 'Send to agent';
+    const no = document.createElement('button'); no.type = 'button'; no.textContent = 'Cancel';
+    const close = () => { b.remove(); if (confirmEl === b) confirmEl = null; };
+    no.onclick = close;
+    go.onclick = () => { close(); run(); };
+    b.append(info, go, no); document.body.append(b);
+  };
   const hive = window.hive = {
     taskId: about.task || 0,
     state: about.state || {},
-    action: payload => { const state = { ...unsaved, ...payload.state }; unsaved = null; clearTimeout(timer); return send('action', Object.keys(state).length ? { ...payload, state } : payload); },
+    action: payload => new Promise(res => {
+      const p = payload || {};
+      confirmAct(p, () => { const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer); res(send('action', Object.keys(state).length ? { ...p, state } : p)); });
+    }),
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
     openNative: target => send('openNative', { kind: 'open_native', target }),
     point: () => {},
