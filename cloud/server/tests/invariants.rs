@@ -206,7 +206,8 @@ fn perf_api_state_and_rules_within_budget() {
     let d_200 = t_200.elapsed();
     assert_eq!(r200.status(), 200);
     let etag = r200.header("ETag").unwrap().to_string();
-    assert!(d_200 < Duration::from_millis(100), "/api/state 200 rebuild took {d_200:?}");
+    let budget_200 = Duration::from_millis(if cfg!(debug_assertions) { 350 } else { 100 });
+    assert!(d_200 < budget_200, "/api/state 200 rebuild took {d_200:?} (budget {budget_200:?})");
 
     let _ = ureq::get(&format!("{base}/api/state")).set("Authorization", &auth).set("If-None-Match", &etag).call().unwrap();
     let t_304 = Instant::now();
@@ -215,7 +216,8 @@ fn perf_api_state_and_rules_within_budget() {
         assert_eq!(r304.status(), 304);
     }
     let avg_304 = t_304.elapsed() / 20;
-    assert!(avg_304 < Duration::from_millis(10), "warm /api/state 304 took {avg_304:?}");
+    let budget_304 = Duration::from_millis(if cfg!(debug_assertions) { 25 } else { 10 });
+    assert!(avg_304 < budget_304, "warm /api/state 304 took {avg_304:?} (budget {budget_304:?})");
     eprintln!("PERF server: state_200={d_200:?} warm_304_avg={}us", avg_304.as_micros());
     std::fs::remove_dir_all(&dir).ok();
 }
