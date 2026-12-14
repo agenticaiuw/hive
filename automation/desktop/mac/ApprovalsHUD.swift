@@ -37,10 +37,20 @@ struct ApprovalCard: View {
             } else {
                 Text(a.summary).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 if let detail {
-                    DisclosureGroup("Details", isExpanded: $expanded) {
-                        ScrollView { Text(detail).font(mono(11.5)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                            .frame(height: 110).padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
-                    }.font(inter(12)).foregroundStyle(Ink.muted)
+                    let multi = detail.contains("\n") || detail.count > 120
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(a.tool.isEmpty ? "Action to run" : "Exact action (\(a.tool))").font(inter(11, .semibold)).foregroundStyle(Ink.faint)
+                            Spacer()
+                            if multi {
+                                Button(expanded ? "Show less" : "Show full") { expanded.toggle() }.buttonStyle(HandPlain()).font(inter(11)).foregroundStyle(Ink.link)
+                            }
+                        }
+                        ScrollView {
+                            Text(detail).font(mono(11.5)).foregroundStyle(Ink.text).textSelection(.enabled)
+                                .lineLimit(expanded ? nil : 4).frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: expanded ? 180 : 72)
+                    }.padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
                 }
                 if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
                     Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())

@@ -119,8 +119,11 @@ public sealed partial class MainWindow {
         content.Children.Add(new TextBlock { Text = a.Summary, TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 6) });
         var detail = string.IsNullOrEmpty(a.Detail) ? (a.TargetUrl.Length > 0 ? a.TargetUrl : a.TargetApp) : a.Detail;
         if (detail.Length > 0) {
-            var raw = ReadBox(Muted, 90); raw.Text = detail; raw.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            content.Children.Add(new Expander { Header = "Details", Foreground = Muted, Content = raw, Cursor = Cursors.Hand });
+            var box = new StackPanel();
+            box.Children.Add(Lbl(a.Tool.Length > 0 ? $"Exact action ({a.Tool})" : "Exact action", Faint, 11, true, new(0, 0, 0, 3)));
+            var raw = ReadBox(Fg, 84); raw.Text = detail; raw.FontFamily = Mono; raw.FontSize = 11.5; raw.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            box.Children.Add(raw);
+            content.Children.Add(new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Padding = new(8, 6, 8, 6), Margin = new(0, 0, 0, 4), Child = box });
         }
         var input = Edit(13);
         async Task send(string action, bool alwaysAllow = false) {

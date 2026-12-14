@@ -334,6 +334,20 @@ pub fn is_destructive_shell(cmd: &str) -> Option<&'static str> {
     None
 }
 
+fn has_word(hay: &str, word: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let mut off = 0;
+    while let Some(i) = hay[off..].find(word) {
+        let s = off + i;
+        let e = s + word.len();
+        let left_ok = s == 0 || !bytes[s - 1].is_ascii_alphanumeric();
+        let right_ok = e == bytes.len() || !bytes[e].is_ascii_alphanumeric();
+        if left_ok && right_ok { return true; }
+        off = s + 1;
+    }
+    false
+}
+
 // @hive-rule:R4
 pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
     let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
@@ -360,9 +374,10 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
     if kills_hive && !relaunches_hive {
         return Some("killing Hive.app without an approved swap/relaunch (ask owner first, or swap + reopen /Applications/Hive.app in one flow)");
     }
-    if (norm.contains("osascript") && (norm.contains("messages") || norm.contains("mail")) && norm.contains("send"))
-        || norm.contains("sendmail ") || norm.contains("msmtp ") || norm.contains("mailx ")
-    {
+    let osa_send = norm.contains("osascript")
+        && (norm.contains("messages") || norm.contains("mail"))
+        && (has_word(&norm, "send") || norm.contains("make new outgoing message"));
+    if osa_send || has_word(&norm, "sendmail") || has_word(&norm, "msmtp") || has_word(&norm, "mailx") {
         return Some("outbound email/message send (requires owner confirmation and must clearly attribute the agent, never impersonate the owner)");
     }
     None
@@ -1063,6 +1078,8 @@ mod tests {
         assert!(is_one_way_shell("killall HiveIDE").is_some());
         assert!(is_one_way_shell("killall HiveIDE && open -g -a /Applications/Hive.app --args --background").is_none());
         assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to send msg'").is_some());
+        assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'").is_none());
+        assert!(is_one_way_shell("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"Bob\"'").is_some());
     }
 
     #[test]

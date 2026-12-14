@@ -384,7 +384,10 @@ impl Hive {
             return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));
         }
         if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
-            return Some(("delete_apple", format!("Delete an Apple {}. This removes it from your synced devices.", s(&a["action"]).trim_start_matches("delete_"))));
+            let act = s(&a["action"]);
+            let kind = act.trim().trim_start_matches("delete_");
+            let what = { let t = s(&a["title"]); if !t.is_empty() { format!(" '{t}'") } else { String::new() } };
+            return Some(("delete_apple", format!("Delete Apple {kind}{what} from your synced devices.")));
         }
         if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
             let cmd = s(&a["command"]);
@@ -393,8 +396,6 @@ impl Hive {
                 [" /", " ~", "$home", "..", "\"/", "'/"].iter().any(|p| low.contains(p))
             });
             let force_push = low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"));
-            let outbound_send = (low.contains("osascript") && (low.contains("messages") || low.contains("mail")) && low.contains("send"))
-                || low.contains("sendmail ");
             let mut effects = Vec::new();
             if let Some(start) = rm {
                 let target = cmd[start + 6..].split([';', '&', '|', '\n', '>', '<']).next().unwrap_or("").trim();
@@ -409,16 +410,12 @@ impl Hive {
             if low.contains("drop database") {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
-            if outbound_send {
-                effects.push("Send an outbound email or message (must clearly attribute the agent on the owner's behalf, never impersonate the owner). It may not be possible to recall it.".into());
-            }
             if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
-                if !outbound_send || !why.starts_with("outbound email") {
-                    effects.push(format!("{why}."));
-                }
+                effects.push(format!("{why}."));
             }
             if !effects.is_empty() {
-                return Some(("destructive_shell", effects.join(" ")));
+                let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
+                return Some(("destructive_shell", format!("{where_lbl}: {}", effects.join(" "))));
             }
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {

@@ -680,7 +680,11 @@ fn approval_explains_effects_and_keeps_the_full_script_in_details() {
     let approval = &ops::list_approvals(&hive, "pending")[0];
     assert_eq!(approval["detail"], cmd);
     let summary = s(&approval["summary"]);
-    assert!(summary.contains("$HOME/old clips") && summary.contains("Force-push") && !summary.contains("STUDIO"));
+    assert!(summary.contains("Run on Mac:") && summary.contains("$HOME/old clips") && summary.contains("Force-push") && !summary.contains("STUDIO"));
+    // Regression: read-only Mail AppleScript reading `sender of m` must NOT trigger outbound-send approval.
+    let read_mail = json!({"command":"osascript -e 'tell application \"Mail\" to return sender of first message of inbox'"});
+    let err = hive.tool_inner("mac_shell", &read_mail, 9, 0).unwrap_err();
+    assert!(!err.contains("Blocked one-way door"), "read-only Mail sender query falsely blocked: {err}");
 }
 
 #[test]

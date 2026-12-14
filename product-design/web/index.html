@@ -412,7 +412,7 @@ function approvals(list, board = false) {
     const title = esc(a.task_title || t?.title || a.target_app || 'Hive'), detail = a.detail || a.target_url || a.target_app;
     if (later.has(a.id)) return board ? `<div class="banner" data-id="${esc(a.id)}"><span>${title} · ${esc(harness(t))}</span><button class="btn" onclick="decide(this,'review')">Review</button></div>` : '';
     return `<div class="banner approval" data-id="${esc(a.id)}"><div>${badge(t || {})} <b>${title}</b><small>${rescue ? 'Needs you' : 'One-way door'}</small></div>
-      <div>${esc(a.summary)}</div>${detail ? `<details><summary>Details</summary><pre class="step-detail">${esc(detail)}</pre></details>` : ''}
+      <div>${esc(a.summary)}</div>${detail ? `<div style="margin:6px 0"><small style="display:block;color:var(--faint);margin-bottom:3px">${esc(a.tool ? `Exact action (${a.tool})` : 'Exact action')}</small><pre class="step-detail" style="margin:0;max-height:110px;overflow:auto">${esc(detail)}</pre></div>` : ''}
       <div class="acts">${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
       <button class="btn primary" onclick="decide(this,'approve')">${rescue ? 'Done' : 'Approve once'}</button>${!rescue && canAlwaysAllow(a) ? `<button class="btn" onclick="decide(this,'approve',true)">Always allow</button>` : ''}
       <button class="btn" onclick="decide(this,'deny')">Deny</button><button class="btn" onclick="decide(this,'later')">Later</button></div>
