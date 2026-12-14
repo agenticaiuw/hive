@@ -392,7 +392,8 @@ impl Hive {
         };
         let effort = {
             let e = s(&t["effort"]);
-            if !e.trim().is_empty() { e.trim().to_string() } else { s(&req_ctx["effort"]).trim().to_string() }
+            let raw = if !e.trim().is_empty() { e } else { s(&req_ctx["effort"]) };
+            if raw.trim().eq_ignore_ascii_case("default") { String::new() } else { raw.trim().to_string() }
         };
         let prov = {
             let p = s(&t["provider"]);
@@ -619,7 +620,7 @@ impl Hive {
         };
         let ((def_model, def_effort), kind) = (Self::model_for_engine(&eng, &s(&task["level"])), Self::worker_kind_for(&eng));
         let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
-        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
+        let effort = super::normalize_effort(&eng, &s(&task["effort"]), def_effort);
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0

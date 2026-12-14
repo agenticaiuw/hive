@@ -314,7 +314,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 import('./chat.js').then(({ attachments, sendsOnEnter }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor']);
+const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
 const STEPS = new Set(['tool-item', 'tool', 'gate', 'command']);
 const PENDING = ['open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
@@ -943,7 +943,7 @@ function renderHome() {
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '')
     + (checked.length ? `<div class="label">Done notes</div>${checked.slice(0, 20).map(noteRow).join('')}` : '') + '</details>';
-  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="newAgent(true)">+ Folder</button></div>'
+  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
     + (nNeeds || active.length ? '' : '<p class="empty-note">No active agents</p>') + digest);

@@ -39,6 +39,12 @@ fn chat_model_and_effort_selection_validates_provider_and_defaults() {
         chat_selection_with_models(&agy, &json!({"model":"claude-opus-5-5","effort":"xhigh"}), &parsed_agy).unwrap(),
         ("claude-opus-5-5-high".into(), "xhigh".into())
     );
+    let codex = Engine::Codex { cmd: String::new(), env: vec![] };
+    let claude = Engine::Claude { cmd: String::new(), env: vec![] };
+    assert_eq!(super::normalize_effort(&codex, "default", "medium"), "medium");
+    assert_eq!(super::normalize_effort(&codex, "ultra", "medium"), "max");
+    assert_eq!(super::normalize_effort(&claude, "ultra", "medium"), "max");
+    assert_eq!(super::normalize_effort(&agy, "ultra", "medium"), "ultra");
 
     let hive = mk(None);
     std::fs::create_dir_all(hive.state.join("codex")).unwrap();

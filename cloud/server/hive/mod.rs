@@ -215,31 +215,51 @@ fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<
     raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
 }
 
+pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> String {
+    let eff = match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "default" => fallback,
+        "fast" => "low",
+        "deep" => "high",
+        "none" => "none",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        "ultra" => "ultra",
+        _ => fallback,
+    };
+    match eng {
+        Engine::Codex { .. } => if eff == "ultra" { "max" } else { eff }.into(),
+        Engine::Claude { .. } => match eff { "ultra" => "max", "none" | "minimal" => "low", _ => eff }.into(),
+        Engine::Antigravity { .. } => match eff { "none" | "minimal" => "low", _ => eff }.into(),
+    }
+}
+
 pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
     let default = match eng {
         Engine::Codex { .. } => PLANNER_MODEL,
         Engine::Claude { .. } => CLAUDE_PLANNER,
         Engine::Antigravity { .. } => AGY_PLANNER,
     };
-    let effort = match context["effort"].as_str().unwrap_or("default") {
-        "default" | "" => default.1,
-        "fast" => "low",
-        "deep" => "high",
-        e @ ("low" | "medium" | "high" | "xhigh" | "ultra" | "max") => e,
-        _ => return Err("Unknown reasoning effort.".into()),
-    };
+    let raw_eff = context["effort"].as_str().unwrap_or("default");
+    if !matches!(raw_eff, "" | "default" | "fast" | "deep" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "max") {
+        return Err("Unknown reasoning effort.".into());
+    }
+    let effort = normalize_effort(eng, raw_eff, default.1);
     if matches!(eng, Engine::Antigravity { .. }) {
         let raw = context["model"].as_str().filter(|s| !s.is_empty());
         let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
-        let resolved = resolve_agy_model(raw_models, base, effort)
+        let resolved = resolve_agy_model(raw_models, base, &effort)
             .ok_or_else(|| format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)))?;
-        return Ok((resolved, effort.into()));
+        return Ok((resolved, effort));
     }
     let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
     if model != default.0 && !raw_models.iter().any(|m| m == model) {
         return Err(format!("Model '{model}' is not available for this provider."));
     }
-    Ok((model.into(), effort.into()))
+    Ok((model.into(), effort))
 }
 
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [

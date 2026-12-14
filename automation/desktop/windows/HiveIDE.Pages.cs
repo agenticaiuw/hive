@@ -326,13 +326,13 @@ public sealed partial class MainWindow {
         } finally { _flushingNotes = false; }
     }
 
-    // Agents: + New Agent / + Folder, what needs you (why and what it needs), what is running, and one quiet Digest line.
+    // Agents: + New Agent, what needs you (why and what it needs), what is running, and one quiet Digest line.
     private void RenderAgents() {
         int rank(TaskItem t) => t.Status switch { "needs" => 0, "working" => 1, "idle" or "open" or "queued" => 2, "done" => 3, _ => 4 };
         var sessions = BoardTasks.OrderByDescending(t => t.Updated).GroupBy(t => t.SessionKey).Select(g => g.MinBy(rank)!).ToLookup(rank);
         Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
         var add = Row(0, 18, 0, 0);
-        AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }), Quiet("+ Folder", () => AddProjectFolderAsync(true)));
+        AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }));
         _pageStack.Children.Add(add);
         if (NeedsCount > 0) {
             _pageStack.Children.Add(Section("Needs You"));

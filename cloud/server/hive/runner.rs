@@ -571,7 +571,7 @@ impl Hive {
             }
         }
         let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
-        let effort = { let e = s(&task["effort"]); if !e.trim().is_empty() { e.trim().to_string() } else { def_effort.to_string() } };
+        let effort = super::normalize_effort(&eng, &s(&task["effort"]), def_effort);
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;

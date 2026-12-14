@@ -143,7 +143,7 @@ public sealed partial class MainWindow : Window {
     private static readonly FontFamily Sans = LoadSans(), Mono = new("Cascadia Code, Consolas, Courier New");
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(660) };
     private static readonly HashSet<string> Pending = ["open", "queued", "idle"];
-    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "tool result", "monitor"];
+    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "tool result", "monitor", "context"];
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
     private const string ExtensionUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip";
@@ -861,8 +861,8 @@ public sealed partial class MainWindow : Window {
                 var body = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
                 var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
                 var ok = tid is > 0 ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = body }, 30)
-                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = body, provider = _provider, effort = _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "", node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" } }, 30)
-                    : await ApiAsync("POST", "/api/requests", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort, provider = _provider } }, 30);
+                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = body, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "", node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" } }, 30)
+                    : await ApiAsync("POST", "/api/requests", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort == "default" ? "" : _effort, provider = _provider } }, 30);
                 if (ok == null) throw new IOException("Can't reach Hive Server; your draft is saved.");
                 if (fresh && _direct && Num(ok, "id") is > 0 and var id) await OpenTaskAsync((int)id);
             }

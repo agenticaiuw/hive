@@ -486,7 +486,7 @@ struct Composer: View {
                     }.contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).disabled(!starting).help(starting ? "Attach a folder for direct coding" : folder)
                 if starting && !folder.isEmpty {
-                    Button { s.openHive() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
+                    Button { s.newAgent() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
                 }
             }
             .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26)

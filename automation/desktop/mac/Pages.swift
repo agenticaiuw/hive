@@ -311,7 +311,7 @@ struct HomeView: View {
     }
 }
 
-// Agents: + New Agent / + Folder, who needs you (why and what it needs), who is working, and finished work folded into one Digest line.
+// Agents: + New Agent, who needs you (why and what it needs), who is working, and finished work folded into one Digest line.
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
@@ -321,7 +321,6 @@ struct AgentsPage: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Start a new agent")
-                    Button("+ Folder") { s.addProjectFolder() }.buttonStyle(Pill()).help("Start a coding session in a folder")
                 }.padding(.horizontal, 4)
                 if !s.approvals.isEmpty || !needs.isEmpty {
                     SectionLabel(text: "Needs You")

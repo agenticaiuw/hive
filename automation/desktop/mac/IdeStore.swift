@@ -6,7 +6,7 @@ final class IdeStore: ObservableObject {
     static let shared = IdeStore()
     nonisolated static let pending: Set<String> = ["open", "queued", "idle"]
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle"]
-    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result", "monitor"]
+    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result", "monitor", "context"]
     @Published var searching = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
