@@ -1,5 +1,6 @@
 //! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Iroh P2P transport.
 pub mod api;
+pub mod cred;
 pub mod db;
 pub mod hive;
 mod vm;
@@ -7,7 +8,7 @@ pub use api::random;
 pub use hive::tools_schema as tools;
 pub use db::{memory, ops};
 pub use hive::planner;
-pub use vm::{cred, migrate, setup};
+pub use vm::{migrate, setup};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

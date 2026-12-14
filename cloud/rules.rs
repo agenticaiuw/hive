@@ -1005,6 +1005,62 @@ document.getElementById('ar').onclick=()=>window.hive?.action?.({{kind:'refresh_
     )
 }
 
+/// Default 4-track plan for the one-click "Learn About Me" Personal Knowledge Audit.
+pub fn personal_audit_plan() -> Value {
+    json!({
+        "title": "Learn About Me — Personal Knowledge Audit",
+        "steps": [
+            {"id": "browser_platforms", "title": "Explore browser & saved platforms", "detail": "Sign into saved websites via the encrypted vault and read open tabs, bookmarks, and active platforms (strictly read-only)", "enabled": true},
+            {"id": "local_workspace", "title": "Scan local projects, repos & notes", "detail": "Inspect active folders, git history, writing voice, tools, and Hive notes to map current goals and craft", "enabled": true},
+            {"id": "people_calendar", "title": "Map people, calendar & commitments", "detail": "Read Apple Calendar, Reminders, Contacts, and recent threads to map key people, schedules, and deadlines", "enabled": true},
+            {"id": "knowledge_synthesis", "title": "Synthesize personal knowledge base", "detail": "Distill durable facts, contacts, and site playbooks into Memory and publish a live Personal Profile Workspace", "enabled": true}
+        ]
+    })
+}
+
+/// Authoritative "Learn About Me" Personal Knowledge Audit prompt (single source of truth across Mac, Windows, and Web).
+pub fn personal_audit_prompt(plan: &Value) -> String {
+    let enabled: Vec<&str> = plan["steps"].as_array().into_iter().flatten()
+        .filter(|s| s["enabled"].as_bool().unwrap_or(true))
+        .filter_map(|s| s["id"].as_str()).collect();
+    let has = |id: &str| enabled.is_empty() || enabled.contains(&id);
+    let mut tracks = Vec::new();
+    if has("browser_platforms") {
+        tracks.push("1) Browser & Saved Platforms Explorer — call `type_password(kind=\"list\")` first to see every saved login site/username, inspect open browser tabs (`browser_tabs`), and proactively sign into saved platforms using `browser_type` for usernames and `type_password(kind=\"login\", site=..., username=..., tool=\"browser_type\", args='{\"tab\":T,\"i\":N,\"enter\":true}')` (plus `mac_input(action=\"authenticate\")` for macOS system prompts, or `phone_*` if 2FA appears). Read profiles, bookmarks, active dashboards, courses, repos, and messages — STRICTLY READ-ONLY (never post, send, comment, like, purchase, or modify account settings).");
+    }
+    if has("local_workspace") {
+        tracks.push("2) Local Workspace, Repos & Notes Analyst — inspect the owner's local home/project directories, recent git history, tools/stack, Hive notes, and existing `memory`/`objects` to map active projects, goals, strengths, and communication style.");
+    }
+    if has("people_calendar") {
+        tracks.push("3) People, Calendar & Commitments Mapper — use `mac_apple` (Calendar, Reminders, Contacts) and read-only inbox inspection to map key collaborators, organizations, recurring routines, and upcoming deadlines.");
+    }
+    if has("knowledge_synthesis") {
+        tracks.push("4) Knowledge Base Synthesizer — deduplicate and persist durable owner facts (`memory(action=\"save_profile\")`), key contacts (`memory(action=\"save_contact\")`), verified site navigation/login playbooks (`memory(action=\"save_playbook\")`), and structured dossiers (`objects(action=\"put\", kind=\"person_profile\")`). NEVER store passwords, tokens, keys, or payment numbers in memory or objects.");
+    }
+    let focus = plan["focus"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .map(|f| format!("\nOwner focus note: {f}\n")).unwrap_or_default();
+    format!(
+        "Learn About Me — Personal Knowledge Audit\nBuild a comprehensive, deeply accurate personal knowledge base about the owner so every future Hive agent understands who they are, what they care about, who they work with, and how they operate.{focus}\n\nPhase 1 — Parallel Discovery (MANDATORY): Immediately spawn parallel subagents (same model & effort) across all enabled tracks below:\n{}\n\nPhase 2 — Strict Safety & Privacy Rules:\n- External websites and accounts are STRICTLY READ-ONLY (sign in via the encrypted vault and read; NEVER send messages, post, delete, purchase, or alter settings).\n- NEVER print, copy, or store passwords, API keys, tokens, or payment details into Memory, Objects, or Workspace HTML.\n\nPhase 3 — Live Personal Profile Workspace:\n- Immediately publish and continuously refresh an interactive Personal Profile Workspace (`ui(action=\"task_view\")`) organized by Identity & Goals, Active Projects, Key People, Platforms & Routines, and Preferences — with click-to-inspect evidence and one-click buttons so the owner can correct or expand any section.",
+        tracks.join("\n")
+    )
+}
+
+/// Immediate interactive Workspace HTML rendered when a "Learn About Me" Personal Knowledge Audit starts.
+pub fn render_personal_audit_workspace_html(plan: &Value) -> String {
+    let steps: Vec<Value> = plan["steps"].as_array().cloned().unwrap_or_else(|| personal_audit_plan()["steps"].as_array().cloned().unwrap_or_default())
+        .into_iter().filter(|st| st["enabled"].as_bool().unwrap_or(true)).collect();
+    let count = steps.len();
+    let init = serde_json::to_string(&json!({"steps": steps})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    format!(
+        r#"<div class="hive-kpis"><div class="hive-kpi"><b>{count}</b><small>Discovery tracks</small></div><div class="hive-kpi"><b>Read-only</b><small>External accounts</small></div><div class="hive-kpi"><b>Vault</b><small>Blind login active</small></div><div class="hive-kpi"><b>Live</b><small>Knowledge sync</small></div></div>
+<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><strong>Personal Knowledge Audit</strong><button class="btn" id="pr" type="button">Refresh profile</button></div><div id="ps" class="hive-matrix"></div></div><div class="hive-inspector" id="pi"><strong>Learning about you</strong><p style="font-size:12.5px;color:var(--muted);margin-top:6px">Click any discovery track to steer or focus the agents. Durable facts, people, and routines will populate here live.</p></div></div>
+<script>const P={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),I=document.getElementById('pi'),el=document.getElementById('ps');
+el.innerHTML=P.steps.map((s,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(s.title)}}</span><small style="color:var(--honey)">Active</small></button>`).join('');
+el.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const s=P.steps[+b.dataset.i];I.innerHTML=`<strong>${{E(s.title)}}</strong><p style="font-size:12.5px;color:var(--muted);margin:8px 0 12px">${{E(s.detail)}}</p><button class="btn primary" id="pg" type="button">Focus this track</button>`;I.querySelector('#pg').onclick=()=>window.hive?.action?.({{kind:'focus_track',track:s.id,prompt:`Prioritize personal discovery track "${{s.title}}" and refresh the Personal Profile Workspace.`}});}};
+document.getElementById('pr').onclick=()=>window.hive?.action?.({{kind:'refresh_profile',prompt:'Refresh the Personal Profile Workspace now with all discovered profile facts, projects, people, and routines.'}});</script>"#
+    )
+}
+
 pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
     let mut files = Vec::new();
     let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
@@ -1372,6 +1428,9 @@ mod tests {
         assert_eq!(plan["steps"].as_array().map(Vec::len), Some(6));
         let p = audit_session_prompt(&plan);
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
+        let pa = personal_audit_plan();
+        let pap = personal_audit_prompt(&pa);
+        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("STRICTLY READ-ONLY") && render_personal_audit_workspace_html(&pa).contains("Personal Knowledge Audit"));
         let projs = vec![("hive".into(), "/Users/you/hive".into()), ("omni_codec".into(), "/Users/you/omni_codec".into())];
         let aliases = vec![("/Users/you/image_compression".into(), "/Users/you/omni_codec".into())];
         assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/you/hive");

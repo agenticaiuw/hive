@@ -515,8 +515,20 @@ impl Hive {
     }
 
     pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
+        let pa_plan = if b["personal_audit"].is_object() {
+            let mut p = hive_protocol::rules::personal_audit_plan();
+            if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
+            if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
+            Some(p)
+        } else if b["personal_audit"].as_bool() == Some(true) {
+            Some(hive_protocol::rules::personal_audit_plan())
+        } else {
+            None
+        };
         let prompt = if b["audit_plan"].is_object() {
             hive_protocol::rules::audit_session_prompt(&b["audit_plan"])
+        } else if let Some(ref pa) = pa_plan {
+            hive_protocol::rules::personal_audit_prompt(pa)
         } else {
             let p = s(&b["prompt"]);
             if p.trim().is_empty() { s(&b["text"]) } else { p }
@@ -532,6 +544,14 @@ impl Hive {
         let title = { let t = s(&b["title"]); if t.trim().is_empty() { short(prompt.lines().next().unwrap_or(&prompt).trim(), 72) } else { t.trim().into() } };
         let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else if let Some(ref pr) = parent_row { list(&pr["nodes"]) } else { vec!["vm".into()] };
         if nodes.is_empty() { nodes.push("vm".into()); }
+        if pa_plan.is_some() {
+            for r in self.db.all("select distinct kind from nodes order by seen desc", &[]) {
+                let k = s(&r["kind"]);
+                if matches!(k.as_str(), "browser" | "mac" | "windows" | "phone") && !nodes.iter().any(|n| n == &k) {
+                    nodes.push(k);
+                }
+            }
+        }
         let dev_node = { let n = s(&b["node"]); if !n.trim().is_empty() { n } else { s(&parent_ctx["edit_on_device"]) } };
         let transferred = b["workspace_transferred"].as_bool().unwrap_or(false);
         let on_device = !transferred && !folder.is_empty() && matches!(dev_node.as_str(), "mac" | "windows")
@@ -548,6 +568,7 @@ impl Hive {
         let delay_msg = (delay_mins > 0).then(|| format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)"));
         let tid = self.add_task(rid, &json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": if delay_mins > 0 { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()}));
         if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
+        else if let Some(ref pa) = pa_plan { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa); }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(msg) = delay_msg {
             self.log(0, tid, 0, "hive", &msg);

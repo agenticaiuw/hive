@@ -542,12 +542,20 @@ impl Hive {
             "memory" => return ops::memory(self, a).map(|v| json!(v.to_string())),
             "objects" => return self.run_objects_tool(a).map(|v| json!(v)),
             "type_password" => {
-                let kind = match s(&a["kind"]).trim().to_ascii_lowercase().as_str() {
+                let kind_raw = s(&a["kind"]).trim().to_ascii_lowercase();
+                let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
+                if kind_raw == "list" || (kind_raw.is_empty() && site.eq_ignore_ascii_case("list") && tool.is_empty()) {
+                    let items = crate::cred::list_safe()?;
+                    return Ok(json!({
+                        "credentials": items,
+                        "note": "Secrets are never shown. Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{\"tab\":T,\"i\":N,\"enter\":true}')."
+                    }));
+                }
+                let kind = match kind_raw.as_str() {
                     "" | "login" => "login",
                     "card" => "card",
-                    o => return Err(format!("kind must be 'login' or 'card', got '{o}'")),
+                    o => return Err(format!("kind must be 'list', 'login', or 'card', got '{o}'")),
                 };
-                let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
                 if kind == "card" && field.trim().is_empty() {
                     return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
                 }
@@ -676,6 +684,9 @@ impl Hive {
             if name == "browser_type_password" {
                 safe["tab"] = a["tab"].clone();
                 safe["i"] = a["i"].clone();
+                if a["enter"].is_boolean() {
+                    safe["enter"] = a["enter"].clone();
+                }
             }
             safe
         } else {
@@ -687,6 +698,7 @@ impl Hive {
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
         let mut r = self.call_node(&node, name, &args, agent, secs)?;
         if name == "browser_open" && r["error"].is_null() {
+            let mut extras = Vec::new();
             let pbs = crate::memory::playbooks_for_host(&self.db, &s(&a["url"]));
             let hint = crate::memory::format_playbooks_hint(&pbs);
             if !hint.is_empty() {
@@ -695,9 +707,22 @@ impl Hive {
                         self.db.run("update memory set uses=uses+1 where id=? and tier='playbook'", args!(pid));
                     }
                 }
+                extras.push(hint);
+            }
+            let saved = crate::cred::matching_logins(&s(&a["url"]));
+            if !saved.is_empty() {
+                let list = saved
+                    .iter()
+                    .map(|(h, u)| if u.is_empty() { h.clone() } else { format!("{h} ({u})") })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                extras.push(format!("Saved vault login(s) for this site: {list}. If sign-in is needed, fill the username with browser_type and blind-fill the password with type_password(kind=\"login\", site=\"...\", username=\"...\", tool=\"browser_type\", args='{{\"tab\":T,\"i\":N,\"enter\":true}}')."));
+            }
+            if !extras.is_empty() {
                 r["text"] = json!(format!(
-                    "{}\n\n{hint}",
-                    r["text"].as_str().map(String::from).unwrap_or_else(|| r.to_string())
+                    "{}\n\n{}",
+                    r["text"].as_str().map(String::from).unwrap_or_else(|| r.to_string()),
+                    extras.join("\n\n")
                 ));
             }
         }
@@ -818,7 +843,7 @@ pub mod schema {
             ui_tool(),
         ];
         if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
-            t.push(tool("type_password", "Blind-type vault login or confirmed card (confirmed=true).", json!({"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON"),"kind":s("login|card"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &["site", "username", "tool", "args"]));
+            t.push(tool("type_password", "List saved login sites/usernames (kind='list', never reveals secrets), blind-type a vault login (kind='login'), or blind-type a confirmed card (kind='card', confirmed=true).", json!({"kind":s("list|login|card"),"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON e.g. {\"tab\":1,\"i\":4,\"enter\":true}"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &[]));
         }
         if has("browser") {
             t.push(tool("browser_devices", "List browser devices.", json!({}), &[]));

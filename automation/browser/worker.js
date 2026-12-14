@@ -234,18 +234,27 @@ const RUN = {
     }
     return `Typed. The field now shows ${JSON.stringify(shown().slice(0, 200))}.`;
   }, [i, text, !!enter]),
-  browser_type_password: async ({ tab, i, site, password, credential_error }) => {
+  browser_type_password: async ({ tab, i, site, password, enter, credential_error }) => {
     if (credential_error) throw new Error(credential_error);
     if (typeof password !== 'string') throw new Error('No saved password was delivered.');
-    return inTab(tab, (i, site, password) => {
-      let exp; try { exp = new URL(site.includes('://') ? site : `https://${site}`).hostname.toLowerCase(); } catch { throw new Error('Invalid login site.'); }
-      if (!['https:', 'http:'].includes(location.protocol) || location.hostname.toLowerCase() !== exp) throw new Error('The tab is not on the requested login site.');
+    return inTab(tab, (i, site, password, enter) => {
+      const psl2 = new Set(['co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.jp', 'ne.jp', 'or.jp', 'com.au', 'net.au', 'org.au', 'com.cn', 'com.br', 'co.in', 'co.nz', 'com.tw', 'com.hk', 'com.sg', 'co.kr', 'com.mx', 'com.za', 'co.za']);
+      const norm = (h) => h.toLowerCase().replace(/^www\./, '');
+      let exp; try { exp = norm(new URL(site.includes('://') ? site : `https://${site}`).hostname); } catch { throw new Error('Invalid login site.'); }
+      const cur = norm(location.hostname);
+      const okHost = cur === exp || (exp.split('.').length === 2 && !psl2.has(exp) && cur.endsWith(`.${exp}`));
+      if (!['https:', 'http:'].includes(location.protocol) || !okHost) throw new Error(`The tab (${cur}) is not on the requested login site (${exp}).`);
       const el = document.querySelector(`[data-hive="${i}"]`);
       if (!(el instanceof HTMLInputElement) || el.type !== 'password') throw new Error('Read the page again and select a password field.');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, password);
-      el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(typeof InputEvent === 'function' ? new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }) : new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      if (enter) {
+        const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; };
+        const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit();
+      }
       return 'Filled the saved password.';
-    }, [i, site, password]);
+    }, [i, site, password, !!enter]);
   },
   browser_js: async ({ tab, code }) => { const v = await runJs(tab, code); return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1); },
   browser_screenshot: async ({ tab }) => {

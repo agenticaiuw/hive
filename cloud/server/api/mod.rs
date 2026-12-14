@@ -896,6 +896,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
+        ("GET", ["api", "credentials"]) => ok_or(crate::cred::list_safe().map(|c| json!({"credentials": c})), 500),
+        ("POST", ["api", "credentials"]) => ok_or(crate::cred::add_login(&s(&b["site"]), &s(&b["username"]), &s(&b["password"])).map(|c| json!({"ok": true, "credential": c})), 400),
+        ("DELETE", ["api", "credentials"]) => {
+            let site = if !req.q("site").is_empty() { req.q("site").to_string() } else { s(&b["site"]) };
+            let user = if !req.q("username").is_empty() { req.q("username").to_string() } else { s(&b["username"]) };
+            ok_or(crate::cred::remove_login(&site, &user).map(|removed| json!({"ok": true, "removed": removed})), 400)
+        }
         ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
         ("POST", ["api", "files"]) => {
             // JSON/base64 also works over the browser extension's string-only P2P transport.

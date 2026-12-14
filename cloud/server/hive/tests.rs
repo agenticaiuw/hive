@@ -836,4 +836,15 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --dry-run origin main"})), None);
     let fp = Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --force origin main"}));
     assert!(fp.as_ref().is_some_and(|(a, _)| *a == "destructive_shell"), "got: {fp:?}");
+
+    // "Learn About Me" personal audit auto-attaches paired browser/desktop/phone nodes and publishes an immediate Workspace.
+    for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
+        hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
+    }
+    let pa = hive.start_direct_session(&json!({"personal_audit": {"focus": "focus on research & classes"}})).unwrap();
+    let parow = hive.db.get("select nodes, quote, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
+    let panodes = s(&parow["nodes"]);
+    assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
+    assert!(s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["view_html"]).contains("Personal Knowledge Audit") && parow["view_rev"].as_i64() == Some(1));
 }

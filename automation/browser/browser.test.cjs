@@ -339,3 +339,42 @@ test('clipPage & saveIdeaClip generalize across feeds, video timestamps, selecti
   assert.equal(store.ideaClipQueue.length, 0);
   assert.equal(posted.length, 2);
 });
+
+test('browser_type_password matches www and apex subdomains safely, rejects spoofs/sub-subdomains, and supports optional enter', async () => {
+  const runPw = async (hostname, site, enter = false) => {
+    let submitted = false, events = [];
+    class FakeInput {
+      constructor() { this.type = 'password'; this._v = ''; this.form = { requestSubmit: () => { submitted = true; } }; }
+      get value() { return this._v; }
+      set value(v) { this._v = v; }
+      dispatchEvent(ev) { events.push(ev.type); return true; }
+    }
+    const input = new FakeInput();
+    const h = workerCtx({
+      scripting: {
+        executeScript: async ({ func, args }) => [{
+          result: vm.runInNewContext(`(${func.toString()})`, {
+            URL,
+            location: { protocol: 'https:', hostname },
+            document: { querySelector: () => input },
+            HTMLInputElement: FakeInput,
+            Event: class { constructor(type) { this.type = type; } },
+            InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } },
+            KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } },
+          })(...args),
+        }],
+      },
+    }).RUN;
+    const msg = await h.browser_type_password({ tab: 1, i: 3, site, password: 's3cr3t', enter });
+    return { msg, value: input.value, submitted, events };
+  };
+  const ok1 = await runPw('accounts.google.com', 'google.com', true);
+  assert.equal(ok1.value, 's3cr3t');
+  assert.equal(ok1.submitted, true);
+  assert.ok(ok1.events.includes('input') && ok1.events.includes('change'));
+  assert.equal((await runPw('www.github.com', 'github.com')).value, 's3cr3t');
+  await assert.rejects(() => runPw('evilgoogle.com', 'google.com'), /not on the requested login site/);
+  await assert.rejects(() => runPw('bank.co.uk', 'co.uk'), /not on the requested login site/);
+  await assert.rejects(() => runPw('evil.login.example.com', 'login.example.com'), /not on the requested login site/);
+  await assert.rejects(() => runPw('example.com', 'login.example.com'), /not on the requested login site/);
+});
