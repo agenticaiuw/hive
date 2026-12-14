@@ -407,7 +407,7 @@ public sealed partial class MainWindow : Window {
     }
     private static long Num(JsonNode? n, string key) => Val(n?[key]);
 
-    private Task RefreshAllAsync() => Task.WhenAll(RefreshProvidersAsync(), RefreshStateAsync(), RefreshChatAsync(), InFolder ? RefreshWorkspaceAsync() : Task.CompletedTask);
+    private Task RefreshAllAsync() => Task.WhenAll(RefreshProvidersAsync(), RefreshStateAsync(), RefreshChatAsync());
 
     private void ApplyAccounts(JsonNode? node) {
         if (node is not JsonObject || node["accounts"] is not JsonArray arr) return;
@@ -567,8 +567,7 @@ public sealed partial class MainWindow : Window {
                 _boardSig = boardSig; RenderHeader(); RenderNeeds();
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
-            var auditSig = _auditFindings == null ? "none" : string.Join(",", _auditFindings.Select(f => f.Badge + f.Location + f.Detail));
-            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{_auditingIntent}|{auditSig}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.RefsKey}"),
                 "knowledge" => _facts.Select(x => x.Key + x.Value).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}")),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
