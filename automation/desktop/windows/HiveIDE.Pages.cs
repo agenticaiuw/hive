@@ -397,13 +397,55 @@ public sealed partial class MainWindow {
             return info.Length > 0 ? $"{head} — {info}" : head;
         } catch { return raw.Length > 0 ? $"Subagent · {raw}" : ""; }
     }
+    private string? _openSubId;
+    private List<ChatEntry> _openSubLog = [];
+    private static (string, string) FormatFilesStep(string text) {
+        static string Tail(string p) { var s = p.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries); return s.Length >= 2 ? $"{s[^2]}/{s[^1]}" : s.LastOrDefault() ?? p; }
+        if (text.StartsWith('{')) try {
+            if (JsonNode.Parse(text) is JsonObject o) {
+                if (o["changes"] is JsonArray arr && arr.Count > 0) {
+                    var labels = new List<string>(); var paths = new List<string>();
+                    foreach (var ch in arr.Take(6)) {
+                        var p = Str(ch, "path"); if (p.Length == 0) continue;
+                        var v = Str(ch, "kind").ToLowerInvariant() switch { "add" or "create" => "Created", "delete" or "remove" => "Deleted", "move" or "rename" => "Moved", _ => "Updated" };
+                        labels.Add($"{v} {Tail(p)}"); paths.Add(p);
+                    }
+                    return (labels.Count > 0 ? string.Join(", ", labels) + (arr.Count > 6 ? $" (+{arr.Count - 6} more)" : "") : "", string.Join("\n", paths));
+                }
+                var sp = Str(o, "path") is { Length: > 0 } p1 ? p1 : Str(o, "file_path");
+                return sp.Length > 0 ? ($"Updated {Tail(sp)}", sp) : ("", "");
+            }
+        } catch { }
+        var first = text.Split('\n')[0].Trim();
+        return first.StartsWith('/') || first.StartsWith('~') ? ($"Updated {Tail(first)}", first) : (first.Length > 130 ? first[..130] : first, "");
+    }
+    private async Task UpdateTaskConfigAsync(int tid, string? provider = null, string? model = null, string? effort = null) {
+        var body = new Dictionary<string, object>();
+        if (!string.IsNullOrEmpty(provider)) body["provider"] = provider;
+        if (model != null) body["model"] = model;
+        if (effort != null) body["effort"] = effort;
+        if (body.Count == 0) return;
+        if (await ApiAsync("POST", $"/api/tasks/{tid}/config", body, 15) is JsonObject r) {
+            SetStatus("Updated — applies on next turn");
+            await RefreshStateAsync(); UpdateOptions();
+        }
+    }
     private void UpdateSubagents(int tid, JsonArray arr) {
         if (_selectedChat != tid) return;
-        var next = arr.Select(x => new SubagentItem(Str(x, "id"), Str(x, "kind"), (int)Num(x, "task_id"), Str(x, "name"), Str(x, "status"), Str(x, "prompt"), Str(x, "summary"), Str(x, "device"), Num(x, "updated"))).ToList();
-        var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Status}:{x.Summary}"));
+        var next = arr.Select(x => new SubagentItem(Str(x, "id"), Str(x, "kind"), (int)Num(x, "task_id"), Str(x, "name"), Str(x, "status"), Str(x, "prompt"), Str(x, "summary"), Str(x, "device"), Num(x, "updated"), Str(x, "model"), Str(x, "effort"), Flag(x, "has_history"))).ToList();
+        var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Status}:{x.Summary}:{x.Model}:{x.Effort}"));
         if (sig == _subSig) return;
         _subSig = sig; _subagents.Clear(); _subagents.AddRange(next);
-        if (_page == "chat" && _dashboard) RenderChat(false);
+        if (_page == "chat") RenderChat(false);
+    }
+    private async Task OpenSubagentHistoryAsync(SubagentItem sub) {
+        if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
+        if (_openSubId == sub.Id) { _openSubId = null; _openSubLog = []; RenderChat(false); return; }
+        if (_selectedChat is not { } tid || tid <= 0) return;
+        _openSubId = sub.Id; _openSubLog = []; RenderChat(false);
+        if (await ApiAsync("GET", $"/api/tasks/{tid}/subagent/{Uri.EscapeDataString(sub.Id)}", null, 30) is JsonObject resp && resp["log"] is JsonArray arr && _openSubId == sub.Id) {
+            _openSubLog = Entries(arr, true); RenderChat(false);
+        }
     }
     private async Task CheckInSubagentAsync(SubagentItem sub) {
         if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
@@ -418,9 +460,19 @@ public sealed partial class MainWindow {
         foreach (var sub in _subagents) {
             if (rows.Children.Count > 0) rows.Children.Add(Hair());
             var info = sub.Summary.Length > 0 ? sub.Summary : sub.Prompt;
-            var btn = Pill(sub.Kind == "child_task" ? "Open ›" : "Check in", () => CheckInSubagentAsync(sub));
-            var hdr = $"{(sub.Name.Length > 0 ? sub.Name : "Subagent")}{(sub.Status.Length > 0 ? $" · {sub.Status}" : "")}{(sub.Device.Length > 0 ? $" · {sub.Device}" : "")}";
-            rows.Children.Add(Listing(hdr, info, btn));
+            var acts = Row();
+            var hbtn = Pill(sub.Kind == "child_task" ? "Open ›" : (_openSubId == sub.Id ? "Hide" : "History ›"), () => OpenSubagentHistoryAsync(sub));
+            acts.Children.Add(hbtn);
+            if (sub.Kind != "child_task") { var cbtn = Pill("Check in", () => CheckInSubagentAsync(sub)); cbtn.Margin = new(6, 0, 0, 0); acts.Children.Add(cbtn); }
+            var spec = string.Join(" · ", new[] { sub.Model, sub.Effort == "xhigh" ? "Extra high" : sub.Effort }.Where(x => x.Length > 0));
+            var hdr = string.Join(" · ", new[] { sub.Name.Length > 0 ? sub.Name : "Subagent", sub.Status, spec, sub.Device }.Where(x => x.Length > 0));
+            rows.Children.Add(Listing(hdr, info, acts));
+            if (_openSubId == sub.Id) {
+                var box = new StackPanel { Margin = new(14, 0, 14, 10) };
+                if (_openSubLog.Count == 0) box.Children.Add(Lbl("Loading subagent history…", Faint, 12));
+                else foreach (var e in _openSubLog.TakeLast(40)) box.Children.Add(Lbl($"{(e.Who == "owner" ? "Prompt" : e.Who == "tool" ? "Step" : sub.Name)}: {(e.Text.Length > 260 ? e.Text[..260] + "…" : e.Text)}", e.Who == "tool" ? Faint : Muted, 12, m: new(0, 2, 0, 2)));
+                rows.Children.Add(box);
+            }
         }
         _chatStack.Children.Add(CardBox(rows));
     }

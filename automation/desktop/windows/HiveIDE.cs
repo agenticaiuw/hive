@@ -39,7 +39,7 @@ sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "") {
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
@@ -100,7 +100,7 @@ sealed record ApprovalItem(string Id, int Task, string Tool, string Action, stri
     public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "install_addon" or "rescue"));
 }
 sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "");
-sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated);
+sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false);
 sealed record NoteItem(int Id, string Scope, string Status, string Text, int TaskId, long RequestId, long Updated);
 sealed record NoteQueueOp(string Op, int Id, string Text, string Scope, long Updated);
 sealed record ObjectKindCount(string Kind, int Count);
@@ -314,7 +314,7 @@ public sealed partial class MainWindow : Window {
     }
 
     // Where you are.
-    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _direct = false; _auditPlan = null; }
+    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _openSubId = null; _openSubLog = []; _direct = false; _auditPlan = null; }
     private Task OpenHiveAsync() => OpenHomeAsync(true);
     private Task OpenHomeAsync(bool board, bool direct = false) {
         _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _dashboard = board;
@@ -474,7 +474,8 @@ public sealed partial class MainWindow : Window {
             Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
-            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"));
+            string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"));
     }
 
     private static ObjectItem ParseObjItem(JsonNode? n) {
@@ -628,6 +629,11 @@ public sealed partial class MainWindow : Window {
             if (who == "subagent") {
                 var subLine = FormatSubagentLog(text);
                 if (subLine.Length > 0) list.Add(new("subagent", subLine));
+                continue;
+            }
+            if (who == "files") {
+                var (fl, fd) = FormatFilesStep(text);
+                if (fl.Length > 0) list.Add(new("tool", fl, 0, "", fd));
                 continue;
             }
             if (who is not ("tool-item" or "tool" or "gate" or "image" or "command")) {
@@ -1136,6 +1142,7 @@ public sealed partial class MainWindow : Window {
             if (list.Children.Count > 0) _chatStack.Children.Add(CardBox(list));
             return;
         }
+        if (!_dashboard && _selectedChat is > 0 && _subagents.Count > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } subOwner) RenderSubagents(subOwner);
         for (int i = 0; i < _log.Count; i++) {
             if (_log[i].Who != "tool") { _chatStack.Children.Add(Message(_log[i])); continue; }
             int start = i; while (i + 1 < _log.Count && _log[i + 1].Who == "tool") i++;
@@ -1247,26 +1254,36 @@ public sealed partial class MainWindow : Window {
             var b = Plain(line, () => { pick(); _menu.IsOpen = false; UpdateOptions(); return Task.CompletedTask; }, pad: new(10, 6, 14, 6)); AutomationProperties.SetName(b, text); s.Children.Add(b);
         }
         void gap() => s.Children.Add(new Border { Height = 1, Background = Line, Margin = new(4, 5, 4, 5) });
+        var activeTask = _selectedChat is > 0 ? _tasks.FirstOrDefault(x => x.Id == _selectedChat) : null;
+        var curProv = activeTask?.Provider is { Length: > 0 } ap ? ap : _provider;
+        var curEff = activeTask?.AgentEffort is { Length: > 0 } ae && ae != "default" ? ae : _effort;
         if (_selectedChat is not < 0) {
             s.Children.Add(Lbl("AI", Faint, 11.5, true, new(10, 6, 10, 3)));
             var ready = _providers.Where(x => x.SignedIn).ToList();
-            foreach (var p in ready.Count > 0 ? ready : _providers) item(p.Label, p.Id == _provider, () => _provider = p.Id);
+            foreach (var p in ready.Count > 0 ? ready : _providers) item(p.Label, p.Id == curProv, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, provider: p.Id); else _provider = p.Id; });
             gap();
         }
         item("Plan first", _mode == "plan", () => _mode = _mode == "plan" ? "build" : "plan");
         gap();
         s.Children.Add(Lbl("Effort", Faint, 11.5, true, new(10, 4, 10, 3)));
-        foreach (var (id, label) in new[] { ("fast", "Fast"), ("default", "Default"), ("deep", "Deep") }) item(label, _effort == id, () => _effort = id);
+        foreach (var (id, label) in new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"), ("ultra", "Ultra") })
+            item(label, curEff == id, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, effort: id); else _effort = id; });
         _menu.Child = new Border { Background = Card, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(12), Padding = new(6), Child = s };
         _menu.PlacementTarget = _optionsBtn; _menu.IsOpen = true;
         return Task.CompletedTask;
     }
 
     private void UpdateOptions() {
+        var activeTask = _selectedChat is > 0 ? _tasks.FirstOrDefault(x => x.Id == _selectedChat) : null;
+        var curProv = activeTask?.Provider is { Length: > 0 } ap ? ap : _provider;
+        var curModel = activeTask?.AgentModel ?? "";
+        var curEff = activeTask?.AgentEffort is { Length: > 0 } ae && ae != "default" ? ae : _effort;
         var parts = new List<string>();
-        if (_providers.FirstOrDefault(x => x.Id == _provider) is { } ai) parts.Add(ai.Label);
+        if (_providers.FirstOrDefault(x => x.Id == curProv) is { } ai) parts.Add(ai.Label);
+        else if (curProv.Length > 0) parts.Add(char.ToUpperInvariant(curProv[0]) + curProv[1..]);
+        if (curModel.Length > 0) parts.Add(curModel);
         if (_mode == "plan") parts.Add("Plan");
-        if (_effort != "default") parts.Add(char.ToUpperInvariant(_effort[0]) + _effort[1..]);
+        if (curEff != "default" && curEff.Length > 0) parts.Add(curEff == "xhigh" ? "Extra high" : char.ToUpperInvariant(curEff[0]) + curEff[1..]);
         _optSummary.Text = string.Join(" · ", parts);
     }
 

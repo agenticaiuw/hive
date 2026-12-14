@@ -295,7 +295,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   <form id="ask">
     <div id="need" hidden></div>
     <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
-      <select id="provider" aria-label="Provider"><option value="">Provider</option></select><select id="effort" aria-label="Effort"><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select><select id="model" aria-label="Model"><option value="">Model</option></select>
+      <select id="provider" aria-label="Provider"><option value="">Provider</option></select><select id="effort" aria-label="Effort"><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select><select id="model" aria-label="Model"><option value="">Model</option></select>
     </div><input id="files" type="file" multiple hidden>
     <div class="box">
       <button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button>
@@ -314,7 +314,7 @@ import('./chat.js').then(({ attachments, sendsOnEnter }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
-const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent']);
+const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent', 'files']);
 const PENDING = ['open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
 const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
@@ -333,7 +333,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -354,7 +354,7 @@ const badge = t => `<i class="pill">${esc(harness(t))}</i>${t.device ? `<i class
 
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
-  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; subagents = []; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
+  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; subagents = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = 0; gen++;
   panes[id] = freshAgent ? 'chat' : mode;
   $('#dash').classList.remove('ready');
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); await refresh(true);
@@ -392,7 +392,8 @@ function renderTop() {
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
   const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
-  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !isHome; $('#notes-app').hidden = !onHome(); $('#view').hidden = onHome();
+  $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !(isHome || chat); $('#s-folder').hidden = $('#audit-btn').hidden = !!chat; $('#notes-app').hidden = !onHome(); $('#view').hidden = onHome();
+  if (chat && t) syncTaskPickers(t);
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
   for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules');
@@ -456,6 +457,19 @@ function stepInfo(r) {
     const v = JSON.parse(r.text), nm = v.name || 'Subagent', st = v.status ? ` · ${v.status}` : '';
     return { key: v.id || null, label: `Subagent · ${nm}${st}`, detail: [v.prompt, v.summary].filter(Boolean).join('\n\n') };
   } catch {}
+  if (r.who === 'files') {
+    const tail = p => { const a = String(p || '').split(/[\\/]/).filter(Boolean); return a.length >= 2 ? `${a.at(-2)}/${a.at(-1)}` : a.at(-1) || ''; };
+    try {
+      const v = JSON.parse(r.text);
+      if (Array.isArray(v.changes) && v.changes.length) {
+        const verb = k => ({ add: 'Created', create: 'Created', delete: 'Deleted', remove: 'Deleted', move: 'Moved' }[String(k || '').toLowerCase()] || 'Updated');
+        return { key: v.id || null, label: v.changes.slice(0, 6).map(c => `${verb(c.kind)} ${tail(c.path)}`).join(', ') + (v.changes.length > 6 ? ` (+${v.changes.length - 6} more)` : ''), detail: v.changes.map(c => c.path).filter(Boolean).join('\n') };
+      }
+      if (v.path || v.file_path) return { key: null, label: `Updated ${tail(v.path || v.file_path)}`, detail: v.path || v.file_path };
+    } catch {}
+    const line = String(r.text || '').trim().split('\n')[0];
+    return { key: null, label: /^[\/~]/.test(line) ? `Updated ${tail(line)}` : line.slice(0, 140), detail: /^[\/~]/.test(line) ? line : '' };
+  }
   if (r.who === 'command') {
     const [first = '', ...rest] = String(r.text || '').split('\n');
     return { key: null, label: first.trim().slice(0, 130), detail: rest.join('\n').trim().slice(0, 800) };
@@ -524,7 +538,7 @@ function message(r) {
 
 function renderChat(stick) {
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  let html = list.map(message).join('');
+  let html = (chat ? subagentsHtml() : '') + list.map(message).join('');
   const waiting = chat ? task()?.status === 'working' : !!state.planning;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting) {
@@ -992,6 +1006,14 @@ async function endTasks(btn, tasks, outcome) {
   catch (e) { note(e.message); }
   finally { await tick(); btn.disabled = false; if (btn.type === 'checkbox') btn.checked = btn.defaultChecked; }
 }
+function subagentsHtml() {
+  if (!subagents.length) return '';
+  const hist = openSub ? `<div class="card" style="padding:12px 14px;margin-top:8px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><b>${esc(openSub.name || 'Subagent')} · History</b><button type="button" class="x end" onclick="closeSubHistory()" aria-label="Close">✕</button></div>${openSub.loading ? '<small>Loading subagent history…</small>' : openSub.rows.length ? openSub.rows.map(r => r.who === 'owner' ? `<div class="msg me"><div>${esc(r.text)}</div></div>` : r.who === 'tool' ? `<div class="step">${esc(stepInfo(r).label)}</div>` : `<div class="msg"><div class="who">${esc(openSub.name || 'Subagent')}</div>${md(r.text)}</div>`).join('') : '<small>No recorded messages for this subagent yet.</small>'}</div>` : '';
+  return `<div class="label">Subagents<span class="count">${subagents.length}</span></div><div class="card">${subagents.map((s, i) => {
+    const spec = [s.model, s.effort].filter(Boolean).join(' · ');
+    return `<div class="row session"><div><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? ` <i class="pill">${esc(s.status)}</i>` : ''}${spec ? ` <i class="badge">${esc(spec)}</i>` : ''}${s.device ? ` <i class="badge">${esc(s.device)}</i>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}</div><button type="button" class="btn end" onclick="openSubagentHistory(${i})">${s.kind === 'child_task' ? 'Open ›' : 'History ›'}</button>${s.kind === 'child_task' ? '' : `<button type="button" class="btn" onclick="checkInSubagent(${i})">Check in</button>`}</div>`;
+  }).join('')}</div>${hist}`;
+}
 function renderObjectiveDash() {
   const t = task(), now = state.now || Date.now();
   if (!t) return paint('<div class="empty">Loading objective…</div>');
@@ -999,8 +1021,7 @@ function renderObjectiveDash() {
     const detail = x.id === chat && !t.has_view ? '' : x.outcome || x.progress;
     return `<div class="row session"><input type="checkbox" aria-label="Mark task #${x.id} done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id})"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><small>#${x.id}</small><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
   };
-  const subHtml = !subagents.length ? '' : `<div class="label">Subagents<span class="count">${subagents.length}</span></div><div class="card">${subagents.map((s, i) => `<div class="row session"><div><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? ` <i class="pill">${esc(s.status)}</i>` : ''}${s.device ? ` <i class="badge">${esc(s.device)}</i>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}</div><button class="btn end" onclick="checkInSubagent(${i})">${s.kind === 'child_task' ? 'Open ›' : 'Check in'}</button></div>`).join('')}</div>`;
-  const checklist = subHtml + `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
+  const checklist = subagentsHtml() + `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
   if (t.has_view) return paint(proofBar + checklist);
   const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done','hive'].includes(r.who))
@@ -1074,7 +1095,8 @@ async function refresh(stick) {
     if (pane() === 'dashboard') {
       if (!chat) return renderHome();
       renderObjectiveDash();
-      return task()?.has_view ? loadDash() : loadChat(false);
+      if (task()?.has_view) loadDash();
+      return loadChat(false);
     }
     return loadChat(stick);
   }
@@ -1129,6 +1151,18 @@ async function loadAuditPlan() {
 }
 function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; paint(auditPlanHtml()); } }
 function dismissAudit() { auditPlan = null; viewSig = null; if (!chat && freshAgent) paint('<div class="empty">Start a new agent</div>'); }
+async function openSubagentHistory(i) {
+  const s = subagents[i]; if (!s) return;
+  if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
+  if (!chat) return;
+  openSub = { id: s.id, name: s.name || 'Subagent', loading: true, rows: [] }; viewSig = null;
+  if (pane() === 'dashboard') renderObjectiveDash(); else renderChat(false);
+  try {
+    const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(s.id)}`);
+    if (openSub?.id === s.id) { openSub.loading = false; openSub.rows = r.log || []; viewSig = null; if (pane() === 'dashboard') renderObjectiveDash(); else renderChat(false); }
+  } catch (e) { note(e.message); openSub = null; }
+}
+function closeSubHistory() { openSub = null; viewSig = null; if (pane() === 'dashboard') renderObjectiveDash(); else renderChat(false); }
 async function checkInSubagent(i) {
   const s = subagents[i]; if (!s) return;
   if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
@@ -1159,9 +1193,32 @@ function copyLink(btn, slug) {
   (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url));
 }
 
-let catalog = {};
-const provider = $('#provider'), model = $('#model');
-provider.onchange = () => { model.dataset.provider = provider.value; model.replaceChildren(new Option('Model',''), ...(catalog[provider.value] || []).map(m => new Option(m,m))); };
+let catalog = {}, syncingPickers = false;
+const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
+function populateModels(p) {
+  model.dataset.provider = p;
+  model.replaceChildren(new Option('Model',''), ...(catalog[p] || []).map(m => new Option(m,m)));
+}
+function syncTaskPickers(t) {
+  syncingPickers = true;
+  const p = t.provider || t.agent_kind || '', m = t.agent_model || '', e = t.agent_effort || '';
+  if (p && [...provider.options].some(o => o.value === p)) provider.value = p;
+  if (provider.value !== model.dataset.provider) populateModels(provider.value);
+  if (m && ![...model.options].some(o => o.value === m)) model.append(new Option(m, m));
+  model.value = m;
+  effortSel.value = e && e !== 'default' ? e : '';
+  syncingPickers = false;
+}
+async function saveTaskConfig() {
+  if (syncingPickers || !chat) return;
+  try {
+    const r = await api(`/api/tasks/${chat}/config`, { provider: provider.value, model: model.value, effort: effortSel.value });
+    const t = task(); if (t) { t.provider = r.provider; t.agent_model = r.model; t.agent_effort = r.effort; }
+    note(t?.status === 'working' ? 'Updated — applies on next turn' : 'Updated');
+  } catch (e) { note(e.message); }
+}
+provider.onchange = () => { populateModels(provider.value); saveTaskConfig(); };
+model.onchange = saveTaskConfig; effortSel.onchange = saveTaskConfig;
 async function accounts(action = '', id) {
   const code = action === 'code' ? prompt('Paste the sign-in code or callback URL') : '';
   if (action === 'code' && !code) return;
@@ -1295,7 +1352,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
