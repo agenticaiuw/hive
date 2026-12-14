@@ -843,7 +843,7 @@ pub fn intent_audit(folder: &str, rules: &[Value]) -> Vec<Value> {
 }
 
 const CODE_EXTS: &[&str] = &["rs", "swift", "cs", "ts", "tsx", "js", "jsx", "mjs", "svelte", "vue", "py", "go", "lean", "sql", "html", "css", "c", "cpp", "h", "java", "kt"];
-const PROP_CUES: &[&str] = &["proptest!", "fast-check", "fast_check", "hypothesis", "quickcheck", "fscheck", "jqwik"];
+const PROP_CUES: &[&str] = &["proptest!", "fast-check", "fast_check", "from hypothesis", "import hypothesis", "quickcheck!", "fscheck", "jqwik", "PROP_SEED"];
 
 pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
     let files = tracked_text_files(folder);
@@ -864,13 +864,14 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
             let e = dirs.entry(top).or_default();
             e.0 += 1;
             e.1 += loc;
-            if is_test { test_files += 1; } else if loc > 400 {
-                if ext == "css" { style_spots.push((rel.clone(), loc)); } else { hotspots.push((rel.clone(), loc)); }
+            let is_fixture = low.contains("/fixtures/") || low.contains("/generated/") || low.contains("/migrations/");
+            if is_test { test_files += 1; } else if loc > 400 && !is_fixture {
+                if ext == "css" || ext == "sql" || ext == "html" { style_spots.push((rel.clone(), loc)); } else { hotspots.push((rel.clone(), loc)); }
             }
+            if !has_prop && PROP_CUES.iter().any(|c| txt.contains(c)) { has_prop = true; }
         } else if is_test {
             test_files += 1;
         }
-        if !has_prop && PROP_CUES.iter().any(|c| txt.contains(c)) { has_prop = true; }
     }
     hotspots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     style_spots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1314,11 +1315,13 @@ mod tests {
         let big = (0..450).map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}\n")).collect::<String>();
         std::fs::write(dir.join("src/big.rs"), big).unwrap();
         std::fs::write(dir.join("src/app_test.rs"), "fn unit() {}\n").unwrap();
+        std::fs::write(dir.join("src/styles.css"), (0..600).map(|i| format!(".c{i}{{color:red}}\n")).collect::<String>()).unwrap();
+        std::fs::write(dir.join("courses.jsonl"), "{\"desc\":\"testing a scientific hypothesis\"}\n").unwrap();
         let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "init", "-q"]).status();
         let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "add", "."]).status();
         let _ = Command::new("git").args(["-C", &dir.to_string_lossy(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).status();
         let plan = audit_plan(&dir.to_string_lossy(), &[]);
-        assert_eq!(plan["code_files"].as_u64(), Some(2));
+        assert_eq!(plan["code_files"].as_u64(), Some(3));
         assert_eq!(plan["test_files"].as_u64(), Some(1));
         assert_eq!(plan["has_property_tests"].as_bool(), Some(false));
         assert_eq!(plan["git_commits"].as_u64(), Some(1));
