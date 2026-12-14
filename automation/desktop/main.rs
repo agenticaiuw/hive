@@ -194,6 +194,19 @@ fn main() {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
+        Some("open") => {
+            let arg = args.get(1).map(String::as_str).unwrap_or("tasks").trim();
+            let url = if let Ok(tid) = arg.parse::<i64>() { format!("hive://task/{tid}") }
+                else if arg == "workspace" {
+                    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                    let proj = hive_protocol::infer_project(&cwd);
+                    let tid = mcp::call("GET", "/api/sessions", None, 5).ok().and_then(|v| v.as_array().and_then(|a| {
+                        a.iter().find(|t| !proj.is_empty() && t["project"].as_str() == Some(proj.as_str())).or_else(|| a.first()).and_then(|t| t["id"].as_i64())
+                    })).unwrap_or(0);
+                    if tid > 0 { format!("hive://task/{tid}") } else { "hive://tasks".into() }
+                } else { format!("hive://{arg}") };
+            open(&url);
+        }
         Some("view") => {
             let (tid, file) = (args.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), args.get(2).map(String::as_str).unwrap_or(""));
             if tid <= 0 || file.is_empty() { fail("usage: hive view <task_id> <file.html>".into()); }

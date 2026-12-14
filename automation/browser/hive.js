@@ -1,6 +1,9 @@
 // Shared Hive server transport, local/P2P pairing, and embedded Rust/WASM Iroh client.
 export const conf = async () => (await chrome.storage.local.get('hive')).hive;
 export const LOCAL = 'http://127.0.0.1:8790';
+export const DESKTOP = 'http://127.0.0.1:8791';
+const P2P_BLOCKED = "Couldn't connect peer-to-peer on this network (relays may be blocked). Keep Hive Desktop open on this computer to connect automatically.";
+const friendlyError = (e) => { const s = String(e?.message || e || ''); return /No addressing information available/i.test(s) ? P2P_BLOCKED : s; };
 
 /** Parse `hive://<id>#<code>`, `hive://<id>?code=<code>`, `iroh://<id>`, or bare 64-hex Iroh EndpointId. */
 export function parseTicket(raw) {
@@ -23,6 +26,9 @@ export const isP2p = (server) => !!parseTicket(server);
 export function serverLabel(server) {
   const t = parseTicket(server);
   if (t) return `iroh:${t.id.slice(0, 8)}…`;
+  const s = String(server || '').replace(/\/+$/, '');
+  if (s === DESKTOP) return 'Hive Desktop';
+  if (s === LOCAL) return 'Local Hive';
   try { return new URL(server).hostname; } catch { return String(server || ''); }
 }
 
@@ -46,9 +52,10 @@ export async function startP2p(store) {
           mod.fetch_p2p(endpointId, method, path, headers, body),
           new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('P2P request timed out.')), timeout); }),
         ]);
-        return JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        return parsed?.error ? { ...parsed, error: friendlyError(parsed.error) } : parsed;
       } catch (e) {
-        return { error: String(e?.message || e) };
+        return { error: friendlyError(e) };
       } finally {
         clearTimeout(timer);
       }
@@ -83,7 +90,7 @@ export const p2p = {
 
 async function request(server, path, { signal, ...init } = {}) {
   const r = await p2p.fetch(server, path, init);
-  if (r?.error) throw new Error(r.error);
+  if (r?.error) throw new Error(friendlyError(r.error));
   return new Response(r.status === 204 ? null : r.body, { status: r.status, headers: r.headers });
 }
 
@@ -103,16 +110,42 @@ export async function api(c, path, body, method) {
   return j;
 }
 
+async function probeHealth(base, timeout = 2000) {
+  const r = await direct(`${base}/health`, { timeout });
+  if (r.status !== 200) return null;
+  try { const j = JSON.parse(r.body); return j?.ok === true ? j : null; } catch { return null; }
+}
+
 export async function joinLocal() {
-  const r = await direct(`${LOCAL}/health`, { timeout: 2000 });
-  try { if (r.status !== 200 || JSON.parse(r.body).ok !== true) return null; } catch { return null; }
-  return pair(LOCAL, '');
+  for (const base of [LOCAL, DESKTOP]) {
+    if (!(await probeHealth(base))) continue;
+    try { return await pair(base, ''); } catch {}
+  }
+  return null;
+}
+
+export async function switchToDesktop(c) {
+  const t = c && parseTicket(c.server);
+  if (!t) return null;
+  const h = await probeHealth(DESKTOP);
+  if (!h?.endpoint_id || String(h.endpoint_id).toLowerCase() !== t.id) return null;
+  const me = await direct(`${DESKTOP}/api/me`, { headers: { authorization: `Bearer ${c.token}` }, timeout: 3000 });
+  try {
+    if (me.status === 200 && JSON.parse(me.body).ok === true) {
+      const next = { ...c, server: DESKTOP };
+      await chrome.storage.local.set({ hive: next, pairNote: '' });
+      return next;
+    }
+  } catch {}
+  return pair(DESKTOP, '').catch(() => null);
 }
 
 export async function joinTicket(raw) {
   const s = String(raw || '').trim();
   const t = parseTicket(s);
   if (t) {
+    const h = await probeHealth(DESKTOP);
+    if (h && (!h.endpoint_id || String(h.endpoint_id).toLowerCase() === t.id)) return pair(DESKTOP, t.code);
     if (!t.code) throw new Error('Include the pairing code from Hive → Devices (hive://<id>#<code>).');
     return pair(`iroh://${t.id}`, t.code);
   }

@@ -1,9 +1,9 @@
 // Toolbar popup: ask Hive about the current page, manage site rules, pair peer-to-peer via Iroh, and open the dashboard.
-import { api, conf, isP2p, joinLocal, p2p, serverLabel } from './hive.js';
+import { DESKTOP, api, conf, isP2p, joinLocal, p2p, serverLabel, switchToDesktop } from './hive.js';
 import { attachments, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
 
-const desktop = 'http://127.0.0.1:8791/';
+const desktop = `${DESKTOP}/`;
 async function healthy(root) {
   try { const r = await fetch(new URL('health', root), { credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(1800) }); return r.ok && (await r.json()).ok === true; }
   catch { return false; }
@@ -120,12 +120,14 @@ let session = 'checking', probing = false;
 async function checkSession() {
   if (probing) return; probing = true; let timer;
   try {
-    const c = await conf(); if (!c) return;
-    const req = p2p.fetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
-    const res = await Promise.race([req, new Promise(r => { timer = setTimeout(() => r(null), 7000); })]);
-    session = res?.status === 200 && JSON.parse(res.body).ok === true ? 'connected' : 'offline';
-  } catch { session = 'offline'; }
-  finally { clearTimeout(timer); probing = false; await renderPair(); }
+    const c = await conf(); if (!c) { await joinLocal().catch(() => {}); return; }
+    try {
+      const req = p2p.fetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
+      const res = await Promise.race([req, new Promise(r => { timer = setTimeout(() => r(null), 7000); })]);
+      session = res?.status === 200 && JSON.parse(res.body).ok === true ? 'connected' : 'offline';
+    } catch { session = 'offline'; }
+    if (session === 'offline' && isP2p(c.server) && await switchToDesktop(c).catch(() => null)) session = 'connected';
+  } finally { clearTimeout(timer); probing = false; await renderPair(); }
 }
 
 async function renderPair() {
@@ -141,7 +143,7 @@ async function renderPair() {
   $('footer').hidden = !hive;
   $('host').textContent = connected ? host : '';
   if (hive) $('dashboard').href = isP2p(hive.server) ? desktop : new URL('/', hive.server).href;
-  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting peer-to-peer…' : !hive ? 'Open Hive → Devices on your Hive Server and copy its pairing link.' : '');
+  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting peer-to-peer…' : !hive ? 'Open Hive Desktop to connect automatically, or paste a pairing link from Hive → Devices.' : '');
 }
 chrome.storage.onChanged.addListener((ch) => { if (ch.hive) location.reload(); else if (ch.p2p || ch.joining || ch.pairNote) renderPair(); });
 renderPair();
@@ -161,5 +163,4 @@ $('dashboard').onclick = async (e) => {
   try { await openDashboard(await conf()); window.close(); } catch (err) { $('dashboardNote').textContent = err.message; }
   finally { $('dashboard').ariaBusy = 'false'; }
 };
-conf().then((c) => c || joinLocal()).catch(() => {});
 checkSession(); setInterval(checkSession, 15000); show();

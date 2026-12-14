@@ -15,7 +15,7 @@ const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ answers = {}, fetch } = {}) {
   const seen = [], stored = {};
   const answer = (key) => answers[key] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
-  const lib = vm.runInNewContext(`${hiveSrc}\n({ api, parseTicket, isP2p, joinTicket, joinLocal })`, {
+  const lib = vm.runInNewContext(`${hiveSrc}\n({ DESKTOP, LOCAL, api, parseTicket, isP2p, serverLabel, joinTicket, joinLocal, switchToDesktop })`, {
     URL, URLSearchParams, Response, AbortSignal, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
@@ -106,6 +106,27 @@ test('410 moved_to switches the extension to join the new Hive Server', async ()
   const { lib, stored } = hive({ fetch });
   await assert.rejects(() => lib.api({ server: 'http://127.0.0.1:8790', token: 'tok' }, '/api/node/next?id=b1'), /moved/);
   assert.equal(stored.joining, next);
+});
+
+test('joinLocal auto-pairs via Hive Desktop :8791 proxy, joinTicket prefers :8791, P2P blocked error is friendly, and popup CSS prevents clipping', async () => {
+  const eid = 'c'.repeat(64), other = 'd'.repeat(64);
+  const { lib: l1, stored: s1 } = hive({ fetch: async (u) => { if (u.startsWith('http://127.0.0.1:8790')) throw new Error('ECONNREFUSED'); return new Response(u.endsWith('/api/pair') ? '{"token":"desk-tok"}' : `{"ok":true,"endpoint_id":"${eid}"}`, { status: 200 }); } });
+  const c1 = await l1.joinLocal();
+  assert.deepEqual([c1.server, s1.hive.token, l1.serverLabel(l1.DESKTOP), l1.serverLabel(l1.LOCAL)], [l1.DESKTOP, 'desk-tok', 'Hive Desktop', 'Local Hive']);
+  const { lib: l2, seen: p2pCalls } = hive({ answers: { [`iroh://${other}/api/pair`]: { status: 200, headers: { 'content-type': 'application/json' }, body: '{"token":"p2p-tok"}' } }, fetch: async (u) => new Response(u.endsWith('/api/pair') ? '{"token":"via-desk"}' : `{"ok":true,"endpoint_id":"${eid}"}`, { status: 200 }) });
+  const c2 = await l2.joinTicket(`hive://${eid}#paircode`);
+  assert.deepEqual([c2.server, c2.token, p2pCalls.length], [l2.DESKTOP, 'via-desk', 0]);
+  assert.equal((await l2.joinTicket(`hive://${other}#paircode`)).server, `iroh://${other}`);
+  assert.equal(p2pCalls.length, 1);
+  const { lib: l3 } = hive({ answers: { [`iroh://${eid}/api/pair`]: { error: 'No addressing information available' } } });
+  await assert.rejects(() => l3.joinTicket(`hive://${eid}#code123`), /relays may be blocked.*Keep Hive Desktop open/);
+  const { lib: l4, stored: s4 } = hive({ fetch: async (u) => new Response(u.endsWith('/health') ? `{"ok":true,"endpoint_id":"${eid}"}` : '{"ok":true}', { status: 200 }) });
+  assert.equal(await l4.switchToDesktop({ server: `iroh://${other}`, token: 't', id: 'b1', name: 'Safari' }), null);
+  assert.equal((await l4.switchToDesktop({ server: `iroh://${eid}`, token: 't', id: 'b1', name: 'Safari' })).server, l4.DESKTOP);
+  assert.equal(s4.hive.server, l4.DESKTOP);
+  const html = code('popup.html'), pop = code('popup.js');
+  assert.ok(/#pair\{[^}]*width:100%/.test(html) && /#ticketForm\{[^}]*display:flex[^}]*max-width:100%/.test(html) && /#join\{[^}]*flex:none[^}]*white-space:nowrap/.test(html));
+  assert.ok(pop.includes('Open Hive Desktop to connect automatically, or paste a pairing link from Hive → Devices.'));
 });
 
 test('browser_verify exposes schema, hooks console/network errors without mutating behavior, checks DOM, and captures screenshot', async () => {

@@ -195,6 +195,32 @@ pub fn load_hints(path: &Path, endpoint_id: &str) -> (Vec<SocketAddr>, Vec<Socke
     (parse("udp"), parse("tls"))
 }
 
+fn could_be_pair_post(b: &[u8]) -> bool {
+    const P: &[u8] = b"POST /api/pair";
+    if b.len() <= P.len() { P.starts_with(b) } else { b.starts_with(P) && matches!(b[P.len()], b' ' | b'?') }
+}
+
+/// Injects `Authorization: Bearer <token>\r\n` on loopback `POST /api/pair` from browser extensions when absent.
+pub fn inject_extension_pair_auth(req: &[u8], token: &str) -> Option<Vec<u8>> {
+    let tok = token.trim();
+    if tok.is_empty() || tok.bytes().any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control()) || req.len() <= 14 || !could_be_pair_post(req) { return None; }
+    let end = req.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let (mut origins, mut ext_ok) = (0usize, false);
+    for (i, line) in std::str::from_utf8(&req[..end]).ok()?.split("\r\n").enumerate() {
+        if line.contains('\r') || line.contains('\n') { return None; }
+        let Some((k, v)) = (i > 0).then(|| line.split_once(':')).flatten().map(|(k, v)| (k.trim(), v.trim())) else { continue };
+        if k.eq_ignore_ascii_case("authorization") { return None; }
+        if k.eq_ignore_ascii_case("origin") {
+            origins += 1;
+            ext_ok = !v.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                && ["safari-web-extension://", "chrome-extension://", "moz-extension://"].iter().any(|p| v.starts_with(p) && v.len() > p.len());
+        }
+    }
+    if origins != 1 || !ext_ok { return None; }
+    let auth = format!("Authorization: Bearer {tok}\r\n");
+    Some([&req[..end + 2], auth.as_bytes(), &req[end + 2..]].concat())
+}
+
 #[cfg(feature = "p2p")]
 mod runtime {
     use super::{clean_addrs, hints_path_for, is_global_ip, load_hints, ALPN};
@@ -213,7 +239,7 @@ mod runtime {
     use std::path::{Path, PathBuf};
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
-    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{oneshot, Mutex};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -384,9 +410,27 @@ mod runtime {
             .map_err(|e| e.to_string())
     }
 
-    async fn pump(mut local: TcpStream, mut send: SendStream, mut recv: RecvStream) {
+    async fn inspect_pair_prefix(local: &mut TcpStream) -> Vec<u8> {
+        let mut probe = [0u8; 15];
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), local.peek(&mut probe)).await else { return Vec::new() };
+        if n == 0 || !super::could_be_pair_post(&probe[..n]) { return Vec::new(); }
+        let (mut buf, mut tmp, deadline) = (Vec::with_capacity(1024), [0u8; 2048], tokio::time::Instant::now() + Duration::from_secs(2));
+        while buf.len() < 16 * 1024 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() { break; }
+            let want = tmp.len().min(16 * 1024 - buf.len());
+            let Ok(Ok(k)) = tokio::time::timeout(rem, local.read(&mut tmp[..want])).await else { break };
+            if k == 0 { break; }
+            buf.extend_from_slice(&tmp[..k]);
+            if !super::could_be_pair_post(&buf) || buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        }
+        crate::load("node").and_then(|c| super::inject_extension_pair_auth(&buf, &c.token)).unwrap_or(buf)
+    }
+
+    async fn pump(mut local: TcpStream, prefix: &[u8], mut send: SendStream, mut recv: RecvStream) {
         let (mut lr, mut lw) = local.split();
         let to_quic = async {
+            if !prefix.is_empty() && send.write_all(prefix).await.is_err() { return; }
             let _ = tokio::io::copy(&mut lr, &mut send).await;
             let _ = send.finish();
             let _ = send.stopped().await;
@@ -398,11 +442,12 @@ mod runtime {
         let _ = tokio::join!(to_quic, to_tcp);
     }
 
-    async fn pump_duplex<A, B>(mut a: A, mut b: B)
+    async fn pump_duplex<A, B>(mut a: A, prefix: &[u8], mut b: B)
     where
         A: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
+        if !prefix.is_empty() && (b.write_all(prefix).await.is_err() || b.flush().await.is_err()) { return; }
         let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     }
 
@@ -440,7 +485,7 @@ mod runtime {
                     if local.write_all(header.as_bytes()).await.is_err() {
                         return;
                     }
-                    pump(local, send, recv).await;
+                    pump(local, &[], send, recv).await;
                 });
             }
             Ok(())
@@ -629,7 +674,7 @@ mod runtime {
                                         if local.write_all(header.as_bytes()).await.is_err() {
                                             return;
                                         }
-                                        pump_duplex(local, tls).await;
+                                        pump_duplex(local, &[], tls).await;
                                     });
                                 }
                             })
@@ -812,7 +857,7 @@ mod runtime {
                         tokio::select! {
                             _ = &mut stop_rx => break,
                             accepted = listener.accept() => {
-                                let Ok((local, _)) = accepted else { break };
+                                let Ok((mut local, peer)) = accepted else { break };
                                 let ep = ep.clone();
                                 let slot = slot.clone();
                                 let prefer_tls = prefer_tls_until.clone();
@@ -831,13 +876,14 @@ mod runtime {
                                     }
                                 }
                                 tokio::spawn(async move {
+                                    let prefix = if peer.ip().is_loopback() { inspect_pair_prefix(&mut local).await } else { Vec::new() };
                                     let use_tls_first = !tls_addrs.is_empty()
                                         && tls_cfg.is_some()
                                         && prefer_tls.lock().await.is_some_and(|t| Instant::now() < t);
                                     if use_tls_first {
                                         if let Some(ref cfg) = tls_cfg {
                                             if let Ok(tls) = connect_direct_tls(cfg, &tls_addrs).await {
-                                                pump_duplex(local, tls).await;
+                                                pump_duplex(local, &prefix, tls).await;
                                                 return;
                                             }
                                             *prefer_tls.lock().await = None;
@@ -845,13 +891,13 @@ mod runtime {
                                     }
                                     let timeout = (!tls_addrs.is_empty() && tls_cfg.is_some()).then(|| Duration::from_secs(3));
                                     match open_iroh_stream(&ep, &target, &slot, timeout).await {
-                                        Ok((send, recv)) => pump(local, send, recv).await,
+                                        Ok((send, recv)) => pump(local, &prefix, send, recv).await,
                                         Err(iroh_err) => {
                                             if let (Some(ref cfg), false) = (&tls_cfg, tls_addrs.is_empty()) {
                                                 match connect_direct_tls(cfg, &tls_addrs).await {
                                                     Ok(tls) => {
                                                         *prefer_tls.lock().await = Some(Instant::now() + Duration::from_secs(60));
-                                                        pump_duplex(local, tls).await;
+                                                        pump_duplex(local, &prefix, tls).await;
                                                         return;
                                                     }
                                                     Err(tls_err) => {
@@ -937,6 +983,19 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injects_extension_pair_auth_only_for_extension_origins() {
+        for origin in ["safari-web-extension://A1-B2", "chrome-extension://abcdef", "moz-extension://12-34"] {
+            let req = format!("POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:8791\r\nOrigin: {origin}\r\n\r\n{{\"kind\":\"browser\"}}");
+            assert!(String::from_utf8(inject_extension_pair_auth(req.as_bytes(), "desk-tok").unwrap()).unwrap().ends_with(&format!("Origin: {origin}\r\nAuthorization: Bearer desk-tok\r\n\r\n{{\"kind\":\"browser\"}}")));
+        }
+        assert!(String::from_utf8(inject_extension_pair_auth(b"POST /api/pair?x=1 HTTP/1.1\r\norigin: safari-web-extension://abc\r\n\r\n{}", "t").unwrap()).unwrap().contains("Authorization: Bearer t\r\n\r\n{}"));
+        for bad in ["POST /api/pair HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: http://127.0.0.1:8791\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:8791\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: https://evil.example\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\nAuthorization: Bearer old\r\n\r\n{}", "GET /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n", "POST /api/pair/sub HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/requests HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nX-A: 1\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\n"] {
+            assert_eq!(inject_extension_pair_auth(bad.as_bytes(), "desk-tok"), None, "rejected: {bad:?}");
+        }
+        assert_eq!((inject_extension_pair_auth(b"POST /api/pair HTTP/1.1\r\nOrigin: safari-web-extension://a\r\n\r\n{}", ""), inject_extension_pair_auth(b"POST /api/pair HTTP/1.1\r\nOrigin: safari-web-extension://a\r\n\r\n{}", "a\r\nb")), (None, None));
     }
 
     #[cfg(feature = "p2p")]

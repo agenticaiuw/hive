@@ -66,6 +66,7 @@ button:disabled{opacity:.45;cursor:default}
 .ws-head{display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:11.5px;color:var(--muted)}
 .ws-head b{color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #ws-stage{min-height:120px}
+.sess-sel{max-width:150px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:3px 6px;font:11.5px/1.2 var(--font);outline:none;cursor:pointer}
 .err{margin-top:8px;font-size:11.5px;color:var(--alert)}
 </style>
 </head>
@@ -75,11 +76,13 @@ button:disabled{opacity:.45;cursor:default}
   <h1>Hive</h1>
   <span id="cnt" class="badge" hidden>0</span>
   <span id="proj" class="proj" hidden></span>
+  <select id="sess-pick" class="sess-sel" hidden aria-label="Switch agent session"></select>
   <span class="sp"></span>
-  <div id="tabs" class="tabs" hidden>
+  <div id="tabs" class="tabs">
     <button id="tab-tasks" type="button" class="on">Tasks</button>
-    <button id="tab-ws" type="button">Workspace<span class="wdot"></span></button>
+    <button id="tab-ws" type="button">Workspace<span id="wdot" class="wdot" hidden></span></button>
   </div>
+  <button id="open-app" class="ibtn" title="Open in Hive app" aria-label="Open in Hive app">↗</button>
   <button id="ref" class="ibtn" title="Refresh" aria-label="Refresh">↻</button>
 </div>
 <div id="tasks-pane">
@@ -97,7 +100,7 @@ button:disabled{opacity:.45;cursor:default}
 <div id="err" class="err" hidden></div>
 <script>
 const $=id=>document.getElementById(id);
-let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,busy=false,pane='tasks',userPickedPane=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},wsUnsaved=null,wsTimer=0;
+let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[],sessions:[]},showDone=false,busy=false,pane='tasks',userPickedPane=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},wsUnsaved=null,wsTimer=0;
 /*HIVE_KIT_VIZ*/
 const flushWsState=()=>{clearTimeout(wsTimer);if(wsUnsaved&&activeView.task){const p=wsUnsaved;wsUnsaved=null;callPanel({action:'view_state',task:activeView.task,payload:p},true);}};
 window.hive={
@@ -173,18 +176,30 @@ function render(next){
     if(next.project!==undefined)state.project=next.project;
     if(next.folder!==undefined)state.folder=next.folder;
     if(Array.isArray(next.tasks))state.tasks=next.tasks;
+    if(Array.isArray(next.sessions))state.sessions=next.sessions;
+    if(next.defaultPane&&!userPickedPane)setPane(next.defaultPane,false);
     if(next.view)mountView(next.view);
   }
   const open=state.tasks.filter(t=>t.status!=='done'&&t.status!=='dropped');
   const done=state.tasks.filter(t=>t.status==='done');
   const viewTask=open.find(t=>t.has_view)||state.tasks.find(t=>t.has_view);
-  $('tabs').hidden=!viewTask;
+  $('wdot').hidden=!viewTask;
   if(viewTask){
     if(!userPickedPane)setPane('ws',false);
     if(activeView.task!==viewTask.id||activeView.rev!==(viewTask.view_rev||0))callPanel({action:'view',task:viewTask.id},true);
-  }else if(pane==='ws'){setPane('tasks',false);}
+  }else if(pane==='ws'&&!activeView.html){
+    $('ws-stage').innerHTML='<div class="empty">No live Workspace published for this session yet. Switch sessions above or ask the agent to publish one.</div>';
+  }
+  const seen=new Set(),opts=[];
+  for(const s of state.sessions||[]){
+    const an=String(s.agent_name||''),key=an.includes(':')?an.split(':').slice(1).join(':'):'';
+    if(!key||seen.has(key))continue; seen.add(key);
+    opts.push({key,label:(s.project?`${s.project} · `:'')+(s.title||`#${s.id}`).slice(0,32)});
+  }
+  $('sess-pick').hidden=opts.length<2;
+  if(opts.length>=2)$('sess-pick').innerHTML=opts.map(o=>`<option value="${esc(o.key)}"${o.key===state.session?' selected':''}>${esc(o.label)}</option>`).join('');
   $('cnt').hidden=!open.length; $('cnt').textContent=String(open.length);
-  $('proj').hidden=!state.project; $('proj').textContent=state.project||'';
+  $('proj').hidden=!state.project||opts.length>=2; $('proj').textContent=state.project||'';
   $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
   $('done-btn').hidden=!done.length;
   $('done-btn').textContent=`${showDone?'▾':'▸'} ${done.length} completed`;
@@ -228,6 +243,8 @@ $('open').onclick=ev=>{
 };
 $('tab-tasks').onclick=()=>setPane('tasks',true);
 $('tab-ws').onclick=()=>setPane('ws',true);
+$('sess-pick').onchange=ev=>{state.session=ev.target.value;activeView={task:0,rev:-1,html:'',state:{}};callPanel({action:'list',session:state.session});};
+$('open-app').onclick=()=>{const tid=activeView.task||(state.tasks.find(t=>t.status!=='done'&&t.status!=='dropped')||state.tasks[0]||{}).id||0;callPanel({action:'open_app',task:tid},true);};
 $('done-btn').onclick=()=>{showDone=!showDone;render();};
 $('ref').onclick=()=>callPanel({action:'list'});
 $('add').onsubmit=ev=>{
