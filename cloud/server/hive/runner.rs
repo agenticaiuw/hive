@@ -141,6 +141,15 @@ fn usage_obj(u: &Value) -> Option<Value> {
 pub struct StreamParser {
     session: String,
     bash: HashMap<String, String>,
+    subagents: HashMap<String, String>,
+}
+
+fn subagent_status(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "completed" | "done" | "closed" | "shutdown" | "succeeded") { "done" }
+    else if matches!(low.as_str(), "failed" | "errored" | "error" | "interrupted" | "not_found") { "error" }
+    else if matches!(low.as_str(), "idle" | "waiting") { "idle" }
+    else { "working" }
 }
 
 impl StreamParser {
@@ -155,16 +164,17 @@ impl StreamParser {
         let mut out = vec![];
         match m["type"].as_str().unwrap_or("") {
             "thread.started" => self.session(m["thread_id"].as_str(), &mut out),
-            "item.completed" => {
+            "item.started" | "item.updated" | "item.completed" => {
+                let is_done = m["type"] == "item.completed";
                 let it = &m["item"];
                 match it["type"].as_str().unwrap_or("") {
-                    "agent_message" | "agentMessage" => {
+                    "agent_message" | "agentMessage" if is_done => {
                         let t = text_of(&it["text"]);
                         if !t.is_empty() {
                             out.push(Ev::Text(t));
                         }
                     }
-                    "reasoning" => {
+                    "reasoning" if is_done => {
                         let mut t = text_of(&it["text"]);
                         if t.trim().is_empty() {
                             t = text_of(&it["summary"]);
@@ -173,7 +183,7 @@ impl StreamParser {
                             out.push(Ev::Log("thinking", t));
                         }
                     }
-                    "command_execution" | "commandExecution" => {
+                    "command_execution" | "commandExecution" if is_done => {
                         let failed = it["exit_code"].as_i64().or(it["exitCode"].as_i64()).is_some_and(|c| c != 0)
                             || s(&it["status"]) == "failed";
                         let agg = {
@@ -189,7 +199,33 @@ impl StreamParser {
                             failed,
                         });
                     }
-                    "file_change" | "fileChange" => out.push(Ev::Log("files", short(&it.to_string(), 400))),
+                    "file_change" | "fileChange" if is_done => out.push(Ev::Log("files", short(&it.to_string(), 400))),
+                    "collab_agent_tool_call" | "collabToolCall" | "collab_tool_call" => {
+                        let (tool, prompt, iid) = (s(&it["tool"]), short(s(&it["prompt"]).trim(), 320), s(&it["id"]));
+                        let mut label = |tid: &str| self.subagents.entry(tid.into()).or_insert_with(|| {
+                            let p = prompt.lines().next().unwrap_or("").trim();
+                            if !p.is_empty() { short(p, 72) } else { format!("Subagent {}", short(tid, 12)) }
+                        }).clone();
+                        if let Some(states) = it["agents_states"].as_object().or_else(|| it["agentsStates"].as_object()).filter(|m| !m.is_empty()) {
+                            for (tid, st) in states {
+                                let name = label(tid);
+                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":subagent_status(&s(&st["status"])),"prompt":prompt,"summary":short(s(&st["message"]).trim(), 360)}).to_string()));
+                            }
+                        } else {
+                            let ids: Vec<String> = it["receiver_thread_ids"].as_array().or_else(|| it["receiverThreadIds"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+                            let st = if tool == "close_agent" { "done" } else if is_done && !matches!(tool.as_str(), "spawn_agent" | "send_input" | "send_message") { subagent_status(&s(&it["status"])) } else { "working" };
+                            for tid in if ids.is_empty() { vec![if iid.is_empty() { "subagent".into() } else { iid }] } else { ids } {
+                                let name = label(&tid);
+                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":st,"prompt":prompt,"summary":short(&s(&it["status"]), 120)}).to_string()));
+                            }
+                        }
+                    }
+                    "sub_agent_activity" | "subAgentActivity" => {
+                        let tid = ["thread_id", "threadId", "agent_id", "agentId", "id"].iter().map(|k| s(&it[*k])).find(|v| !v.is_empty()).unwrap_or_else(|| "subagent".into());
+                        let summary = ["summary", "message", "text", "activity", "output_preview"].iter().map(|k| s(&it[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                        let name = self.subagents.get(&tid).cloned().unwrap_or_else(|| { let t = s(&it["task_name"]); if !t.is_empty() { short(&t, 72) } else { format!("Subagent {}", short(&tid, 12)) } });
+                        out.push(Ev::Log("subagent", json!({"id":tid,"tool":"activity","name":name,"status":subagent_status(&s(&it["status"])),"summary":short(summary.trim(), 360)}).to_string()));
+                    }
                     _ => {}
                 }
             }
@@ -225,18 +261,46 @@ impl StreamParser {
                             out.push(Ev::Log("files", text_of(&i["file_path"])))
                         }
                         ("tool_use", "WebSearch") => out.push(Ev::Log("search", text_of(&i["query"]))),
+                        ("tool_use", "Agent" | "Task") => {
+                            let sid = text_of(&b["id"]);
+                            let desc = text_of(&i["description"]);
+                            let prompt = short(text_of(&i["prompt"]).trim(), 320);
+                            let name = if !desc.trim().is_empty() { short(desc.trim(), 72) } else if !prompt.is_empty() { short(prompt.lines().next().unwrap_or(&prompt), 72) } else { "Subagent".into() };
+                            if !sid.is_empty() { self.subagents.insert(sid.clone(), name.clone()); }
+                            out.push(Ev::Log("subagent", json!({"id":sid,"tool":"spawn_agent","name":name,"status":"working","prompt":prompt,"summary":text_of(&i["subagent_type"])}).to_string()));
+                        }
                         _ => {}
+                    }
+                }
+            }
+            "assistant" => {
+                let pid = s(&m["parent_tool_use_id"]);
+                if !pid.is_empty() {
+                    let name = self.subagents.get(&pid).cloned().unwrap_or_else(|| format!("Subagent {}", short(&pid, 12)));
+                    for b in m["message"]["content"].as_array().into_iter().flatten() {
+                        let summary = match b["type"].as_str().unwrap_or("") {
+                            "text" => short(text_of(&b["text"]).trim(), 320),
+                            "tool_use" => format!("Running {}", s(&b["name"])),
+                            _ => String::new(),
+                        };
+                        if !summary.is_empty() {
+                            out.push(Ev::Log("subagent", json!({"id":pid,"tool":"activity","name":name,"status":"working","summary":summary}).to_string()));
+                        }
                     }
                 }
             }
             "user" if m["parent_tool_use_id"].is_null() => {
                 for b in m["message"]["content"].as_array().into_iter().flatten() {
                     if b["type"] == "tool_result" {
-                        if let Some(cmd) = self.bash.remove(&text_of(&b["tool_use_id"])) {
+                        let tuid = text_of(&b["tool_use_id"]);
+                        if let Some(cmd) = self.bash.remove(&tuid) {
                             out.push(Ev::Command {
                                 text: format!("$ {cmd}\n{}", short(&text_of(&b["content"]), 3000)),
                                 failed: b["is_error"] == true,
                             });
+                        } else if let Some(name) = self.subagents.get(&tuid).cloned() {
+                            let status = if b["is_error"] == true { "error" } else { "done" };
+                            out.push(Ev::Log("subagent", json!({"id":tuid,"tool":"result","name":name,"status":status,"summary":short(text_of(&b["content"]).trim(), 360)}).to_string()));
                         }
                     }
                 }

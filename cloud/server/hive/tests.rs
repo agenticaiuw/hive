@@ -786,4 +786,31 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.after_turn(aid3, tid3, "completed", Some("Error: turn/start: failed to submit turn input: ActiveTurnOutputSchemaMismatch (code -32603)"));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "working");
     assert!(hive.db.get("select thread from agents where id=?", args!(aid3)).unwrap()["thread"].is_null());
+
+    // Audit sessions with audit_plan publish an immediate interactive Workspace HTML on creation;
+    // child subagents inherit parent VM + edit_on_device + model/effort; reconcile settles dead self-queued tasks.
+    let audit = hive.start_direct_session(&json!({
+        "prompt": "Audit codebase: demo", "folder": "/Users/owner/demo", "node": "mac", "edit_on_device": true,
+        "provider": "codex", "model": "gpt-6.3-astra", "effort": "max",
+        "audit_plan": {"name": "demo", "code_files": 12, "total_loc": 2400, "test_files": 3, "git_commits": 40, "findings_total": 5, "has_property_tests": false, "hotspots": [{"path": "src/big.rs", "loc": 900}], "steps": [{"id": "dead_code", "title": "Prune dead code", "detail": "src/big.rs", "enabled": true}]}
+    })).unwrap();
+    let aid_t = audit["id"].as_i64().unwrap();
+    let arow = hive.db.get("select view_html, view_rev from tasks where id=?", args!(aid_t)).unwrap();
+    assert!(s(&arow["view_html"]).contains("hive-kpis") && arow["view_rev"].as_i64() == Some(1));
+    let sub = hive.start_direct_session(&json!({"prompt": "Review CSS", "parent_task": aid_t})).unwrap();
+    let srow = hive.db.get("select * from tasks where id=?", args!(sub["id"].clone())).unwrap();
+    assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));
+    assert!(s(&srow["nodes"]).contains("mac") && hive.instructions(&srow).contains("mac_shell"));
+    let old_ts = crate::db::now() - 600_000;
+    hive.db.run("update tasks set status='queued', progress='[verifying] ok', updated=? where id=?", args!(old_ts, tid3));
+    hive.db.run("update agents set status='idle', task_id=? where id=?", args!(tid3, aid3));
+    hive.reconcile_statuses();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "done");
+
+    // StreamParser captures Codex collab_agent_tool_call & Claude Agent subagents as structured subagent events.
+    let mut sp = runner::StreamParser::default();
+    let evs = sp.parse(&json!({"type":"item.completed","item":{"type":"collab_agent_tool_call","tool":"spawn_agent","prompt":"Audit CSS","agents_states":{"th-1":{"status":"running","message":"Checking styles"}}}}));
+    assert!(evs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("th-1") && t.contains("Checking styles"))));
+    let cevs = sp.parse(&json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"tu-9","name":"Agent","input":{"description":"Test reviewer","prompt":"Check tests"}}]}}));
+    assert!(cevs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("tu-9") && t.contains("Test reviewer"))));
 }

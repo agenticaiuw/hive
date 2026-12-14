@@ -856,6 +856,28 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
     })
 }
 
+fn html_esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
+
+/// Immediate interactive Audit Workspace HTML rendered from a scanned `audit_plan`.
+pub fn render_audit_workspace_html(plan: &Value) -> String {
+    let (name, cf, loc, tf, gc, fd) = (plan["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("project"), plan["code_files"].as_u64().unwrap_or(0), plan["total_loc"].as_u64().unwrap_or(0), plan["test_files"].as_u64().unwrap_or(0), plan["git_commits"].as_u64().unwrap_or(0), plan["findings_total"].as_u64().unwrap_or(0));
+    let prop = if plan["has_property_tests"].as_bool().unwrap_or(false) { "Present" } else { "Missing" };
+    let spots: Vec<Value> = plan["hotspots"].as_array().cloned().unwrap_or_default().into_iter().take(6).collect();
+    let steps: Vec<Value> = plan["steps"].as_array().cloned().unwrap_or_default().into_iter().filter(|st| st["enabled"].as_bool().unwrap_or(true)).collect();
+    let init = serde_json::to_string(&json!({"hotspots": spots, "steps": steps})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    format!(
+        r#"<div class="hive-kpis"><div class="hive-kpi"><b>{cf}</b><small>Code files</small></div><div class="hive-kpi"><b>{loc}</b><small>Total LOC</small></div><div class="hive-kpi"><b>{tf}</b><small>Tests ({prop} prop)</small></div><div class="hive-kpi"><b>{gc}</b><small>Git commits</small></div><div class="hive-kpi"><b>{fd}</b><small>Static findings</small></div></div>
+<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><strong>Hotspots — {title}</strong><button class="btn" id="ar" type="button">Refresh</button></div><div id="ac"></div><div id="as" class="hive-matrix" style="margin-top:12px"></div></div><div class="hive-inspector" id="ai"><strong>Audit scan ready</strong><p style="font-size:12.5px;color:var(--muted);margin-top:6px">Click any hotspot or step to focus the agent. Updates live as bugs are fixed.</p></div></div>
+<script>const P={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),I=document.getElementById('ai'),S=(t,d,a)=>{{I.innerHTML=`<strong>${{E(t)}}</strong><p style="font-size:12.5px;color:var(--muted);margin:8px 0 12px">${{E(d)}}</p><button class="btn primary" id="ag" type="button">Prioritize now</button>`;I.querySelector('#ag').onclick=()=>window.hive?.action?.(a);}};
+if(P.hotspots.length&&window.hive?.viz?.chart)window.hive.viz.chart(document.getElementById('ac'),{{type:'bar',data:P.hotspots.map(h=>({{label:h.path.split('/').pop(),value:h.loc,full:h.path}})),onSelect:d=>S(d.full,`${{d.value}} LOC hotspot`,{{kind:'prioritize_hotspot',path:d.full,prompt:`Prioritize auditing and pruning ${{d.full}} (${{d.value}} LOC) and update the Audit Workspace.`}})}});
+else{{document.getElementById('ac').innerHTML=P.hotspots.length?P.hotspots.map(h=>`<button class="btn" style="margin:3px" data-p="${{E(h.path)}}">${{E(h.path)}} · ${{h.loc}}</button>`).join(''):'<p style="color:var(--muted);font-size:12.5px">No files over 400 LOC.</p>';document.getElementById('ac').onclick=e=>{{const b=e.target.closest('button[data-p]');if(b)S(b.dataset.p,'Hotspot',{{kind:'prioritize_hotspot',path:b.dataset.p,prompt:`Prioritize auditing ${{b.dataset.p}} and update the Audit Workspace.`}});}};}}
+const el=document.getElementById('as');el.innerHTML=P.steps.map((s,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(s.title)}}</span><small style="color:var(--honey)">Queued</small></button>`).join('');
+el.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const s=P.steps[+b.dataset.i];S(s.title,s.detail,{{kind:'prioritize_step',step:s.id,prompt:`Prioritize audit step "${{s.title}}" and update the Audit Workspace.`}});}};
+document.getElementById('ar').onclick=()=>window.hive?.action?.({{kind:'refresh_audit',prompt:'Update the Audit Workspace now with latest bug classes found, invariant/property-test coverage, and net LOC removed.'}});</script>"#,
+        title = html_esc(name)
+    )
+}
+
 pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
     let mut files = Vec::new();
     let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };

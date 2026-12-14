@@ -110,6 +110,16 @@ impl Hive {
             "update agents set status=case when (select status from tasks where id=agents.task_id)='done' then 'done' else 'idle' end where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs'))",
             &[],
         );
+        self.db.run("update tasks set status='done' where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]);
+        let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
+        for q in self.db.all("select t.id, t.agent_id, coalesce(t.need,'') as need, coalesce(t.progress,'') as progress, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.task_id=t.id and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
+            let (tid, aid, prog) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0), s(&q["progress"]));
+            if live.contains(&aid) || s(&q["need"]).contains("(at:") || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
+            if prog.starts_with("[done]") || prog.starts_with("[verifying]") {
+                self.db.run("update tasks set status='done', outcome=case when trim(coalesce(outcome,''))='' then ? else outcome end where id=?", args!(prog, tid));
+                self.db.run("update agents set status='done' where id=?", args!(aid));
+            } else { self.db.run("update tasks set status='idle' where id=?", args!(tid)); }
+        }
     }
 
     pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
@@ -499,67 +509,29 @@ impl Hive {
         if prompt.trim().is_empty() {
             return Err("Give a starting prompt for the session.".into());
         }
-        let folder = crate::db::canonical_folder(&s(&b["folder"]));
-        let proj = ops::resolve_project(self, &folder, &s(&b["project"]));
-        let title = {
-            let t = s(&b["title"]);
-            if t.trim().is_empty() {
-                short(prompt.lines().next().unwrap_or(&prompt).trim(), 72)
-            } else {
-                t.trim().into()
-            }
-        };
-        let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else { vec!["vm".into()] };
-        if nodes.is_empty() {
-            nodes.push("vm".into());
-        }
-        let dev_node = s(&b["node"]);
+        let parent_tid = b["parent_task"].as_i64().or_else(|| b["parent_task_id"].as_i64()).unwrap_or(0).max(0);
+        let parent_row = (parent_tid > 0).then(|| self.db.get("select t.project, t.nodes, t.provider, t.model, t.effort, r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(parent_tid))).flatten();
+        let parent_ctx = parent_row.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).unwrap_or(Value::Null);
+        let folder = crate::db::canonical_folder(&{ let f = s(&b["folder"]); if !f.trim().is_empty() { f } else { s(&parent_ctx["folder"]) } });
+        let proj = ops::resolve_project(self, &folder, &{ let p = s(&b["project"]); if !p.trim().is_empty() { p } else { parent_row.as_ref().map(|r| s(&r["project"])).unwrap_or_default() } });
+        let title = { let t = s(&b["title"]); if t.trim().is_empty() { short(prompt.lines().next().unwrap_or(&prompt).trim(), 72) } else { t.trim().into() } };
+        let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else if let Some(ref pr) = parent_row { list(&pr["nodes"]) } else { vec!["vm".into()] };
+        if nodes.is_empty() { nodes.push("vm".into()); }
+        let dev_node = { let n = s(&b["node"]); if !n.trim().is_empty() { n } else { s(&parent_ctx["edit_on_device"]) } };
         let transferred = b["workspace_transferred"].as_bool().unwrap_or(false);
-        let on_device = !transferred
-            && !folder.is_empty()
-            && matches!(dev_node.as_str(), "mac" | "windows")
-            && (b["edit_on_device"].as_bool() == Some(true) || !std::path::Path::new(&folder).is_dir());
-        if on_device && !nodes.iter().any(|n| n == &dev_node) {
-            nodes.push(dev_node.clone());
-        }
-        if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") {
-            nodes.push("hive".into());
-        }
-        let is_goal = b["goal"].as_bool() == Some(true)
-            || prompt.to_ascii_lowercase().contains("/goal")
-            || title.to_ascii_lowercase().contains("/goal");
-        let ctx = json!({
-            "folder": folder,
-            "project": proj,
-            "provider": s(&b["provider"]),
-            "model": s(&b["model"]),
-            "effort": s(&b["effort"]),
-            "direct": true,
-            "goal": is_goal,
-            "edit_on_device": if on_device { dev_node.as_str() } else { "" },
-        });
-        let rid = self.db.run(
-            "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')",
-            args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx),
-        );
+        let on_device = !transferred && !folder.is_empty() && matches!(dev_node.as_str(), "mac" | "windows")
+            && (b["edit_on_device"].as_bool() == Some(true) || !s(&parent_ctx["edit_on_device"]).is_empty() || !std::path::Path::new(&folder).is_dir());
+        if on_device && !nodes.iter().any(|n| n == &dev_node) { nodes.push(dev_node.clone()); }
+        if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
+        let inh = |k: &str| { let v = s(&b[k]); if !v.trim().is_empty() { v } else { parent_row.as_ref().map(|r| s(&r[k])).unwrap_or_default() } };
+        let (provider, model, effort) = (inh("provider"), inh("model"), inh("effort"));
+        let is_goal = b["goal"].as_bool() == Some(true) || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
+        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"])});
+        let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);
         let delay_msg = (delay_mins > 0).then(|| format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)"));
-        let tid = self.add_task(
-            rid,
-            &json!({
-                "title": title,
-                "quote": prompt.trim(),
-                "project": proj,
-                "nodes": nodes,
-                "level": s(&b["level"]),
-                "provider": s(&b["provider"]),
-                "model": s(&b["model"]),
-                "effort": s(&b["effort"]),
-                "mode": "direct",
-                "status": if delay_mins > 0 { "queued" } else { "open" },
-                "progress": delay_msg.clone().unwrap_or_default(),
-            }),
-        );
+        let tid = self.add_task(rid, &json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": if delay_mins > 0 { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()}));
+        if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(msg) = delay_msg {
             self.log(0, tid, 0, "hive", &msg);
@@ -629,10 +601,10 @@ impl Hive {
             .then_some(cont)
         });
         let agent = if let Some(aid) = owner {
-            self.db.run("update tasks set agent_id=?, status='queued' where id=?", args!(aid, task_id));
-            if !self.ready_for_task(aid) {
-                self.bump();
-                return;
+            let own = self.db.get("select task_id, status from agents where id=?", args!(aid)).is_some_and(|r| r["task_id"].as_i64() == Some(task_id) && matches!(s(&r["status"]).as_str(), "idle" | "done"));
+            if !own || self.running.lock().unwrap().contains_key(&aid) {
+                self.db.run("update tasks set agent_id=?, status='queued' where id=?", args!(aid, task_id));
+                if !self.ready_for_task(aid) { self.bump(); return; }
             }
             self.db.run("update agents set task_id=?, thread=null, tools='', status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
             aid

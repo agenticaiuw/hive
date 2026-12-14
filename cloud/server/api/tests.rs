@@ -856,5 +856,24 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let saved = ops::list_objects(&hive, "intent_audit", "", "", "", 10);
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0]["data"]["total"], json!(findings.len()));
+
+    // Health exposes endpoint_id, extension OPTIONS/pair CORS works, authed remote browser auto-pairs, and /api/tasks/:id returns subagents.
+    let h_res = handle(&hive, req("GET", "/health", &[], &[("origin", "safari-web-extension://hive")], &[], "iroh:peer1"));
+    assert_eq!(h_res.status, 200);
+    assert!(h_res.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "safari-web-extension://hive"));
+    assert!(serde_json::from_slice::<Value>(&h_res.body).unwrap().get("endpoint_id").is_some());
+    assert_eq!(handle(&hive, req("OPTIONS", "/api/pair", &[], &[("origin", "safari-web-extension://hive")], &[], "iroh:peer1")).status, 204);
+    let bp = handle(&hive, req("POST", "/api/pair", &[], &[("authorization", &auth), ("origin", "safari-web-extension://hive")], br#"{"kind":"browser","name":"Safari","code":""}"#, "iroh:peer1"));
+    assert_eq!(bp.status, 200);
+    assert!(serde_json::from_slice::<Value>(&bp.body).unwrap()["token"].as_str().is_some_and(|t| !t.is_empty()));
+    assert_eq!(handle(&hive, req("POST", "/api/pair", &[], &[("authorization", &auth)], br#"{"kind":"mac","name":"Other","code":""}"#, "iroh:peer1")).status, 403);
+    let parent = hive.start_direct_session(&json!({"prompt":"Audit repo","folder":repo_s,"node":"vm"})).unwrap()["id"].as_i64().unwrap();
+    let child = hive.start_direct_session(&json!({"prompt":"Check CSS","parent_task":parent})).unwrap()["id"].as_i64().unwrap();
+    hive.log(0, parent, 0, "subagent", &json!({"id":"th-9","name":"CSS reviewer","status":"working","prompt":"Inspect styles","summary":"Scanning primitives.css"}).to_string());
+    let (ts, tv) = call("GET", &format!("/api/tasks/{parent}"), &[], Value::Null);
+    assert_eq!(ts, 200);
+    let subs = tv["subagents"].as_array().unwrap();
+    assert!(subs.iter().any(|x| x["kind"] == "inner" && x["id"] == "th-9" && x["name"] == "CSS reviewer"));
+    assert!(subs.iter().any(|x| x["kind"] == "child_task" && x["task_id"] == child));
     std::fs::remove_dir_all(state).ok();
 }
