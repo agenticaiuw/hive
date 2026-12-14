@@ -825,4 +825,12 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(fevs.iter().any(|e| matches!(e, runner::Ev::Log("files", t) if t == "Updated PnpLean/PortTour.lean")), "got: {fevs:?}");
     let cevs = sp.parse(&json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"tu-9","name":"Agent","input":{"description":"Test reviewer","prompt":"Check tests"}}]}}));
     assert!(cevs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("tu-9") && t.contains("Test reviewer"))));
+
+    // Ordinary git push on worker shell tools requires owner approval (git_push, ask-first); dry-run is allowed.
+    let gp = Hive::classify_one_way_door("mac_shell", &json!({"command": "cd /repo && git push origin audit/demo"}));
+    assert!(gp.as_ref().is_some_and(|(a, s)| *a == "git_push" && s.contains("origin audit/demo")), "got: {gp:?}");
+    assert!(ops::ASK_FIRST.contains(&"git_push"));
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --dry-run origin main"})), None);
+    let fp = Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --force origin main"}));
+    assert!(fp.as_ref().is_some_and(|(a, _)| *a == "destructive_shell"), "got: {fp:?}");
 }

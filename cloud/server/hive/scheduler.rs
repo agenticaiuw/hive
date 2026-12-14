@@ -819,8 +819,10 @@ impl Hive {
         if e["done"] == true {
             let out = s(&e["outcome"]);
             let prog = format!("[done] {}", short(&out, 240));
+            let manual_close = matches!(out.trim(), "Closed from Board" | "Completed from Hive");
             self.db.run(
-                "update tasks set status='done', outcome=?, progress=?, updated=? where id=?",
+                if manual_close { "update tasks set status='done', outcome=?, progress=?, updated=coalesce(nullif(updated,0), at, ?) where id=?" }
+                else { "update tasks set status='done', outcome=?, progress=?, updated=? where id=?" },
                 args!(out, prog, now(), task),
             );
             self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task));

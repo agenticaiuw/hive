@@ -290,6 +290,38 @@ pub fn is_protected_path(path: &str) -> bool {
     base.eq_ignore_ascii_case("SPECS.md") || base.eq_ignore_ascii_case("AGENTS.md")
 }
 
+pub fn git_push_target(cmd: &str) -> Option<(bool, String)> {
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
+    for seg in joined.split(&[';', '\n', '&', '|'][..]) {
+        let raw_toks: Vec<&str> = seg.split_whitespace().map(|t| t.trim_matches(&['"', '\''][..])).filter(|t| !t.is_empty()).collect();
+        let mut i = 0;
+        while i < raw_toks.len() {
+            let t = raw_toks[i].to_ascii_lowercase();
+            if t == "sudo" || t == "env" || t.contains('=') { i += 1; continue; }
+            break;
+        }
+        let Some(first) = raw_toks.get(i).map(|t| t.to_ascii_lowercase()) else { continue };
+        if first != "git" && !first.ends_with("/git") { continue; }
+        let mut j = i + 1;
+        while j < raw_toks.len() {
+            let t = raw_toks[j].to_ascii_lowercase();
+            if matches!(t.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; continue; }
+            if t.starts_with('-') { j += 1; continue; }
+            break;
+        }
+        if !raw_toks.get(j).is_some_and(|t| t.eq_ignore_ascii_case("push")) { continue; }
+        let rest = &raw_toks[j + 1..];
+        if rest.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "-n" | "--dry-run")) { continue; }
+        let force = rest.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "--force" || l.starts_with("--force-") || (l.starts_with('-') && !l.starts_with("--") && l.contains('f'))
+        });
+        let target = rest.iter().filter(|t| !t.starts_with('-')).take(2).copied().collect::<Vec<_>>().join(" ");
+        return Some((force, target));
+    }
+    None
+}
+
 pub fn is_destructive_shell(cmd: &str) -> Option<&'static str> {
     let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
     let norm = joined.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
@@ -320,16 +352,8 @@ pub fn is_destructive_shell(cmd: &str) -> Option<&'static str> {
             }
             if has_r && has_f && dangerous_target { return Some("destructive rm -rf"); }
         }
-        if let Some(git_pos) = toks.iter().position(|t| t == "git" || t.ends_with("/git")) {
-            if let Some(push_off) = toks[git_pos + 1..].iter().position(|t| t == "push") {
-                if toks[git_pos + 1 + push_off + 1..].iter().any(|t| {
-                    t == "--force" || t.starts_with("--force-") || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
-                }) {
-                    return Some("force git push");
-                }
-            }
-        }
     }
+    if git_push_target(cmd).is_some_and(|(force, _)| force) { return Some("force git push"); }
     if norm.contains("drop table") || norm.contains("drop database") { return Some("destructive SQL drop"); }
     None
 }
@@ -1080,6 +1104,10 @@ mod tests {
         assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to send msg'").is_some());
         assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'").is_none());
         assert!(is_one_way_shell("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"Bob\"'").is_some());
+        assert_eq!(git_push_target("git -C /repo -c credential.helper= push origin audit/foo"), Some((false, "origin audit/foo".into())));
+        assert_eq!(git_push_target("git push --force origin main"), Some((true, "origin main".into())));
+        assert_eq!(git_push_target("git push --dry-run origin main"), None);
+        assert_eq!(git_push_target("echo 'git push origin main'"), None);
     }
 
     #[test]

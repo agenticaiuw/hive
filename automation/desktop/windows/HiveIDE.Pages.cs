@@ -323,7 +323,14 @@ public sealed partial class MainWindow {
     // Agents: + New Agent, what needs you (why and what it needs), what is running, and one quiet Digest line.
     private void RenderAgents() {
         var sessions = GroupedSessions();
-        Button taskRow(TaskItem t, string trail) => Plain(DockPair(Lbl(trail, Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
+        Button taskRow(TaskItem t, string trail) {
+            var meta = Row(8, 0, 0, 0);
+            meta.Children.Add(Chip(t.Badge, Fg, HoverBg));
+            if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); meta.Children.Add(d); }
+            if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 140; meta.Children.Add(p); }
+            meta.Children.Add(Lbl(trail, Faint, 11.5, m: new(8, 2, 0, 0)));
+            return Plain(DockPair(meta, Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
+        }
         var add = Row(0, 18, 0, 0);
         AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }));
         _pageStack.Children.Add(add);
@@ -360,7 +367,7 @@ public sealed partial class MainWindow {
         if (!_digestOpen) return;
         var rows = new StackPanel { Margin = new(4) };
         foreach (var t in paused) { var done = Pill("Done", () => SettleTaskAsync(t.Id)); done.Margin = new(6, 0, 4, 0); rows.Children.Add(DockPair(done, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " · " + Ago(_now, t.Updated) : "")))); }
-        foreach (var t in finished.Take(12)) rows.Children.Add(taskRow(t, Ago(_now, t.Updated)));
+        foreach (var t in finished) rows.Children.Add(taskRow(t, Ago(_now, t.Updated)));
         _pageStack.Children.Add(CardBox(rows));
     }
 

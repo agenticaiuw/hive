@@ -395,13 +395,13 @@ impl Hive {
             let rm = low.find("rm -rf").or_else(|| low.find("rm -fr")).filter(|_| {
                 [" /", " ~", "$home", "..", "\"/", "'/"].iter().any(|p| low.contains(p))
             });
-            let force_push = low.contains("git push") && (low.contains(" --force") || low.contains(" -f ") || low.ends_with(" -f"));
+            let push = hive_protocol::rules::git_push_target(&cmd);
             let mut effects = Vec::new();
             if let Some(start) = rm {
                 let target = cmd[start + 6..].split([';', '&', '|', '\n', '>', '<']).next().unwrap_or("").trim();
                 effects.push(format!("Delete files with {} ({}). This bypasses Trash.", &cmd[start..start + 6], short(target.trim_start_matches("-- "), 90)));
             }
-            if force_push {
+            if push.as_ref().is_some_and(|(force, _)| *force) {
                 effects.push("Force-push Git changes. This can overwrite remote history.".into());
             }
             if low.contains("drop table") {
@@ -413,9 +413,13 @@ impl Hive {
             if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
                 effects.push(format!("{why}."));
             }
+            let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
             if !effects.is_empty() {
-                let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
                 return Some(("destructive_shell", format!("{where_lbl}: {}", effects.join(" "))));
+            }
+            if let Some((false, target)) = push {
+                let dest = if target.is_empty() { String::new() } else { format!(" ({target})") };
+                return Some(("git_push", format!("{where_lbl}: Push Git commits to remote{dest}. Remote branches, CI, and collaborators will see them.")));
             }
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {

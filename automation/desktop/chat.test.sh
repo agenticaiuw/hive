@@ -191,6 +191,8 @@ struct ChatTests {
         precondition(fileEntries.count == 1 && fileEntries[0].who == "tool" && fileEntries[0].text == "Updated PnpLean/PortTour.lean" && !fileEntries[0].text.contains("{"), "Codex file_change JSON must format cleanly as a step")
         let subMeta = SubagentItem(["id": "u-1", "kind": "inner", "name": "Hubble", "status": "done", "model": "gpt-6.3-astra", "effort": "max", "has_history": true])
         precondition(subMeta.model == "gpt-6.3-astra" && subMeta.effort == "max" && subMeta.hasHistory, "SubagentItem must preserve model, effort, and hasHistory")
+        let gpApproval = ApprovalItem(id: "ap-gp", taskId: 1, tool: "mac_shell", action: "git_push", summary: "Push", targetApp: "", targetUrl: "", status: "pending", taskTitle: "Audit", detail: "git push origin audit/foo")
+        precondition(!gpApproval.canAlwaysAllow, "git_push approvals must always require explicit Approve once")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting")
     }
 }

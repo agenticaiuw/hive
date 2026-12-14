@@ -112,7 +112,7 @@ struct TaskItem: Identifiable, Equatable {
     }
 }
 struct ApprovalItem: Identifiable, Equatable {
-    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "install_addon"]
+    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon"]
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
     let taskTitle: String, detail: String?; let canAlwaysAllow: Bool
     init(id: String, taskId: Int, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, canAlwaysAllow: Bool? = nil) {

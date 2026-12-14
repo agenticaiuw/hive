@@ -368,7 +368,7 @@ struct AgentsPage: View {
                 }.buttonStyle(HandPlain())
                 if digest {
                     if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, paused: true) } }
-                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done.prefix(12)) { digestRow($0.focus, paused: false) } }
+                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done) { digestRow($0.focus, paused: false) } }
                 }
             }.padding(.top, 28)
         }
@@ -382,6 +382,7 @@ struct AgentsPage: View {
                     Spacer(minLength: 6)
                     Tag(text: t.harness).fixedSize()
                     if !t.device.isEmpty { Tag(text: t.device).fixedSize() }
+                    if !t.project.isEmpty { Tag(text: t.project).fixedSize() }
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                 }.frame(minHeight: 34).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(t.outcome.isEmpty ? t.displayTitle : t.outcome)

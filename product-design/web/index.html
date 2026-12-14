@@ -405,7 +405,7 @@ function renderTop() {
 
 const later = new Set();
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
-const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'install_addon']);
+const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon']);
 const canAlwaysAllow = a => a?.can_always_allow != null ? Boolean(a.can_always_allow) : !ASK_FIRST.has(String(a?.action || '').trim().toLowerCase());
 function approvals(list, board = false) {
   return list.map(a => {
@@ -972,7 +972,7 @@ function renderHome() {
   const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
-    + (done.length ? `<div class="label">Finished</div><div class="card">${done.slice(0, 12).map(digestRow).join('')}</div>` : '') + '</details>';
+    + (done.length ? `<div class="label">Finished</div><div class="card">${done.map(digestRow).join('')}</div>` : '') + '</details>';
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
