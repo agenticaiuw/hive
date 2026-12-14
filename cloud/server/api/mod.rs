@@ -471,7 +471,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
-                coalesce(nullif(a.model,''),nullif(t.model,''),'') as agent_model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as agent_effort,
+                coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
                 t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
                 coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id,
@@ -551,7 +551,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
-            let task = hive.db.get("select t.*, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(a.model,''),nullif(t.model,''),'') as agent_model, coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
+            let task = hive.db.get("select t.*, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
             let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let after = id_q(&req, "after");
@@ -1200,6 +1200,7 @@ fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
 }
 
 fn update_task_config(hive: &Hive, tid: i64, b: &Value) -> Res {
+    let _lock = hive.assignments.lock().unwrap();
     let Some(t) = hive.db.get("select id,agent_id,provider,model,effort,level from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     let prov = { let p = s(&b["provider"]); if !p.trim().is_empty() { p.trim().into() } else { s(&t["provider"]) } };
     let eng = match hive.resolve_engine(&prov) { Ok(e) => e, Err(e) => return Res::err(400, &e) };
@@ -1208,7 +1209,7 @@ fn update_task_config(hive: &Hive, tid: i64, b: &Value) -> Res {
     let effort = crate::hive::normalize_effort(&eng, &if !b["effort"].is_null() { s(&b["effort"]) } else { s(&t["effort"]) }, def_e);
     hive.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(prov, model, effort, now(), tid));
     let aid = t["agent_id"].as_i64().unwrap_or(0);
-    if aid > 0 { hive.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=?", args!(prov, model, effort, now(), aid)); }
+    hive.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(prov, model, effort, now(), aid, tid));
     hive.bump();
     Res::json(&json!({"ok":true,"provider":prov,"model":model,"effort":effort}))
 }

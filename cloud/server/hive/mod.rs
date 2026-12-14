@@ -61,7 +61,7 @@ pub struct Hive {
     pub(super) last: Mutex<HashMap<i64, String>>,
     pub(super) monitors: Mutex<HashMap<i64, (i64, u8)>>,
     pub(crate) locks: Mutex<HashMap<String, (i64, i64)>>,
-    pub(super) assignments: Mutex<()>,
+    pub(crate) assignments: Mutex<()>,
     pub(super) planning: AtomicBool,
     pub(crate) pending_restart: AtomicBool,
     pub(crate) reinstall_lock: Mutex<()>,
