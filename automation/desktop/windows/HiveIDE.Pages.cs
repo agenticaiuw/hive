@@ -15,7 +15,7 @@ public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
     private bool _showLearn, _showAddLogin;
-    private string _learnFocus = "", _confirmCred = "";
+    private string _learnFocus = "", _confirmCred = "", _credQuery = "";
     private readonly List<(string Id, string Title, string Detail, bool On)> _learnSteps = [
         ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
         ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
@@ -668,17 +668,33 @@ public sealed partial class MainWindow {
                         }, primary: true));
                     vrows.Children.Add(form);
                 }
-                if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
-                foreach (var c in _creds) {
-                    if (vrows.Children.Count > 0) vrows.Children.Add(Hair());
-                    if (c.Kind == "card") vrows.Children.Add(Listing(c.Label, $"{c.Brand} •••• {c.Last4}", Row(0, 0, 0, 0), 34));
-                    else {
-                        var sure = _confirmCred == c.Id;
-                        var del = Remove(sure, "Remove login", async () => {
-                            if (sure) { _confirmCred = ""; await ApiAsync("DELETE", "/api/credentials", new JsonObject { ["site"] = c.Site, ["username"] = c.User }); await LoadCredentialsAsync(); RenderPage(); }
-                            else { _confirmCred = c.Id; RenderPage(); }
-                        });
-                        vrows.Children.Add(Listing(c.Site, c.User.Length > 0 ? c.User : "(no username)", del, 34));
+                if (_dataTab != "vault" && !_showAddLogin) {
+                    var sum = _creds.Count == 0 ? "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password." : $"{_creds.Count} saved website logins in your encrypted vault — agents can sign in blindly without seeing passwords.";
+                    vrows.Children.Add(Listing(sum, "", _creds.Count > 0 ? Pill("Manage all ›", () => { _dataTab = "vault"; RenderPage(); return Task.CompletedTask; }) : Row(0, 0, 0, 0), 34));
+                } else {
+                    if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
+                    else if (_creds.Count > 0) {
+                        var listPanel = new StackPanel();
+                        void fillCreds() {
+                            listPanel.Children.Clear();
+                            var q = _credQuery.Trim();
+                            var matched = q.Length == 0 ? _creds : _creds.Where(c => c.Site.Contains(q, StringComparison.OrdinalIgnoreCase) || c.User.Contains(q, StringComparison.OrdinalIgnoreCase) || c.Label.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+                            foreach (var c in matched.Take(80)) {
+                                listPanel.Children.Add(Hair());
+                                if (c.Kind == "card") listPanel.Children.Add(Listing(c.Label, $"{c.Brand} •••• {c.Last4}", Row(0, 0, 0, 0), 34));
+                                else {
+                                    var sure = _confirmCred == c.Id;
+                                    var del = Remove(sure, "Remove login", async () => {
+                                        if (sure) { _confirmCred = ""; await ApiAsync("DELETE", "/api/credentials", new JsonObject { ["site"] = c.Site, ["username"] = c.User }); await LoadCredentialsAsync(); RenderPage(); }
+                                        else { _confirmCred = c.Id; fillCreds(); }
+                                    });
+                                    listPanel.Children.Add(Listing(c.Site, c.User.Length > 0 ? c.User : "(no username)", del, 34));
+                                }
+                            }
+                        }
+                        var fb = new TextBox { Text = _credQuery, Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(14, 9, 14, 9), ToolTip = "Filter saved logins" };
+                        fb.TextChanged += (_, _) => { _credQuery = fb.Text; fillCreds(); };
+                        vrows.Children.Add(fb); fillCreds(); vrows.Children.Add(listPanel);
                     }
                 }
                 _pageStack.Children.Add(CardBox(vrows));

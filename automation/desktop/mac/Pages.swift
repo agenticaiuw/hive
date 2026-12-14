@@ -444,6 +444,7 @@ struct KnowledgePage: View {
         ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and site playbooks into Memory + live Profile Workspace", true),
     ]
     @State private var showAddLogin = false
+    @State private var credQuery = ""
     @State private var loginSite = ""
     @State private var loginUser = ""
     @State private var loginPass = ""
@@ -563,12 +564,28 @@ struct KnowledgePage: View {
                                 }
                             }.padding(.horizontal, 14).padding(.vertical, 10)
                         }
-                        if s.credentials.isEmpty {
+                        if tab != "vault" {
+                            Hair()
+                            HStack(spacing: 12) {
+                                Text(s.credentials.isEmpty ? "No website logins saved in your encrypted vault yet." : "\(s.credentials.count) saved website logins in your encrypted vault — agents can sign in blindly without seeing passwords.")
+                                    .font(inter(12.5)).foregroundStyle(Ink.muted)
+                                Spacer()
+                                if !s.credentials.isEmpty { Button("Manage all ›") { tab = "vault" }.buttonStyle(Pill()) }
+                            }.padding(.horizontal, 14).padding(.vertical, 11)
+                        } else if s.credentials.isEmpty {
                             Hair()
                             Text("No website logins in your encrypted vault yet. Add a login above so agents can sign into websites automatically without ever seeing your password.")
                                 .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).padding(.vertical, 11)
                         } else {
-                            ForEach(s.credentials) { c in
+                            let q = credQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let matched = q.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(q) || $0.username.lowercased().contains(q) || $0.label.lowercased().contains(q) }
+                            Hair()
+                            HStack(spacing: 8) {
+                                TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30)
+                                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                            }.padding(.horizontal, 14).padding(.vertical, 9)
+                            ForEach(matched.prefix(80)) { c in
                                 Hair()
                                 HStack(spacing: 12) {
                                     if c.kind == "card" {
@@ -576,14 +593,14 @@ struct KnowledgePage: View {
                                         Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted)
                                         Spacer()
                                     } else {
-                                        Text(c.site).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
-                                        Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted)
+                                        Text(c.site).font(inter(14, .medium)).frame(width: 210, alignment: .leading).lineLimit(1)
+                                        Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted).lineLimit(1)
                                         Spacer()
                                         DeleteButton(armed: confirmCred == c.id) {
                                             if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id }
                                         }
                                     }
-                                }.padding(.horizontal, 14).padding(.vertical, 10)
+                                }.padding(.horizontal, 14).padding(.vertical, 9)
                             }
                         }
                     }

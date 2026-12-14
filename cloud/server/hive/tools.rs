@@ -545,10 +545,22 @@ impl Hive {
                 let kind_raw = s(&a["kind"]).trim().to_ascii_lowercase();
                 let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
                 if kind_raw == "list" || (kind_raw.is_empty() && site.eq_ignore_ascii_case("list") && tool.is_empty()) {
-                    let items = crate::cred::list_safe()?;
+                    let all = crate::cred::list_safe()?;
+                    let q = if site.eq_ignore_ascii_case("list") { String::new() } else { site.trim().to_ascii_lowercase() };
+                    let filtered: Vec<Value> = if q.is_empty() {
+                        all.clone()
+                    } else {
+                        all.iter().filter(|e| {
+                            ["site", "url", "username", "label", "brand"].iter().any(|k| s(&e[*k]).to_ascii_lowercase().contains(&q))
+                        }).cloned().collect()
+                    };
+                    let total = filtered.len();
+                    let shown: Vec<Value> = filtered.into_iter().take(80).collect();
+                    let extra = if total > shown.len() { format!(" Showing {} of {total}; pass site='<keyword>' to filter.", shown.len()) } else { String::new() };
                     return Ok(json!({
-                        "credentials": items,
-                        "note": "Secrets are never shown. Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{\"tab\":T,\"i\":N,\"enter\":true}')."
+                        "total": total,
+                        "credentials": shown,
+                        "note": format!("Secrets are never shown.{extra} Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{{\"tab\":T,\"i\":N,\"enter\":true}}').")
                     }));
                 }
                 let kind = match kind_raw.as_str() {

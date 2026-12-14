@@ -56,11 +56,22 @@ export function personalAuditCardHtml(open, steps, focus, esc) {
   return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build your knowledge base.</p>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. classes, startups, key contacts…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">Start learning</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
-export function vaultSectionHtml(creds, showAdd, esc) {
+export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
   const form = showAdd ? `<div class="row" style="flex-direction:column;align-items:stretch;gap:8px"><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cred-site" placeholder="Website (e.g. github.com)" autocomplete="off" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><input id="cred-user" placeholder="Username or email" autocomplete="username" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"></div><div style="display:flex;gap:8px"><input id="cred-pass" type="password" placeholder="Password (encrypted; never shown to agents)" autocomplete="new-password" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><button type="button" class="btn primary" onclick="saveCred(this)">Save login</button></div></div>` : '';
-  const list = creds.length ? creds.map(c => c.kind === 'card'
-    ? `<div class="row"><b>${esc(c.label)}</b><span>${esc(c.brand)} •••• ${esc(c.last4)}</span></div>`
-    : `<div class="row"><b>${esc(c.site)}</b><span>${esc(c.username || '(no username)')}</span><button type="button" class="x end" onclick="delCred(this,${JSON.stringify(c.site).replace(/"/g, '&quot;')},${JSON.stringify(c.username || '').replace(/"/g, '&quot;')})" aria-label="Remove">✕</button></div>`).join('')
-    : (!showAdd ? '<div class="row"><span style="color:var(--faint)">No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.</span></div>' : '');
-  return `<div class="label">Saved Logins<span class="count">${creds.length}</span><button type="button" class="btn end" onclick="toggleAddCred()">${showAdd ? 'Cancel' : '+ Add login'}</button></div><div class="card">${form}${list}</div>`;
+  let body = '';
+  if (!expanded && !showAdd) {
+    body = creds.length
+      ? `<div class="row"><span>${creds.length} saved website logins in your encrypted vault — agents can sign in blindly without seeing passwords.</span><button type="button" class="btn end" onclick="setDataTab('vault')">Manage all ›</button></div>`
+      : '<div class="row"><span style="color:var(--faint)">No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.</span></div>';
+  } else {
+    const q = String(query || '').trim().toLowerCase();
+    const matched = q ? creds.filter(c => `${c.site || ''} ${c.username || ''} ${c.label || ''}`.toLowerCase().includes(q)) : creds;
+    const filter = creds.length ? `<div class="row"><input id="cred-find" value="${esc(query || '')}" placeholder="Filter ${creds.length} saved logins…" oninput="setCredQuery(this.value)" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${matched.length > 80 ? `<small style="color:var(--faint)">Showing 80 of ${matched.length}</small>` : ''}</div>` : '';
+    const list = matched.slice(0, 80).map(c => c.kind === 'card'
+      ? `<div class="row"><b>${esc(c.label)}</b><span>${esc(c.brand)} •••• ${esc(c.last4)}</span></div>`
+      : `<div class="row"><b>${esc(c.site)}</b><span>${esc(c.username || '(no username)')}</span><button type="button" class="x end" onclick="delCred(this,${JSON.stringify(c.site).replace(/"/g, '&quot;')},${JSON.stringify(c.username || '').replace(/"/g, '&quot;')})" aria-label="Remove">✕</button></div>`).join('')
+      || (!showAdd ? '<div class="row"><span style="color:var(--faint)">No matching saved logins.</span></div>' : '');
+    body = filter + list;
+  }
+  return `<div class="label">Saved Logins<span class="count">${creds.length}</span><button type="button" class="btn end" onclick="toggleAddCred()">${showAdd ? 'Cancel' : '+ Add login'}</button></div><div class="card">${form}${body}</div>`;
 }
