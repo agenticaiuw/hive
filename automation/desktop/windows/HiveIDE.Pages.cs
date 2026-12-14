@@ -443,15 +443,15 @@ public sealed partial class MainWindow {
         var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Status}:{x.Summary}:{x.Model}:{x.Effort}"));
         if (sig == _subSig) return;
         _subSig = sig; _subagents.Clear(); _subagents.AddRange(next);
-        if (_page == "chat") RenderChat(false);
+        RenderSubRail();
     }
     private async Task OpenSubagentHistoryAsync(SubagentItem sub) {
         if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
-        if (_openSubId == sub.Id) { _openSubId = null; _openSubLog = []; RenderChat(false); return; }
+        if (_openSubId == sub.Id) { _openSubId = null; _openSubLog = []; RenderSubRail(); return; }
         if (_selectedChat is not { } tid || tid <= 0) return;
-        _openSubId = sub.Id; _openSubLog = []; RenderChat(false);
+        _subRailOpen = true; _openSubId = sub.Id; _openSubLog = []; RenderSubRail();
         if (await ApiAsync("GET", $"/api/tasks/{tid}/subagent/{Uri.EscapeDataString(sub.Id)}", null, 30) is JsonObject resp && resp["log"] is JsonArray arr && _openSubId == sub.Id) {
-            _openSubLog = Entries(arr, true); RenderChat(false);
+            _openSubLog = Entries(arr, true); RenderSubRail();
         }
     }
     private async Task CheckInSubagentAsync(SubagentItem sub) {
@@ -460,28 +460,52 @@ public sealed partial class MainWindow {
         await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = $"Quick check-in on subagent {sub.Name}: give a 2-sentence status update on what it found or finished so far." }, 30);
         SetStatus($"Checked in with {sub.Name}"); await RefreshChatAsync();
     }
-    private void RenderSubagents(TaskItem _) {
-        if (_subagents.Count == 0) return;
-        _chatStack.Children.Add(Section("Subagents", _subagents.Count));
-        var rows = new StackPanel();
-        foreach (var sub in _subagents) {
-            if (rows.Children.Count > 0) rows.Children.Add(Hair());
-            var info = sub.Summary.Length > 0 ? sub.Summary : sub.Prompt;
-            var acts = Row();
-            var hbtn = Pill(sub.Kind == "child_task" ? "Open ›" : (_openSubId == sub.Id ? "Hide" : "History ›"), () => OpenSubagentHistoryAsync(sub));
-            acts.Children.Add(hbtn);
-            if (sub.Kind != "child_task") { var cbtn = Pill("Check in", () => CheckInSubagentAsync(sub)); cbtn.Margin = new(6, 0, 0, 0); acts.Children.Add(cbtn); }
-            var spec = string.Join(" · ", new[] { sub.Model, sub.Effort == "xhigh" ? "Extra high" : sub.Effort }.Where(x => x.Length > 0));
-            var hdr = string.Join(" · ", new[] { sub.Name.Length > 0 ? sub.Name : "Subagent", sub.Status, spec, sub.Device }.Where(x => x.Length > 0));
-            rows.Children.Add(Listing(hdr, info, acts));
-            if (_openSubId == sub.Id) {
-                var box = new StackPanel { Margin = new(14, 0, 14, 10) };
-                if (_openSubLog.Count == 0) box.Children.Add(Lbl("Loading subagent history…", Faint, 12));
-                else foreach (var e in _openSubLog.TakeLast(40)) box.Children.Add(Lbl($"{(e.Who == "owner" ? "Prompt" : e.Who == "tool" ? "Step" : sub.Name)}: {(e.Text.Length > 260 ? e.Text[..260] + "…" : e.Text)}", e.Who == "tool" ? Faint : Muted, 12, m: new(0, 2, 0, 2)));
-                rows.Children.Add(box);
-            }
+    private void RenderSubRail() {
+        var show = _page == "chat" && _selectedChat is > 0 && _subagents.Count > 0 && !OnHome;
+        _subRail.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        _subStack.Children.Clear();
+        if (!show) return;
+        if (!_subRailOpen) {
+            _subRail.Width = 44;
+            var btn = Pill($"{_subagents.Count}", () => { _subRailOpen = true; RenderSubRail(); return Task.CompletedTask; }, true);
+            btn.ToolTip = $"Show {_subagents.Count} subagent(s)"; btn.Margin = new(6, 12, 6, 0);
+            _subStack.Children.Add(btn);
+            return;
         }
-        _chatStack.Children.Add(CardBox(rows));
+        var openSub = _openSubId != null ? _subagents.FirstOrDefault(x => x.Id == _openSubId) : null;
+        _subRail.Width = openSub != null ? 400 : 310;
+        var hide = Quiet("Hide ›", () => { _subRailOpen = false; RenderSubRail(); return Task.CompletedTask; });
+        if (openSub != null) {
+            var back = Quiet("‹ Subagents", () => { _openSubId = null; _openSubLog = []; RenderSubRail(); return Task.CompletedTask; });
+            var top = DockPair(hide, Dock.Right, back); top.Margin = new(12, 10, 12, 8);
+            var title = Lbl(openSub.Name.Length > 0 ? openSub.Name : "Subagent", Fg, 13.5, true, new(14, 0, 14, 8));
+            AddChildren(_subStack, top, title, Hair());
+            var box = new StackPanel { Margin = new(14, 10, 14, 14) };
+            if (_openSubLog.Count == 0) box.Children.Add(Lbl("Loading subagent history…", Faint, 12.5));
+            else foreach (var e in _openSubLog.TakeLast(60)) box.Children.Add(Lbl($"{(e.Who == "owner" ? "Prompt" : e.Who == "tool" ? "Step" : openSub.Name)}: {(e.Text.Length > 320 ? e.Text[..320] + "…" : e.Text)}", e.Who == "tool" ? Faint : Muted, 12, m: new(0, 3, 0, 3)));
+            _subStack.Children.Add(box);
+            return;
+        }
+        var hdr = DockPair(hide, Dock.Right, Section("Subagents", _subagents.Count)); hdr.Margin = new(12, 4, 12, 6);
+        AddChildren(_subStack, hdr, Hair());
+        var list = new StackPanel { Margin = new(12) };
+        foreach (var sub in _subagents) {
+            var card = new StackPanel { Margin = new(12, 10, 12, 10) };
+            var head = Row(0, 0, 0, 4);
+            head.Children.Add(Lbl(sub.Name.Length > 0 ? sub.Name : "Subagent", Fg, 13, true, new(0, 0, 6, 0)));
+            if (sub.Status.Length > 0) head.Children.Add(StatusChip(sub.Status));
+            card.Children.Add(head);
+            var spec = string.Join(" · ", new[] { sub.Model, sub.Effort == "xhigh" ? "Extra high" : sub.Effort, sub.Device }.Where(x => x.Length > 0));
+            if (spec.Length > 0) card.Children.Add(Lbl(spec, Faint, 11.5, m: new(0, 0, 0, 4)));
+            var info = sub.Summary.Length > 0 ? sub.Summary : sub.Prompt;
+            if (info.Length > 0) card.Children.Add(new TextBlock { Text = info, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 48, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 0, 0, 6) });
+            var acts = Row();
+            acts.Children.Add(Pill(sub.Kind == "child_task" ? "Open ›" : "History ›", () => OpenSubagentHistoryAsync(sub)));
+            if (sub.Kind != "child_task") { var cbtn = Pill("Check in", () => CheckInSubagentAsync(sub)); cbtn.Margin = new(6, 0, 0, 0); acts.Children.Add(cbtn); }
+            card.Children.Add(acts);
+            var cbox = CardBox(card); cbox.Margin = new(0, 0, 0, 10); list.Children.Add(cbox);
+        }
+        _subStack.Children.Add(list);
     }
     private async Task ReflectNotesAsync() {
         var recent = string.Join("\n", _notes.Where(n => n.Status != "done").Take(20).Select(n => $"- #{n.Id}: {(n.Text.Length > 400 ? n.Text[..400] : n.Text)}"));

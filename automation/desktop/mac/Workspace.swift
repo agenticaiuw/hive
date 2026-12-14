@@ -9,6 +9,7 @@ struct Workspace: View {
     @State private var files: [URL] = []
     @State private var quotes: [String] = []
     @State private var focusComposerToken = 0
+    @State private var subRailOpen = true
     private func addQuote(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -38,23 +39,53 @@ struct Workspace: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if s.inFolder, let plan = s.auditPlan {
-                CodebaseAuditView(plan: plan, s: s)
-            } else if s.dashboard && !s.inFolder {
-                if let t = s.task {
-                    ObjectiveDashboardView(t: t, s: s).id(t.id)
-                } else {
-                    HomeView(s: s)
+        let hasSubs = s.selectedChat != nil && !s.subagents.isEmpty && !s.onHome && !(s.inFolder && s.auditPlan != nil)
+        GeometryReader { geo in
+            let sideRail = hasSubs && geo.size.width >= 960
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    if hasSubs && !sideRail {
+                        SubagentsBar(s: s).frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 4).frame(maxWidth: .infinity)
+                    }
+                    if s.inFolder, let plan = s.auditPlan {
+                        CodebaseAuditView(plan: plan, s: s)
+                    } else if s.dashboard && !s.inFolder {
+                        if let t = s.task {
+                            ObjectiveDashboardView(t: t, s: s).id(t.id)
+                        } else {
+                            HomeView(s: s)
+                        }
+                    } else {
+                        ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
+                    }
+                    if !s.onHome { Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken) }
+                    if s.inFolder && s.showTerm { TerminalPane(s: s) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    if sideRail && !subRailOpen {
+                        Button { subRailOpen = true } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sidebar.right").font(.system(size: 11.5, weight: .medium))
+                                Text("Subagents").font(inter(12, .medium))
+                                Text("\(s.subagents.count)").font(inter(11, .semibold)).foregroundStyle(Ink.onHoney)
+                                    .padding(.horizontal, 6).padding(.vertical, 1).background(Ink.honey, in: Capsule())
+                            }.foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 28)
+                                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong))
+                        }.buttonStyle(HandPlain()).handCursor().padding(.top, 12).padding(.trailing, 18).help("Show subagents")
+                    }
                 }
-            } else {
-                ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
+                if sideRail && subRailOpen {
+                    Rectangle().fill(Ink.line).frame(width: 1)
+                    SubagentsRail(s: s, open: $subRailOpen)
+                        .frame(width: s.inspectedSubagent != nil ? min(430, geo.size.width * 0.42) : 320)
+                }
             }
-            if !s.onHome { Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken) }
-            if s.inFolder && s.showTerm { TerminalPane(s: s) }
-        }.onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
-        .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
-        .sheet(item: $s.inspectedSubagent) { sub in SubagentHistorySheet(sub: sub, s: s) }
+            .onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
+            .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
+            .sheet(item: Binding(get: { sideRail ? nil : s.inspectedSubagent }, set: { s.inspectedSubagent = $0 })) { sub in
+                SubagentHistorySheet(sub: sub, s: s)
+            }
+        }
     }
 }
 
@@ -168,10 +199,78 @@ struct SubagentsBar: View {
     }
 }
 
-struct SubagentHistorySheet: View {
+struct SubagentsRail: View {
+    @ObservedObject var s: IdeStore
+    @Binding var open: Bool
+    @State private var openedSteps: Set<Int> = []
+    var body: some View {
+        VStack(spacing: 0) {
+            if let sub = s.inspectedSubagent {
+                HStack(spacing: 8) {
+                    Button { s.inspectedSubagent = nil } label: {
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)); Text("Subagents").font(inter(12.5, .medium)) }
+                            .foregroundStyle(Ink.muted).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                    Spacer(minLength: 4)
+                    Button { open = false } label: { Image(systemName: "sidebar.right").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
+                        .buttonStyle(HandPlain()).handCursor().help("Collapse subagents")
+                }.padding(.horizontal, 14).padding(.vertical, 10)
+                HStack(spacing: 6) {
+                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(14, .semibold)).lineLimit(1)
+                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
+                    let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !spec.isEmpty { Tag(text: spec).lineLimit(1) }
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 14).padding(.bottom, 10)
+                Hair()
+                SubagentHistoryBody(sub: sub, s: s, opened: $openedSteps)
+            } else {
+                HStack(spacing: 8) {
+                    Text("Subagents").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
+                    Text("\(s.subagents.count)").font(inter(11, .semibold)).foregroundStyle(Ink.onHoney)
+                        .padding(.horizontal, 6.5).padding(.vertical, 1.5).background(Ink.honey, in: Capsule())
+                    Spacer()
+                    Button { open = false } label: { Image(systemName: "sidebar.right").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
+                        .buttonStyle(HandPlain()).handCursor().help("Collapse subagents")
+                }.padding(.horizontal, 14).padding(.vertical, 10)
+                Hair()
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(s.subagents) { sub in
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 6) {
+                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .semibold)).lineLimit(1)
+                                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
+                                    Spacer(minLength: 0)
+                                }
+                                let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+                                if !spec.isEmpty || !sub.device.isEmpty {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        if !spec.isEmpty { Tag(text: spec).lineLimit(1) }
+                                        if !sub.device.isEmpty { Tag(text: sub.device).lineLimit(1).truncationMode(.middle) }
+                                    }
+                                }
+                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
+                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(3) }
+                                HStack(spacing: 6) {
+                                    Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
+                                    if sub.kind != "child_task" { Button("Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill()) }
+                                    Spacer(minLength: 0)
+                                }.padding(.top, 2)
+                            }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                        }
+                    }.padding(12)
+                }
+            }
+        }.frame(maxHeight: .infinity).background(Ink.bg)
+    }
+}
+
+struct SubagentHistoryBody: View {
     let sub: SubagentItem
     @ObservedObject var s: IdeStore
-    @State private var opened: Set<Int> = []
+    @Binding var opened: Set<Int>
     private enum Row: Identifiable { case msg(ChatEntry), steps(Int, [ChatEntry]); var id: Int { switch self { case .msg(let e): e.id; case .steps(let i, _): i } } }
     private var rows: [Row] {
         var out: [Row] = []
@@ -183,6 +282,33 @@ struct SubagentHistorySheet: View {
         return out
     }
     var body: some View {
+        if s.loadingSubagent {
+            VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if rows.isEmpty {
+            VStack(spacing: 8) {
+                Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center)
+                if !sub.summary.isEmpty { Text(sub.summary).font(inter(12.5)).foregroundStyle(Ink.text).multilineTextAlignment(.center) }
+            }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(rows) { row in
+                        switch row {
+                        case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                        case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                        }
+                    }
+                }.padding(14)
+            }
+        }
+    }
+}
+
+struct SubagentHistorySheet: View {
+    let sub: SubagentItem
+    @ObservedObject var s: IdeStore
+    @State private var opened: Set<Int> = []
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(15, .semibold)).lineLimit(1)
@@ -193,25 +319,7 @@ struct SubagentHistorySheet: View {
                 Button("Close") { s.inspectedSubagent = nil }.buttonStyle(Pill())
             }.padding(.horizontal, 18).padding(.vertical, 12)
             Hair()
-            if s.loadingSubagent {
-                VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if rows.isEmpty {
-                VStack(spacing: 8) {
-                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 480)
-                    if !sub.summary.isEmpty { Text(sub.summary).font(inter(13)).foregroundStyle(Ink.text).multilineTextAlignment(.center).frame(maxWidth: 480) }
-                }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(rows) { row in
-                            switch row {
-                            case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
-                            case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
-                            }
-                        }
-                    }.padding(20)
-                }
-            }
+            SubagentHistoryBody(sub: sub, s: s, opened: $opened)
         }.frame(minWidth: 640, minHeight: 500).background(Ink.bg)
     }
 }
@@ -235,7 +343,6 @@ struct ObjectiveDashboardView: View {
         let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
         let proof = t.proofStrip
         PageColumn(maxWidth: t.hasView ? 1180 : 840) {
-            SubagentsBar(s: s)
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {

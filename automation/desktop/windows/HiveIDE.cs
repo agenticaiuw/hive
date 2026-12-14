@@ -165,14 +165,15 @@ public sealed partial class MainWindow : Window {
     private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0));
     private readonly StackPanel _chatStack = new() { MaxWidth = 760, Margin = new(28, 18, 28, 12) },
         _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0),
-        _composerHost = new() { MaxWidth = 760, Margin = new(28, 0, 28, 20) }, _banners = new() { MaxWidth = 760, Margin = new(28, 0, 28, 0) }, _ideaHead = new(), _ideaList = new(), _home = new();
+        _composerHost = new() { MaxWidth = 760, Margin = new(28, 0, 28, 20) }, _banners = new() { MaxWidth = 760, Margin = new(28, 0, 28, 0) }, _ideaHead = new(), _ideaList = new(), _home = new(), _subStack = new();
     private readonly TextBox _ideaIn = Edit(15, true);
     private readonly Border _ideaBox = new() { Background = Card, CornerRadius = new(16), Padding = new(16, 14, 16, 14), Margin = new(0, 0, 0, 10), Cursor = Cursors.IBeam };
     private readonly DockPanel _headLeft = new(), _pageHost = new();
     private readonly TextBox _composer = Edit(14.5, true), _ruleIn = Edit(14), _checkIn = Edit(12.5), _termIn = Edit(12.5);
     private readonly TextBox _termOut = ReadBox(Muted, 130);
-    private readonly ScrollViewer _chatScroll = Scroller(), _pageScroll = Scroller();
-    private readonly Border _termPanel = new() { Background = Hex("#0E0C0A"), BorderBrush = Line, BorderThickness = new(0, 1, 0, 0) };
+    private readonly ScrollViewer _chatScroll = Scroller(), _pageScroll = Scroller(), _subScroll = Scroller();
+    private readonly Border _termPanel = new() { Background = Hex("#0E0C0A"), BorderBrush = Line, BorderThickness = new(0, 1, 0, 0) },
+        _subRail = new() { Width = 310, BorderBrush = Line, BorderThickness = new(1, 0, 0, 0), Background = Bg, Visibility = Visibility.Collapsed };
     private readonly Popup _menu = new() { StaysOpen = false, AllowsTransparency = true, Placement = PlacementMode.Top, VerticalOffset = -6 };
     private Button _send = null!, _optionsBtn = null!, _folderBtn = null!;
     private readonly StackPanel _ruleAdd = new() { MaxWidth = 720, Margin = new(28, 6, 28, 0) };
@@ -208,7 +209,7 @@ public sealed partial class MainWindow : Window {
     private readonly DispatcherTimer _noteSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(550) };
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
-    private bool _pollingState, _pollingChat, _quitting, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen;
+    private bool _pollingState, _pollingChat, _quitting, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen, _subRailOpen = true;
     private string _pairTicket = "";
     private readonly List<JsonNode> _rawRows = [];
     private Process? _daemon;
@@ -308,8 +309,10 @@ public sealed partial class MainWindow : Window {
             if (_page == "chat" && e.VerticalChange < 0 && _chatScroll.VerticalOffset <= 160)
                 await LoadOlderAsync();
         };
-        var body = new Grid(); _chatScroll.Content = _chatStack; body.Children.Add(_chatScroll); body.Children.Add(_pageHost);
-        center.Children.Add(body); root.Children.Add(center);
+        var body = new Grid(); _chatScroll.Content = _chatStack; _subScroll.Content = _subStack; _subRail.Child = _subScroll;
+        body.Children.Add(_chatScroll); body.Children.Add(_pageHost);
+        var stage = new DockPanel(); AddDock(stage, Dock.Right, _subRail); stage.Children.Add(body);
+        center.Children.Add(stage); root.Children.Add(center);
         Content = root; UpdateSend(); Render();
     }
 
@@ -1022,7 +1025,7 @@ public sealed partial class MainWindow : Window {
 
     // Drawing the window.
     private void Render(bool toEnd = true) {
-        RenderHeader(); RenderBanners();
+        RenderHeader(); RenderBanners(); RenderSubRail();
         var chat = _page == "chat";
         _chatScroll.Visibility = chat ? Visibility.Visible : Visibility.Collapsed;
         _composerHost.Visibility = chat && !OnBoard ? Visibility.Visible : Visibility.Collapsed;   // Home has no chatbox; tasks, folders and Activity do
@@ -1114,7 +1117,6 @@ public sealed partial class MainWindow : Window {
                 AddChildren(hero, h, pl);
             }
             _chatStack.Children.Add(CardBox(hero));
-            if (_subagents.Count > 0) RenderSubagents(obj);
             var sessTasks = BoardTasks.Where(t => t.SessionKey == obj.SessionKey).ToList();
             if (sessTasks.Count > 0) {
                 var rows = new StackPanel { Margin = new(4) };
@@ -1141,7 +1143,6 @@ public sealed partial class MainWindow : Window {
             if (list.Children.Count > 0) _chatStack.Children.Add(CardBox(list));
             return;
         }
-        if (!_dashboard && _selectedChat is > 0 && _subagents.Count > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } subOwner) RenderSubagents(subOwner);
         for (int i = 0; i < _log.Count; i++) {
             if (_log[i].Who != "tool") { _chatStack.Children.Add(Message(_log[i])); continue; }
             int start = i; while (i + 1 < _log.Count && _log[i + 1].Who == "tool") i++;

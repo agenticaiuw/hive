@@ -517,10 +517,6 @@ struct ChatView: View {
 
     var body: some View {
         let list = rows
-        VStack(spacing: 0) {
-        if s.selectedChat != nil && !s.subagents.isEmpty {
-            SubagentsBar(s: s).frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 4).frame(maxWidth: .infinity)
-        }
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -612,7 +608,6 @@ struct ChatView: View {
                     }
                 }
             }
-        }
         }
     }
 }
