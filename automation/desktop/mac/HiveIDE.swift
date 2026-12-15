@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import EventKit
 import Foundation
 import SwiftUI
@@ -267,6 +268,8 @@ struct ConnectionBanner: View {
 // MARK: - App Entry & Lifecycle
 @_silgen_name("proc_pidpath")
 private func hiveProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ bufferSize: UInt32) -> Int32
+@_silgen_name("flock")
+private func hiveFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 enum HiveInstance {
     enum Action: Equatable { case launch, focusExisting, replaceExisting }
@@ -302,11 +305,57 @@ enum HiveInstance {
         return .replaceExisting
     }
 
-    private static func executablePath(for app: NSRunningApplication) -> String {
+    private static var instanceLockFd: Int32 = -1
+
+    static var lockDirectory: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive")
+    }
+
+    static func openLockFile(_ path: String) -> Int32 {
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
+    }
+
+    static func readPid(from fd: Int32) -> Int32? {
+        guard fd >= 0 else { return nil }
+        Darwin.lseek(fd, 0, SEEK_SET)
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = Darwin.read(fd, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let s = String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pid = Int32(s), pid > 0 else { return nil }
+        return pid
+    }
+
+    static func writePid(_ pid: Int32, to fd: Int32) {
+        guard fd >= 0 else { return }
+        Darwin.ftruncate(fd, 0)
+        Darwin.lseek(fd, 0, SEEK_SET)
+        let bytes = Array("\(pid)\n".utf8)
+        _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, bytes.count) }
+    }
+
+    static func tryAcquireInstanceLock(at path: String, pid: Int32 = ProcessInfo.processInfo.processIdentifier) -> (acquired: Bool, fd: Int32, holderPid: Int32?) {
+        let fd = openLockFile(path)
+        guard fd >= 0 else { return (true, -1, nil) }
+        if hiveFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+            writePid(pid, to: fd)
+            return (true, fd, nil)
+        }
+        return (false, fd, readPid(from: fd))
+    }
+
+    private static func executablePath(forPid pid: Int32) -> String {
         var buf = [CChar](repeating: 0, count: 4096)
         let capacity = UInt32(buf.count - 1)
-        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(app.processIdentifier, $0.baseAddress!, capacity) }
-        if len > 0 { return String(cString: buf) }
+        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(pid, $0.baseAddress!, capacity) }
+        return len > 0 ? String(cString: buf) : ""
+    }
+
+    private static func executablePath(for app: NSRunningApplication) -> String {
+        let p = executablePath(forPid: app.processIdentifier)
+        if !p.isEmpty { return p }
         return app.executableURL?.standardizedFileURL.path ?? app.bundleURL?.standardizedFileURL.path ?? ""
     }
 
@@ -362,38 +411,82 @@ enum HiveInstance {
     }
 
     static func enforceSingleInstance() {
-        guard let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return }
         let me = ProcessInfo.processInfo.processIdentifier
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+        let launchLockPath = (lockDirectory as NSString).appendingPathComponent("ide-launch.lock")
+        let lockPath = (lockDirectory as NSString).appendingPathComponent("ide.lock")
+        // Serialize concurrent launches (e.g. updater relaunch + mac-install) so two processes can never race past each other.
+        let launchFd = openLockFile(launchLockPath)
+        if launchFd >= 0 { _ = hiveFlock(launchFd, LOCK_EX) }
+        defer { if launchFd >= 0 { Darwin.close(launchFd) } }
+
+        let bid = Bundle.main.bundleIdentifier ?? ""
+        let others = bid.isEmpty ? [] : NSRunningApplication.runningApplications(withBundleIdentifier: bid)
             .filter { $0.processIdentifier != me && !$0.isTerminated }
-        guard !others.isEmpty else { return }
+        let lock = tryAcquireInstanceLock(at: lockPath, pid: me)
+        var acquired = lock.acquired
+        let holderPid = (!acquired ? lock.holderPid : nil).flatMap { ($0 != me && Darwin.kill($0, 0) == 0) ? $0 : nil }
+
+        if acquired && others.isEmpty {
+            instanceLockFd = lock.fd
+            return
+        }
+
+        var otherPaths = others.map { executablePath(for: $0) }
+        if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) {
+            otherPaths.append(executablePath(forPid: hp))
+        }
+        if otherPaths.isEmpty { otherPaths.append(Bundle.main.executablePath ?? "") }
+
         let action = resolveDuplicate(
             replace: CommandLine.arguments.contains("--replace"),
             myBundlePath: Bundle.main.bundleURL.path,
             myExecutablePath: Bundle.main.executablePath ?? "",
-            otherExecutablePaths: others.map { executablePath(for: $0) }
+            otherExecutablePaths: otherPaths
         )
         switch action {
         case .launch:
-            return
+            if acquired {
+                instanceLockFd = lock.fd
+                return
+            }
+            if lock.fd >= 0 { Darwin.close(lock.fd) }
+            exit(0)
         case .focusExisting:
             if !shouldStartInBackground(arguments: CommandLine.arguments) {
-                DistributedNotificationCenter.default().post(name: .init("com.agenticaiuw.hive.showWindow"), object: nil)
-                let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others[0]
-                preferred.activate(options: [])
+                DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.showWindow"), object: nil, userInfo: nil, deliverImmediately: true)
+                let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") })
+                    ?? others.first
+                    ?? holderPid.flatMap { NSRunningApplication(processIdentifier: $0) }
+                preferred?.activate(options: [])
             }
+            if lock.fd >= 0 { Darwin.close(lock.fd) }
             exit(0)
         case .replaceExisting:
-            DistributedNotificationCenter.default().post(name: .init("com.agenticaiuw.hive.quitForReplace"), object: nil)
+            DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.quitForReplace"), object: "\(me)", userInfo: nil, deliverImmediately: true)
             for app in others { _ = app.terminate() }
-            let deadline = Date().addingTimeInterval(3.0)
-            while Date() < deadline && others.contains(where: { !$0.isTerminated }) {
+            if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) {
+                _ = Darwin.kill(hp, SIGTERM)
+            }
+            let deadline = Date().addingTimeInterval(2.5)
+            while Date() < deadline {
+                if !acquired && lock.fd >= 0 && hiveFlock(lock.fd, LOCK_EX | LOCK_NB) == 0 { acquired = true }
+                if acquired && others.allSatisfy(\.isTerminated) { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
             for app in others where !app.isTerminated { _ = app.forceTerminate() }
-            let killDeadline = Date().addingTimeInterval(1.0)
-            while Date() < killDeadline && others.contains(where: { !$0.isTerminated }) {
+            if !acquired, let hp = holderPid { _ = Darwin.kill(hp, SIGKILL) }
+            let killDeadline = Date().addingTimeInterval(1.5)
+            while Date() < killDeadline {
+                if !acquired && lock.fd >= 0 && hiveFlock(lock.fd, LOCK_EX | LOCK_NB) == 0 { acquired = true }
+                if acquired && others.allSatisfy(\.isTerminated) { break }
                 Thread.sleep(forTimeInterval: 0.05)
+            }
+            if acquired {
+                writePid(me, to: lock.fd)
+                instanceLockFd = lock.fd
+            } else {
+                if lock.fd >= 0 { Darwin.close(lock.fd) }
+                exit(0)
             }
         }
     }
@@ -475,8 +568,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in IdeStore.shared.recordLifePulse(tag); if tag == "wake" { IdeStore.shared.syncAppleCalendarOverlay() } }
             }
         }
-        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] _ in
-            self?.allowFullQuit = true
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] note in
+            if let sender = note.object as? String, sender == "\(ProcessInfo.processInfo.processIdentifier)" { return }
+            self?.quitCompletely()
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in
             self?.showDesktopWindow()

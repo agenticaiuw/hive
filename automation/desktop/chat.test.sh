@@ -147,6 +147,18 @@ struct ChatTests {
         precondition(HiveInstance.resolveDuplicate(replace: false, myBundlePath: "/Applications/Hive.app", myExecutablePath: "/Applications/Hive.app/Contents/MacOS/HiveIDE", otherExecutablePaths: ["/Applications/Hive.old/Contents/MacOS/HiveIDE"]) == .replaceExisting, "Canonical app must replace stale Hive.old instance")
         precondition(HiveInstance.resolveDuplicate(replace: false, myBundlePath: "/Applications/Hive.app", myExecutablePath: "/Applications/Hive.app/Contents/MacOS/HiveIDE", otherExecutablePaths: ["/Applications/Hive.old/Contents/MacOS/HiveIDE", "/Applications/Hive.app/Contents/MacOS/HiveIDE"]) == .replaceExisting, "Canonical app must clean up mixed duplicate instances")
         precondition(HiveInstance.resolveDuplicate(replace: false, myBundlePath: "/tmp/Hive-test.app", myExecutablePath: "/tmp/Hive-test.app/Contents/MacOS/HiveIDE", otherExecutablePaths: ["/Applications/Hive.app/Contents/MacOS/HiveIDE"]) == .focusExisting, "Non-canonical bundle must defer to running /Applications/Hive.app")
+        let lockFile = NSTemporaryDirectory() + "hive-lock-test-\(UUID().uuidString)/ide.lock"
+        defer { try? FileManager.default.removeItem(atPath: (lockFile as NSString).deletingLastPathComponent) }
+        let firstLock = HiveInstance.tryAcquireInstanceLock(at: lockFile, pid: 4242)
+        precondition(firstLock.acquired && firstLock.fd >= 0, "First instance must acquire kernel flock")
+        precondition((fcntl(firstLock.fd, F_GETFD) & FD_CLOEXEC) != 0, "Instance lock FD must set FD_CLOEXEC so child daemon never inherits it")
+        let secondLock = HiveInstance.tryAcquireInstanceLock(at: lockFile, pid: 4243)
+        precondition(!secondLock.acquired && secondLock.holderPid == 4242, "Second concurrent instance must see flock held by PID 4242")
+        if secondLock.fd >= 0 { Darwin.close(secondLock.fd) }
+        Darwin.close(firstLock.fd)
+        let thirdLock = HiveInstance.tryAcquireInstanceLock(at: lockFile, pid: 4244)
+        precondition(thirdLock.acquired && HiveInstance.readPid(from: thirdLock.fd) == 4244, "Lock must be immediately acquirable after previous holder exits")
+        if thirdLock.fd >= 0 { Darwin.close(thirdLock.fd) }
         precondition(AppUpdateIndicator.pendingVersion(running: "1.877", disk: "1.889", dismissed: "") == "1.889", "Newer on-disk app version must trigger built-in update prompt")
         precondition(AppUpdateIndicator.pendingVersion(running: "1.889", disk: "1.889", dismissed: "") == nil, "Matching app version must not trigger update prompt")
         precondition(AppUpdateIndicator.pendingVersion(running: "1.877", disk: "1.889", dismissed: "1.889") == nil, "Dismissed version must stay hidden until a newer version lands")

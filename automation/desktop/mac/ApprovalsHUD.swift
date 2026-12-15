@@ -289,6 +289,8 @@ final class AppUpdateIndicator {
     private var observers: [NSObjectProtocol] = []
     private var dismissedVersion = ""
     private var shownVersion = ""
+    private var relaunching = false
+    private var pendingAutoRelaunch: DispatchWorkItem?
 
     nonisolated static func pendingVersion(running: String, disk: String, dismissed: String) -> String? {
         let r = running.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -313,19 +315,47 @@ final class AppUpdateIndicator {
         let running = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             ?? (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
         let check: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.relaunching else { return }
             let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
             if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
                 let hasKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
                 if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil) {
-                    self.relaunch()
+                    if self.pendingAutoRelaunch == nil {
+                        let work = DispatchWorkItem { [weak self] in
+                            Task { @MainActor in
+                                guard let self, !self.relaunching else { return }
+                                self.pendingAutoRelaunch = nil
+                                let stillKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
+                                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: stillKey, voiceBusy: VoiceEngine.shared.target != nil) {
+                                    self.relaunch()
+                                }
+                            }
+                        }
+                        self.pendingAutoRelaunch = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+                    }
                 } else {
+                    self.pendingAutoRelaunch?.cancel()
+                    self.pendingAutoRelaunch = nil
                     self.show(version: version)
                 }
             } else if disk == running {
+                self.pendingAutoRelaunch?.cancel()
+                self.pendingAutoRelaunch = nil
                 self.hide()
             }
         }
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main
+        ) { [weak self] note in
+            if let sender = note.object as? String, sender == "\(ProcessInfo.processInfo.processIdentifier)" { return }
+            Task { @MainActor in
+                self?.relaunching = true
+                self?.pendingAutoRelaunch?.cancel()
+                self?.pendingAutoRelaunch = nil
+                self?.hide()
+            }
+        })
         observers.append(DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("app.hive.mac.update"), object: nil, queue: .main
         ) { _ in Task { @MainActor in check() } })
@@ -382,6 +412,10 @@ final class AppUpdateIndicator {
     }
 
     private func relaunch() {
+        guard !relaunching else { return }
+        relaunching = true
+        pendingAutoRelaunch?.cancel()
+        pendingAutoRelaunch = nil
         hide()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
