@@ -720,7 +720,7 @@ impl Hive {
             let _ = msg_id;
             return Ok(());
         }
-        if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped") {
+        if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued") {
             self.db.run(
                 "update tasks set status='working', why=null, need=null, updated=? where id=?",
                 args!(now(), task_id),

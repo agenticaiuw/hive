@@ -876,7 +876,10 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(Hive::parse_resume_at("No schedule here"), None);
     let q_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','/goal Solve P vs NP','{\"goal\":true}','direct','')", &[]);
     let q_tid = hive.add_task(q_req, &json!({"title":"/goal Solve P vs NP","quote":"/goal","nodes":["vm"],"status":"queued"}));
-    hive.db.run("update tasks set status='queued', need='Transient provider stream drop — auto-retrying in 3m (at:1000)' where id=?", args!(q_tid));
+    let q_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','PnP','idle',1,1)", args!(q_tid));
+    hive.db.run("update tasks set agent_id=?, status='queued', need='Transient provider stream drop — auto-retrying in 3m (at:1000)' where id=?", args!(q_aid, q_tid));
     hive.tick();
-    assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(q_tid)).unwrap()["status"]), "queued", "overdue queued /goal task must auto-resume on tick()");
+    let q_after = hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(q_tid)).unwrap();
+    assert_eq!(s(&q_after["status"]), "working", "overdue queued /goal task with agent_id must flip to working on tick()");
+    assert!(s(&q_after["need"]).is_empty(), "overdue queued /goal task must clear (at:...) need on resume");
 }
