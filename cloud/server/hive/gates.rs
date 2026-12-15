@@ -376,6 +376,11 @@ impl Hive {
         }
     }
 
+    pub(crate) fn parse_resume_at(need: &str) -> Option<i64> {
+        let rest = need.split_once("(at:")?.1;
+        rest.split(')').next()?.trim().parse::<i64>().ok().filter(|&ms| ms > 0)
+    }
+
     pub(crate) fn parse_quota_reset_secs(err: &str, now_ms: i64) -> Option<u64> {
         let low = err.to_ascii_lowercase();
         if !["limit", "quota", "429", "rate_limit", "overloaded", "usage limit", "5-hour"].iter().any(|k| low.contains(k)) { return None; }
@@ -408,6 +413,47 @@ impl Hive {
             }
         }
         Some(1800)
+    }
+
+    pub(super) fn personal_audit_depth_gap(&self, agent: i64, task: i64) -> Option<(usize, usize, String)> {
+        if self.is_stub() { return None; }
+        let row = self.db.get("select request_id, at from tasks where id=?", args!(task))?;
+        let rid = row["request_id"].as_i64().unwrap_or(0);
+        let ctx: Value = self.db.get("select context from requests where id=?", args!(rid))
+            .and_then(|r| serde_json::from_str(&s(&r["context"])).ok())
+            .unwrap_or(Value::Null);
+        let depth = s(&ctx["personal_audit_depth"]);
+        if depth.trim().is_empty() { return None; }
+        // Respect explicit owner stop/wrap-up follow-ups.
+        if self.db.all("select text from log where task_id=? and who='owner' order by id desc limit 4", args!(task))
+            .iter().skip(1).any(|r| {
+                let low = s(&r["text"]).to_ascii_lowercase();
+                ["stop", "wrap up", "enough", "finish now", "cancel"].iter().any(|k| low.contains(k))
+            }) {
+            return None;
+        }
+        let started_at = row["at"].as_i64().unwrap_or(0);
+        let waves_done = self.db.get("select count(*) as n from log where task_id=? and who='gate' and text like 'audit depth wave%'", args!(task))
+            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
+        let log_actions = self.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','subagent')", args!(task))
+            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
+        let call_actions = self.db.get("select count(*) as n from calls where agent_id=? or agent_id in (select id from agents where task_id=?)", args!(agent, task))
+            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
+        let mem_saved = self.db.get("select count(*) as n from memory where updated>=?", args!(started_at))
+            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
+        let obj_saved = self.db.get("select count(*) as n from objects where updated>=? and kind in ('person_profile','life_timeline','family_tree','places_history','spending_profile','biography_dossier')", args!(started_at))
+            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
+        let tracks: Vec<String> = ctx["personal_audit_tracks"].as_array().into_iter().flatten()
+            .filter_map(|v| v.as_str().map(str::to_string)).collect();
+        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, mem_saved + obj_saved, &tracks)
+    }
+
+    fn goal_nudge_cap(&self, task: i64) -> usize {
+        let rid = self.db.get("select request_id from tasks where id=?", args!(task)).and_then(|r| r["request_id"].as_i64()).unwrap_or(0);
+        let depth = self.db.get("select context from requests where id=?", args!(rid))
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .map(|c| s(&c["personal_audit_depth"])).unwrap_or_default();
+        if depth.trim().is_empty() { 12 } else { hive_protocol::rules::personal_audit_depth_targets(&depth).4 }
     }
 
     pub(super) fn is_goal_task(&self, task: i64) -> bool {
@@ -468,13 +514,23 @@ impl Hive {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
                 let low = format!("{} {}", s(&e["why"]), s(&e["need"])).to_ascii_lowercase();
                 let human_only = ["sign in", "password", "2fa", "billing", "credit card", "biometric", "approval"].iter().any(|k| low.contains(k));
-                if is_goal && (human_only || goal_n > 12) { let _ = self.finish(agent, task, &e); }
+                let cap = self.goal_nudge_cap(task) as u32;
+                if is_goal && (human_only || goal_n > cap) { let _ = self.finish(agent, task, &e); }
                 else {
                     self.log(agent, task, 0, "gate", if is_goal { "goal continue" } else { "done:false recheck" });
                     self.spawn_turn(agent, if is_goal { "Goal mode (/goal) is active — never stop early. Record what you proved or ruled out, pick a genuinely new concrete angle, verify formally, and keep going." } else { RECHECK }.into());
                 }
             }
-            (Some(e), Some(Ok(diff_stat))) => { if !diff_stat.is_empty() { self.log(agent, task, 0, "diff", &diff_stat); } let _ = self.finish(agent, task, &e); }
+            (Some(e), Some(Ok(diff_stat))) => {
+                if let Some((wave, min_waves, directive)) = self.personal_audit_depth_gap(agent, task) {
+                    self.log(agent, task, 0, "gate", &format!("audit depth wave {wave}/{min_waves}"));
+                    self.spawn_turn(agent, directive);
+                } else {
+                    if !diff_stat.is_empty() { self.log(agent, task, 0, "diff", &diff_stat); }
+                    self.nudges.lock().unwrap().remove(&agent);
+                    let _ = self.finish(agent, task, &e);
+                }
+            }
             (Some(e), None) if self.finish(agent, task, &e) => {}
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
@@ -496,14 +552,14 @@ impl Hive {
                     let low = why.to_ascii_lowercase();
                     if ["stream disconnected", "request blocked", "connection reset", "unexpected eof", "timed out", "502", "503", "504"].iter().any(|k| low.contains(k)) {
                         let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
-                        if n <= 4 {
-                            let wait_secs = (n as u64) * 180;
+                        if n <= 12 {
+                            let wait_secs = (n.min(5) as u64) * 120;
                             let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
-                            if low.contains("request blocked") { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
+                            if low.contains("request blocked") || n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
                             self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=?",
                                 args!(why.clone(), format!("Transient provider stream drop — auto-retrying in {mins}m (at:{resume_at})"), format!("[queued] Provider stream dropped — retrying in {mins}m"), now(), task));
                             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-                            self.log(agent, task, 0, "hive", &format!("Transient stream error ({why}). Goal mode retrying in {mins}m (attempt {n}/4)."));
+                            self.log(agent, task, 0, "hive", &format!("Transient stream error ({why}). Goal mode retrying in {mins}m (attempt {n}/12)."));
                             self.schedule_quota_resume(task, wait_secs); self.bump(); return;
                         }
                     }

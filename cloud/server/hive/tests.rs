@@ -841,12 +841,15 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
     }
-    let pa = hive.start_direct_session(&json!({"personal_audit": {"depth": "deep", "focus": "focus on research & classes"}})).unwrap();
-    let parow = hive.db.get("select nodes, quote, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
+    let pa = hive.start_direct_session(&json!({"personal_audit": {"depth": "total", "focus": "focus on research & classes"}})).unwrap();
+    let parow = hive.db.get("select nodes, quote, effort, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
     let panodes = s(&parow["nodes"]);
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("DEEP / EXHAUSTIVE") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
-    assert!(s(&parow["view_html"]).contains("Personal Knowledge Audit") && parow["view_rev"].as_i64() == Some(1));
+    assert!(s(&parow["quote"]).contains("DEEP SEARCH") && s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("Apple Photos") && s(&parow["quote"]).contains("DoorDash") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["view_html"]).contains("Deep Search · 10,000×") && parow["view_rev"].as_i64() == Some(1));
+    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Learn About Me tiers must run in /goal mode");
+    let pa_broad = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
+    assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad (100x) tier must also run in /goal mode");
     // Normal direct sessions also inherit connected device kinds (browser/mac/phone) by default so agents can open & use apps out of the box.
     let ds = hive.start_direct_session(&json!({"prompt": "Check LINE and Safari"})).unwrap();
     let dsnodes = s(&hive.db.get("select nodes from tasks where id=?", args!(ds["id"].clone())).unwrap()["nodes"]);
@@ -868,4 +871,12 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_some());
     hive.record_evidence(91, false, "cargo test", None);
     assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_none());
+    // Persistent scheduled retry recovery: an overdue queued /goal task (e.g. after server restart) auto-resumes on tick().
+    assert_eq!(Hive::parse_resume_at("Transient drop — auto-retrying in 3m (at:1797335070313)"), Some(1797335070313));
+    assert_eq!(Hive::parse_resume_at("No schedule here"), None);
+    let q_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','/goal Solve P vs NP','{\"goal\":true}','direct','')", &[]);
+    let q_tid = hive.add_task(q_req, &json!({"title":"/goal Solve P vs NP","quote":"/goal","nodes":["vm"],"status":"queued"}));
+    hive.db.run("update tasks set status='queued', need='Transient provider stream drop — auto-retrying in 3m (at:1000)' where id=?", args!(q_tid));
+    hive.tick();
+    assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(q_tid)).unwrap()["status"]), "queued", "overdue queued /goal task must auto-resume on tick()");
 }

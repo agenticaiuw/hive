@@ -40,3 +40,15 @@ test('file selection, drop, paste and removal share an upload queue that survive
     list.children[0].children.at(-1).onclick(); assert.equal(queue.count, 0);
   } finally { global.document = priorDocument; global.FileReader = priorReader; }
 });
+
+test('Learn About Me offers 3 deep tiers (100x/1,000x/10,000x) with explicit sensitive-source disclosure', async () => {
+  const { DEFAULT_LEARN_STEPS, learnStepsForDepth, personalAuditCardHtml } = await load();
+  const esc = s => String(s || '');
+  const htmlBroad = personalAuditCardHtml(true, DEFAULT_LEARN_STEPS, '', 'thorough', esc);
+  assert.ok(htmlBroad.includes('Broad (100×)') && htmlBroad.includes('Exhaustive (1,000×)') && htmlBroad.includes('Deep Search (10,000×)'));
+  assert.ok(!htmlBroad.includes('Quick ·') && !htmlBroad.includes('Standard ·'));
+  const deepSteps = learnStepsForDepth('total', DEFAULT_LEARN_STEPS);
+  assert.ok(deepSteps.every(s => s.enabled), 'Deep Search (10,000x) must enable all 7 tracks by default');
+  const htmlDeep = personalAuditCardHtml(true, deepSteps, '', 'total', esc);
+  assert.ok(htmlDeep.includes('Photos') && htmlDeep.includes('Google Maps') && htmlDeep.includes('DoorDash') && htmlDeep.includes('bank statements') && htmlDeep.includes('Start Deep Search (10,000×)'));
+});

@@ -211,4 +211,5 @@ struct ChatTests {
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must use single-window Window scene, never WindowGroup" >&2; exit 1; }
+grep -q 'Deep Search (10,000×)' automation/desktop/mac/Pages.swift && ! grep -q 'Quick (~5m)' automation/desktop/mac/Pages.swift || { echo "FAIL: Learn About Me must expose 100x/1,000x/10,000x tiers without shallow Quick/Standard options" >&2; exit 1; }
 "$testdir/chat-tests"

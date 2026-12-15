@@ -15,14 +15,26 @@ public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
     private bool _showLearn, _showAddLogin;
-    private string _learnFocus = "", _learnDepth = "standard", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
+    private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
     private (string Summary, JsonNode Undo)? _lastUndo;
-    private readonly List<(string Id, string Title, string Detail, bool On)> _learnSteps = [
-        ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
-        ("people_calendar", "Inspect apps, messages, contacts & calendar", "Read Mail, Contacts, Calendar, Reminders, and apps like LINE, Messages & Discord (strictly read-only)", true),
-        ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
-        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and playbooks with source origins + live Profile Workspace", true),
+    private readonly List<(string Id, string Title, string Detail, bool Sensitive, bool On)> _learnSteps = [
+        ("browser_platforms", "Browser, search history & saved accounts", "Open tabs, bookmarks, browsing/search history & vault logins (Gmail/Outlook, GitHub, Drive, LinkedIn, Canvas, X, Discord — read-only)", false, true),
+        ("people_calendar", "Multi-year mail, messages, contacts & calendar", "Search years of Mail, Messages, LINE, Discord, Slack, Contacts, Calendar & Reminders for relationships & routines (read-only)", false, true),
+        ("local_workspace", "Local repos, documents, downloads & notes", "Inspect codebases, git history, Documents, Downloads, Desktop, iCloud Drive PDFs, and Hive notes", false, true),
+        ("family_biography", "Family tree, schools & life history", "Cross-reference mail/chat/contact/doc archives for parents, siblings (names, ages, schools), elementary/middle/high school & hometowns", true, false),
+        ("maps_orders", "Google Maps, travel, DoorDash & order history", "Read Google Maps search history/Timeline/saved places, DoorDash/Uber Eats/Amazon orders & flight/hotel receipts (read-only)", true, false),
+        ("photos_visual", "Photos, screenshots & GPS location trail", "Open Photos / Google Photos & image folders to inspect Places/GPS locations, People albums, trips & visual milestones (read-only)", true, false),
+        ("finance_spending", "Bank statements, payment notes & spending habits", "Read bank/card statements, Venmo/Zelle/PayPal memos & receipts for spending patterns (read-only; redacts account/card/SSN numbers)", true, false),
     ];
+    private void ApplyLearnDepth(string d) {
+        _learnDepth = d;
+        bool is3 = d is "exhaustive" or "total", is4 = d == "total";
+        for (var i = 0; i < _learnSteps.Count; i++) {
+            var s = _learnSteps[i];
+            var on = s.Id == "finance_spending" ? is4 : s.Id is "family_biography" or "maps_orders" or "photos_visual" ? is3 : true;
+            _learnSteps[i] = (s.Id, s.Title, s.Detail, s.Sensitive, on);
+        }
+    }
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
             _creds.Clear();
@@ -31,7 +43,7 @@ public sealed partial class MainWindow {
     }
     private async Task StartPersonalAuditAsync() {
         var steps = new JsonArray();
-        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["detail"] = s.Detail, ["enabled"] = s.On });
+        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["detail"] = s.Detail, ["sensitive"] = s.Sensitive, ["enabled"] = s.On });
         var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
         if (_provider.Length > 0) body["provider"] = _provider;
         if (_effort != "default") body["effort"] = _effort;
@@ -360,7 +372,11 @@ public sealed partial class MainWindow {
             if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); meta.Children.Add(d); }
             if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 140; meta.Children.Add(p); }
             meta.Children.Add(Lbl(trail, Faint, 11.5, m: new(8, 2, 0, 0)));
-            return Plain(DockPair(meta, Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)), () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
+            var col = new StackPanel();
+            col.Children.Add(DockPair(meta, Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)));
+            var prev = t.Outcome.Length > 0 ? t.Outcome : (t.Status != "done" ? (t.Need.Length > 0 ? t.Need : t.Progress) : "");
+            if (prev.Length > 0) col.Children.Add(new TextBlock { Text = prev, Foreground = Muted, FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 2, 0, 0) });
+            return Plain(col, () => OpenTaskAsync(t.Id), pad: new(10, 7, 10, 7));
         }
         var add = Row(0, 18, 0, 0);
         AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }));
@@ -665,26 +681,35 @@ public sealed partial class MainWindow {
             if (_showLearn) {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
                 box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
-                box.Children.Add(new TextBlock { Text = "Agents inspect your connected browser, saved logins, apps (Mail, Contacts, Calendar, LINE, Messages), and local repos (strictly read-only) to build your Knowledge Base.", Foreground = Muted, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 8) });
-                var drow = Row(0, 0, 0, 8);
-                foreach (var (did, dlbl) in new[] { ("quick", "Quick · ~5m"), ("standard", "Standard · ~15m"), ("deep", "Deep · Exhaustive") }) {
+                var drow = Row(0, 6, 0, 8);
+                foreach (var (did, dlbl) in new[] { ("thorough", "Broad (100×)"), ("exhaustive", "Exhaustive (1,000×)"), ("total", "Deep Search (10,000×)") }) {
                     var on = _learnDepth == did;
-                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { _learnDepth = did; RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
+                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { ApplyLearnDepth(did); RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
                     db.Margin = new(0, 0, 6, 0); drow.Children.Add(db);
                 }
                 box.Children.Add(drow);
+                var hasSens = _learnSteps.Any(x => x.Sensitive && x.On);
+                var (dTitle, dBody, dWarn) = _learnDepth switch {
+                    "total" => ("Deep Search (10,000× · 4 OOM) — Extreme Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. Opens Photos & visually inspects images/GPS places, mines multi-year Mail/LINE/Messages for family (parents, siblings, ages, schools) & elementary/middle/high school history, reads Google Maps, DoorDash/Amazon orders, and read-only bank statements/payment notes (all account/card numbers strictly redacted). Uncheck any track below to exclude it.", true),
+                    "exhaustive" => ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Orders", "Multi-wave /goal run (≥4 waves) across years of Mail/LINE/Messages archives, family & schooling history, Google Maps & DoorDash/shopping orders, and Photos Places/People/Trips metadata (read-only). Bank statements stay off unless checked below.", true),
+                    _ => ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) across every saved browser login, browsing/search history, multi-year Mail/Messages/LINE/Contacts/Calendar archives, and all local repos & Documents/Downloads. Photos, Maps/Orders, Family archives, and Bank statements stay off unless enabled below.", hasSens),
+                };
+                box.Children.Add(new Border { Background = dWarn ? HoneyBg : Bg, BorderBrush = dWarn ? Honey : Line, BorderThickness = new(1), CornerRadius = new(8), Padding = new(10, 8, 10, 8), Margin = new(0, 0, 0, 8), Child = new StackPanel { Children = { Lbl(dTitle, dWarn ? Honey : Fg, 12.5, true), new TextBlock { Text = dBody, Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) } } } });
                 for (var i = 0; i < _learnSteps.Count; i++) {
                     var idx = i; var st = _learnSteps[idx];
-                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = new StackPanel { Children = { Lbl(st.Title, Fg, 13, true), Lbl(st.Detail, Muted, 12) } } };
-                    cb.Checked += (_, _) => _learnSteps[idx] = (st.Id, st.Title, st.Detail, true);
-                    cb.Unchecked += (_, _) => _learnSteps[idx] = (st.Id, st.Title, st.Detail, false);
+                    var hdr = Row(0, 0, 0, 0); hdr.Children.Add(Lbl(st.Title, Fg, 13, true));
+                    if (st.Sensitive) { var sChip = Chip("Sensitive", Honey, HoneyBg); sChip.Margin = new(6, 0, 0, 0); hdr.Children.Add(sChip); }
+                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = new StackPanel { Children = { hdr, Lbl(st.Detail, Muted, 12) } } };
+                    cb.Checked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, st.Detail, st.Sensitive, true); RenderPage(); };
+                    cb.Unchecked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, st.Detail, st.Sensitive, false); RenderPage(); };
                     box.Children.Add(cb);
                 }
                 var focusBox = new TextBox { Text = _learnFocus, Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 6, 8, 6), Margin = new(0, 4, 0, 10) };
                 focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
                 box.Children.Add(focusBox);
                 var acts = Row(0, 0, 0, 0);
-                var start = Pill("Start learning", StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
+                var goLbl = _learnDepth == "total" ? "Start Deep Search (10,000×)" : _learnDepth == "exhaustive" ? "Start Exhaustive (1,000×)" : "Start Broad (100×)";
+                var start = Pill(goLbl, StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
                 AddChildren(acts, start, Pill("Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
                 box.Children.Add(acts);
                 _pageStack.Children.Add(CardBox(box));

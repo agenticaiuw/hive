@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, normalizeMemoryFacts, knowledgePageHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, learnStepsForDepth, normalizeMemoryFacts, knowledgePageHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'standard', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -814,7 +814,7 @@ function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = nu
 function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(true); }
 function toggleLearnStep(i) { if (learnSteps[i]) { learnSteps[i].enabled = !learnSteps[i].enabled; viewSig = null; renderExtra(true); } }
 function setLearnFocus(v) { learnFocus = v; }
-function setLearnDepth(d) { learnDepth = d; viewSig = null; renderExtra(true); }
+function setLearnDepth(d) { learnDepth = d; learnSteps = learnStepsForDepth(d, learnSteps); viewSig = null; renderExtra(true); }
 async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me — Personal Knowledge Audit', node: 'dashboard', personal_audit: { steps: learnSteps, depth: learnDepth, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(true); }
 function setCredQuery(q) { credQuery = q; viewSig = null; renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }

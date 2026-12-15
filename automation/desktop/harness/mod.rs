@@ -12,20 +12,10 @@ pub fn urlencode(v: &str) -> String {
 
 fn harness_kind(name: &str) -> &str {
     let low = name.to_ascii_lowercase();
-    for k in ["antigravity", "claude", "codex", "cursor", "gemini"] {
-        if low.starts_with(k) { return k; }
-    }
-    ""
+    ["antigravity", "claude", "codex", "cursor", "gemini"].into_iter().find(|k| low.contains(k)).unwrap_or("")
 }
-
-fn sessions_file() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join(".config/hive/active-sessions.json"))
-}
-
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) {
-    let _ = write_private_atomic(path, bytes);
-}
-
+fn sessions_file() -> Option<std::path::PathBuf> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join(".config/hive/active-sessions.json")) }
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) { let _ = write_private_atomic(path, bytes); }
 pub fn remember_session_at(path: &std::path::Path, harness: &str, folder: &str, session: &str) {
     let (h, f, s) = (harness_kind(harness), canonical_folder(folder), session.trim());
     if h.is_empty() || s.is_empty() { return; }
@@ -34,14 +24,15 @@ pub fn remember_session_at(path: &std::path::Path, harness: &str, folder: &str, 
     map.insert(format!("last:{h}"), serde_json::json!({"session": s, "folder": f}));
     if let Ok(b) = serde_json::to_vec(&map) { write_atomic(path, &b); }
 }
-
 pub fn lookup_session_at(path: &std::path::Path, client_name: &str, folder: &str) -> Option<(String, String, String)> {
     let (h, f) = (harness_kind(client_name), canonical_folder(folder));
-    if h.is_empty() { return None; }
     let map: serde_json::Map<String, serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
-    if !f.is_empty() {
-        if let Some(sid) = map.get(&format!("{h}:{f}")).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            return Some((sid.into(), format!("{h}:{sid}"), f));
+    if !h.is_empty() && !f.is_empty() {
+        if let Some(sid) = map.get(&format!("{h}:{f}")).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) { return Some((sid.into(), format!("{h}:{sid}"), f)); }
+    }
+    if h.is_empty() && !f.is_empty() {
+        if let Some((kh, sid)) = map.iter().find_map(|(k, v)| k.split_once(':').filter(|(kh, kf)| *kh != "last" && *kf == f).and_then(|(kh, _)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (kh, s)))) {
+            return Some((sid.into(), format!("{kh}:{sid}"), f));
         }
     }
     let last = map.get(&format!("last:{h}"))?;

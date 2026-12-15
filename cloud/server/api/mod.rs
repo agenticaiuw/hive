@@ -473,7 +473,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
                 t.outcome,t.why,t.need,t.at,t.updated,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
-                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
+                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors,
@@ -624,15 +624,16 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
-        // The agent's own page, locked down: it reaches nothing but Hive's stored files, Hive's font, and this task's action and state.
-        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select title, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
-            Some(r) if !s(&r["view_html"]).trim().is_empty() => {
+        // The agent's own page (plus automatic Session Summary for finished tasks), locked down to Hive's files, font, and task state.
+        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
+            Some(r) if !s(&r["view_html"]).trim().is_empty() || s(&r["status"]) == "done" => {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                 let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
+                let raw_html = task_view_with_summary(hive, &r);
                 if req.q("raw") == "1" {
-                    return Res::json(&json!({"task": tid, "title": s(&r["title"]), "html": s(&r["view_html"]), "state": st, "rev": r["view_rev"].as_i64().unwrap_or(0)}));
+                    return Res::json(&json!({"task": tid, "title": s(&r["title"]), "html": raw_html, "state": st, "rev": r["view_rev"].as_i64().unwrap_or(0)}));
                 }
-                let html = s(&r["view_html"]).replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
+                let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                 Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":st})))
                     .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
             }
@@ -1338,6 +1339,46 @@ fn update_task_config(hive: &Hive, tid: i64, b: &Value) -> Res {
     hive.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(prov, model, effort, now(), aid, tid));
     hive.bump();
     Res::json(&json!({"ok":true,"provider":prov,"model":model,"effort":effort}))
+}
+
+fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
+
+fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
+    let (tid, aid, status, custom) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]), s(&r["view_html"]));
+    if status != "done" { return custom; }
+    let outcome = { let o = s(&r["outcome"]); if !o.trim().is_empty() { o } else { s(&r["progress"]) } };
+    let siblings = if aid > 0 {
+        hive.db.all("select id,title,status,outcome from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id desc limit 24", args!(aid))
+    } else { vec![r.clone()] };
+    let diff = hive.db.get("select text from log where task_id=? and who='diff' order by id desc limit 1", args!(tid)).map(|x| s(&x["text"])).unwrap_or_default();
+    let checks = hive.db.get("select count(*) as n from log where task_id=? and who='check' and lower(text) like 'pass%'", args!(tid)).and_then(|x| x["n"].as_i64()).unwrap_or(0);
+    let steps = hive.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','files','subagent')", args!(tid)).and_then(|x| x["n"].as_i64()).unwrap_or(0);
+    let done_cnt = siblings.iter().filter(|x| s(&x["status"]) == "done").count().max(1);
+    if !custom.trim().is_empty() {
+        if outcome.trim().is_empty() { return custom; }
+        let meta = [if done_cnt > 1 { format!("{done_cnt} deliverables") } else { String::new() }, diff, if checks > 0 { format!("{checks} checks passed") } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let banner = format!(
+            r#"<details style="margin:0 0 12px;padding:10px 14px;border-radius:12px;background:var(--surface,#1c1815);border:1px solid var(--line,rgba(255,244,224,.12))"><summary style="cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none"><b style="color:var(--good,#4ec985);font-size:12px">Session Complete</b><span style="color:var(--fg);font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{short_out}</span>{meta_tag}</summary><p style="margin:8px 0 0;font-size:13px;line-height:1.5;color:var(--muted);white-space:pre-wrap">{full_out}</p></details>"#,
+            short_out = esc_html(&hive_protocol::short(outcome.trim(), 140)),
+            meta_tag = if meta.is_empty() { String::new() } else { format!(r#"<small style="color:var(--muted);white-space:nowrap">{}</small>"#, esc_html(&meta)) },
+            full_out = esc_html(outcome.trim())
+        );
+        return format!("{banner}\n{custom}");
+    }
+    let files: Vec<String> = hive.db.all("select distinct text from log where task_id=? and who='files' order by id desc limit 24", args!(tid)).into_iter().map(|x| s(&x["text"])).collect();
+    let items: Vec<Value> = siblings.iter().map(|x| json!({"id":x["id"],"title":s(&x["title"]),"status":s(&x["status"]),"outcome":s(&x["outcome"])})).collect();
+    let init = serde_json::to_string(&json!({"items":items,"files":files,"outcome":outcome})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    format!(
+        r#"<div class="hive-kpis"><div class="hive-kpi"><b style="color:var(--good)">Done</b><small>Session status</small></div><div class="hive-kpi"><b>{done_cnt}</b><small>Deliverables</small></div><div class="hive-kpi"><b>{steps}</b><small>Actions logged</small></div><div class="hive-kpi"><b>{diff_lbl}</b><small>{checks} checks passed</small></div></div>
+<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><strong style="display:block;margin-bottom:8px">Completed in this session</strong><div id="ss-list" class="hive-matrix"></div>{files_html}</div><div class="hive-inspector" id="ss-det"><strong>{title}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">{out}</p></div></div>
+<script>const S={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),L=document.getElementById('ss-list'),D=document.getElementById('ss-det');
+L.innerHTML=S.items.map((x,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(x.title)}}</span><small style="color:var(--good)">${{E(x.status)}}</small></button>`).join('');
+L.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const x=S.items[+b.dataset.i];D.innerHTML=`<strong>${{E(x.title)}}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">${{E(x.outcome||'Completed.')}}</p>`;}};</script>"#,
+        diff_lbl = esc_html(if diff.is_empty() { "Summary" } else { &diff }),
+        files_html = if files.is_empty() { String::new() } else { format!(r#"<strong style="display:block;margin:14px 0 6px">Files touched</strong><div style="font-size:12px;color:var(--muted);line-height:1.6">{}</div>"#, files.iter().map(|f| esc_html(f)).collect::<Vec<_>>().join("<br>")) },
+        title = esc_html(&s(&r["title"])),
+        out = esc_html(if outcome.trim().is_empty() { "Completed." } else { outcome.trim() })
+    )
 }
 
 pub(crate) use hive_protocol::local_session_transcript;

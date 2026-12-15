@@ -189,7 +189,7 @@ impl Hive {
         false
     }
 
-    fn tick(self: &Arc<Self>) {
+    pub(super) fn tick(self: &Arc<Self>) {
         self.reconcile_statuses();
         self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 300_000));
         self.db.run(
@@ -256,6 +256,12 @@ impl Hive {
                     self.start_agent(t["id"].as_i64().unwrap_or(0));
                     break;
                 }
+            }
+        }
+        for t in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%'", &[]) {
+            let (id, need) = (t["id"].as_i64().unwrap_or(0), s(&t["need"]));
+            if Self::parse_resume_at(&need).is_some_and(|at| now() >= at) {
+                let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue your /goal right where you left off.", "orchestrator");
             }
         }
         for t in self.db.all(
@@ -516,10 +522,11 @@ impl Hive {
 
     pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
         let pa_plan = if b["personal_audit"].is_object() {
-            let mut p = hive_protocol::rules::personal_audit_plan();
+            let depth = hive_protocol::rules::personal_audit_depth_id(b["personal_audit"]["depth"].as_str().unwrap_or("thorough"));
+            let mut p = hive_protocol::rules::personal_audit_plan_for(depth);
             if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
-            if let Some(d) = b["personal_audit"]["depth"].as_str().filter(|x| !x.trim().is_empty()) { p["depth"] = json!(d.trim().to_ascii_lowercase()); }
+            p["depth"] = json!(depth);
             Some(p)
         } else if b["personal_audit"].as_bool() == Some(true) {
             Some(hive_protocol::rules::personal_audit_plan())
@@ -560,11 +567,20 @@ impl Hive {
         if on_device && !nodes.iter().any(|n| n == &dev_node) { nodes.push(dev_node.clone()); }
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
         let inh = |k: &str| { let v = s(&b[k]); if !v.trim().is_empty() { v } else { parent_row.as_ref().map(|r| s(&r[k])).unwrap_or_default() } };
-        let (provider, model, raw_effort) = (inh("provider"), inh("model"), inh("effort"));
+        let (provider, model, mut raw_effort) = (inh("provider"), inh("model"), inh("effort"));
+        let pa_depth = pa_plan.as_ref().map(|p| hive_protocol::rules::personal_audit_depth_id(&s(&p["depth"])).to_string()).unwrap_or_default();
+        let pa_tracks: Vec<String> = pa_plan.as_ref()
+            .and_then(|p| p["steps"].as_array())
+            .into_iter().flatten()
+            .filter(|st| st["enabled"].as_bool().unwrap_or(true))
+            .filter_map(|st| st["id"].as_str().map(str::to_string))
+            .collect();
+        if raw_effort.trim().is_empty() && !pa_depth.is_empty() {
+            raw_effort = if pa_depth == "total" { "max".into() } else { "high".into() };
+        }
         let effort = if raw_effort.trim().is_empty() { String::new() } else if let Ok(eng) = self.resolve_engine(&provider) { super::normalize_effort(&eng, &raw_effort, "") } else { raw_effort };
-        let pa_deep = pa_plan.as_ref().is_some_and(|p| s(&p["depth"]).eq_ignore_ascii_case("deep"));
-        let is_goal = b["goal"].as_bool() == Some(true) || pa_deep || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
-        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"])});
+        let is_goal = b["goal"].as_bool() == Some(true) || pa_plan.is_some() || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
+        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_depth": pa_depth, "personal_audit_tracks": pa_tracks, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"])});
         let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);
         let delay_msg = (delay_mins > 0).then(|| format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)"));
@@ -667,7 +683,7 @@ impl Hive {
         });
         let Some(agent) = task["agent_id"].as_i64() else {
             self.log(0, task_id, request, from, text);
-            if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done") {
+            if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued") {
                 if dep_dropped {
                     self.db.run(
                         "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?",

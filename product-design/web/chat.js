@@ -44,11 +44,18 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
 }
 
 export const DEFAULT_LEARN_STEPS = [
-  { id: 'browser_platforms', title: 'Explore browser & saved platforms', detail: 'Sign into saved websites via the encrypted vault and read open tabs & active services (strictly read-only)', enabled: true },
-  { id: 'people_calendar', title: 'Inspect apps, messages, contacts & calendar', detail: 'Read Mail, Contacts, Calendar, Reminders, and apps like LINE, Messages, Discord & Slack (strictly read-only)', enabled: true },
-  { id: 'local_workspace', title: 'Scan local projects, repos & notes', detail: 'Inspect active folders, git history, writing voice, and Hive notes', enabled: true },
-  { id: 'knowledge_synthesis', title: 'Synthesize personal knowledge base', detail: 'Save durable facts, contacts, and playbooks with source origins + live Profile Workspace', enabled: true },
+  { id: 'browser_platforms', title: 'Browser, search history & saved accounts', detail: 'Open tabs, bookmarks, browsing/search history & vault logins (Gmail/Outlook, GitHub, Drive, LinkedIn, Canvas, X, Discord — read-only)', sensitive: false, enabled: true },
+  { id: 'people_calendar', title: 'Multi-year mail, messages, contacts & calendar', detail: 'Search years of Mail, Messages, LINE, Discord, Slack, Contacts, Calendar & Reminders for relationships & routines (read-only)', sensitive: false, enabled: true },
+  { id: 'local_workspace', title: 'Local repos, documents, downloads & notes', detail: 'Inspect codebases, git history, Documents, Downloads, Desktop, iCloud Drive PDFs, and Hive notes', sensitive: false, enabled: true },
+  { id: 'family_biography', title: 'Family tree, schools & life history', detail: 'Cross-reference mail/chat/contact/doc archives for parents, siblings (names, ages, schools), elementary/middle/high school & hometowns', sensitive: true, enabled: false },
+  { id: 'maps_orders', title: 'Google Maps, travel, DoorDash & order history', detail: 'Read Google Maps search history/Timeline/saved places, DoorDash/Uber Eats/Amazon orders & flight/hotel receipts (read-only)', sensitive: true, enabled: false },
+  { id: 'photos_visual', title: 'Photos, screenshots & GPS location trail', detail: 'Open Apple Photos / Google Photos & image folders to inspect Places/GPS locations, People albums, trips & visual milestones (read-only)', sensitive: true, enabled: false },
+  { id: 'finance_spending', title: 'Bank statements, payment notes & spending habits', detail: 'Read bank/card statements, Venmo/Zelle/PayPal memos & receipts for spending patterns (read-only; redacts account/card/SSN numbers)', sensitive: true, enabled: false },
 ];
+export function learnStepsForDepth(depth, prev = DEFAULT_LEARN_STEPS) {
+  const is3 = depth === 'exhaustive' || depth === 'total', is4 = depth === 'total';
+  return prev.map(s => ({ ...s, enabled: s.id === 'finance_spending' ? is4 : ['family_biography', 'maps_orders', 'photos_visual'].includes(s.id) ? is3 : true }));
+}
 
 export const KB_DOMAINS = [
   { id: 'identity', title: 'Identity & Goals', detail: 'Who you are, roles, affiliations, education & core goals' },
@@ -70,10 +77,18 @@ export function factDomain(section, key) {
 
 export function personalAuditCardHtml(open, steps, focus, depth, esc) {
   if (!open) return '';
-  const depths = [['quick', 'Quick · ~5m'], ['standard', 'Standard · ~15m'], ['deep', 'Deep · Exhaustive']];
-  const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${(depth || 'standard') === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
-  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b><small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">Agents inspect your browser, saved logins, apps (Mail, Contacts, Calendar, LINE, Messages), and local repos (strictly read-only) to build your Knowledge Base.</p><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Exploration depth</small><div class="rules-pills">${dBtns}</div></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. classes, startups, key contacts…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">Start learning</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  const d = ['thorough', 'exhaustive', 'total'].includes(depth) ? depth : 'thorough';
+  const depths = [['thorough', 'Broad (100×)'], ['exhaustive', 'Exhaustive (1,000×)'], ['total', 'Deep Search (10,000×)']];
+  const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
+  const hasSens = steps.some(s => s.sensitive && s.enabled);
+  const disc = d === 'total'
+    ? ['Deep Search (10,000× · 4 OOM) — Extreme Personal Discovery', 'Multi-hour /goal run with ≥8 recursive subagent waves. Opens Photos & visually inspects images/GPS places, mines multi-year Mail/LINE/Messages for family (parents, siblings, ages, schools) & elementary/middle/high school history, reads Google Maps, DoorDash/Amazon orders, and read-only bank statements/payment notes (all account/card numbers strictly redacted). Uncheck any track below to exclude it.', true]
+    : d === 'exhaustive'
+      ? ['Exhaustive (1,000× · 3 OOM) — Full History, Places & Orders', 'Multi-wave /goal run (≥4 waves) across years of Mail/LINE/Messages archives, family & schooling history, Google Maps & DoorDash/shopping orders, and Photos Places/People/Trips metadata (read-only). Bank statements stay off unless checked below.', true]
+      : ['Broad (100× · 2 OOM) — Deep Life & Work Sweep', 'Multi-wave /goal run (≥2 waves) across every saved browser login, browsing/search history, multi-year Mail/Messages/LINE/Contacts/Calendar archives, and all local repos & Documents/Downloads. Photos, Maps/Orders, Family archives, and Bank statements stay off unless enabled below.', hasSens];
+  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b>${s.sensitive ? ' <span class="badge" style="color:var(--honey);background:rgba(240,180,58,.15)">Sensitive</span>' : ''}<small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
+  const goLbl = d === 'total' ? 'Start Deep Search (10,000×)' : d === 'exhaustive' ? 'Start Exhaustive (1,000×)' : 'Start Broad (100×)';
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Search depth</small><div class="rules-pills">${dBtns}</div></div><div style="padding:10px 12px;border-radius:10px;margin:0 0 10px;font-size:12px;line-height:1.45;background:${disc[2] ? 'rgba(240,180,58,.1)' : 'var(--bg)'};border:1px solid ${disc[2] ? 'rgba(240,180,58,.45)' : 'var(--line)'}"><b style="display:block;margin-bottom:2px;color:${disc[2] ? 'var(--honey)' : 'var(--fg)'}">${esc(disc[0])}</b><span style="color:var(--muted)">${esc(disc[1])}</span></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. family roots, past schools, travel, spending, startups…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {

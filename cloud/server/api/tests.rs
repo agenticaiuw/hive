@@ -919,5 +919,17 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let hlog = hv["log"].as_array().unwrap();
     assert!(hlog.iter().any(|r| r["who"] == "owner" && r["text"] == "Review CSS"));
     assert!(hlog.iter().any(|r| r["who"] == "worker" && r["text"] == "Found 3 unused rules."));
+    // Finished tasks automatically serve a Session Summary HTML dashboard (and prepend a summary banner above custom views).
+    let dreq = hive.db.run("insert into requests(at,node,text) values(1,'mac','Ship fix')", &[]);
+    let dtid = hive.add_task(dreq, &json!({"title":"Ship fix","quote":"Ship fix","nodes":["vm"]}));
+    hive.db.run("update tasks set status='done', outcome='Shipped fix and verified 92 tests.' where id=?", args!(dtid));
+    let (vs, vv) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
+    assert_eq!(vs, 200);
+    assert!(vv["html"].as_str().unwrap().contains("Completed in this session") && vv["html"].as_str().unwrap().contains("Shipped fix and verified 92 tests."));
+    let _ = ops::set_task_view(&hive, dtid, "<div class=\"hive-stage\">Custom Chart</div><button>Go</button>", &json!({}));
+    let (vs2, vv2) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
+    assert_eq!(vs2, 200);
+    let html2 = vv2["html"].as_str().unwrap();
+    assert!(html2.contains("Session Complete") && html2.contains("Custom Chart"));
     std::fs::remove_dir_all(state).ok();
 }

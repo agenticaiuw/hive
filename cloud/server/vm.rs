@@ -699,99 +699,46 @@ pub mod setup {
         }
     }
 
-    pub struct Terminal {
-        pasted: Mutex<Option<mpsc::Receiver<String>>>,
-        last: Mutex<String>,
-    }
-    impl Default for Terminal {
-        fn default() -> Self { Self::new() }
-    }
-    impl Terminal {
-        pub fn new() -> Terminal {
-            Terminal { pasted: Mutex::new(None), last: Mutex::new(String::new()) }
-        }
-    }
+    pub struct Terminal { pasted: Mutex<Option<mpsc::Receiver<String>>>, last: Mutex<String> }
+    impl Default for Terminal { fn default() -> Self { Self::new() } }
+    impl Terminal { pub fn new() -> Terminal { Terminal { pasted: Mutex::new(None), last: Mutex::new(String::new()) } } }
     impl Ui for Terminal {
         fn show(&self, v: Value) {
             let mut last = self.last.lock().unwrap();
             let line = match (v["step"].as_str().unwrap_or(""), v["engine"].as_str()) {
-                ("download", _) => format!(
-                    "Downloading {} ({} MB)…",
-                    v["label"].as_str().unwrap_or(""),
-                    v["done"].as_u64().unwrap_or(0) >> 20
-                ),
-                ("signin", Some("codex")) if v["code"].is_string() => format!(
-                    "Sign in to ChatGPT: {} (code {})",
-                    v["url"].as_str().unwrap_or(""),
-                    v["code"].as_str().unwrap_or("")
-                ),
-                ("signin", Some("claude")) if v["url"].is_string() => {
-                    format!("Sign in to Claude: {}", v["url"].as_str().unwrap_or(""))
-                }
+                ("download", _) => format!("Downloading {} ({} MB)…", v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) >> 20),
+                ("signin", Some("codex")) if v["code"].is_string() => format!("Sign in to ChatGPT: {} (code {})", v["url"].as_str().unwrap_or(""), v["code"].as_str().unwrap_or("")),
+                ("signin", Some("claude")) if v["url"].is_string() => format!("Sign in to Claude: {}", v["url"].as_str().unwrap_or("")),
                 ("starting", _) => "Signed in. Starting Hive Server…".into(),
                 _ => return,
             };
-            if *last != line {
-                eprintln!("{line}");
-                *last = line;
-            }
+            if *last != line { eprintln!("{line}"); *last = line; }
         }
         fn engine(&self, _: &Value) -> String {
-            if let Ok(e) = std::env::var("HIVE_ENGINE") {
-                return if e == "claude" { e } else { "codex".into() };
-            }
+            if let Ok(e) = std::env::var("HIVE_ENGINE") { return if e == "claude" { e } else { "codex".into() }; }
             eprint!("Which AI? (1=Codex, 2=Claude): ");
-            let mut l = String::new();
-            let _ = std::io::stdin().read_line(&mut l);
-            if l.trim() == "2" {
-                "claude".into()
-            } else {
-                "codex".into()
-            }
+            let mut l = String::new(); let _ = std::io::stdin().read_line(&mut l);
+            if l.trim() == "2" { "claude".into() } else { "codex".into() }
         }
         fn pasted(&self) -> Option<String> {
-            self.pasted
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| {
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        for l in std::io::stdin().lock().lines().map_while(Result::ok) {
-                            if !l.trim().is_empty() {
-                                tx.send(l).ok();
-                            }
-                        }
-                    });
-                    rx
-                })
-                .try_recv()
-                .ok()
+            self.pasted.lock().unwrap().get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || { for l in std::io::stdin().lock().lines().map_while(Result::ok) { if !l.trim().is_empty() { tx.send(l).ok(); } } });
+                rx
+            }).try_recv().ok()
         }
     }
-
     const PAGE: &str = include_str!("../../product-design/web/setup.html");
-    pub struct Window {
-        step: Mutex<Value>,
-        engine: (Mutex<Option<String>>, Condvar),
-        pasted: Mutex<Option<String>>,
-        token: String,
-        polled: Mutex<Instant>,
-    }
+    pub struct Window { step: Mutex<Value>, engine: (Mutex<Option<String>>, Condvar), pasted: Mutex<Option<String>>, token: String, polled: Mutex<Instant> }
     impl Ui for Window {
-        fn show(&self, v: Value) {
-            *self.step.lock().unwrap() = v;
-        }
+        fn show(&self, v: Value) { *self.step.lock().unwrap() = v; }
         fn engine(&self, found: &Value) -> String {
             self.show(json!({ "step": "choose", "found": found, "joinable": joinable() }));
             let mut g = self.engine.0.lock().unwrap();
-            while g.is_none() {
-                g = self.engine.1.wait(g).unwrap();
-            }
+            while g.is_none() { g = self.engine.1.wait(g).unwrap(); }
             g.take().unwrap()
         }
-        fn pasted(&self) -> Option<String> {
-            self.pasted.lock().unwrap().take()
-        }
+        fn pasted(&self) -> Option<String> { self.pasted.lock().unwrap().take() }
     }
 
     fn joinable() -> bool {

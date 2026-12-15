@@ -667,7 +667,7 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     }
     let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
     let sql = format!(
-        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by t.id desc limit 100"
+        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by case when t.status in ('done','dropped') then 1 else 0 end asc, t.id desc limit 120"
     );
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
@@ -936,122 +936,54 @@ pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
 }
 
 fn parakeet_html() -> &'static str {
-    r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style>
-body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.55 Inter,system-ui,sans-serif;max-width:680px}
-h2{margin:0 0 6px;font-size:18px}p{color:#b5ada0;margin:0 0 16px}.card{background:#1c1916;border:1px solid #2d2924;border-radius:14px;padding:16px;margin-bottom:14px}
-label.opt{display:flex;gap:10px;align-items:flex-start;padding:10px;border-radius:10px;cursor:pointer}label.opt:hover{background:#25211d}
-label.opt b{display:block;color:#f6f1e6}label.opt small{color:#9a9285}input{accent-color:#f0b43a;margin-top:3px}
-.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-button{background:#f0b43a;color:#14110f;border:0;border-radius:999px;padding:8px 16px;font:600 13px Inter,system-ui,sans-serif;cursor:pointer}
-button.alt{background:#25211d;color:#f6f1e6;border:1px solid #3a342e}button:disabled{opacity:.5;cursor:default}
-.badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#25211d;color:#b5ada0}.ok{background:#193124;color:#57d18c}
-#msg{margin-top:10px;color:#f0b43a;font-size:13px;min-height:18px}
-</style><h2>Voice Dictation · NVIDIA Parakeet</h2>
-<p>Fast, private speech-to-text anywhere — inside Hive, in the <b>fn+Shift</b> floating bar, on your phone, or with a single <b>fn</b> tap in any Mac app. Changes save automatically across all your devices.</p>
-<div class=card><b>Where should voice run?</b>
-<label class=opt><input type=radio name=run_on value=auto><span><b>Automatic (Recommended)</b><small>Fast on this computer when installed, or on your Hive server from your phone and browser</small></span></label>
-<label class=opt><input type=radio name=run_on value=vm><span><b>Hive Server (Shared across Desktop &amp; Phone)</b><small>One setup serves your Mac, PC, browser, and phone with zero extra space on your devices</small></span></label>
-<label class=opt><input type=radio name=run_on value=local><span><b>This Computer Only</b><small>Runs completely offline right on your Mac or PC</small></span></label>
-<label class=opt><input type=radio name=run_on value=mobile><span><b>Phone First</b><small>Uses on-device voice on mobile when available, otherwise falls back to your Hive server</small></span></label></div>
-<div class=card><b>Dictate in any app (fn key on Mac)</b>
-<label class=opt><input type=checkbox id=auto_paste><span><b>Paste automatically where your cursor is</b><small>Switch windows freely while speaking and while it finishes transcribing</small></span></label>
-<label class=opt><input type=checkbox id=copy_clipboard><span><b>Keep a copy on your clipboard</b><small>Lets you paste again anytime with ⌘V</small></span></label></div>
-<div class=card><div class=row><div><b>Shared Server Voice Model</b><div><small style=color:#9a9285>Powers dictation on your phone, browser, and any connected computer</small></div></div><span id=vm-badge class=badge>Checking…</span></div>
-<div class=row style=margin-top:12px><button id=install-vm>Turn on Server Voice</button></div><div id=msg></div></div>
-<script>
-const $=s=>document.querySelector(s),msg=t=>$('#msg').textContent=t;
-async function load(){const r=await fetch('/api/voice/status').then(x=>x.json());const st=r.settings||{};
-const rad=$(`input[name=run_on][value="${st.run_on||'auto'}"]`);if(rad)rad.checked=true;
-$('#auto_paste').checked=st.auto_paste!==false;$('#copy_clipboard').checked=st.copy_clipboard!==false;
-$('#vm-badge').textContent=r.vm_installed?'Ready':'Not set up yet';$('#vm-badge').className='badge'+(r.vm_installed?' ok':'');
-$('#install-vm').textContent=r.vm_installed?'Reinstall Server Voice':'Turn on Server Voice';}
-async function save(){const run_on=$('input[name=run_on]:checked')?.value||'auto';
-await fetch('/api/voice/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run_on,auto_paste:$('#auto_paste').checked,copy_clipboard:$('#copy_clipboard').checked,model:'parakeet-tdt-0.6b-v3-int8'})});msg('Saved across all your devices.');}
-document.querySelectorAll('input').forEach(el=>el.onchange=save);
-$('#install-vm').onclick=async e=>{e.target.disabled=true;msg('Setting up NVIDIA Parakeet voice on your Hive server (takes ~1 min once)…');
-try{const r=await fetch('/api/voice/install',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(async x=>({ok:x.ok,j:await x.json().catch(()=>({}))}));
-msg(r.ok?'Voice is ready on all your devices!':(r.j.error||'Setup failed.'));await load();}finally{e.target.disabled=false;}};
-load();
-</script>"#
+    concat!(
+        r#"<!doctype html><meta charset=utf-8><style>body{margin:0;padding:24px;background:#14110f;color:#f6f1e6;font:14px/1.55 Inter,system-ui,sans-serif;max-width:640px}.card{background:#1c1916;border:1px solid #2d2924;border-radius:14px;padding:16px;margin-bottom:12px}label.opt{display:flex;gap:10px;padding:8px;border-radius:8px;cursor:pointer}input{accent-color:#f0b43a}button{background:#f0b43a;color:#14110f;border:0;border-radius:999px;padding:8px 16px;font:600 13px Inter,sans-serif;cursor:pointer}.badge{padding:3px 10px;border-radius:999px;font-size:12px;background:#25211d;color:#b5ada0}.ok{background:#193124;color:#57d18c}</style>"#,
+        r#"<h2>Voice Dictation · NVIDIA Parakeet</h2><div class=card><b>Where should voice run?</b><label class=opt><input type=radio name=run_on value=auto><b>Automatic</b></label><label class=opt><input type=radio name=run_on value=vm><b>Hive Server</b></label><label class=opt><input type=radio name=run_on value=local><b>This Computer</b></label><label class=opt><input type=radio name=run_on value=mobile><b>Phone First</b></label></div><div class=card><label class=opt><input type=checkbox id=auto_paste><b>Paste automatically</b></label><label class=opt><input type=checkbox id=copy_clipboard><b>Keep copy on clipboard</b></label></div><div class=card><span id=vm-badge class=badge>Checking…</span> <button id=install-vm>Turn on Server Voice</button><div id=msg style=margin-top:8px;color:#f0b43a></div></div>"#,
+        r#"<script>const $=s=>document.querySelector(s),msg=t=>$('#msg').textContent=t;async function load(){const r=await fetch('/api/voice/status').then(x=>x.json()),st=r.settings||{},rad=$(`input[name=run_on][value="${st.run_on||'auto'}"]`);if(rad)rad.checked=true;$('#auto_paste').checked=st.auto_paste!==false;$('#copy_clipboard').checked=st.copy_clipboard!==false;$('#vm-badge').textContent=r.vm_installed?'Ready':'Not set up yet';$('#vm-badge').className='badge'+(r.vm_installed?' ok':'');$('#install-vm').textContent=r.vm_installed?'Reinstall Server Voice':'Turn on Server Voice';}async function save(){await fetch('/api/voice/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({run_on:$('input[name=run_on]:checked')?.value||'auto',auto_paste:$('#auto_paste').checked,copy_clipboard:$('#copy_clipboard').checked,model:'parakeet-tdt-0.6b-v3-int8'})});msg('Saved.');}document.querySelectorAll('input').forEach(el=>el.onchange=save);$('#install-vm').onclick=async e=>{e.target.disabled=true;msg('Installing…');try{const r=await fetch('/api/voice/install',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(async x=>({ok:x.ok,j:await x.json().catch(()=>({}))}));msg(r.ok?'Ready!':(r.j.error||'Failed.'));await load();}finally{e.target.disabled=false;}};load();</script>"#
+    )
 }
-
 fn save_parakeet(hive: &Hive) -> Result<Value, String> {
     save_app(hive, &json!({"slug": "parakeet-voice", "title": "NVIDIA Parakeet TDT 0.6B v3 (Local Voice)", "description": "On-device INT8 ONNX speech-to-text (~640 MB) for composer, fn+Shift bar, mobile & fn-key dictation.", "html": parakeet_html()}))
 }
-
 pub fn voice_settings(hive: &Hive) -> Value {
-    let mut st = hive
-        .db
-        .get("select state_json from apps where slug='parakeet-voice'", &[])
-        .and_then(|r| serde_json::from_str::<Value>(&s(&r["state_json"])).ok())
-        .unwrap_or_else(|| json!({}));
-    if !st.is_object() { st = json!({}); }
+    let mut st = hive.db.get("select state_json from apps where slug='parakeet-voice'", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["state_json"])).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     let o = st.as_object_mut().unwrap();
-    o.entry("run_on").or_insert_with(|| json!("auto"));
-    o.entry("model").or_insert_with(|| json!(hive_protocol::addon::PARAKEET_DIR));
-    o.entry("auto_paste").or_insert_with(|| json!(true));
-    o.entry("copy_clipboard").or_insert_with(|| json!(true));
+    for (k, v) in [("run_on", json!("auto")), ("model", json!(hive_protocol::addon::PARAKEET_DIR)), ("auto_paste", json!(true)), ("copy_clipboard", json!(true))] { o.entry(k).or_insert(v); }
     st
 }
-
 pub fn save_voice_settings(hive: &Hive, patch: &Value) -> Result<Value, String> {
-    if hive.db.get("select slug from apps where slug='parakeet-voice'", &[]).is_none() {
-        save_parakeet(hive)?;
-    }
+    if hive.db.get("select slug from apps where slug='parakeet-voice'", &[]).is_none() { save_parakeet(hive)?; }
     let mut cur = voice_settings(hive);
     if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
-        if let Some(v) = src.get("run_on").and_then(Value::as_str).filter(|x| matches!(*x, "auto" | "local" | "vm" | "mobile")) {
-            dst.insert("run_on".into(), json!(v));
-        }
-        if let Some(v) = src.get("model").and_then(Value::as_str).filter(|x| !x.trim().is_empty()) {
-            dst.insert("model".into(), json!(v.trim()));
-        }
-        for k in ["auto_paste", "copy_clipboard"] {
-            if let Some(b) = src.get(k).and_then(Value::as_bool) { dst.insert(k.into(), json!(b)); }
-        }
+        if let Some(v) = src.get("run_on").and_then(Value::as_str).filter(|x| matches!(*x, "auto" | "local" | "vm" | "mobile")) { dst.insert("run_on".into(), json!(v)); }
+        if let Some(v) = src.get("model").and_then(Value::as_str).filter(|x| !x.trim().is_empty()) { dst.insert("model".into(), json!(v.trim())); }
+        for k in ["auto_paste", "copy_clipboard"] { if let Some(b) = src.get(k).and_then(Value::as_bool) { dst.insert(k.into(), json!(b)); } }
     }
     let _ = update_app_state(hive, "parakeet-voice", &cur)?;
     Ok(voice_status(hive))
 }
-
-fn parakeet_addon_status() -> Value {
-    serde_json::from_str(&hive_protocol::addon::status_json("parakeet-voice")).unwrap_or_else(|_| json!({}))
-}
-
+fn parakeet_addon_status() -> Value { serde_json::from_str(&hive_protocol::addon::status_json("parakeet-voice")).unwrap_or_else(|_| json!({})) }
 fn vm_stt_cmd(hive: &Hive) -> Option<std::path::PathBuf> {
     let st = parakeet_addon_status();
-    if st["installed"].as_bool().unwrap_or(false) {
-        return Some(std::path::PathBuf::from(s(&st["cmd"])));
-    }
+    if st["installed"].as_bool().unwrap_or(false) { return Some(std::path::PathBuf::from(s(&st["cmd"]))); }
     let legacy = hive.state.join("addons/parakeet-voice/stt-cmd");
     legacy.exists().then_some(legacy)
 }
-
 pub fn voice_status(hive: &Hive) -> Value {
     let st = parakeet_addon_status();
-    let vm_installed = st["installed"].as_bool().unwrap_or(false) || hive.state.join("addons/parakeet-voice/stt-cmd").exists();
-    json!({"slug": "parakeet-voice", "model": st["model"], "size_mb": st["size_mb"], "vm_installed": vm_installed, "settings": voice_settings(hive)})
+    json!({"slug": "parakeet-voice", "model": st["model"], "size_mb": st["size_mb"], "vm_installed": st["installed"].as_bool().unwrap_or(false) || hive.state.join("addons/parakeet-voice/stt-cmd").exists(), "settings": voice_settings(hive)})
 }
-
-pub fn install_vm_parakeet(hive: &Hive) -> Result<Value, String> {
-    let message = hive_protocol::addon::install("parakeet-voice")?;
-    let _ = save_parakeet(hive);
-    Ok(json!({"ok": true, "message": message, "status": voice_status(hive)}))
-}
-
+pub fn install_vm_parakeet(hive: &Hive) -> Result<Value, String> { let message = hive_protocol::addon::install("parakeet-voice")?; let _ = save_parakeet(hive); Ok(json!({"ok": true, "message": message, "status": voice_status(hive)})) }
 pub fn transcribe_voice(hive: &Hive, wav: &[u8]) -> Result<Value, String> {
-    if wav.len() < 44 || wav.len() > 25 * 1024 * 1024 {
-        return Err("Send a 16 kHz WAV recording under 25 MB.".into());
-    }
+    if wav.len() < 44 || wav.len() > 25 * 1024 * 1024 { return Err("Send a 16 kHz WAV recording under 25 MB.".into()); }
     let cmd = vm_stt_cmd(hive).ok_or("Voice isn't set up on your Hive server yet — tap Turn on Voice to set it up automatically.")?;
     let tmp = std::env::temp_dir().join(format!("hive-voice-{}-{}.wav", std::process::id(), now()));
     std::fs::write(&tmp, wav).map_err(|e| format!("write temp wav: {e}"))?;
     let out = std::process::Command::new(&cmd).arg(&tmp).output();
     let _ = std::fs::remove_file(&tmp);
     let out = out.map_err(|e| format!("run stt-cmd: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Parakeet transcription failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
+    if !out.status.success() { return Err(format!("Parakeet transcription failed: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(json!({"text": String::from_utf8_lossy(&out.stdout).trim(), "engine": hive_protocol::addon::PARAKEET_DIR}))
 }
 
@@ -1191,102 +1123,50 @@ pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> { save_object
 pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> { save_object(hive, Some(id), b, false, None) }
 
 fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, fixed_updated: Option<i64>) -> Result<Value, String> {
-    let cur = match existing_id {
-        Some(id) => Some(hive.db.get("select * from objects where id=?", args!(id)).ok_or(format!("No object #{id}."))?),
-        None => None,
-    };
-    let pick = |k: &str, def: &str| {
-        if b.get(k).is_some() { s(&b[k]) } else { cur.as_ref().map(|c| s(&c[k])).unwrap_or_else(|| def.into()) }
-    };
-    let raw_kind = pick("kind", "");
-    let kind = clean_kind(&raw_kind)?;
-    if matches!(kind.as_str(), "instruction_ledger" | "instruction_ledgers" | "instructions" | "task_ledger") {
-        return Err("Refused: track tasks with add_task/end_task, not Data objects.".into());
-    }
-    if !trusted && (kind == "approval_allow" || cur.as_ref().is_some_and(|c| s(&c["kind"]) == "approval_allow")) {
-        return Err("Refused: approval_allow can only be created by owner approval decisions.".into());
-    }
+    let cur = match existing_id { Some(id) => Some(hive.db.get("select * from objects where id=?", args!(id)).ok_or(format!("No object #{id}."))?), None => None };
+    let pick = |k: &str, def: &str| if b.get(k).is_some() { s(&b[k]) } else { cur.as_ref().map(|c| s(&c[k])).unwrap_or_else(|| def.into()) };
+    let kind = clean_kind(&pick("kind", ""))?;
+    if matches!(kind.as_str(), "instruction_ledger" | "instruction_ledgers" | "instructions" | "task_ledger") { return Err("Refused: track tasks with add_task/end_task, not Data objects.".into()); }
+    if !trusted && (kind == "approval_allow" || cur.as_ref().is_some_and(|c| s(&c["kind"]) == "approval_allow")) { return Err("Refused: approval_allow can only be created by owner approval decisions.".into()); }
     let scope = clean_object_scope(&pick("scope", ""));
-    let status = {
-        let st = pick("status", "open");
-        if st.trim().is_empty() { "open".into() } else { st.trim().to_ascii_lowercase() }
-    };
+    let status = { let st = pick("status", "open"); if st.trim().is_empty() { "open".into() } else { st.trim().to_ascii_lowercase() } };
     let title = short(pick("title", "").trim(), 240);
     let when_json = if b["when"].is_object() { b["when"].to_string() } else { pick("when_json", "").trim().to_string() };
     let check_cmd = pick("check_cmd", "").trim().to_string();
-    let mut data_val = if b["data"].is_object() || b["data"].is_array() {
-        b["data"].clone()
-    } else {
-        serde_json::from_str::<Value>(&pick("data_json", "{}")).unwrap_or_else(|_| json!({}))
-    };
+    let mut data_val = if b["data"].is_object() || b["data"].is_array() { b["data"].clone() } else { serde_json::from_str::<Value>(&pick("data_json", "{}")).unwrap_or_else(|_| json!({})) };
     if let Some(dm) = data_val.as_object_mut() {
         let prev_o = cur.as_ref().and_then(|c| serde_json::from_str::<Value>(&s(&c["data_json"])).ok()).map(|v| v["_origin"].clone()).unwrap_or(Value::Null);
         if b["_origin_task_id"].as_i64().unwrap_or(0) > 0 || !s(&b["_origin_session"]).is_empty() || !s(&b["source"]).is_empty() || !s(&b["context"]).is_empty() {
             dm.insert("_origin".into(), crate::memory::build_origin(&hive.db, b, &prev_o, &title));
-        } else if !dm.contains_key("_origin") && prev_o.is_object() {
-            dm.insert("_origin".into(), prev_o);
-        }
+        } else if !dm.contains_key("_origin") && prev_o.is_object() { dm.insert("_origin".into(), prev_o); }
     }
     let data_json = data_val.to_string();
-    if data_json.len() > 256 * 1024 {
-        return Err("Object JSON data must be under 256 KB.".into());
-    }
-    if crate::memory::looks_like_secret(&title, &data_json) {
-        return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into());
-    }
+    if data_json.len() > 256 * 1024 { return Err("Object JSON data must be under 256 KB.".into()); }
+    if crate::memory::looks_like_secret(&title, &data_json) { return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into()); }
     let view_html = pick("view_html", "");
-    if view_html.len() > 512 * 1024 {
-        return Err("Object view_html must be under 512 KB.".into());
-    }
+    if view_html.len() > 512 * 1024 { return Err("Object view_html must be under 512 KB.".into()); }
     let t = fixed_updated.unwrap_or_else(now);
     let id = match existing_id {
-        Some(eid) => {
-            hive.db.run(
-                "update objects set kind=?, scope=?, status=?, title=?, when_json=?, check_cmd=?, data_json=?, view_html=?, updated=? where id=?",
-                args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, eid),
-            );
-            eid
-        }
-        None => hive.db.run(
-            "insert into objects(kind,scope,status,title,when_json,check_cmd,data_json,view_html,created,updated) values(?,?,?,?,?,?,?,?,?,?)",
-            args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, t),
-        ),
+        Some(eid) => { hive.db.run("update objects set kind=?, scope=?, status=?, title=?, when_json=?, check_cmd=?, data_json=?, view_html=?, updated=? where id=?", args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, eid)); eid }
+        None => hive.db.run("insert into objects(kind,scope,status,title,when_json,check_cmd,data_json,view_html,created,updated) values(?,?,?,?,?,?,?,?,?,?)", args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, t)),
     };
     index_object_fts(&hive.db, id, &kind, &scope, &title, &data_json);
     hive.bump();
     Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}))))
 }
-
 pub fn delete_object(hive: &Hive, id: i64) -> Result<(), String> {
-    if hive.db.get("select id from objects where id=?", args!(id)).is_none() {
-        return Err(format!("No object #{id}."));
-    }
+    if hive.db.get("select id from objects where id=?", args!(id)).is_none() { return Err(format!("No object #{id}.")); }
     hive.db.run("delete from objects where id=?", args!(id));
     hive.db.run("delete from objects_fts where cast(ref_id as integer)=?", args!(id));
-    hive.bump();
-    Ok(())
+    hive.bump(); Ok(())
 }
-
 pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &str, limit: i64) -> Vec<Value> {
-    let lim = limit.clamp(1, 200);
-    let (k, sc, st, q) = (kind.trim(), clean_object_scope(scope), status.trim(), query.trim());
+    let (lim, k, sc, st, q) = (limit.clamp(1, 200), kind.trim(), clean_object_scope(scope), status.trim(), query.trim());
     let rows = if !q.is_empty() {
         let fts = crate::memory::fts_query(q, true);
-        if fts.is_empty() {
-            vec![]
-        } else {
-            hive.db.all(
-                "select o.* from objects_fts f join objects o on o.id=cast(f.ref_id as integer) \
-                 where objects_fts match ?1 and (?2='' or lower(o.kind)=lower(?2)) and (?3='' or lower(o.scope)=lower(?3)) and (?4='' or lower(o.status)=lower(?4)) \
-                 order by bm25(objects_fts), o.updated desc limit ?5",
-                args!(fts, k, sc, st, lim),
-            )
-        }
+        if fts.is_empty() { vec![] } else { hive.db.all("select o.* from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and (?2='' or lower(o.kind)=lower(?2)) and (?3='' or lower(o.scope)=lower(?3)) and (?4='' or lower(o.status)=lower(?4)) order by bm25(objects_fts), o.updated desc limit ?5", args!(fts, k, sc, st, lim)) }
     } else {
-        hive.db.all(
-            "select * from objects where (?1='' or lower(kind)=lower(?1)) and (?2='' or lower(scope)=lower(?2)) and (?3='' or lower(status)=lower(?3)) order by updated desc, id desc limit ?4",
-            args!(k, sc, st, lim),
-        )
+        hive.db.all("select * from objects where (?1='' or lower(kind)=lower(?1)) and (?2='' or lower(scope)=lower(?2)) and (?3='' or lower(status)=lower(?3)) order by updated desc, id desc limit ?4", args!(k, sc, st, lim))
     };
     rows.into_iter().map(hydrate_object).collect()
 }
