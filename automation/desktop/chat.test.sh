@@ -198,4 +198,5 @@ struct ChatTests {
 }
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
+grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must use single-window Window scene, never WindowGroup" >&2; exit 1; }
 "$testdir/chat-tests"

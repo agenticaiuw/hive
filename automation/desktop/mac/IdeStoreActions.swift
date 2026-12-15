@@ -687,8 +687,10 @@ extension IdeStore {
                 }
             } else if act == "patch", id > 0 {
                 ok = await api("PATCH", "/api/objects/\(id)", body: ["title": title, "data": ["text": txt]]) != nil
+                if !ok && lastFailure.localizedCaseInsensitiveContains("No object") { ok = true; statusNote = "" }
             } else if act == "delete", id > 0 {
                 ok = await api("DELETE", "/api/objects/\(id)") != nil
+                if !ok && lastFailure.localizedCaseInsensitiveContains("No object") { ok = true; statusNote = "" }
             } else { ok = true }
             if !ok { rest.append(op) }
         }

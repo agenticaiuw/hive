@@ -421,7 +421,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        if let existing = mainWindows().first {
+        let wins = mainWindows()
+        if let existing = wins.first {
+            for extra in wins.dropFirst() { extra.close() }
             existing.makeKeyAndOrderFront(nil)
         } else {
             openMainWindowAction?()
@@ -559,7 +561,7 @@ struct HiveIDEApp: App {
         }
     }()
     var body: some Scene {
-        WindowGroup("Hive", id: "main") {
+        Window("Hive", id: "main") {
             ContentView(s: IdeStore.shared)
                 .frame(minWidth: 900, minHeight: 600)
                 .background(QuietWindowSuppressor(delegate: delegate))
