@@ -308,11 +308,11 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
-    func startPersonalAudit(steps: [[String: Any]], depth: String, focus: String) {
+    func startPersonalAudit(exclude: [String], depth: String, focus: String) {
         var body: [String: Any] = [
-            "title": "Learn About Me — Personal Knowledge Audit",
+            "title": "Learn About Me",
             "node": "mac",
-            "personal_audit": ["steps": steps, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
+            "personal_audit": ["exclude": exclude, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
         ]
         if !provider.isEmpty { body["provider"] = provider }
         if !activeModel.isEmpty { body["model"] = activeModel }

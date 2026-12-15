@@ -18,22 +18,15 @@ public sealed partial class MainWindow {
     private bool _showLearn, _showAddLogin;
     private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
     private (string Summary, JsonNode Undo)? _lastUndo;
-    private readonly List<(string Id, string Title, bool On)> _learnSteps = [
-        ("browser_accounts", "Browser & online accounts", true),
-        ("communications_calendar", "Mail, messages, contacts & calendar", true),
-        ("files_apps", "Files, projects & local apps", true),
-        ("photos_media", "Photos & media libraries", false),
-        ("finances", "Finances & receipts", false),
+    private readonly HashSet<string> _learnExclude = [];
+    private static readonly (string Id, string Title)[] LearnExclusions = [
+        ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ];
-    private void ApplyLearnDepth(string d) {
-        _learnDepth = d;
-        bool withMedia = d is "exhaustive" or "total", withFin = d == "total";
-        for (var i = 0; i < _learnSteps.Count; i++) {
-            var s = _learnSteps[i];
-            var on = s.Id == "finances" ? withFin : s.Id == "photos_media" ? withMedia : true;
-            _learnSteps[i] = (s.Id, s.Title, on);
-        }
-    }
+    private string LearnDepthSummary => _learnDepth switch {
+        "total" => "Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves.",
+        "exhaustive" => "Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint.",
+        _ => "Active apps, accounts, recent work, and commitments right now.",
+    };
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
             _creds.Clear();
@@ -41,9 +34,9 @@ public sealed partial class MainWindow {
         }
     }
     private async Task StartPersonalAuditAsync() {
-        var steps = new JsonArray();
-        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["enabled"] = s.On });
-        var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
+        var excl = new JsonArray();
+        foreach (var ex in _learnExclude.OrderBy(x => x, StringComparer.Ordinal)) excl.Add(ex);
+        var body = new JsonObject { ["title"] = "Learn About Me", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
         if (_provider.Length > 0) body["provider"] = _provider;
         if (_effort != "default") body["effort"] = _effort;
         if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
@@ -687,22 +680,25 @@ public sealed partial class MainWindow {
                 var drow = Row(0, 6, 0, 8);
                 foreach (var (did, dlbl) in new[] { ("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)") }) {
                     var on = _learnDepth == did;
-                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { ApplyLearnDepth(did); RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
+                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { _learnDepth = did; RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
                     db.Margin = new(0, 0, 6, 0); drow.Children.Add(db);
                 }
                 box.Children.Add(drow);
-                box.Children.Add(new TextBlock { Text = "Strictly read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 8) });
-                for (var i = 0; i < _learnSteps.Count; i++) {
-                    var idx = i; var st = _learnSteps[idx];
-                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = Lbl(st.Title, Fg, 13, true) };
-                    cb.Checked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, true); RenderPage(); };
-                    cb.Unchecked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, false); RenderPage(); };
-                    box.Children.Add(cb);
+                box.Children.Add(new TextBlock { Text = LearnDepthSummary, Foreground = Fg, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 8) });
+                var exRow = new WrapPanel { Margin = new(0, 0, 0, 8) };
+                exRow.Children.Add(Lbl("Exclude:", Faint, 12, m: new(0, 4, 8, 0)));
+                foreach (var (exId, exTitle) in LearnExclusions) {
+                    var off = _learnExclude.Contains(exId);
+                    var tb = new TextBlock { Text = exTitle, Foreground = off ? Alert : Muted, FontSize = 12, FontWeight = off ? FontWeights.SemiBold : FontWeights.Normal, TextDecorations = off ? TextDecorations.Strikethrough : null };
+                    var eb = Plain(tb, () => { if (!_learnExclude.Add(exId)) _learnExclude.Remove(exId); RenderPage(); return Task.CompletedTask; }, () => off, new(9, 4, 9, 4), 12);
+                    eb.Margin = new(0, 0, 6, 4); exRow.Children.Add(eb);
                 }
+                box.Children.Add(exRow);
                 var focusBox = Edit(13); focusBox.Text = _learnFocus;
                 focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
-                var focusWrap = Field(focusBox, "Optional focus…", 34); focusWrap.Margin = new(0, 4, 0, 10);
+                var focusWrap = Field(focusBox, "Focus or extra exclusions…", 34); focusWrap.Margin = new(0, 0, 0, 6);
                 box.Children.Add(focusWrap);
+                box.Children.Add(new TextBlock { Text = "Read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 10) });
                 var acts = Row(0, 0, 0, 0);
                 var goLbl = _learnDepth == "total" ? "Start (~3–6 hr)" : _learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)";
                 var start = Pill(goLbl, StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);

@@ -915,7 +915,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(ts2, 200);
     assert!(tv2["subagents"].as_array().unwrap().iter().any(|x| x["id"] == "sub-uuid-1" && x["name"] == "Hubble · worker" && x["activity"] == "Found 3 unused rules." && x["summary"] == "Found 3 unused rules." && x["model"] == "test-model-a" && x["effort"] == "max" && x["has_history"] == true));
     let pa_prompt = hive_protocol::rules::personal_audit_prompt(&hive_protocol::rules::personal_audit_plan());
-    assert!(pa_prompt.contains("list_apps") && pa_prompt.contains("mac_input") && pa_prompt.contains("type_password") && pa_prompt.contains("never limit yourself to a fixed brand"));
+    assert!(pa_prompt.contains("list_apps") && pa_prompt.contains("mac_input") && pa_prompt.contains("type_password") && pa_prompt.contains("NEVER limit yourself to a preset checklist"));
     let (hs, hv) = call("GET", &format!("/api/tasks/{parent}/subagent/sub-uuid-1"), &[], Value::Null);
     assert_eq!(hs, 200);
     let hlog = hv["log"].as_array().unwrap();

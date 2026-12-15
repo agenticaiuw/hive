@@ -43,17 +43,17 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
   };
 }
 
-export const DEFAULT_LEARN_STEPS = [
-  { id: 'browser_accounts', title: 'Browser & online accounts', enabled: true },
-  { id: 'communications_calendar', title: 'Mail, messages, contacts & calendar', enabled: true },
-  { id: 'files_apps', title: 'Files, projects & local apps', enabled: true },
-  { id: 'photos_media', title: 'Photos & media libraries', enabled: false },
-  { id: 'finances', title: 'Finances & receipts', enabled: false },
+export const LEARN_EXCLUSIONS = [
+  { id: 'photos', title: 'Photos' },
+  { id: 'finances', title: 'Finances' },
+  { id: 'messages', title: 'Private messages' },
+  { id: 'public_web', title: 'Public web' },
 ];
-export function learnStepsForDepth(depth, prev = DEFAULT_LEARN_STEPS) {
-  const withMedia = depth === 'exhaustive' || depth === 'total', withFin = depth === 'total';
-  return prev.map(s => ({ ...s, enabled: s.id === 'finances' ? withFin : s.id === 'photos_media' ? withMedia : true }));
-}
+export const LEARN_DEPTH_SUMMARY = {
+  thorough: 'Active apps, accounts, recent work, and commitments right now.',
+  exhaustive: 'Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint.',
+  total: 'Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves.',
+};
 
 export const KB_DOMAINS = [
   { id: 'operating_style', title: 'Working Style & Guardrails' },
@@ -75,14 +75,15 @@ export function factDomain(section, _key, category = '') {
   return KB_CATS.has(cat) ? cat : 'habits_prefs';
 }
 
-export function personalAuditCardHtml(open, steps, focus, depth, esc) {
+export function personalAuditCardHtml(open, excluded, focus, depth, esc) {
   if (!open) return '';
   const d = ['thorough', 'exhaustive', 'total'].includes(depth) ? depth : 'thorough';
+  const excl = new Set(Array.isArray(excluded) ? excluded : []);
   const depths = [['thorough', 'Broad (~20 min)'], ['exhaustive', 'Thorough (~1–2 hr)'], ['total', 'Deep (~3–6 hr)']];
   const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
-  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:center;margin:7px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span>${esc(s.title)}</span></label>`).join('');
+  const exBtns = LEARN_EXCLUSIONS.map(x => `<button type="button" class="rules-pill${excl.has(x.id) ? ' on' : ''}" onclick="toggleLearnExclude('${x.id}')" style="${excl.has(x.id) ? 'text-decoration:line-through;opacity:.85' : ''}">${esc(x.title)}</button>`).join('');
   const goLbl = d === 'total' ? 'Start (~3–6 hr)' : d === 'exhaustive' ? 'Start (~1–2 hr)' : 'Start (~20 min)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 10px">${dBtns}</div><p style="margin:0 0 10px;font-size:12px;color:var(--muted)">Strictly read-only. Account numbers, card numbers, and secrets are never stored.</p>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus…" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {

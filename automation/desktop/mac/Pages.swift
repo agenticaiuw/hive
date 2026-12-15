@@ -454,22 +454,15 @@ struct KnowledgePage: View {
     @State private var showLearn = false
     @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
-    @State private var learnSteps: [(id: String, title: String, on: Bool)] = [
-        ("browser_accounts", "Browser & online accounts", true),
-        ("communications_calendar", "Mail, messages, contacts & calendar", true),
-        ("files_apps", "Files, projects & local apps", true),
-        ("photos_media", "Photos & media libraries", false),
-        ("finances", "Finances & receipts", false),
+    @State private var learnExclude: Set<String> = []
+    private static let learnExclusions: [(id: String, title: String)] = [
+        ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ]
-    private func applyLearnDepth(_ d: String) {
-        learnDepth = d
-        let withMedia = d == "exhaustive" || d == "total", withFin = d == "total"
-        for i in learnSteps.indices {
-            switch learnSteps[i].id {
-            case "photos_media": learnSteps[i].on = withMedia
-            case "finances": learnSteps[i].on = withFin
-            default: learnSteps[i].on = true
-            }
+    private var learnDepthSummary: String {
+        switch learnDepth {
+        case "total": return "Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves."
+        case "exhaustive": return "Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint."
+        default: return "Active apps, accounts, recent work, and commitments right now."
         }
     }
     @State private var showAddLogin = false
@@ -587,33 +580,37 @@ struct KnowledgePage: View {
                         }
                         HStack(spacing: 6) {
                             ForEach([("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)")], id: \.0) { id, lbl in
-                                Button { applyLearnDepth(id) } label: {
+                                Button { learnDepth = id } label: {
                                     Text(lbl).font(inter(12, learnDepth == id ? .semibold : .medium)).foregroundStyle(learnDepth == id ? Ink.onHoney : Ink.muted)
                                         .padding(.horizontal, 10).frame(height: 26).background(learnDepth == id ? Ink.honey : Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(learnDepth == id ? Ink.honey : Ink.line))
                                 }.buttonStyle(HandPlain())
                             }
                         }
-                        Text("Strictly read-only. Account numbers, card numbers, and secrets are never stored.")
-                            .font(inter(12)).foregroundStyle(Ink.muted)
-                        ForEach(learnSteps.indices, id: \.self) { idx in
-                            Button { learnSteps[idx].on.toggle() } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square").font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint)
-                                    Text(learnSteps[idx].title).font(inter(13, .medium)).foregroundStyle(Ink.text)
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(HandPlain())
+                        Text(learnDepthSummary).font(inter(12.5)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 6) {
+                            Text("Exclude:").font(inter(12)).foregroundStyle(Ink.faint)
+                            ForEach(Self.learnExclusions, id: \.id) { ex in
+                                let off = learnExclude.contains(ex.id)
+                                Button { if off { learnExclude.remove(ex.id) } else { learnExclude.insert(ex.id) } } label: {
+                                    Text(ex.title).strikethrough(off).font(inter(12, off ? .semibold : .medium))
+                                        .foregroundStyle(off ? Ink.alert : Ink.muted)
+                                        .padding(.horizontal, 9).frame(height: 24)
+                                        .background(off ? Ink.alertBg : Ink.bg, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(off ? Ink.alert.opacity(0.45) : Ink.line))
+                                }.buttonStyle(HandPlain())
+                            }
                         }
-                        TextField("Optional focus…", text: $learnFocus)
+                        TextField("Focus or extra exclusions…", text: $learnFocus)
                             .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
                             .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                        Text("Read-only. Account numbers, card numbers, and secrets are never stored.")
+                            .font(inter(11.5)).foregroundStyle(Ink.muted)
                         HStack(spacing: 8) {
                             let goLabel = learnDepth == "total" ? "Start (~3–6 hr)" : (learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)")
                             Button(goLabel) {
-                                let payload = learnSteps.map { ["id": $0.id, "title": $0.title, "enabled": $0.on] as [String: Any] }
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(steps: payload, depth: learnDepth, focus: f)
-                            }.buttonStyle(Pill(primary: true)).disabled(!learnSteps.contains { $0.on })
+                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f)
+                            }.buttonStyle(Pill(primary: true))
                             Button("Close") { showLearn = false }.buttonStyle(Pill())
                         }
                     }.padding(14)

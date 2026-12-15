@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, learnStepsForDepth, normalizeMemoryFacts, knowledgePageHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, normalizeMemoryFacts, knowledgePageHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -806,7 +806,7 @@ function renderExtra(force = false) {
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${rGroups[s].length}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
-    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, now: state.now || Date.now(), ago, scopeName, esc });
+    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, addCredOpen, credQuery, now: state.now || Date.now(), ago, scopeName, esc });
   }
   const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
@@ -815,10 +815,10 @@ function setDataTab(t) { dataTab = t; kbOpenId = ''; viewSig = null; if (extra) 
 function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
 function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(true); }
-function toggleLearnStep(i) { if (learnSteps[i]) { learnSteps[i].enabled = !learnSteps[i].enabled; viewSig = null; renderExtra(true); } }
+function toggleLearnExclude(id) { learnExclude = learnExclude.includes(id) ? learnExclude.filter(x => x !== id) : [...learnExclude, id]; viewSig = null; renderExtra(true); }
 function setLearnFocus(v) { learnFocus = v; }
-function setLearnDepth(d) { learnDepth = d; learnSteps = learnStepsForDepth(d, learnSteps); viewSig = null; renderExtra(true); }
-async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me — Personal Knowledge Audit', node: 'dashboard', personal_audit: { steps: learnSteps, depth: learnDepth, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+function setLearnDepth(d) { learnDepth = d; viewSig = null; renderExtra(true); }
+async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me', node: 'dashboard', personal_audit: { exclude: learnExclude, depth: learnDepth, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(true); }
 function setCredQuery(q) { credQuery = q; viewSig = null; renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; viewSig = null; renderExtra(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
@@ -1391,7 +1391,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnStep, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

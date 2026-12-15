@@ -441,11 +441,11 @@ impl Hive {
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
         let mem_saved = self.db.get("select count(*) as n from memory where updated>=?", args!(started_at))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let obj_saved = self.db.get("select count(*) as n from objects where updated>=? and kind in ('person_profile','life_timeline','family_tree','places_history','spending_profile','biography_dossier')", args!(started_at))
+        let obj_saved = self.db.get("select count(*) as n from objects where updated>=? and kind not in ('note','transcript','nudge','life_pulse','manager_decision')", args!(started_at))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let tracks: Vec<String> = ctx["personal_audit_tracks"].as_array().into_iter().flatten()
+        let excluded: Vec<String> = ctx["personal_audit_exclude"].as_array().into_iter().flatten()
             .filter_map(|v| v.as_str().map(str::to_string)).collect();
-        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, mem_saved + obj_saved, &tracks)
+        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, mem_saved + obj_saved, &excluded)
     }
 
     fn goal_nudge_cap(&self, task: i64) -> usize {

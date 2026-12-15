@@ -41,18 +41,16 @@ test('file selection, drop, paste and removal share an upload queue that survive
   } finally { global.document = priorDocument; global.FileReader = priorReader; }
 });
 
-test('Learn About Me uses 5 universal data boundaries with time estimates and no 100x/Sensitive/subtitle slop', async () => {
-  const { DEFAULT_LEARN_STEPS, learnStepsForDepth, personalAuditCardHtml } = await load();
+test('Learn About Me decouples algorithmic depth from opt-out exclusions with zero boilerplate subtitles', async () => {
+  const { LEARN_EXCLUSIONS, LEARN_DEPTH_SUMMARY, personalAuditCardHtml } = await load();
   const esc = s => String(s || '');
-  assert.equal(DEFAULT_LEARN_STEPS.length, 5);
-  const htmlBroad = personalAuditCardHtml(true, DEFAULT_LEARN_STEPS, '', 'thorough', esc);
+  assert.equal(LEARN_EXCLUSIONS.length, 4);
+  const htmlBroad = personalAuditCardHtml(true, [], '', 'thorough', esc);
   assert.ok(htmlBroad.includes('Broad (~20 min)') && htmlBroad.includes('Thorough (~1–2 hr)') && htmlBroad.includes('Deep (~3–6 hr)'));
-  assert.ok(!htmlBroad.includes('100×') && !htmlBroad.includes('1,000×') && !htmlBroad.includes('10,000×') && !htmlBroad.includes('Sensitive'));
-  const deepSteps = learnStepsForDepth('total', DEFAULT_LEARN_STEPS);
-  assert.ok(deepSteps.every(s => s.enabled), 'Deep must enable all 5 sources by default');
-  const htmlDeep = personalAuditCardHtml(true, deepSteps, '', 'total', esc);
-  assert.ok(htmlDeep.includes('Photos & media libraries') && htmlDeep.includes('Finances & receipts') && htmlDeep.includes('Strictly read-only') && htmlDeep.includes('Start (~3–6 hr)'));
-  assert.ok(htmlDeep.includes('Optional focus…'));
+  assert.ok(htmlBroad.includes(LEARN_DEPTH_SUMMARY.thorough) && !htmlBroad.includes('100×') && !htmlBroad.includes('Sensitive'));
+  const htmlDeep = personalAuditCardHtml(true, ['finances'], '', 'total', esc);
+  assert.ok(htmlDeep.includes(LEARN_DEPTH_SUMMARY.total) && htmlDeep.includes('blind-spot') && htmlDeep.includes('Exclude:') && htmlDeep.includes('Start (~3–6 hr)'));
+  assert.ok(htmlDeep.includes('Focus or extra exclusions…'));
 });
 
 test('Knowledge Base renders 6 operational categories without boilerplate subtitles and trusts server categories', async () => {
