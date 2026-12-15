@@ -50,5 +50,5 @@ test('Learn About Me offers 3 deep tiers (100x/1,000x/10,000x) with explicit sen
   const deepSteps = learnStepsForDepth('total', DEFAULT_LEARN_STEPS);
   assert.ok(deepSteps.every(s => s.enabled), 'Deep Search (10,000x) must enable all 7 tracks by default');
   const htmlDeep = personalAuditCardHtml(true, deepSteps, '', 'total', esc);
-  assert.ok(htmlDeep.includes('Photos') && htmlDeep.includes('Google Maps') && htmlDeep.includes('DoorDash') && htmlDeep.includes('bank statements') && htmlDeep.includes('Start Deep Search (10,000×)'));
+  assert.ok(htmlDeep.includes('photo libraries') && htmlDeep.includes('commerce') && htmlDeep.includes('financial') && htmlDeep.includes('redacted') && htmlDeep.includes('Start Deep Search (10,000×)'));
 });

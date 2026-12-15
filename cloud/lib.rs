@@ -145,8 +145,8 @@ pub const HIVE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 
 pub fn hive_icons() -> Value {
     json!([
-        {"src": format!("data:image/svg+xml;base64,{}", b64::encode(HIVE_SVG)), "mimeType": "image/svg+xml", "sizes": ["any"]},
-        {"src": "https://raw.githubusercontent.com/agenticaiuw/hive/main/product-design/icon.png", "mimeType": "image/png", "sizes": ["180x180"]}
+        {"src": "https://raw.githubusercontent.com/agenticaiuw/hive/main/product-design/icon.png", "mimeType": "image/png", "sizes": ["180x180"]},
+        {"src": format!("data:image/svg+xml;base64,{}", b64::encode(HIVE_SVG)), "mimeType": "image/svg+xml", "sizes": ["any"]}
     ])
 }
 
@@ -698,7 +698,7 @@ pub mod mcp {
                 (&init["result"]["protocolVersion"], &init["result"]["instructions"]),
                 (&json!("2025-06-18"), &json!("use it well"))
             );
-            assert_eq!(init["result"]["serverInfo"]["icons"][0]["mimeType"], "image/svg+xml");
+            assert_eq!(init["result"]["serverInfo"]["icons"][0]["mimeType"], "image/png");
             assert_eq!(crate::tool("add_task", "d", json!({}), &[])["icons"][0]["mimeType"], "image/png");
             assert_eq!(
                 a(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}})).unwrap()["result"]

@@ -271,7 +271,8 @@ pub mod connect {
         let agy_p = home.join(".gemini/config/plugins/hive");
         let agy_hooks = read_json(&agy_p.join("hooks.json"));
         let agy_legacy = read_json(&home.join(".gemini/config/hooks.json"));
-        let agy_plugin_ok = agy_p.join("plugin.json").exists() && agy_p.join("assets/logo.svg").exists() && has_mcp(&agy_p.join("mcp_config.json"));
+        let agy_mcp = read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"].clone();
+        let agy_plugin_ok = agy_p.join("plugin.json").exists() && agy_p.join("assets/logo.svg").exists() && agy_mcp["url"].as_str().is_some_and(|u| u.starts_with("http://127.0.0.1:"));
         let agy_hooks_ok = (agy_hooks["hive"]["PreInvocation"].is_array() && agy_hooks["hive"]["Stop"].is_array())
             || (agy_legacy["hive"]["PreInvocation"].is_array() && agy_legacy["hive"]["Stop"].is_array());
         let claude = read_json(&home.join(".claude/settings.json"));
@@ -328,7 +329,9 @@ pub mod connect {
                             "repository": "https://github.com/agenticaiuw/hive"
                         });
                     })?;
-                    wire_mcp(&pdir.join("mcp_config.json"), bin, None)?;
+                    edit_json(&pdir.join("mcp_config.json"), json!({}), |doc| {
+                        doc["mcpServers"] = json!({"hive": {"url": super::mcp::HTTP_MCP_URL}});
+                    })?;
                     edit_json(&pdir.join("hooks.json"), json!({}), |doc| {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
@@ -452,7 +455,8 @@ pub mod connect {
             }
             let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
             assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1);
-            for p in [".gemini/config/plugins/hive/mcp_config.json", ".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
+            assert_eq!(read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"]["url"], json!(crate::mcp::HTTP_MCP_URL));
+            for p in [".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
                 assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"]));
             }
             std::fs::remove_dir_all(&dir).ok();

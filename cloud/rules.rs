@@ -724,9 +724,19 @@ fn extract_rule_tags(line: &str) -> Vec<i64> {
 }
 
 pub fn extract_rule_citations(text: &str) -> Vec<i64> {
+    extract_bracket_ids(text, 'R')
+}
+
+/// Extract active Knowledge Base memory citations like `[M12]` or `[m44]`.
+pub fn extract_memory_citations(text: &str) -> Vec<i64> {
+    extract_bracket_ids(text, 'M')
+}
+
+fn extract_bracket_ids(text: &str, prefix: char) -> Vec<i64> {
+    let (up, lo) = (format!("[{}", prefix.to_ascii_uppercase()), format!("[{}", prefix.to_ascii_lowercase()));
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(i) = match (rest.find("[R"), rest.find("[r")) {
+    while let Some(i) = match (rest.find(&up), rest.find(&lo)) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     } {
@@ -740,6 +750,14 @@ pub fn extract_rule_citations(text: &str) -> Vec<i64> {
         }
     }
     out
+}
+
+/// Detect negative safety/prohibition guardrails so zero active citations aren't mistaken
+/// for unused dead weight (Silent-Compliance Bias in ACE/ACT-R memory telemetry).
+pub fn is_negative_guardrail(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low.starts_with("never ") || low.starts_with("do not ") || low.starts_with("don't ") || low.starts_with("no ")
+        || [" never ", " do not ", " don't ", " must not ", " forbid", " refuse ", " prohibited"].iter().any(|p| low.contains(p))
 }
 
 fn scan_tracked(files: &[(String, String)], folder: &str, rules: &[Value]) -> (HashMap<i64, Vec<Value>>, Vec<Value>) {
@@ -1386,7 +1404,9 @@ mod tests {
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
         let pa = personal_audit_plan_for("total");
         let pap = personal_audit_prompt(&pa);
-        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("STRICTLY READ-ONLY") && pap.contains("10,000x") && pap.contains("Apple Photos") && pap.contains("DoorDash") && pap.contains("Google Maps") && pap.contains("elementary school") && pap.contains("STRICT REDACTION") && render_personal_audit_workspace_html(&pa).contains("Deep Search · 10,000×"));
+        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("Do NOT assume a fixed brand list") && pap.contains("STRICTLY READ-ONLY") && pap.contains("10,000x") && pap.contains("photo libraries") && pap.contains("commerce") && pap.contains("STRICT REDACTION") && render_personal_audit_workspace_html(&pa).contains("Deep Search · 10,000×"));
+        assert_eq!(extract_memory_citations("Used [M14] and [m3] ([M14])"), vec![14, 3]);
+        assert!(is_negative_guardrail("Never force-push main") && is_negative_guardrail("Do not use paid API keys") && !is_negative_guardrail("Prefer Safari as main browser"));
         let pa_broad = personal_audit_plan_for("thorough");
         let pap_broad = personal_audit_prompt(&pa_broad);
         assert!(pap_broad.contains("100x") && pap_broad.contains("EXPLICITLY DISABLED TRACKS") && pap_broad.contains("photos_visual") && pap_broad.contains("finance_spending"));

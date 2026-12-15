@@ -446,13 +446,13 @@ struct KnowledgePage: View {
     @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
     @State private var learnSteps: [(id: String, title: String, detail: String, sensitive: Bool, on: Bool)] = [
-        ("browser_platforms", "Browser, search history & saved accounts", "Open tabs, bookmarks, browsing/search history & vault logins (Gmail/Outlook, GitHub, Drive, LinkedIn, Canvas, X, Discord — read-only)", false, true),
-        ("people_calendar", "Multi-year mail, messages, contacts & calendar", "Search years of Mail, Messages, LINE, Discord, Slack, Contacts, Calendar & Reminders for relationships & routines (read-only)", false, true),
-        ("local_workspace", "Local repos, documents, downloads & notes", "Inspect codebases, git history, Documents, Downloads, Desktop, iCloud Drive PDFs, and Hive notes", false, true),
-        ("family_biography", "Family tree, schools & life history", "Cross-reference mail/chat/contact/doc archives for parents, siblings (names, ages, schools), elementary/middle/high school & hometowns", true, false),
-        ("maps_orders", "Google Maps, travel, DoorDash & order history", "Read Google Maps search history/Timeline/saved places, DoorDash/Uber Eats/Amazon orders & flight/hotel receipts (read-only)", true, false),
-        ("photos_visual", "Photos, screenshots & GPS location trail", "Open Apple Photos / Google Photos & image folders to inspect Places/GPS locations, People albums, trips & visual milestones (read-only)", true, false),
-        ("finance_spending", "Bank statements, payment notes & spending habits", "Read bank/card statements, Venmo/Zelle/PayPal memos & receipts for spending patterns (read-only; redacts account/card/SSN numbers)", true, false),
+        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, browsing/search history & vault logins you use across email, code, docs, social, school/work & media (read-only)", false, true),
+        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in mail, chat, contacts, calendar & reminders app to map relationships, recurring commitments & rhythms (read-only)", false, true),
+        ("local_workspace", "Local files, projects, creative work & notes", "Inspect repositories, documents, downloads, cloud-synced folders, installed tools & Hive notes without altering raw notes", false, true),
+        ("family_biography", "Biography, family, education & career history", "Cross-reference multi-year archives, contacts & documents for family & close circle, schooling & career milestones, hometowns & languages", true, false),
+        ("maps_orders", "Location history, travel, commerce & tastes", "Discover whichever maps, travel, delivery, shopping, dining, media & hobby services you use to understand places, routines & tastes (read-only)", true, false),
+        ("photos_visual", "Photos, media libraries & visual location trail", "Open whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
+        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for spending patterns (redacts account/card/SSN numbers)", true, false),
     ]
     private func applyLearnDepth(_ d: String) {
         learnDepth = d
@@ -468,9 +468,9 @@ struct KnowledgePage: View {
     private var learnDisclosure: (title: String, body: String, sensitive: Bool) {
         let hasSens = learnSteps.contains { $0.sensitive && $0.on }
         switch learnDepth {
-        case "total": return ("Deep Search (10,000× · 4 OOM) — Extreme Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. Opens Photos & visually inspects images/GPS places, mines multi-year Mail/LINE/Messages for family (parents, siblings, ages, schools) & elementary/middle/high school history, reads Google Maps, DoorDash/Amazon orders, and read-only bank statements/payment notes (all account/card numbers strictly redacted). Uncheck any track below to exclude it.", true)
-        case "exhaustive": return ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Orders", "Multi-wave /goal run (≥4 waves) across years of Mail/LINE/Messages archives, family & schooling history, Google Maps & DoorDash/shopping orders, and Photos Places/People/Trips metadata (read-only). Bank statements stay off unless checked below.", true)
-        default: return ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) across every saved browser login, browsing/search history, multi-year Mail/Messages/LINE/Contacts/Calendar archives, and all local repos & Documents/Downloads. Photos, Maps/Orders, Family archives, and Bank statements stay off unless enabled below.", hasSens)
+        case "total": return ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true)
+        case "exhaustive": return ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Tastes", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & education/career history, location/travel/commerce/media services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true)
+        default: return ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, browsing/search history, multi-year mail/messaging/contacts/calendar apps, and local repos & documents. Sensitive biography, location/commerce, photo, and financial tracks stay off unless enabled below.", hasSens)
         }
     }
     @State private var showAddLogin = false

@@ -335,6 +335,7 @@ fn main() {
             if !background {
                 daemon_guard::watch_parent();
             }
+            harness::mcp::start_http_daemon();
             connect::auto();
             loop {
                 let raw_server = hive_protocol::load("node").map(|c| c.server).unwrap_or_default();

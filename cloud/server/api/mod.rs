@@ -316,7 +316,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["chat.js"]) => {
             return Res::new(200, "text/javascript", include_str!("../../../product-design/web/chat.js"))
         }
-        ("GET", ["icon.png"]) => return Res::new(200, "image/png", ICON),
+        ("GET", ["icon.png"] | ["favicon.ico"]) => return Res::new(200, "image/png", ICON),
         ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),
         ("OPTIONS", _) => {
             let mut r = Res::new(204, "text/plain", "");

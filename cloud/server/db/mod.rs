@@ -107,10 +107,28 @@ impl Db {
             "alter table rules add column fails integer default 0",
             "alter table rules add column last_hit integer default 0",
             "alter table rules add column overrides integer default 0",
+            "alter table rules add column exposures integer default 0",
+            "alter table rules add column acks integer default 0",
+            "alter table rules add column last_ack integer default 0",
+            "alter table rules add column enforcement_mode text default ''",
+            "alter table rules add column archived_at integer default 0",
+            "alter table rules add column superseded_by integer default 0",
+            "alter table memory add column exposures integer default 0",
+            "alter table memory add column acks integer default 0",
+            "alter table memory add column last_exposed integer default 0",
+            "alter table memory add column last_ack integer default 0",
+            "alter table memory add column archived_at integer default 0",
+            "alter table memory add column superseded_by integer default 0",
             "alter table tasks add column depends_on_json text default ''",
         ] {
             c.execute_batch(sql).ok();
         }
+        // Migrate legacy passive injection counts from rules.hits into rules.exposures
+        // so historical auto-injections never masquerade as active agent acknowledgments.
+        c.execute_batch(
+            "update rules set exposures=hits where coalesce(exposures,0)=0 and coalesce(hits,0)>0;",
+        )
+        .ok();
         // Only planner-dispatched worker messages carried a request ID. Direct owner
         // replies use request_id=0. Repair their historical attribution as well.
         c.execute_batch(
@@ -292,7 +310,7 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
             let chk = if s(&win["check_cmd"]).trim().is_empty() { s(&lose["check_cmd"]) } else { s(&win["check_cmd"]) };
             let wj = if s(&win["when_json"]).trim().is_empty() { s(&lose["when_json"]) } else { s(&win["when_json"]) };
             hive.db.run("update rules set hits=?, check_cmd=?, when_json=? where id=?", args!(hits, chk, wj, wid));
-            hive.db.run("update rules set active=0 where id=?", args!(lid));
+            hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(now(), wid, lid));
             if win_is_new { *ex = r; }
             ex["hits"] = json!(hits);
             ex["check_cmd"] = json!(chk);
