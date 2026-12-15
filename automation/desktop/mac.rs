@@ -93,10 +93,17 @@ pub struct AppTarget {
     pub at: Point,
     pub size: Point,
 }
+const IDLE_HAND_BACK_SECS: u64 = 45;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Handover {
     end: Instant,
     granted_at_ms: u64,
+    last_activity: Instant,
+}
+impl Handover {
+    fn expired(&self, now_inst: Instant) -> bool {
+        now_inst > self.end || now_inst.saturating_duration_since(self.last_activity) >= std::time::Duration::from_secs(IDLE_HAND_BACK_SECS)
+    }
 }
 static TARGET: Mutex<Target> = Mutex::new(Target::Mac);
 static HANDED: Mutex<Option<Handover>> = Mutex::new(None);
@@ -118,23 +125,19 @@ fn revoked_since(granted_at_ms: u64) -> bool {
 }
 fn check_handed() -> Result<(), String> {
     let mut held = HANDED.lock().unwrap();
-    let Some(h) = *held else {
-        return Err(
-            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
-                .into(),
-        );
+    let Some(h) = held.as_mut() else {
+        return Err("Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app).".into());
     };
+    let now_inst = Instant::now();
     if revoked_since(h.granted_at_ms) {
-        *held = None;
+        *held = None; drop(held); control_indicator(None);
         return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
     }
-    if Instant::now() > h.end {
-        *held = None;
-        return Err(
-            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
-                .into(),
-        );
+    if h.expired(now_inst) {
+        *held = None; drop(held); control_indicator(None);
+        return Err("Native mouse/keyboard control auto-closed after inactivity or expiry. Call mac_take_over if needed again.".into());
     }
+    h.last_activity = now_inst;
     Ok(())
 }
 
@@ -286,44 +289,33 @@ fn target() -> Result<Target, String> {
 }
 pub fn take_over(a: &Value) -> Result<Value, String> {
     let minutes = a["minutes"].as_u64().unwrap_or(10).clamp(1, 120);
-    if away() {
-        return Err("The owner isn't at the Mac (screen asleep or locked).".into());
+    if let Some(ts) = a["_dispatched_at"].as_u64().filter(|&t| t > 0 && now_ms().saturating_sub(t) > 90_000) {
+        return Err(format!("Skipped stale mac_take_over request queued {}s ago.", now_ms().saturating_sub(ts) / 1000));
     }
-    if handed() {
-        return Err("Mac control is already granted. Use native input now or hand it back.".into());
-    }
+    if away() { return Err("The owner isn't at the Mac (screen asleep or locked).".into()); }
+    if handed() { return Err("Mac control is already granted. Use native input now or hand it back.".into()); }
     let reason = a["why"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     if reason.is_empty() || reason.chars().count() > 160 {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
-    let prompt = format!("{reason}\n\nAbout {minutes} min. Take back control anytime via the top bar or ⌃⌥⎋.");
+    let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
     let ok = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run a",
-            "-e",
-            "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\"",
-            "-e",
-            "end run",
-            &prompt,
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Approve"));
-    if !ok {
-        return Err("The owner didn't hand the Mac over.".into());
-    }
+        .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\"", "-e", "end run", &prompt])
+        .output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Approve"));
+    if !ok { return Err("The owner didn't hand the Mac over.".into()); }
     let duration = std::time::Duration::from_secs(minutes * 60);
-    let end = Instant::now() + duration;
+    let now_inst = Instant::now();
     let _ = std::fs::remove_file(revoke_file());
-    let handover = Handover { end, granted_at_ms: now_ms() };
-    *HANDED.lock().unwrap() = Some(handover);
+    let granted_at_ms = now_ms();
+    *HANDED.lock().unwrap() = Some(Handover { end: now_inst + duration, granted_at_ms, last_activity: now_inst });
     control_indicator(Some(duration));
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
         let mut held = HANDED.lock().unwrap();
-        if *held == Some(handover) {
-            *held = None;
-            control_indicator(None);
+        let Some(cur) = *held else { break };
+        if cur.granted_at_ms != granted_at_ms { break; }
+        if revoked_since(granted_at_ms) || cur.expired(Instant::now()) {
+            *held = None; drop(held); control_indicator(None); break;
         }
     });
     let mut shot = match screenshot("") {
@@ -572,71 +564,35 @@ fn keycode(name: &str) -> Option<u16> {
 fn cursor() -> (f64, f64) {
     unsafe {
         let e = CGEventCreate(std::ptr::null());
-        if e.is_null() {
-            return (0.0, 0.0);
-        }
-        let p = CGEventGetLocation(e);
-        CFRelease(e);
-        (p.x, p.y)
+        if e.is_null() { return (0.0, 0.0); }
+        let p = CGEventGetLocation(e); CFRelease(e); (p.x, p.y)
     }
 }
 fn windows(app: &str) -> Result<Vec<(Target, String)>, String> {
-    let list = unsafe {
-        Retained::from_raw(CGWindowListCopyWindowInfo(16, 0) as *mut NSArray<NSDictionary<NSString, AnyObject>>)
-    }
-    .ok_or("macOS didn't list windows")?;
+    let list = unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(16, 0) as *mut NSArray<NSDictionary<NSString, AnyObject>>) }.ok_or("macOS didn't list windows")?;
     let get = |d: &NSDictionary<NSString, AnyObject>, k: &str| d.objectForKey(&NSString::from_str(k));
-    let num = |v: Option<Retained<AnyObject>>| {
-        v.and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0)
-    };
-    let txt = |v: Option<Retained<AnyObject>>| {
-        v.and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default()
-    };
+    let num = |v: Option<Retained<AnyObject>>| v.and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0);
+    let txt = |v: Option<Retained<AnyObject>>| v.and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
     let want = app.trim().to_lowercase();
-    let mut wins: Vec<_> =
-        list.iter()
-            .filter_map(|d| {
-                let b = get(&d, "kCGWindowBounds")?.downcast::<NSDictionary>().ok()?;
-                let f = |k: &str| num(b.objectForKey(&NSString::from_str(k)));
-                let (size, id) = (Point { x: f("Width"), y: f("Height") }, num(get(&d, "kCGWindowNumber")) as u32);
-                let shown = || unsafe {
-                    let ids = NSArray::from_retained_slice(&[NSNumber::numberWithUnsignedInt(id)]);
-                    Retained::from_raw(CGSCopySpacesForWindows(CGSMainConnectionID(), 7, Retained::as_ptr(&ids).cast())
-                        as *mut NSArray)
-                    .is_some_and(|s| s.count() > 0)
-                };
-                (num(get(&d, "kCGWindowLayer")) == 0.0
-                    && num(get(&d, "kCGWindowAlpha")) > 0.0
-                    && size.x >= 50.0
-                    && size.y >= 50.0
-                    && shown())
-                .then(|| {
-                    (
-                        txt(get(&d, "kCGWindowOwnerName")),
-                        txt(get(&d, "kCGWindowName")),
-                        Target::App(AppTarget {
-                            pid: num(get(&d, "kCGWindowOwnerPID")) as i32,
-                            window: id,
-                            at: Point { x: f("X"), y: f("Y") },
-                            size,
-                        }),
-                        get(&d, "kCGWindowIsOnscreen").is_none(),
-                    )
-                })
-            })
-            .collect();
+    let mut wins: Vec<_> = list.iter().filter_map(|d| {
+        let b = get(&d, "kCGWindowBounds")?.downcast::<NSDictionary>().ok()?;
+        let f = |k: &str| num(b.objectForKey(&NSString::from_str(k)));
+        let (size, id) = (Point { x: f("Width"), y: f("Height") }, num(get(&d, "kCGWindowNumber")) as u32);
+        let shown = || unsafe {
+            let ids = NSArray::from_retained_slice(&[NSNumber::numberWithUnsignedInt(id)]);
+            Retained::from_raw(CGSCopySpacesForWindows(CGSMainConnectionID(), 7, Retained::as_ptr(&ids).cast()) as *mut NSArray).is_some_and(|s| s.count() > 0)
+        };
+        (num(get(&d, "kCGWindowLayer")) == 0.0 && num(get(&d, "kCGWindowAlpha")) > 0.0 && size.x >= 50.0 && size.y >= 50.0 && shown()).then(|| {
+            (txt(get(&d, "kCGWindowOwnerName")), txt(get(&d, "kCGWindowName")), Target::App(AppTarget { pid: num(get(&d, "kCGWindowOwnerPID")) as i32, window: id, at: Point { x: f("X"), y: f("Y") }, size }), get(&d, "kCGWindowIsOnscreen").is_none())
+        })
+    }).collect();
     wins.sort_by_key(|w| (w.1.is_empty(), w.3));
     let exact = !want.is_empty() && wins.iter().any(|w| w.0.to_lowercase() == want);
-    let found: Vec<_> = wins
-        .iter()
+    let found: Vec<_> = wins.iter()
         .filter(|w| want.is_empty() || if exact { w.0.to_lowercase() == want } else { w.0.to_lowercase().contains(&want) })
         .map(|(o, title, t, _)| (*t, if title.is_empty() { o.clone() } else { format!("{o}'s window \"{title}\"") }))
         .collect();
-    if found.is_empty() {
-        Err(format!("{app} has no window (not open or minimized)"))
-    } else {
-        Ok(found)
-    }
+    if found.is_empty() { Err(format!("{app} has no window (not open or minimized)")) } else { Ok(found) }
 }
 pub fn screenshot(app: &str) -> Result<Value, String> {
     let dir = std::env::temp_dir();
@@ -645,50 +601,25 @@ pub fn screenshot(app: &str) -> Result<Value, String> {
     let p = file.to_string_lossy().into_owned();
     let tries = if app.trim().is_empty() { vec![(Target::Mac, String::new())] } else { ensure_app_windows(app)? };
     let mut failed = Vec::new();
-    let (t, what, width) = tries
-        .into_iter()
-        .find_map(|(t, what)| {
-            let (args, width) = match t {
-                Target::App(a) => (vec!["-x".into(), "-o".into(), "-l".into(), a.window.to_string()], a.size.x),
-                Target::Mac => (vec!["-x".into(), "-m".into()], screen_size().0),
-            };
-            std::fs::remove_file(&file).ok();
-            let out = Command::new("screencapture").args(&args).args(["-t", "jpg", &p]).output().ok()?;
-            if out.status.success() && file.exists() {
-                return Some((t, what, width));
-            }
-            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            failed.push(format!(
-                "{} ({})",
-                if what.is_empty() { "screen" } else { &what },
-                if why.is_empty() { "no reason" } else { &why }
-            ));
-            None
-        })
-        .ok_or_else(|| {
-            if !unsafe { CGPreflightScreenCaptureAccess() } {
-                "Hive doesn't have Screen Recording permission on this Mac".into()
-            } else {
-                format!("screencapture failed: {}", failed.join(", "))
-            }
-        })?;
-    Command::new("sips")
-        .args(["--resampleWidth", &(width as i64).to_string(), &p])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok();
+    let (t, what, width) = tries.into_iter().find_map(|(t, what)| {
+        let (args, width) = match t {
+            Target::App(a) => (vec!["-x".into(), "-o".into(), "-l".into(), a.window.to_string()], a.size.x),
+            Target::Mac => (vec!["-x".into(), "-m".into()], screen_size().0),
+        };
+        std::fs::remove_file(&file).ok();
+        let out = Command::new("screencapture").args(&args).args(["-t", "jpg", &p]).output().ok()?;
+        if out.status.success() && file.exists() { return Some((t, what, width)); }
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        failed.push(format!("{} ({})", if what.is_empty() { "screen" } else { &what }, if why.is_empty() { "no reason" } else { &why }));
+        None
+    }).ok_or_else(|| if !unsafe { CGPreflightScreenCaptureAccess() } { "Hive doesn't have Screen Recording permission on this Mac".into() } else { format!("screencapture failed: {}", failed.join(", ")) })?;
+    Command::new("sips").args(["--resampleWidth", &(width as i64).to_string(), &p]).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
     let data = std::fs::read(&file).map_err(|e| e.to_string())?;
     std::fs::remove_file(&file).ok();
     *TARGET.lock().unwrap() = t;
     let text = match t {
-        Target::App(_) => {
-            format!("{what}. Background app input active; owner keeps pointer/keyboard.")
-        }
-        Target::Mac => {
-            let (x, y) = cursor();
-            format!("Mac screen; pointer at ({x:.0}, {y:.0}). Whole-Mac input active.")
-        }
+        Target::App(_) => format!("{what}. Background app input active; owner keeps pointer/keyboard."),
+        Target::Mac => { let (x, y) = cursor(); format!("Mac screen; pointer at ({x:.0}, {y:.0}). Whole-Mac input active.") }
     };
     Ok(json!({ "text": text, "images": [format!("data:image/jpeg;base64,{}", b64::encode(&data))] }))
 }
@@ -1297,7 +1228,7 @@ mod control_tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(revoke_file());
         *HANDED.lock().unwrap() =
-            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms() });
+            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms(), last_activity: Instant::now() });
         let result = crate::common::run("mac_shell", &json!({"command":"exit 99", "timeout":1}));
         *HANDED.lock().unwrap() = None;
         assert!(result.unwrap_err().contains("Hand back Mac control before running shell commands"));
@@ -1312,9 +1243,12 @@ mod control_tests {
         }
         let _ = std::fs::remove_file(&path);
         let granted = now_ms();
+        let now_inst = Instant::now();
         *HANDED.lock().unwrap() =
-            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: granted });
+            Some(Handover { end: now_inst + std::time::Duration::from_secs(60), granted_at_ms: granted, last_activity: now_inst });
         assert!(handed());
+        // Idle > IDLE_HAND_BACK_SECS must auto-expire even when end is still minutes away.
+        assert!(Handover { end: now_inst + std::time::Duration::from_secs(600), granted_at_ms: granted, last_activity: now_inst }.expired(now_inst + std::time::Duration::from_secs(IDLE_HAND_BACK_SECS + 1)));
         std::fs::write(&path, (granted + 1).to_string()).unwrap();
         let err = check_handed().unwrap_err();
         let _ = std::fs::remove_file(&path);

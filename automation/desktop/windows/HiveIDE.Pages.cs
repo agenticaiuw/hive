@@ -15,8 +15,98 @@ namespace HiveIDE;
 public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
-    private bool _showLearn, _showAddLogin;
-    private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
+    private bool _showLearn, _showAddLogin, _showManager, _managerBusy, _usageLoading;
+    private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
+    private JsonObject? _kbHealth;
+    private readonly Dictionary<string, JsonArray> _usageCache = [];
+    private async Task ToggleUsageAsync(string kind, int id) {
+        if (id <= 0) return;
+        var key = $"{kind}:{id}";
+        if (_usageKey == key) { _usageKey = ""; RenderPage(); return; }
+        _usageKey = key; _usageLoading = true; RenderPage();
+        try { if (await ApiAsync("GET", $"/api/telemetry/usage?kind={kind}&id={id}") is JsonObject r && r["events"] is JsonArray evs) _usageCache[key] = evs; else _usageCache.TryAdd(key, []); }
+        finally { _usageLoading = false; RenderPage(); }
+    }
+    private FrameworkElement UsageDrawer(string key) {
+        var inner = new StackPanel { Margin = new(10, 7, 10, 7) };
+        var evs = _usageCache.GetValueOrDefault(key);
+        if (_usageLoading && (evs == null || evs.Count == 0)) inner.Children.Add(Lbl("Loading usage history…", Faint, 11.5));
+        else if (evs == null || evs.Count == 0) inner.Children.Add(Lbl("No detailed usage context recorded yet.", Faint, 11.5));
+        else foreach (var n in evs.Take(12)) {
+            var kind = Str(n, "kind"); var ok = kind is "ack" or "check"; var bad = kind == "fail";
+            var tid = (int)Num(n, "task_id"); var title = Str(n, "session_title"); if (title.Length == 0) title = tid > 0 ? $"Session #{tid}" : Str(n, "trigger");
+            var meta = string.Join(" · ", new[] { Str(n, "trigger"), Num(n, "at") > 0 ? Ago(_now, Num(n, "at")) : "" }.Where(x => x.Length > 0));
+            var r = new DockPanel { Margin = new(0, 2, 0, 2) };
+            AddDock(r, Dock.Left, Chip(kind.Length > 0 ? kind : "shown", ok ? Good : (bad ? Alert : Muted), ok ? GoodBg : (bad ? AlertBg : HoverBg)));
+            if (tid > 0) AddDock(r, Dock.Right, Pill("Open session ›", () => OpenTaskAsync(tid)));
+            var mid = new StackPanel { Margin = new(8, 0, 8, 0) };
+            mid.Children.Add(new TextBlock { Text = meta.Length > 0 ? $"{title} · {meta}" : title, Foreground = Fg, FontSize = 11.5, TextWrapping = TextWrapping.Wrap });
+            if (Str(n, "note") is { Length: > 0 } note) mid.Children.Add(new TextBlock { Text = note, Foreground = Muted, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            r.Children.Add(mid); inner.Children.Add(r);
+        }
+        return new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Margin = new(0, 6, 0, 0), Child = inner };
+    }
+    private Button ManagerButton() {
+        var n = (_kbHealth?["open_decisions"] as JsonArray)?.Count ?? 0;
+        return Pill(n > 0 ? $"Manager · {n}" : "Manager", () => { _showManager = !_showManager; RenderPage(); return Task.CompletedTask; }, primary: n > 0);
+    }
+    private FrameworkElement ManagerPanel() {
+        var box = new StackPanel { Margin = new(14, 12, 14, 12) };
+        var rr = _kbHealth?["rules"]; var mm = _kbHealth?["memories"];
+        var stats = $"{Num(rr, "active")} rules · {Num(mm, "active")} memories · {Num(rr, "archived") + Num(mm, "archived")} archived";
+        var run = Pill(_managerBusy ? "Running…" : "Run consolidation", async () => {
+            if (_managerBusy) return; _managerBusy = true; RenderPage();
+            try { await ApiAsync("POST", "/api/knowledge/consolidate", new JsonObject(), 120); SetStatus("Consolidation complete"); }
+            finally { _managerBusy = false; await RefreshStateAsync(); }
+        }, primary: true); run.IsEnabled = !_managerBusy;
+        var hdr = Row(0, 0, 0, 0); AddChildren(hdr, Lbl("Ambient Manager", Fg, 14, true), Lbl(stats, Faint, 11.5, m: new(8, 2, 0, 0)));
+        box.Children.Add(DockPair(run, Dock.Right, hdr));
+        if (_kbHealth?["open_decisions"] is JsonArray decs) foreach (var d in decs) {
+            var did = (int)Num(d, "id"); if (did <= 0) continue; var dt = d?["data"];
+            var card = new StackPanel { Margin = new(10, 8, 10, 8) };
+            card.Children.Add(Lbl(Str(d, "title"), Fg, 13, true));
+            if (Str(dt, "summary") is { Length: > 0 } sum) card.Children.Add(new TextBlock { Text = sum, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 3, 0, 0) });
+            if (Str(dt, "recommendation") is { Length: > 0 } rec) card.Children.Add(Lbl($"Suggested: {rec}", Honey, 11.5, m: new(0, 3, 0, 0)));
+            var acts = Row(0, 6, 0, 0);
+            foreach (var (ch, lbl, pri) in new[] { ("keep_newer", "Keep newer", true), ("keep_older", "Keep older", false), ("keep_both", "Keep both", false) }) {
+                var b = Pill(lbl, async () => { await ApiAsync("POST", "/api/knowledge/resolve", new JsonObject { ["id"] = did, ["choice"] = ch }); await RefreshStateAsync(); }, primary: pri);
+                b.Margin = new(0, 0, 6, 0); acts.Children.Add(b);
+            }
+            card.Children.Add(acts);
+            box.Children.Add(new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Margin = new(0, 8, 0, 0), Child = card });
+        }
+        var archList = new List<(string Kind, int Id, string Title)>();
+        if (_kbHealth?["archived"] is JsonObject arch) {
+            if (arch["rules"] is JsonArray ar) foreach (var x in ar.Take(12)) archList.Add(("rule", (int)Num(x, "id"), $"R{Num(x, "id")}: {Str(x, "text")}"));
+            if (arch["memories"] is JsonArray am) foreach (var x in am.Take(15)) archList.Add(("memory", (int)Num(x, "id"), $"{Str(x, "key").Replace('_', ' ')}: {Str(x, "value")}"));
+            if (arch["objects"] is JsonArray ao) foreach (var x in ao.Take(10)) archList.Add(("object", (int)Num(x, "id"), $"{Str(x, "kind")}: {Str(x, "title")}"));
+        }
+        var resArr = _kbHealth?["research_backing"] as JsonArray;
+        var toggles = Row(0, 8, 0, 0);
+        if (archList.Count > 0) { var ab = Pill(_managerSec == "archived" ? $"Hide archived ({archList.Count})" : $"Archived & Undo ({archList.Count})", () => { _managerSec = _managerSec == "archived" ? "" : "archived"; RenderPage(); return Task.CompletedTask; }); ab.Margin = new(0, 0, 6, 0); toggles.Children.Add(ab); }
+        if (resArr is { Count: > 0 }) toggles.Children.Add(Pill(_managerSec == "research" ? "Hide research backing" : $"Research backing ({resArr.Count})", () => { _managerSec = _managerSec == "research" ? "" : "research"; RenderPage(); return Task.CompletedTask; }));
+        if (toggles.Children.Count > 0) box.Children.Add(toggles);
+        if (_managerSec == "archived" && archList.Count > 0) {
+            var list = new StackPanel { Margin = new(10, 7, 10, 7) };
+            foreach (var (k, id, t) in archList.Take(15)) {
+                var r = new DockPanel { Margin = new(0, 2, 0, 2) };
+                AddDock(r, Dock.Left, Chip(k, Faint, HoverBg));
+                AddDock(r, Dock.Right, Pill("Restore", async () => { await ApiAsync("POST", "/api/knowledge/restore", new JsonObject { ["kind"] = k, ["id"] = id }); await RefreshStateAsync(); }));
+                r.Children.Add(Lbl(t, Muted, 11.5, m: new(8, 2, 8, 0))); list.Children.Add(r);
+            }
+            box.Children.Add(new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Margin = new(0, 8, 0, 0), Child = list });
+        }
+        if (_managerSec == "research" && resArr is { Count: > 0 }) {
+            var list = new StackPanel { Margin = new(10, 8, 10, 8) };
+            foreach (var it in resArr) {
+                list.Children.Add(Lbl(Str(it, "area"), Fg, 12.5, true, new(0, 4, 0, 0)));
+                list.Children.Add(new TextBlock { Text = Str(it, "summary"), Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });
+                if (it?["sources"] is JsonArray srcs && srcs.Count > 0) list.Children.Add(new TextBlock { Text = string.Join(" · ", srcs.Select(x => x?.ToString() ?? "")), Foreground = Faint, FontFamily = Mono, FontSize = 10.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 4) });
+            }
+            box.Children.Add(new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Margin = new(0, 8, 0, 0), Child = list });
+        }
+        var cardBox = CardBox(box); cardBox.Margin = new(0, 4, 0, 10); return cardBox;
+    }
     private (string Summary, JsonNode Undo)? _lastUndo;
     private readonly HashSet<string> _learnExclude = [];
     private static readonly (string Id, string Title)[] LearnExclusions = [
@@ -109,8 +199,23 @@ public sealed partial class MainWindow {
         if (_page != "chat") return;   // a task's state never shows over the other pages
         if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
             foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) _needsStack.Children.Add(NeedsCard(nt));
-        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs" } cur && cur.NeedsSummary.Length > 0)
-            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 } });
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs" } cur && cur.NeedsSummary.Length > 0) {
+            var box = new StackPanel();
+            box.Children.Add(new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 });
+            if (cur.Clarify is { Count: > 0 } opts) {
+                var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
+                foreach (var o in opts) {
+                    var btn = Pill(o.Recommended ? $"★ {o.Label}" : o.Label, async () => {
+                        await ApiAsync("POST", $"/api/tasks/{cur.Id}/clarify", new JsonObject { ["option_index"] = o.Index, ["choice"] = o.Label, ["detail"] = o.Detail });
+                        await RefreshStateAsync(); await RefreshChatAsync();
+                    }, primary: o.Recommended);
+                    if (o.Detail.Length > 0) btn.ToolTip = o.Detail;
+                    btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
+                }
+                box.Children.Add(row);
+            }
+            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = box });
+        }
     }
 
     // A task waiting on you: its title, and why it stopped with what it needs. One click opens it.
@@ -598,14 +703,17 @@ public sealed partial class MainWindow {
             var agentRules = _rules.Where(x => !x.IsExtension).ToList();
             var siteTweaks = _rules.Where(x => x.IsExtension).ToList();
             _ruleAdd.Visibility = _rulesTab == 0 ? Visibility.Visible : Visibility.Collapsed;
-            var tabs = Row(0, 10, 0, 4);
+            var rBar = new DockPanel { Margin = new(0, 10, 0, 4) };
+            AddDock(rBar, Dock.Right, ManagerButton());
+            var tabs = Row(0, 0, 0, 0);
             Button tabBtn(string title, int count, int idx) {
                 var active = _rulesTab == idx;
                 var b = Plain(Lbl(count > 0 ? $"{title} ({count})" : title, active ? Fg : Muted, 13, active), () => { _rulesTab = idx; _confirmRule = 0; RenderPage(); return Task.CompletedTask; }, () => active, new(12, 6, 12, 6), 14);
                 b.Margin = new(0, 0, 6, 0); return b;
             }
             AddChildren(tabs, tabBtn("Agent rules", agentRules.Count, 0), tabBtn("Meta-extension", siteTweaks.Count, 1));
-            _pageStack.Children.Add(tabs);
+            rBar.Children.Add(tabs); _pageStack.Children.Add(rBar);
+            if (_showManager) _pageStack.Children.Add(ManagerPanel());
             var activeList = _rulesTab == 0 ? agentRules : siteTweaks;
             if (activeList.Count == 0) _pageStack.Children.Add(Lbl(_rulesTab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet.", Faint, 13.5, m: new(2, 16, 0, 0)));
             foreach (var g in activeList.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {
@@ -638,9 +746,12 @@ public sealed partial class MainWindow {
                     var exp = Math.Max(r.Exposures, r.Hits);
                     if (r.Noisy) addChip(r.Overrides > 0 ? $"noisy · {r.Overrides} override{(r.Overrides == 1 ? "" : "s")}" : "noisy", Honey, HoneyBg, $"Flagged as not useful {r.Overrides} time{(r.Overrides == 1 ? "" : "s")}");
                     if (r.EnforcementMode == "negative_guardrail") addChip("guardrail", Muted, HoverBg, "Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias");
-                    if (r.Acks > 0) addChip($"{r.Acks} ack{(r.Acks == 1 ? "" : "s")} · {exp} shown", Muted, HoverBg, "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry");
-                    else if (exp > 0) addChip($"0 acks · {exp} shown", r.UnusedNoise ? Honey : Faint, r.UnusedNoise ? HoneyBg : HoverBg, r.UnusedNoise ? $"Shown {exp} times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)" : "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry");
-                    else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg, "No recorded rule exposures or acknowledgments yet");
+                    var uKey = $"rule:{r.Id}"; var uOpen = _usageKey == uKey;
+                    if (r.Acks > 0 || exp > 0) {
+                        var lbl = r.Acks > 0 ? $"{r.Acks} ack{(r.Acks == 1 ? "" : "s")} · {exp} shown" : $"0 acks · {exp} shown";
+                        var ub = Plain(Lbl(lbl + (uOpen ? " ▴" : " ▾"), uOpen ? Fg : (r.Acks > 0 ? Muted : (r.UnusedNoise ? Honey : Faint)), 11.5, uOpen), () => ToggleUsageAsync("rule", r.Id), () => uOpen, new(8, 2, 8, 2), 9);
+                        ub.ToolTip = "Inspect sessions where this rule was shown or acknowledged"; ub.Margin = new(0, 0, 6, 4); meta.Children.Add(ub);
+                    } else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg, "No recorded rule exposures or acknowledgments yet");
                     if (r.Fails > 0) addChip($"{r.Fails} fail{(r.Fails == 1 ? "" : "s")}", Alert, AlertBg);
                     if (meta.Children.Count > 0) body.Children.Add(meta);
                     if (refsOpen && r.CodeRefs is { Count: > 0 } openList) {
@@ -652,6 +763,7 @@ public sealed partial class MainWindow {
                         }
                         body.Children.Add(refList);
                     }
+                    if (uOpen) body.Children.Add(UsageDrawer(uKey));
                     row.Children.Add(body); rows.Children.Add(row);
                 }
                 _pageStack.Children.Add(CardBox(rows));
@@ -670,10 +782,12 @@ public sealed partial class MainWindow {
             };
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
+            var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
             if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
             var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
             bar.Children.Add(kbSearch);
             _pageStack.Children.Add(bar);
+            if (_showManager) _pageStack.Children.Add(ManagerPanel());
             if (_showLearn) {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
                 box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
@@ -717,15 +831,17 @@ public sealed partial class MainWindow {
                         var col = new StackPanel { Margin = new(14, 10, 14, 10) };
                         var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
                         var row = new DockPanel(); row.Children.Add(Docked(key, Dock.Left));
+                        var uKey = f.MemId > 0 ? $"memory:{f.MemId}" : ""; var uOpen = uKey.Length > 0 && _usageKey == uKey;
                         if (f.Acks > 0 || f.Exposures > 0) {
-                            var uc = Chip(f.Acks > 0 ? $"{f.Acks} ack{(f.Acks == 1 ? "" : "s")} · {f.Exposures} shown" : $"{f.Exposures} shown", f.Acks > 0 ? Muted : Faint, HoverBg);
-                            uc.Margin = new(10, 0, 0, 0); uc.VerticalAlignment = VerticalAlignment.Top;
-                            uc.ToolTip = f.Acks > 0 ? "Active agent acknowledgments vs passive prompt injections" : "Passive prompt exposures without explicit acknowledgment";
-                            row.Children.Add(Docked(uc, Dock.Right));
+                            var lbl = f.Acks > 0 ? $"{f.Acks} ack{(f.Acks == 1 ? "" : "s")} · {f.Exposures} shown" : $"{f.Exposures} shown";
+                            var ub = Plain(Lbl(lbl + (uOpen ? " ▴" : " ▾"), uOpen ? Fg : (f.Acks > 0 ? Muted : Faint), 11.5, uOpen), () => ToggleUsageAsync("memory", f.MemId), () => uOpen, new(8, 2, 8, 2), 9);
+                            ub.Margin = new(10, 0, 0, 0); ub.VerticalAlignment = VerticalAlignment.Top; ub.ToolTip = "Inspect sessions where this knowledge entry was shown or acknowledged";
+                            row.Children.Add(Docked(ub, Dock.Right));
                         }
                         row.Children.Add(new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
                         col.Children.Add(row);
                         if (f.Origin is { IsEmpty: false } o && o.Label.Length > 0) col.Children.Add(Lbl($"From: {o.Label}", Faint, 11.5, m: new(0, 4, 0, 0)));
+                        if (uOpen) col.Children.Add(UsageDrawer(uKey));
                         if (open) col.Children.Add(OriginDrawer(f.Origin));
                         var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
                         btn.Click += (_, _) => { _kbOpenId = open ? "" : fid; renderKbBody(); };

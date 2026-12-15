@@ -2,6 +2,98 @@ import AppKit
 import Foundation
 import SwiftUI
 // MARK: - Pages
+private struct UsageHistoryDrawer: View {
+    @ObservedObject var s: IdeStore
+    let kind: String; let id: Int
+    var body: some View {
+        let key = "\(kind):\(id)", loading = s.usageLoading.contains(key), events = s.usageCache[key] ?? []
+        VStack(alignment: .leading, spacing: 6) {
+            if loading && events.isEmpty { Text("Loading usage history…").font(inter(11.5)).foregroundStyle(Ink.faint) }
+            else if events.isEmpty { Text("No detailed usage context recorded yet.").font(inter(11.5)).foregroundStyle(Ink.faint) }
+            else {
+                ForEach(events.prefix(12)) { ev in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        let ok = ev.kind == "ack" || ev.kind == "check", bad = ev.kind == "fail"
+                        Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                if !ev.trigger.isEmpty { Text("· \(ev.trigger)").font(inter(11)).foregroundStyle(Ink.faint).lineLimit(1) }
+                                if ev.at > 0 { Text("· \(IdeStore.ago(s.now, ev.at))").font(inter(11)).foregroundStyle(Ink.faint) }
+                            }
+                            if !ev.note.isEmpty { Text(ev.note).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
+                        }
+                        Spacer(minLength: 4)
+                        if ev.taskId > 0 { Button("Open session ›") { s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
+                    }
+                }
+            }
+        }.padding(9).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+    }
+}
+
+private struct KnowledgeManagerPanel: View {
+    @ObservedObject var s: IdeStore
+    @State private var showResearch = false; @State private var showArchived = false
+    var body: some View {
+        let h = s.knowledgeHealth
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("Ambient Manager").font(inter(14, .semibold))
+                    if let h { Text("\(h.activeRules) rules · \(h.activeMemories) memories · \(h.archivedRules + h.archivedMemories) archived").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                    Spacer()
+                    Button(s.runningConsolidation ? "Running…" : "Run consolidation") { s.runConsolidation() }.buttonStyle(Pill(primary: true)).disabled(s.runningConsolidation)
+                }
+                if let h, !h.decisions.isEmpty {
+                    ForEach(h.decisions) { d in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text(d.title).font(inter(13, .semibold)).foregroundStyle(Ink.text)
+                                if !d.scope.isEmpty { Tag(text: IdeStore.scopeName(d.scope), color: Ink.muted, fill: Ink.hover).fixedSize() }
+                                if d.urgent { Tag(text: "urgent", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
+                            }
+                            if !d.summary.isEmpty { Text(d.summary).font(inter(12.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true) }
+                            if !d.recommendation.isEmpty { Text("Suggested: \(d.recommendation)").font(inter(11.5)).foregroundStyle(Ink.honey) }
+                            HStack(spacing: 6) {
+                                Button("Keep newer") { s.resolveDecision(d.id, choice: "keep_newer") }.buttonStyle(Pill(primary: true))
+                                Button("Keep older") { s.resolveDecision(d.id, choice: "keep_older") }.buttonStyle(Pill())
+                                Button("Keep both") { s.resolveDecision(d.id, choice: "keep_both") }.buttonStyle(Pill())
+                            }
+                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    }
+                }
+                HStack(spacing: 8) {
+                    if let h, !h.archived.isEmpty { Button(showArchived ? "Hide archived (\(h.archived.count))" : "Archived & Undo (\(h.archived.count))") { showArchived.toggle() }.buttonStyle(Pill()) }
+                    if let h, !h.research.isEmpty { Button(showResearch ? "Hide research backing" : "Research backing (\(h.research.count))") { showResearch.toggle() }.buttonStyle(Pill()) }
+                }
+                if showArchived, let h, !h.archived.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(h.archived.prefix(15)) { a in
+                            HStack(spacing: 8) {
+                                Tag(text: a.kind, color: Ink.faint, fill: Ink.hover).fixedSize()
+                                Text(a.title).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                Button("Restore") { s.restoreArchived(a.kind, id: a.itemId) }.buttonStyle(Pill()).fixedSize()
+                            }
+                        }
+                    }.padding(9).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                }
+                if showResearch, let h, !h.research.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(h.research) { r in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(r.area).font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
+                                Text(r.summary).font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                                if !r.sources.isEmpty { Text(r.sources.joined(separator: " · ")).font(mono(10.5)).foregroundStyle(Ink.faint) }
+                            }
+                        }
+                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                }
+            }.padding(14)
+        }.padding(.bottom, 10)
+    }
+}
+
 private struct RuleNotUsefulButton: View {
     let tap: () -> Void; @State private var over = false
     var body: some View {
@@ -19,6 +111,8 @@ struct RulesPage: View {
     @State private var selectedScope: String? = nil
     @State private var query = ""
     @State private var expandedRefs: Set<Int> = []
+    @State private var expandedUsage: Set<Int> = []
+    @State private var showManager = false
 
     init(s: IdeStore) {
         self.s = s; _query = State(initialValue: s.searchResult)
@@ -107,12 +201,13 @@ struct RulesPage: View {
             Tag(text: "guardrail", color: Ink.muted, fill: Ink.hover).fixedSize()
                 .help("Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias")
         }
-        if r.acks > 0 {
-            Tag(text: "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown", color: Ink.muted, fill: Ink.hover).fixedSize()
-                .help("Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry")
-        } else if exp > 0 {
-            Tag(text: "0 acks · \(exp) shown", color: r.unusedNoise ? Ink.honey : Ink.faint, fill: r.unusedNoise ? Ink.honeyBg : Ink.hover).fixedSize()
-                .help(r.unusedNoise ? "Shown \(exp) times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)" : "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry")
+        let usageOpen = expandedUsage.contains(r.id)
+        if r.acks > 0 || exp > 0 {
+            let lbl = r.acks > 0 ? "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown" : "0 acks · \(exp) shown"
+            let fg = r.acks > 0 ? Ink.muted : (r.unusedNoise ? Ink.honey : Ink.faint), bg = usageOpen ? Ink.on : (r.acks == 0 && r.unusedNoise ? Ink.honeyBg : Ink.hover)
+            Button { if usageOpen { expandedUsage.remove(r.id) } else { expandedUsage.insert(r.id); s.loadUsage(kind: "rule", id: r.id) } } label: {
+                Tag(text: lbl + (usageOpen ? " ▴" : " ▾"), color: usageOpen ? Ink.text : fg, fill: bg).fixedSize()
+            }.buttonStyle(HandPlain()).help("Inspect sessions where this rule was shown or acknowledged")
         } else if !r.isExtension && !hasCheck && r.fails == 0 {
             Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint).padding(.horizontal, 7).padding(.vertical, 2)
                 .overlay(Capsule().strokeBorder(Ink.line)).fixedSize().help("No recorded rule exposures or acknowledgments yet")
@@ -159,6 +254,7 @@ struct RulesPage: View {
                     }
                 }.padding(.top, 2)
             }
+            if expandedUsage.contains(r.id) { UsageHistoryDrawer(s: s, kind: "rule", id: r.id).padding(.top, 2) }
         }
         .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
@@ -172,8 +268,11 @@ struct RulesPage: View {
                 tabBtn("Agent rules", agentRules.count, 0)
                 tabBtn("Meta-extension", siteTweaks.count, 1)
                 Spacer(minLength: 8)
+                let decCount = s.knowledgeHealth?.decisions.count ?? 0
+                Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 FilterField(prompt: "Filter rules…", text: $query)
             }.padding(.bottom, 12)
+            if showManager { KnowledgeManagerPanel(s: s) }
             if tab == 0 {
                 HStack(spacing: 8) {
                     Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? "") }
@@ -473,29 +572,15 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
+    @State private var expandedUsage: Int? = nil
+    @State private var showManager = false
     @ViewBuilder private func originDrawer(_ o: DataOrigin) -> some View {
+        let row = { (k: String, v: String, col: Color) in HStack(alignment: .firstTextBaseline, spacing: 8) { Text(k).font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading); Text(v).font(inter(12)).foregroundStyle(col).textSelection(.enabled) } }
         VStack(alignment: .leading, spacing: 6) {
-            if !o.source.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Source").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
-                    Text(o.source).font(inter(12)).foregroundStyle(Ink.text).textSelection(.enabled)
-                }
-            }
-            if !o.sessionTitle.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Session").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
-                    Text(o.sessionTitle + (o.recordedAt > 0 ? " · \(IdeStore.ago(s.now, o.recordedAt))" : "")).font(inter(12)).foregroundStyle(Ink.muted)
-                }
-            }
-            if !o.context.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Context").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
-                    Text(o.context).font(inter(12)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                }
-            }
-            if o.taskId > 0 {
-                Button("Open source session ›") { s.open(task: o.taskId) }.buttonStyle(Pill()).padding(.top, 2)
-            }
+            if !o.source.isEmpty { row("Source", o.source, Ink.text) }
+            if !o.sessionTitle.isEmpty { row("Session", o.sessionTitle + (o.recordedAt > 0 ? " · \(IdeStore.ago(s.now, o.recordedAt))" : ""), Ink.muted) }
+            if !o.context.isEmpty { row("Context", o.context, Ink.muted) }
+            if o.taskId > 0 { Button("Open source session ›") { s.open(task: o.taskId) }.buttonStyle(Pill()).padding(.top, 2) }
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
     }
     @ViewBuilder private func factRow(_ f: Fact) -> some View {
@@ -516,14 +601,15 @@ struct KnowledgePage: View {
                         }
                     }
                 }
-                if f.acks > 0 {
-                    Tag(text: "\(f.acks) ack\(f.acks == 1 ? "" : "s") · \(f.exposures) shown", color: Ink.muted, fill: Ink.hover).fixedSize()
-                        .help("Active agent acknowledgments vs passive prompt injections")
-                } else if f.exposures > 0 {
-                    Tag(text: "\(f.exposures) shown", color: Ink.faint, fill: Ink.hover).fixedSize()
-                        .help("Passive prompt exposures without explicit acknowledgment")
+                if f.acks > 0 || f.exposures > 0 {
+                    let uOpen = f.memId > 0 && expandedUsage == f.memId
+                    let lbl = f.acks > 0 ? "\(f.acks) ack\(f.acks == 1 ? "" : "s") · \(f.exposures) shown" : "\(f.exposures) shown"
+                    Button { guard f.memId > 0 else { return }; if uOpen { expandedUsage = nil } else { expandedUsage = f.memId; s.loadUsage(kind: "memory", id: f.memId) } } label: {
+                        Tag(text: lbl + (uOpen ? " ▴" : " ▾"), color: uOpen ? Ink.text : (f.acks > 0 ? Ink.muted : Ink.faint), fill: uOpen ? Ink.on : Ink.hover).fixedSize()
+                    }.buttonStyle(HandPlain()).help("Inspect sessions where this knowledge entry was shown or acknowledged")
                 }
             }
+            if f.memId > 0 && expandedUsage == f.memId { UsageHistoryDrawer(s: s, kind: "memory", id: f.memId) }
             if open { originDrawer(f.origin) }
         }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { expandedOrigin = open ? nil : oid }
     }
@@ -566,10 +652,13 @@ struct KnowledgePage: View {
                     TextField("Search Knowledge Base…", text: $query).textFieldStyle(.plain).font(inter(13))
                     if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
                 }.padding(.horizontal, 10).frame(height: 30).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
+                let decCount = s.knowledgeHealth?.decisions.count ?? 0
+                Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 Button { showLearn.toggle() } label: {
                     HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Learn About Me") }
                 }.buttonStyle(Pill(primary: true)).help("Launch agents to learn about you across your browser, projects, and calendar")
             }.padding(.bottom, 8)
+            if showManager { KnowledgeManagerPanel(s: s) }
             if showLearn {
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
@@ -862,57 +951,45 @@ struct DevicesPage: View {
         let k = kind.lowercased()
         return k.contains("phone") || k.contains("android") ? "iphone" : k.contains("browser") ? "globe" : k.contains("vm") || k.contains("server") ? "server.rack" : k.contains("win") ? "pc" : k.contains("wear") ? "applewatch" : "laptopcomputer"
     }
+    private func devRow<A: View>(_ sym: String, _ title: String, _ detail: String, monoDetail: Bool = false, @ViewBuilder actions: () -> A) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(inter(14, .medium))
+                Text(detail).font(monoDetail ? .system(size: 11.5, design: .monospaced) : inter(12)).foregroundStyle(Ink.faint).lineLimit(monoDetail ? 1 : 3).truncationMode(.middle)
+            }
+            Spacer()
+            actions()
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+    }
     var body: some View {
         PageColumn {
             SectionLabel(text: "Connect another device").padding(.leading, -6)
             Card {
-                HStack(spacing: 12) {
-                    Image(systemName: "link").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Peer-to-peer pairing link").font(inter(14, .medium))
-                        Text(s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
-                    }
-                    Spacer()
+                devRow("link", "Peer-to-peer pairing link", s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket, monoDetail: true) {
                     Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
-                }.padding(.horizontal, 14).padding(.vertical, 12)
+                }
                 Hair()
                 if s.vmConnected {
-                    HStack(spacing: 12) {
-                        Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("24/7 Cloud VM").font(inter(14, .medium))
-                            Text("Agents run on your connected cloud server even when your laptop is asleep.").font(inter(12)).foregroundStyle(Ink.faint)
-                        }
-                        Spacer()
-                        Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg)
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                    devRow("cloud", "24/7 Cloud VM", "Agents run on your connected cloud server even when your laptop is asleep.") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
                 } else {
-                    HStack(spacing: 12) {
-                        Image(systemName: "cloud").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("24/7 Cloud VM (Free on Oracle)").font(inter(14, .medium))
-                            Text("Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.").font(inter(12)).foregroundStyle(Ink.faint)
-                        }
-                        Spacer()
+                    devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.") {
                         Button("Deploy to Oracle") {
                             s.copyPairTicket()
                             if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
                             s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
                         }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
                         Button("Copy retry script") {
-                            let cmd = "curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'"
-                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(cmd, forType: .string)
+                            NSPasteboard.general.clearContents(); NSPasteboard.general.setString("curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'", forType: .string)
                             s.flash("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.")
                         }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                    }
                 }
             }.onAppear { if s.pairTicket.isEmpty { s.loadPairTicket(rotate: false) } }
             SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
             Card {
-                let localReady = VoiceEngine.shared.localReady
-                let vmReady = voice.vmInstalled == true
-                let ready = localReady || vmReady
+                let localReady = VoiceEngine.shared.localReady, vmReady = voice.vmInstalled == true, ready = localReady || vmReady
                 let statusText = localReady ? (vmReady ? "Local & Server ready" : "Local Parakeet ready") : (vmReady ? "Server Parakeet ready" : "Local model not installed")
                 let routeControls = HStack(spacing: 6) {
                     Text("Run on:").font(inter(12)).foregroundStyle(Ink.faint)
@@ -920,8 +997,7 @@ struct DevicesPage: View {
                     filterPill("Server", active: voice.runOn == "vm") { saveVoice(runOn: "vm") }.disabled(savingVoice)
                     Button { saveVoice(autoPaste: !voice.autoPaste) } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: voice.autoPaste ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 13)).foregroundStyle(voice.autoPaste ? Ink.honey : Ink.faint)
+                            Image(systemName: voice.autoPaste ? "checkmark.square.fill" : "square").font(.system(size: 13)).foregroundStyle(voice.autoPaste ? Ink.honey : Ink.faint)
                             Text("Auto-paste").font(inter(12.5, .medium)).foregroundStyle(Ink.text)
                         }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).disabled(savingVoice)
@@ -929,10 +1005,7 @@ struct DevicesPage: View {
                 let voiceInfo = HStack(spacing: 12) {
                     Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("Parakeet dictation").font(inter(14, .medium))
-                            Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover)
-                        }
+                        HStack(spacing: 6) { Text("Parakeet dictation").font(inter(14, .medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
                         Text("\(statusText) · Route: \(voice.runOn == "vm" ? "Server" : voice.runOn == "local" ? "Local" : "Auto")").font(inter(12)).foregroundStyle(Ink.faint)
                     }
                 }
@@ -943,37 +1016,13 @@ struct DevicesPage: View {
             }
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
-                HStack(spacing: 12) {
-                    Image(systemName: "safari").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Safari").font(inter(14, .medium))
-                        Text("Built into Hive — turn on once; connects automatically.").font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    Spacer()
-                    Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill())
-                }.padding(.horizontal, 14).padding(.vertical, 12)
+                devRow("safari", "Safari", "Built into Hive — turn on once; connects automatically.") { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }
                 Hair()
-                HStack(spacing: 12) {
-                    Image(systemName: "globe").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Chrome, Edge, or Brave").font(inter(14, .medium))
-                        Text("Bundled inside Hive — click Set Up, then Load unpacked (connects automatically).").font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    Spacer()
-                    Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill())
-                }.padding(.horizontal, 14).padding(.vertical, 12)
+                devRow("globe", "Chrome, Edge, or Brave", "Bundled inside Hive — click Set Up, then Load unpacked (connects automatically).") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
             }
             SectionLabel(text: "Hive Server").padding(.leading, -6)
             Card {
-                HStack(spacing: 12) {
-                    Image(systemName: "server.rack").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Automatic server updates").font(inter(14, .medium))
-                        Text("Hive Server updates itself automatically when idle.").font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    Spacer()
-                    Tag(text: "Auto", color: Ink.good, fill: Ink.goodBg)
-                }.padding(.horizontal, 14).padding(.vertical, 12)
+                devRow("server.rack", "Automatic server updates", "Hive Server updates itself automatically when idle.") { Tag(text: "Auto", color: Ink.good, fill: Ink.goodBg) }
                 if !s.buildChanges.isEmpty {
                     Hair()
                     VStack(alignment: .leading, spacing: 6) {

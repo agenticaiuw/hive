@@ -36,10 +36,11 @@ sealed record ProviderInfo(string Id, string Label, bool Installed, bool SignedI
     string LoginUrl = "", string LoginCode = "", string LoginError = "", bool NeedsCode = false, bool Pending = false);
 sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", string Detail = "");
 sealed record ProjectItem(string Slug, string Title, string Path);
+sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommended);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "") {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null) {
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
@@ -125,7 +126,7 @@ sealed record RuleItem(int Id, string Text, string Scope, string Code, string Ch
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
 }
 sealed record NodeItem(string Name, string Kind, long Seen);
-sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null, string Category = "", int Exposures = 0, int Acks = 0);
+sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null, string Category = "", int Exposures = 0, int Acks = 0, int MemId = 0);
 sealed record AppItem(string Slug, string Title, string Description);
 sealed record HarnessItem(string Name, bool Installed, bool Mcp, bool Hooks);
 sealed class LocalThread {
@@ -477,13 +478,14 @@ public sealed partial class MainWindow : Window {
         if (rawTok <= 0 && n?["tokens"] is JsonObject to) rawTok = Num(to, "total") is > 0 and var tt ? tt : Num(to, "input") + Num(to, "output");
         if (rawTok <= 0) usageMap.TryGetValue(aid, out rawTok);
         var tok = rawTok > 0 ? rawTok : prevTok.GetValueOrDefault(tid);
+        var clarify = n?["clarify"]?["options"] is JsonArray ca ? ca.Select((o, i) => new ClarifyOpt(i, Str(o, "label"), Str(o, "detail"), Flag(o, "recommended"))).Where(o => o.Label.Length > 0).ToList() : null;
         return new(tid, Str(n, "title"), Str(n, "status"), Str(n, "project"), Summary(Str(n, "need")), at > 0 ? at : Num(n, "at"), Str(n, "mode"),
             aid, Str(n, "agent_role"), Str(n, "agent_kind"), Str(n, "agent_name"), tc, (int)Num(n, "tool_errors"),
             Summary(Str(n, "quote")), Summary(Str(n, "outcome")), Summary(Str(n, "progress")), Num(n, "has_view") != 0,
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
             string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
-            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"));
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify);
     }
 
     private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;
@@ -565,6 +567,7 @@ public sealed partial class MainWindow : Window {
             if (_page == "accounts") await RefreshProvidersAsync();
             if (_page == "devices" && !_voiceLoaded) await LoadVoiceStatusAsync();
             if (_page == "rules" && await ApiAsync("GET", "/api/rules") is JsonArray rs) { _rules.Clear(); _rules.AddRange(ParseRules(rs)); }
+            if (_page is "rules" or "knowledge" && await ApiAsync("GET", "/api/knowledge/health") is JsonObject hlth) _kbHealth = hlth;
             if (_page == "knowledge") {
                 if (_objectKinds.FirstOrDefault(k => k.Kind == "transcript") is { Count: > 0 } tc && _objects.Count(o => o.Kind == "transcript") < tc.Count
                     && await ApiAsync("GET", "/api/objects?kind=transcript&limit=60") is JsonObject tr && tr["objects"] is JsonArray trs) {
@@ -580,7 +583,7 @@ public sealed partial class MainWindow : Window {
                             string first(params string[] keys) => keys.Select(k => Str(r, k)).FirstOrDefault(v => v.Length > 0) ?? "";
                             var key = raw.Replace('_', ' '); if (key.Length == 0) key = first("name", "title", "host");
                             var value = first("value", "steps"); if (value.Length == 0) value = string.Join(" · ", new[] { "relation", "email", "phone", "org", "notes" }.Select(k => Str(r, k)).Where(v => v.Length > 0));
-                            _facts.Add(new(name, key, value, ParseOrigin(r?["origin"]), Str(r, "category"), (int)Num(r, "exposures"), (int)Num(r, "acks")));
+                            _facts.Add(new(name, key, value, ParseOrigin(r?["origin"]), Str(r, "category"), (int)Num(r, "exposures"), (int)Num(r, "acks"), (int)Num(r, "id")));
                         }
                 }
                 await LoadCredentialsAsync();
@@ -590,7 +593,7 @@ public sealed partial class MainWindow : Window {
                 _boardSig = boardSig; RenderHeader(); RenderNeeds();
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
-            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
                 "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_learnDepth}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
@@ -940,7 +943,7 @@ public sealed partial class MainWindow : Window {
         if (prov == "claude") { var a = new List<string> { "-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions" }; if (mode != "plan") a.Add("--dangerously-skip-permissions"); if (sid != null) a.AddRange(["--resume", sid]); return a; }
         var ag = new List<string> { "--output-format", "stream-json" };
         if (mode != "plan") ag.Add("--dangerously-skip-permissions"); else ag.AddRange(["--mode", "plan"]);
-        if (!string.IsNullOrWhiteSpace(effort) && effort != "default") ag.AddRange(["--effort", effort == "fast" ? "low" : effort == "deep" ? "high" : effort]);
+        if (!string.IsNullOrWhiteSpace(effort) && effort != "default") ag.AddRange(["--effort", effort]);
         if (sid != null) ag.AddRange(["--conversation", sid]);
         ag.AddRange(["--print", text]); return ag;
     }

@@ -123,9 +123,54 @@ function originDrawerHtml(o, esc) {
   return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits.join('')}${jump}</div>`;
 }
 
+export function clarifyNeedsHtml(task, summary, esc) {
+  const opts = task?.clarify?.options;
+  const body = `<div>${esc(summary)}</div>`;
+  if (!Array.isArray(opts) || !opts.length) return body;
+  const btns = opts.map((o, i) => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`).join('');
+  return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+}
+
+export function usageHistoryHtml(events, loading, now, ago, esc) {
+  if (loading && (!events || !events.length)) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">Loading usage history…</div>';
+  if (!events || !events.length) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">No detailed usage context recorded yet.</div>';
+  const rows = events.slice(0, 12).map(ev => {
+    const cls = ev.kind === 'ack' || ev.kind === 'check' ? ' good' : ev.kind === 'fail' ? ' fail' : '';
+    const title = ev.session_title || (ev.task_id > 0 ? `Session #${ev.task_id}` : ev.trigger || 'Context');
+    const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join(' · ');
+    const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
+    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(ev.kind || 'shown')}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : ''}</div>${jump}</div>`;
+  }).join('');
+  return `<div style="margin-top:6px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px">${rows}</div>`;
+}
+
+export function managerBtnHtml(health) {
+  const n = health?.open_decisions?.length || 0;
+  return `<button type="button" class="btn${n ? ' primary' : ''}" onclick="toggleManager()">${n ? `Manager · ${n}` : 'Manager'}</button>`;
+}
+
+export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
+  if (!open) return '';
+  const rr = health?.rules || {}, mm = health?.memories || {}, decs = health?.open_decisions || [], arch = health?.archived || {}, res = health?.research_backing || [];
+  const archList = [
+    ...(arch.rules || []).slice(0, 12).map(r => ({ kind: 'rule', id: r.id, title: `R${r.id}: ${r.text || ''}` })),
+    ...(arch.memories || []).slice(0, 15).map(m => ({ kind: 'memory', id: m.id, title: `${String(m.key || '').replace(/_/g, ' ')}: ${m.value || ''}` })),
+    ...(arch.objects || []).slice(0, 10).map(o => ({ kind: 'object', id: o.id, title: `${o.kind || 'item'}: ${o.title || '#' + o.id}` })),
+  ];
+  const stats = `${rr.active || 0} rules · ${mm.active || 0} memories · ${(rr.archived || 0) + (mm.archived || 0)} archived`;
+  const decHtml = decs.map(d => {
+    const dt = d.data || {};
+    return `<div style="padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}${dt.recommendation ? `<div style="font-size:11.5px;color:var(--accent)">Suggested: ${esc(dt.recommendation)}</div>` : ''}<div class="acts"><button type="button" class="btn primary" onclick="resolveDecision(${d.id},'keep_newer')">Keep newer</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_older')">Keep older</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_both')">Keep both</button></div></div>`;
+  }).join('');
+  const archHtml = sec === 'archived' && archList.length ? `<div style="padding:9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
+  const resHtml = sec === 'research' && res.length ? `<div style="padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(' · '))}</div>` : ''}</div>`).join('')}</div>` : '';
+  const toggles = `<div class="acts">${archList.length ? `<button type="button" class="btn" onclick="toggleManagerSec('archived')">${sec === 'archived' ? 'Hide' : 'Archived & Undo'} (${archList.length})</button>` : ''}${res.length ? `<button type="button" class="btn" onclick="toggleManagerSec('research')">${sec === 'research' ? 'Hide' : 'Research backing'} (${res.length})</button>` : ''}</div>`;
+  return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:10px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn primary end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
+}
+
 export function normalizeMemoryFacts(mem) {
   const out = [];
-  const tel = x => ({ exposures: Number(x.exposures || 0), acks: Number(x.acks || 0), utility: Number(x.utility || 0) });
+  const tel = x => ({ memId: Number(x.id || 0), exposures: Number(x.exposures || 0), acks: Number(x.acks || 0), utility: Number(x.utility || 0) });
   for (const x of (mem?.profile || [])) {
     if (!x?.key || x.key === 'chat.selection' || String(x.key).startsWith('ledger:')) continue;
     const domain = factDomain('facts', x.key, x.category);
@@ -141,18 +186,18 @@ export function normalizeMemoryFacts(mem) {
   return out;
 }
 
-export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, now, ago, scopeName, esc }) {
+export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
-  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><button type="button" class="btn primary end" onclick="toggleLearn()">Learn About Me</button></div>${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc)}`;
+  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Learn About Me</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc)}`;
   const factRow = f => {
-    const open = openId === f.id;
-    const util = f.acks > 0
-      ? `<i class="badge" title="Active agent acknowledgments vs passive prompt injections">${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown</i>`
-      : f.exposures > 0
-        ? `<i class="badge unused" title="Passive prompt exposures without explicit acknowledgment">${f.exposures} shown</i>`
-        : '';
-    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
+    const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
+    const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
+    const util = (f.acks > 0 || f.exposures > 0)
+      ? `<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="event.stopPropagation();toggleUsage('memory',${f.memId})" title="Inspect sessions where this knowledge entry was shown or acknowledged">${esc(lbl)} ${uOpen ? '▴' : '▾'}</button>`
+      : '';
+    const uHtml = uOpen ? usageHistoryHtml(usageCache?.[uKey], usageLoading, now, ago, esc) : '';
+    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${uHtml}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
   };
   const objCard = o => {
     const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;

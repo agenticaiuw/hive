@@ -140,13 +140,7 @@ extension IdeStore {
             if thread.task.status != "dropped" {
                 thread.task.status = process.terminationStatus == 0 ? "done" : "needs"
                 if process.terminationStatus != 0 {
-                    let netFail = thread.entries.suffix(12).contains { e in
-                        let t = e.text.lowercased()
-                        return t.contains("error sending request") || t.contains("workspace routing discovery failed") || t.contains("connection reset")
-                    }
-                    thread.task.progress = netFail
-                        ? "\(thread.provider.capitalized) couldn't reach its servers from this Wi-Fi. Switch to Antigravity, use another network, or run on your VM."
-                        : "CLI exited with status \(process.terminationStatus)."
+                    thread.task.progress = "CLI exited with status \(process.terminationStatus)."
                     thread.append("hive", thread.task.progress)
                 }
             }
@@ -265,6 +259,38 @@ extension IdeStore {
         Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
+    func loadUsage(kind: String, id: Int) {
+        guard id > 0 else { return }
+        let key = "\(kind):\(id)"; guard !usageLoading.contains(key) else { return }
+        usageLoading.insert(key)
+        Task {
+            defer { usageLoading.remove(key) }
+            if let r = await api("GET", "/api/telemetry/usage?kind=\(kind)&id=\(id)") as? [String: Any], let evs = r["events"] as? [[String: Any]] {
+                usageCache[key] = evs.enumerated().map { UsageEvent.parse($0.element, idx: $0.offset) }
+            } else if usageCache[key] == nil { usageCache[key] = [] }
+        }
+    }
+    func runConsolidation() {
+        guard !runningConsolidation else { return }; runningConsolidation = true
+        Task {
+            defer { runningConsolidation = false }
+            let ok = await api("POST", "/api/knowledge/consolidate", body: [:], timeout: 120) != nil
+            flash(ok ? "Consolidation complete" : "Consolidation failed")
+            refreshState()
+        }
+    }
+    func resolveDecision(_ id: Int, choice: String) {
+        Task { _ = await api("POST", "/api/knowledge/resolve", body: ["id": id, "choice": choice]); flash("Decision resolved"); refreshState() }
+    }
+    func restoreArchived(_ kind: String, id: Int) {
+        Task { _ = await api("POST", "/api/knowledge/restore", body: ["kind": kind, "id": id]); flash("Restored"); refreshState() }
+    }
+    func answerClarification(task: Int, option: ClarifyOption) {
+        Task {
+            _ = await api("POST", "/api/tasks/\(task)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail])
+            refreshState(); if selectedChat == task { refreshChat() }
+        }
+    }
     func overrideRule(_ id: Int) {
         Task {
             if let r = await api("POST", "/api/rules/\(id)/override", body: [:]) as? [String: Any] {

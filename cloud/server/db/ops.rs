@@ -332,12 +332,9 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
         _ => return Err("Approve, deny, or send a non-empty comment.".into()),
     };
     let tid = ex["task_id"].as_i64().unwrap_or(0);
-    if !comment.is_empty() {
-        if tid > 0 {
-            hive.message_task(tid, 0, comment, "owner")?;
-        } else {
-            hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}"));
-        }
+    if !comment.is_empty() && approved.is_none() {
+        if tid > 0 { hive.message_task(tid, 0, comment, "owner")?; }
+        else { hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}")); }
     }
     let Some(approved) = approved else { return Ok(ex) };
     let st = if approved { "approved" } else { "denied" };
@@ -355,6 +352,12 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     row["can_always_allow"] = json!(!ASK_FIRST.contains(&action_k.as_str()));
     if tid > 0 {
         hive.log(0, tid, 0, "owner", &format!("{} approval {id}: {}", if approved { "Approved" } else { "Denied" }, s(&ex["summary"])));
+    }
+    let aid = ex["agent_id"].as_i64().unwrap_or(0);
+    if tid > 0 || aid > 0 {
+        let extra = if comment.is_empty() { String::new() } else { format!(" Note: {comment}") };
+        let note = format!("Owner {} approval {id} ({}): {}{}{}", if approved { "APPROVED" } else { "DENIED" }, s(&ex["tool"]), s(&ex["summary"]), extra, if approved { " — proceed now." } else { " — do not run this action." });
+        hive.notify_agent_event(aid, tid, "approval", &note);
     }
     hive.bump();
     Ok(row)
@@ -403,8 +406,34 @@ pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
     if changed { hive.bump(); }
 }
 
+pub fn record_telemetry_event(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, kind: &str, rule_ids: &[i64], memory_ids: &[i64], note: &str) {
+    if rule_ids.is_empty() && memory_ids.is_empty() && task_id <= 0 { return; }
+    let k = match kind.trim() { "exposure" | "" => "shown", other => other };
+    hive.log(agent_id, task_id, 0, "context", &json!({"trigger": trigger, "kind": k, "rule_ids": rule_ids, "memory_ids": memory_ids, "note": short(note.trim(), 400)}).to_string());
+}
+
 pub fn record_context_inject(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {
-    hive.log(agent_id, task_id, 0, "context", &json!({"trigger": trigger, "rule_ids": rule_ids, "note": short(note.trim(), 400)}).to_string());
+    record_telemetry_event(hive, task_id, agent_id, trigger, "shown", rule_ids, &[], note);
+}
+
+pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
+    let want_mem = kind.trim().eq_ignore_ascii_case("memory");
+    let field = if want_mem { "memory_ids" } else { "rule_ids" };
+    let mut events = Vec::new();
+    if id > 0 {
+        for r in hive.db.all("select l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who='context' order by l.id desc limit 1000", &[]) {
+            let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
+            if !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(id))) { continue; }
+            let (trig, raw_k) = (s(&v["trigger"]), s(&v["kind"]));
+            let ek = match raw_k.as_str() {
+                "exposure" | "" => if trig.starts_with("check") { "check" } else { "shown" },
+                other => other,
+            };
+            events.push(json!({"at": r["at"], "task_id": r["task_id"].as_i64().unwrap_or(0), "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": trig, "kind": ek, "note": s(&v["note"])}));
+            if events.len() >= 30 { break; }
+        }
+    }
+    json!({"kind": if want_mem { "memory" } else { "rule" }, "id": id, "events": events})
 }
 
 pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
@@ -453,13 +482,18 @@ pub fn set_page_code(hive: &Hive, rule: i64, css: &str, js: &str) -> Result<Stri
 }
 
 pub fn memory(hive: &Hive, a: &Value) -> Result<Value, String> {
+    let act = s(&a["action"]);
     let res = crate::memory::exec(&hive.db, a)?;
-    if matches!(
-        s(&a["action"]).trim(),
-        "save_profile" | "save_contact" | "save_playbook" | "report_playbook" | "delete"
-    ) {
-        hive.bump();
+    if act.trim() == "ack" && res["acknowledged"].as_u64().unwrap_or(0) > 0 {
+        let mut mids: Vec<i64> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0).collect();
+        if let Some(id) = a["id"].as_i64().filter(|&i| i > 0 && !mids.contains(&i)) { mids.push(id); }
+        let (mut tid, mut aid) = (a["_origin_task_id"].as_i64().or_else(|| a["task_id"].as_i64()).unwrap_or(0), 0i64);
+        if tid > 0 { aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0); }
+        else if let Some((rt, ra)) = resolve_active_session_task(hive, &s(&a["_origin_session"])) { tid = rt; aid = ra; }
+        let kind = if a["helpful"].as_bool().unwrap_or(true) { "ack" } else { "fail" };
+        record_telemetry_event(hive, tid, aid, "memory_ack", kind, &[], &mids, &s(&a["note"]));
     }
+    if matches!(act.trim(), "save_profile" | "save_contact" | "save_playbook" | "report_playbook" | "delete" | "ack") { hive.bump(); }
     Ok(res)
 }
 
@@ -618,10 +652,7 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
     let (text, node) = (text.trim(), node.trim());
     if text.is_empty() { return Err("Explain what you need from the orchestrator.".into()); }
     let kind = match kind.trim() {
-        "" | "orchestrator" => "orchestrator",
-        "capability" => "capability",
-        "propose_task" => "propose_task",
-        "rescue" => "rescue",
+        "" | "orchestrator" => "orchestrator", "capability" => "capability", "propose_task" => "propose_task", "rescue" => "rescue",
         o => return Err(format!("invalid help kind '{o}'")),
     };
     if kind == "rescue" {
@@ -631,9 +662,8 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
         return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
     }
     if kind == "capability" && node.is_empty() { return Err("Name the needed node kind.".into()); }
-    if actor.task_id > 0 {
-        let count = hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-        if count >= MAX_HELP_PER_TASK { return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached.")); }
+    if actor.task_id > 0 && hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= MAX_HELP_PER_TASK {
+        return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached."));
     }
     hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,0,?,1,?)", args!(now(), actor.agent_id, actor.task_id, format!("help:{kind}"), text));
     let prompt = format!("Worker on task #{} ({kind}{}): {text}", actor.task_id, if node.is_empty() { String::new() } else { format!(" '{node}'") });
@@ -645,70 +675,46 @@ pub fn request_help(hive: &Hive, actor: Actor, kind: &str, text: &str, node: &st
 
 pub fn reinstall(hive: &Hive, actor: Actor, pull: bool) -> Result<crate::vm::Reinstall, String> {
     let repo = hive.repo.as_ref().ok_or("Hive isn't running from a source repo here (set HIVE_REPO).")?;
-    if actor.role == Role::Worker && actor.agent_id > 0 {
-        hive.take_lock("repo:hive", actor.agent_id)?;
-    }
+    if actor.role == Role::Worker && actor.agent_id > 0 { hive.take_lock("repo:hive", actor.agent_id)?; }
     let _guard = hive.reinstall_lock.try_lock().map_err(|_| "A reinstall is already in progress.".to_string())?;
     let mut res = crate::vm::reinstall_build(repo, pull)?;
     if actor.role == Role::Orchestrator {
         hive.pending_restart.store(true, std::sync::atomic::Ordering::SeqCst);
-        res.message =
-            res.message.replace("Restarting Hive server.", "Server will restart right after your reply is saved.");
+        res.message = res.message.replace("Restarting Hive server.", "Server will restart right after your reply is saved.");
     } else if hive.restart_after_turn() {
-        res.message = res.message.replace(
-            "Restarting Hive server.",
-            "Server will restart right after the orchestrator's current reply is saved.",
-        );
+        res.message = res.message.replace("Restarting Hive server.", "Server will restart right after the orchestrator's current reply is saved.");
     }
     Ok(res)
 }
 
 pub const SESSION_NAME_SQL: &str = "(a.name=?1 or a.name=?2 or (instr(a.name,':')>0 and substr(a.name,instr(a.name,':')+1)=?2))";
-
-pub fn session_args(session: &str) -> (&str, &str) {
-    let raw = session.trim();
-    let bare = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
-    (raw, bare)
-}
-
+pub fn session_args(session: &str) -> (&str, &str) { let raw = session.trim(); (raw, raw.split_once(':').map(|(_, r)| r).unwrap_or(raw)) }
 pub fn resolve_session_agent(hive: &Hive, session: &str) -> Option<(i64, i64)> {
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return None; }
     let sql = format!("select a.id, a.task_id from agents a where a.kind='claude' and {SESSION_NAME_SQL} order by a.id desc limit 1");
     hive.db.get(&sql, args!(raw, bare)).and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
 }
-
 pub fn resolve_active_session_task(hive: &Hive, session: &str) -> Option<(i64, i64)> {
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return None; }
     let sql = format!("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where {SESSION_NAME_SQL} and t.status in ('working','open','idle') order by t.updated desc, t.id desc limit 1");
     hive.db.get(&sql, args!(raw, bare)).map(|r| (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0)))
 }
-
 pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
     let (raw, bare) = session_args(session);
-    if raw.is_empty() {
-        return vec![];
-    }
+    if raw.is_empty() { return vec![]; }
     let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
-    let sql = format!(
-        "select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by case when t.status in ('done','dropped') then 1 else 0 end asc, t.id desc limit 120"
-    );
+    let sql = format!("select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by case when t.status in ('done','dropped') then 1 else 0 end asc, t.id desc limit 120");
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
-        let deps = hive.task_deps(row);
-        let blocked = hive.unresolved_deps(&deps);
-        row["depends_on_ids"] = json!(deps);
-        row["blocked_by"] = json!(blocked);
+        let deps = hive.task_deps(row); row["blocked_by"] = json!(hive.unresolved_deps(&deps)); row["depends_on_ids"] = json!(deps);
+        if s(&row["status"]) == "needs" { row["clarify"] = open_clarify_for(hive, row["id"].as_i64().unwrap_or(0)); }
     }
     rows
 }
-
 pub fn list_sessions(hive: &Hive) -> Vec<Value> {
-    hive.db.all(
-        "select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role from tasks t left join agents a on a.id=t.agent_id where t.status in ('working','open','queued','needs','idle') and coalesce(t.quote,'')!='Imported session' order by t.updated desc limit 50",
-        &[],
-    )
+    hive.db.all("select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role from tasks t left join agents a on a.id=t.agent_id where t.status in ('working','open','queued','needs','idle') and coalesce(t.quote,'')!='Imported session' order by t.updated desc limit 50", &[])
 }
 
 pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, everything runs inline; dark theme only — use var(--bg)/var(--surface)/var(--fg), never light/white backgrounds):
@@ -1198,9 +1204,77 @@ pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &
 
 pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
     hive.db.all(
-        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow') group by kind order by updated desc limit 50",
+        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow','clarification_trajectory') group by kind order by updated desc limit 50",
         &[],
     )
+}
+
+fn parse_clarify_options(raw: &Value, need: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = raw.as_array().into_iter().flatten().filter_map(|o| {
+        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            return Some(json!({"label": short(txt, 120), "detail": "", "recommended": false}));
+        }
+        let lbl = s(&o["label"]);
+        if lbl.trim().is_empty() { return None; }
+        Some(json!({"label": short(lbl.trim(), 120), "detail": short(s(&o["detail"]).trim(), 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
+    }).take(5).collect();
+    if out.is_empty() {
+        for line in need.lines().map(str::trim) {
+            let rest = line.strip_prefix("1.").or_else(|| line.strip_prefix("2.")).or_else(|| line.strip_prefix("3.")).or_else(|| line.strip_prefix("4.")).or_else(|| line.strip_prefix("A)")).or_else(|| line.strip_prefix("B)")).or_else(|| line.strip_prefix("C)"));
+            let Some(item) = rest.map(str::trim).filter(|t| !t.is_empty()) else { continue };
+            let rec = item.to_ascii_lowercase().contains("(recommended)");
+            let clean = item.replace("(Recommended)", "").replace("(recommended)", "");
+            let (lbl, det) = clean.split_once(" — ").or_else(|| clean.split_once(" - ")).unwrap_or((&clean, ""));
+            if !lbl.trim().is_empty() { out.push(json!({"label": short(lbl.trim(), 120), "detail": short(det.trim(), 220), "recommended": rec})); }
+        }
+    }
+    out
+}
+
+pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
+    if task_id <= 0 { return Value::Null; }
+    let scope = format!("task:{task_id}");
+    let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) else { return Value::Null };
+    let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
+    if d["options"].as_array().is_none_or(|a| a.is_empty()) { return Value::Null; }
+    json!({"id": row["id"], "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]})
+}
+
+pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, options: &Value) {
+    let opts = parse_clarify_options(options, need);
+    if task_id <= 0 || opts.is_empty() { return; }
+    let (ts, scope) = (now(), format!("task:{task_id}"));
+    hive.db.run("update objects set status='superseded', updated=? where kind='clarification_trajectory' and scope=? and status='open'", args!(ts, &scope));
+    let data = json!({"task_id": task_id, "why": short(why.trim(), 300), "question": short(need.trim(), 300), "options": opts});
+    let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "open", "title": short(need.trim(), 160), "data": data}));
+}
+
+pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result<Value, String> {
+    if task_id <= 0 { return Err("Give a valid task id.".into()); }
+    let task = hive.db.get("select id, title, why, need from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
+    let scope = format!("task:{task_id}");
+    let open = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(&scope));
+    let open_data = open.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or(json!({}));
+    let idx = b["option_index"].as_u64().map(|n| n as usize);
+    let opt = idx.and_then(|i| open_data["options"].as_array().and_then(|a| a.get(i))).cloned().unwrap_or(Value::Null);
+    let choice = { let c = s(&b["choice"]); if !c.trim().is_empty() { c } else { s(&opt["label"]) } };
+    if choice.trim().is_empty() { return Err("Give a clarification choice or reply.".into()); }
+    let detail = { let d = s(&b["detail"]); if !d.trim().is_empty() { d } else { s(&opt["detail"]) } };
+    let question = { let q = s(&open_data["question"]); if !q.is_empty() { q } else { s(&task["need"]) } };
+    let pk = { let k = s(&b["preference_key"]); if !k.trim().is_empty() { k } else { s(&opt["preference_key"]) } };
+    let pv = { let v = s(&b["preference_value"]); if !v.trim().is_empty() { v } else { s(&opt["preference_value"]) } };
+    let mut saved_pref = false;
+    if (!pk.trim().is_empty() && !pv.trim().is_empty()) || b["save_preference"] == true {
+        let key = if pk.trim().is_empty() { format!("pref_task_{task_id}") } else { pk.trim().to_string() };
+        let val = if pv.trim().is_empty() { choice.trim().to_string() } else { pv.trim().to_string() };
+        saved_pref = crate::memory::save_profile_with_origin(&hive.db, &key, &val, &json!({"category": "operating_style", "task_id": task_id, "source": "Clarification decision", "context": short(&question, 220)})).is_ok();
+    }
+    let resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
+    if let Some(oid) = open.and_then(|r| r["id"].as_i64()) { let _ = update_object(hive, oid, &json!({"status": "resolved", "data": resolved})); }
+    else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
+    let reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
+    hive.message_task(task_id, 0, &reply, "owner")?;
+    Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))
 }
 
 fn replace_spans(src: &str, spans: Vec<(usize, usize)>, rep: &str) -> String {

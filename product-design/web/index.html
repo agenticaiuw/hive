@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, normalizeMemoryFacts, knowledgePageHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -400,7 +400,7 @@ function renderTop() {
   $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('chat'); };
   $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
-  const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; $('#need').textContent = nt;
+  const nt = needsText(t); $('#need').hidden = !nt || t?.status !== 'needs'; if (!$('#need').hidden) $('#need').innerHTML = clarifyNeedsHtml(t, nt, esc);
   $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !(isHome || chat); $('#s-folder').hidden = $('#audit-btn').hidden = !!chat; $('#notes-app').hidden = !onHome(); $('#view').hidden = onHome();
   if (chat && t) syncTaskPickers(t);
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
@@ -779,18 +779,18 @@ function ruleListHtml() {
         telBadges.push(`<i class="badge warn" title="Flagged as not useful ${esc(plural(overrides, 'time'))}">${esc(lbl)}</i>`);
       }
       if (mode === 'negative_guardrail') telBadges.push('<i class="badge" title="Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias">guardrail</i>');
-      if (acks > 0) telBadges.push(`<i class="badge" title="Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry">${esc(plural(acks, 'ack'))} · ${exposures} shown</i>`);
-      else if (exposures > 0) telBadges.push(`<i class="badge ${unusedNoise ? 'warn' : 'unused'}" title="${esc(unusedNoise ? `Shown ${exposures} times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)` : 'Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry')}">0 acks · ${exposures} shown</i>`);
-      else if (!isTweak && !hasCheck && !fails) telBadges.push('<i class="badge unused" title="No recorded rule exposures or acknowledgments yet">unused</i>');
+      const uKey = `rule:${r.id}`, uOpen = usageKey === uKey;
+      if (acks > 0 || exposures > 0) {
+        const lbl = acks > 0 ? `${plural(acks, 'ack')} · ${exposures} shown` : `0 acks · ${exposures} shown`;
+        telBadges.push(`<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="toggleUsage('rule',${r.id})" title="Inspect sessions where this rule was shown or acknowledged">${esc(lbl)} ${uOpen ? '▴' : '▾'}</button>`);
+      } else if (!isTweak && !hasCheck && !fails) telBadges.push('<i class="badge unused" title="No recorded rule exposures or acknowledgments yet">unused</i>');
       if (fails > 0) telBadges.push(`<i class="badge fail" title="Failed ${esc(plural(fails, 'time'))}">${esc(plural(fails, 'fail'))}</i>`);
-      if (telBadges.length) telBadges[0] = telBadges[0].replace('class="badge', 'class="badge end');
+      if (telBadges.length) telBadges[0] = telBadges[0].replace(/class="(badge|ref-pill)/, 'class="$1 end');
       const telHtml = telBadges.join('');
       const meta = trigHtml || refsBtn || telHtml ? `<div class="rule-meta">${trigHtml}${refsBtn}${telHtml}</div>` : '';
-      const refsHtml = isOpen && refs.length ? `<div class="rule-refs">${refs.map(ref => {
-        const lbl = refLabel(ref);
-        return `<button type="button" class="rule-ref" data-copy="${esc(lbl)}" onclick="copyText(this,this.dataset.copy)" title="Copy ${esc(lbl)}"><span>${esc(lbl)}</span></button>`;
-      }).join('')}</div>` : '';
-      return `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><span class="rule-acts end"><button type="button" class="rule-act" onclick="overrideRule(this,${r.id})" title="Flag rule as noisy or not useful">Not useful</button><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></span></div><p>${esc(r.text)}</p>${meta}${refsHtml}</div>`;
+      const refsHtml = isOpen && refs.length ? `<div class="rule-refs">${refs.map(ref => { const lbl = refLabel(ref); return `<button type="button" class="rule-ref" data-copy="${esc(lbl)}" onclick="copyText(this,this.dataset.copy)" title="Copy ${esc(lbl)}"><span>${esc(lbl)}</span></button>`; }).join('')}</div>` : '';
+      const usageHtml = uOpen ? usageHistoryHtml(usageCache[uKey], usageLoading, state.now || Date.now(), ago, esc) : '';
+      return `<div class="rule-card"><div class="rule-card-top"><small>R${r.id}</small><span class="rule-acts end"><button type="button" class="rule-act" onclick="overrideRule(this,${r.id})" title="Flag rule as noisy or not useful">Not useful</button><button class="x" onclick="delRule(this,${r.id})" aria-label="Delete rule">✕</button></span></div><p>${esc(r.text)}</p>${meta}${refsHtml}${usageHtml}</div>`;
     }).join('')
     + '</div>').join('');
 }
@@ -801,12 +801,12 @@ function renderExtra(force = false) {
     const list = rulesTab === 'agent' ? agent : tweaks, rGroups = groupRootRules(list), summary = scopeOrder(rGroups);
     if (rulesScope !== null && !(rulesScope in rGroups)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
-    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>`;
+    const bar = `<div class="rules-bar"><div class="tabs"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Agent rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta-extension${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools">${managerBtnHtml(kbHealth)}<label class="rules-find"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter rules…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label></div></div>${knowledgeManagerHtml(kbHealth, managerOpen, managerSec, managerBusy, scopeName, esc)}`;
     const addBox = rulesTab === 'agent' ? `<div class="add"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${rGroups[s].length}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
-    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, addCredOpen, credQuery, now: state.now || Date.now(), ago, scopeName, esc });
+    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
   }
   const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
@@ -814,6 +814,20 @@ function renderExtra(force = false) {
 function setDataTab(t) { dataTab = t; kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
 function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
+async function toggleUsage(kind, id) {
+  const k = `${kind}:${id}`;
+  if (!id) return;
+  if (usageKey === k) { usageKey = ''; viewSig = null; if (extra) renderExtra(true); return; }
+  usageKey = k; usageLoading = true; viewSig = null; if (extra) renderExtra(true);
+  try { const r = await api(`/api/telemetry/usage?kind=${encodeURIComponent(kind)}&id=${id}`); usageCache[k] = r.events || []; } catch { usageCache[k] = usageCache[k] || []; }
+  finally { usageLoading = false; viewSig = null; if (extra) renderExtra(true); }
+}
+function toggleManager() { managerOpen = !managerOpen; viewSig = null; if (extra) renderExtra(true); }
+function toggleManagerSec(sec) { managerSec = managerSec === sec ? '' : sec; viewSig = null; if (extra) renderExtra(true); }
+async function runConsolidation() { if (managerBusy) return; managerBusy = true; viewSig = null; renderExtra(true); try { await api('/api/knowledge/consolidate', {}); } catch (e) { alert(e.message); } finally { managerBusy = false; viewSig = null; await refresh(); } }
+async function resolveDecision(id, choice) { try { await api('/api/knowledge/resolve', { id, choice }); viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
+async function restoreArchived(kind, id) { try { await api('/api/knowledge/restore', { kind, id }); viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
+async function answerClarify(tid, idx) { const t = byId.get(tid), o = t?.clarify?.options?.[idx]; try { await api(`/api/tasks/${tid}/clarify`, { option_index: idx, choice: o?.label || '', detail: o?.detail || '' }); await tick(); } catch (e) { alert(e.message); } }
 function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(true); }
 function toggleLearnExclude(id) { learnExclude = learnExclude.includes(id) ? learnExclude.filter(x => x !== id) : [...learnExclude, id]; viewSig = null; renderExtra(true); }
 function setLearnFocus(v) { learnFocus = v; }
@@ -1143,7 +1157,7 @@ async function refresh(stick) {
   if (view === 'apps') return renderApps();
   if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
-  try { const got = await api(view === 'rules' ? '/api/rules' : '/api/memory'); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; renderExtra(); } }
+  try { const [got, hlth] = await Promise.all([api(view === 'rules' ? '/api/rules' : '/api/memory'), api('/api/knowledge/health').catch(() => kbHealth)]); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; kbHealth = hlth; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 
@@ -1391,7 +1405,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

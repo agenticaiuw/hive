@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const PROTECTED_OBJECT_KINDS: &[&str] = &[
     "note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit",
-    "manager_decision", "hive_event", "approval_allow",
+    "manager_decision", "hive_event", "approval_allow", "clarification_trajectory",
 ];
 
 pub fn research_backing() -> Value {

@@ -184,12 +184,14 @@ function detailOf(t){
 }
 function rowHtml(t){
   const done=t.status==='done',needs=t.status==='needs',clarifyOpen=needs&&openClarifyId===t.id;
-  const det=detailOf(t);
+  const det=detailOf(t),opts=needs&&t.clarify&&Array.isArray(t.clarify.options)?t.clarify.options:[];
+  const optHtml=opts.length?`<div class="clarify-acts" style="margin-top:6px;flex-wrap:wrap">${opts.map((o,i)=>`<button type="button" class="${o.recommended?'go':''}" data-copt="${t.id}:${i}" title="${esc(o.detail||o.label)}">${o.recommended?'★ ':''}${esc(o.label)}</button>`).join('')}</div>`:'';
   return `<div class="item ${esc(t.status)}">
     <button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
     <div class="body">
       <div class="top"><span class="title">${esc(t.title)}</span>${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}</div>
       ${det?`<div class="meta">${esc(det)}</div>`:''}
+      ${optHtml}
       <div class="chips">${needs?`<button class="clarify-btn" data-clarify="${t.id}">${clarifyOpen?'Close':'Clarify / Continue'}</button>`:''}${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>
       ${clarifyOpen?`<div class="clarify-box" data-cbox="${t.id}"><input type="text" data-cinput="${t.id}" placeholder="Reply to unblock, or click Ask me in chat…" autocomplete="off"><div class="clarify-acts"><button type="button" class="go" data-cask="${t.id}">Ask me in chat</button><button type="button" data-csend="${t.id}">Send &amp; continue</button><button type="button" data-ccancel="${t.id}">Cancel</button></div></div>`:''}
     </div>
@@ -243,7 +245,7 @@ function render(next){
   }
   $('cnt').hidden=!open.length; $('cnt').textContent=String(open.length);
   $('proj').hidden=!state.project; $('proj').textContent=state.project||'';
-  const sig=JSON.stringify([state.session,showDone,openClarifyId,open.map(t=>[t.id,t.status,t.title,t.progress,t.why,t.need,t.has_view]),done.map(t=>[t.id,t.title,t.outcome])]);
+  const sig=JSON.stringify([state.session,showDone,openClarifyId,open.map(t=>[t.id,t.status,t.title,t.progress,t.why,t.need,t.has_view,t.clarify]),done.map(t=>[t.id,t.title,t.outcome])]);
   if(sig!==tasksSig){
     tasksSig=sig;
     $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
@@ -305,6 +307,8 @@ window.addEventListener('message',ev=>{
   }
 });
 $('open').onclick=ev=>{
+  const co=ev.target.closest('button[data-copt]');
+  if(co){const [tid,idx]=co.dataset.copt.split(':').map(Number);const t=state.tasks.find(x=>x.id===tid),o=t?.clarify?.options?.[idx];if(o){callPanel({action:'clarify',task:tid,payload:{option_index:idx,choice:o.label,detail:o.detail||''}});if(hostCaps.message)rpc('ui/message',{role:'user',content:[{type:'text',text:`Clarification for "${t.title}": ${o.label}${o.detail?` — ${o.detail}`:''}. Proceed now.`}]}).catch(()=>{});}return;}
   const cl=ev.target.closest('button[data-clarify]');
   if(cl){const id=Number(cl.dataset.clarify);openClarifyId=openClarifyId===id?0:id;tasksSig='';render();return;}
   const ca=ev.target.closest('button[data-cask]');

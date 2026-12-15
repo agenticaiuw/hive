@@ -25,7 +25,12 @@ impl Hive {
         let tid = task["id"].as_i64().unwrap_or(0);
         let tools = || {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
-            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified.","inputSchema":end_schema()}));
+            let mut es = end_schema();
+            if let Some(p) = es["properties"].as_object_mut() {
+                p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
+            }
+            es["additionalProperties"] = json!(true);
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with why, need, and optional options[] for proactive clarification).","inputSchema":es}));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
@@ -37,7 +42,7 @@ impl Hive {
             }
             self.last.lock().unwrap().insert(
                 agent,
-                json!({"done":a["done"],"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"])})
+                json!({"done":a["done"],"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"]})
                     .to_string(),
             );
             (true, "Recorded. End your turn now.".into(), vec![])
@@ -128,6 +133,9 @@ impl Hive {
         if hand_back || (!had_dev_lock && name != "mac_take_over") {
             self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
             self.bump();
+        }
+        if ok && name == "mac_take_over" {
+            self.notify_agent_event(aid, tid, "mac_take_over", "Owner approved native mouse & keyboard control — live now (auto-closes after 45s idle); act immediately and call mac_input(action=\"hand_back\") as soon as you finish.");
         }
         if ok { Ok((text, images)) } else { Err(text) }
     }
@@ -704,43 +712,30 @@ impl Hive {
         if node["name"] == "Safari on iPhone" {
             self.take_lock(&format!("{PHONE_ID} touch"), agent)?;
         }
-        let read_only_ui = matches!(name, "mac_input" | "windows_input")
-            && matches!(s(&a["action"]).as_str(), "read" | "list_apps");
-        let mac_input = !read_only_ui && node["kind"] == "mac"
-            && matches!(
-                name,
-                "mac_screenshot"
-                    | "mac_take_over"
-                    | "mac_input"
-                    | "mac_click"
-                    | "mac_drag"
-                    | "mac_scroll"
-                    | "mac_key"
-                    | "mac_type"
-                    | "mac_type_password"
-                    | "mac_authenticate"
-            );
+        let is_hand_back = name == "mac_hand_back" || (name == "mac_input" && s(&a["action"]) == "hand_back");
+        let read_only_ui = is_hand_back || (matches!(name, "mac_input" | "windows_input") && matches!(s(&a["action"]).as_str(), "read" | "list_apps"));
+        let mac_input = !read_only_ui && node["kind"] == "mac" && matches!(name, "mac_screenshot" | "mac_take_over" | "mac_input" | "mac_click" | "mac_drag" | "mac_scroll" | "mac_key" | "mac_type" | "mac_type_password" | "mac_authenticate");
+        let input_lock = format!("{} input", s(&node["id"]));
+        let had_input_lock = mac_input && self.locks.lock().unwrap().get(&input_lock).is_some_and(|v| v.0 == agent);
         if let Some(lock) = if read_only_ui { None } else if mac_input { Some("input") } else { decl["lock"].as_str() } {
             self.take_lock(&format!("{} {lock}", s(&node["id"])), agent)?;
         }
         let mut args = if matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password") {
             let mut safe = json!({ "kind": s(&a["kind"]), "site": s(&a["site"]), "username": s(&a["username"]), "field": s(&a["field"]) });
-            if name == "browser_type_password" {
-                safe["tab"] = a["tab"].clone();
-                safe["i"] = a["i"].clone();
-                if a["enter"].is_boolean() {
-                    safe["enter"] = a["enter"].clone();
-                }
-            }
+            if name == "browser_type_password" { safe["tab"] = a["tab"].clone(); safe["i"] = a["i"].clone(); if a["enter"].is_boolean() { safe["enter"] = a["enter"].clone(); } }
             safe
-        } else {
-            a.clone()
-        };
+        } else { a.clone() };
         if let Some(p) = a["vm_path"].as_str() {
             args["data"] = json!(b64::encode(&std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?));
         }
+        if name == "mac_take_over" && args.is_object() { args["_dispatched_at"] = json!(now()); }
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
-        let mut r = self.call_node(&node, name, &args, agent, secs)?;
+        let res = self.call_node(&node, name, &args, agent, secs);
+        if mac_input && !had_input_lock && (name != "mac_take_over" || res.as_ref().is_err() || res.as_ref().is_ok_and(|v| !v["error"].is_null())) {
+            self.locks.lock().unwrap().retain(|l, v| !(*l == input_lock && v.0 == agent));
+            self.bump();
+        }
+        let mut r = res?;
         if name == "browser_open" && r["error"].is_null() {
             let mut extras = Vec::new();
             let pbs = crate::memory::playbooks_for_host(&self.db, &s(&a["url"]));

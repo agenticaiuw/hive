@@ -108,10 +108,30 @@ impl Hive {
         if was_idle { self.bump(); }
     }
 
-    pub fn external_idle(&self, agent: i64) {
+    pub fn external_idle(self: &Arc<Self>, agent: i64) {
         self.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(now(), agent));
         self.db.run("update agents set status='idle', updated=? where id=? and kind='claude' and status='working'", args!(now(), agent));
-        self.bump();
+        self.release_all(agent);
+    }
+
+    pub fn notify_agent_event(self: &Arc<Self>, agent: i64, task_id: i64, event: &str, text: &str) {
+        let aid = if agent > 0 { agent } else { self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0) };
+        if aid <= 0 { return; }
+        let Some(a) = self.db.get("select role, kind, name from agents where id=?", args!(aid)) else { return };
+        if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
+            let msg_text = format!("[{event}] {text}");
+            let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(now(), aid, task_id, &msg_text));
+            self.bump();
+            #[cfg(not(test))]
+            self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text);
+            #[cfg(test)]
+            let _ = msg_id;
+        } else if task_id > 0 && !self.running.lock().unwrap().contains_key(&aid) {
+            let _ = self.message_task(task_id, 0, text, "owner");
+        } else {
+            if task_id > 0 { self.log(aid, task_id, 0, "owner", text); }
+            self.bump();
+        }
     }
 
     pub(crate) fn reconcile_statuses(&self) {
@@ -691,30 +711,15 @@ impl Hive {
     }
 
     pub fn message_task(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str) -> Result<(), String> {
-        let task = self
-            .db
-            .get("select * from tasks where id=?", args!(task_id))
-            .ok_or(format!("there's no task #{task_id}"))?;
-        let dep_dropped = self.task_deps(&task).into_iter().any(|dep| {
-            self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped")
-        });
+        let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
+        if s(&task["status"]) == "dropped" && from != "owner" { return Ok(()); }
+        let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
         let Some(agent) = task["agent_id"].as_i64() else {
             self.log(0, task_id, request, from, text);
             if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued") {
-                if dep_dropped {
-                    self.db.run(
-                        "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?",
-                        args!(now(), task_id),
-                    );
-                } else {
-                    self.db.run(
-                        "update tasks set status='open', why=null, need=null, updated=? where id=?",
-                        args!(now(), task_id),
-                    );
-                }
-            } else {
-                self.db.run("update tasks set updated=? where id=?", args!(now(), task_id));
-            }
+                let sql = if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" };
+                self.db.run(sql, args!(now(), task_id));
+            } else { self.db.run("update tasks set updated=? where id=?", args!(now(), task_id)); }
             self.bump();
             return Ok(());
         };
@@ -812,21 +817,21 @@ impl Hive {
     }
 
     pub fn drop_task(self: &Arc<Self>, task_id: i64) {
-        let Some(task) = self.db.get("select status from tasks where id=?", args!(task_id)) else {
-            return;
-        };
-        if !matches!(s(&task["status"]).as_str(), "open" | "queued" | "working" | "needs" | "idle") {
-            return;
-        }
+        let Some(task) = self.db.get("select status, agent_id from tasks where id=?", args!(task_id)) else { return };
+        if !matches!(s(&task["status"]).as_str(), "open" | "queued" | "working" | "needs" | "idle") { return; }
         self.db.run("update tasks set status='dropped', updated=? where id=?", args!(now(), task_id));
         self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task_id));
-        if let Some(a) = self.db.get(
-            "select a.id from agents a join tasks t on t.agent_id=a.id where t.id=? and a.task_id=t.id",
-            args!(task_id),
-        ) {
-            let aid = a["id"].as_i64().unwrap_or(0);
+        for cid in self.db.all("select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','working','needs','idle') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
+            self.drop_task(cid);
+        }
+        let mut aids: Vec<i64> = self.db.all("select id from agents where task_id=?", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
+        if let Some(aid) = task["agent_id"].as_i64().filter(|&id| id > 0 && !aids.contains(&id)) { aids.push(aid); }
+        for aid in aids {
             self.kill_running(aid);
-            self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), aid));
+            self.release_all(aid);
+            self.nudges.lock().unwrap().remove(&aid);
+            self.rechecked.lock().unwrap().remove(&aid);
+            self.db.run("update agents set status='idle', updated=? where id=? and task_id=?", args!(now(), aid, task_id));
         }
         self.bump();
     }
@@ -887,6 +892,7 @@ impl Hive {
             );
             self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task));
             self.advance_or_set_agent_status(agent, "done");
+            self.release_all(agent);
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
@@ -909,6 +915,7 @@ impl Hive {
                 "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
                 args!(why, need, prog, now(), task),
             );
+            ops::save_clarification(self, task, &why, &need, &e["options"]);
             self.advance_or_set_agent_status(agent, "idle");
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));

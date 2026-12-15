@@ -498,6 +498,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     }
                 }
                 task["device"] = json!(task_device_label(task, &nodes));
+                if s(&task["status"]) == "needs" { task["clarify"] = ops::open_clarify_for(hive, task["id"].as_i64().unwrap_or(0)); }
                 task["context_inject"] = task["context_inject"]
                     .as_str()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -568,9 +569,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 10000", args!(tid, after))
             };
-            for row in &mut log { hive_protocol::compact_log_row(row); }
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]);
             let subagents = task_subagents(hive, task.as_ref(), &log, &nodes);
+            let tail = req.q("tail").parse::<usize>().ok().unwrap_or(if after == 0 && req.q("all") != "1" { 250 } else { usize::MAX });
+            if log.len() > tail { log.drain(..log.len() - tail); }
+            for row in &mut log { hive_protocol::compact_log_row(row); }
             Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"log":log}))
         }
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),
@@ -603,6 +606,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
         ("POST", ["api", "tasks", _, "message"]) => ok_or(hive.message_task(id(2), 0, &s(&b["text"]), "owner").map(|()| json!({"ok":true})), 409),
+        ("POST", ["api", "tasks", _, "clarify"]) => ok_or(ops::answer_clarification(hive, id(2), &b), 400),
         ("POST", ["api", "tasks", _, "progress"]) => {
             let tid = id(2);
             let Some(row) = hive.db.get("select agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
@@ -770,9 +774,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 "exposure" => { ops::record_rule_exposures(hive, &ids); if !mids.is_empty() { crate::memory::record_exposures(&hive.db, &mids); } }
                 _ => { ops::record_rule_telemetry(hive, &ids, passed); if !mids.is_empty() { crate::memory::record_exposures(&hive.db, &mids); } }
             }
-            ops::record_context_inject(hive, tid, aid, &trigger, &ids, &s(&b["note"]));
+            ops::record_telemetry_event(hive, tid, aid, &trigger, if kind.is_empty() { "shown" } else { &kind }, &ids, &mids, &s(&b["note"]));
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
+        ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),

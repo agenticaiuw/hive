@@ -776,6 +776,29 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     let rec_v = ops::task_receipt(&hive, tel_tid);
     assert_eq!((&rec_v["checks_passed"], &rec_v["checks_failed"], &rec_v["diff_stat"]), (&json!(1), &json!(1), &json!("+12 -3 across 1 file")));
     assert_eq!(rec_v["context_inject"]["note"], "matched prompt");
+    // Bi-directional GET /api/telemetry/usage returns shown & ack history with task_id, session_title, trigger, kind, and note for both rules and memories.
+    let _ = crate::memory::save_profile_with_origin(&hive.db, "pref_bi", "Keep UI clean", &json!({"category":"operating_style"}));
+    let mid = hive.db.get("select id from memory where key='pref_bi'", &[]).unwrap()["id"].as_i64().unwrap();
+    let _ = handle(&hive, req("POST", "/api/rules/telemetry", &[], &[("authorization", &auth)], &json!({"rule_ids":[trule],"memory_ids":[mid],"kind":"ack","passed":true,"trigger":"end_turn","task_id":tel_tid,"note":"guided fix"}).to_string().into_bytes(), "127.0.0.1"));
+    let r_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","rule"),("id",&trule.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let m_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","memory"),("id",&mid.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(r_use["events"].as_array().unwrap().len(), 2);
+    assert_eq!((&r_use["events"][0]["kind"], &r_use["events"][0]["task_id"], &r_use["events"][0]["session_title"], &r_use["events"][0]["note"]), (&json!("ack"), &json!(tel_tid), &json!("Verify proof"), &json!("guided fix")));
+    assert_eq!((&m_use["events"][0]["kind"], &m_use["events"][0]["task_id"], &m_use["events"][0]["trigger"]), (&json!("ack"), &json!(tel_tid), &json!("end_turn")));
+    // Proactive clarification workflow: end(done=false, options) exposes 1-click clarify cards, POST /api/tasks/:id/clarify logs trajectory, compounds preference memory, and resumes the task.
+    let cl_end = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/end"), &[], &[("authorization", &auth)], &json!({"done":false,"why":"Two valid UI layouts","need":"Where should the drawer live?","options":[{"label":"Collapsible pill","detail":"Quiet until opened","recommended":true,"preference_key":"drawer_layout","preference_value":"Prefer quiet collapsible pills over persistent sidebars"},{"label":"Always-open banner","detail":"Visible immediately","recommended":false}]}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(cl_end.status, 200);
+    let cl_state: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let cl_task = cl_state["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tel_tid).unwrap();
+    assert_eq!(cl_task["clarify"]["options"].as_array().unwrap().len(), 2);
+    assert_eq!(cl_task["clarify"]["options"][0]["recommended"], true);
+    let cl_ans = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/clarify"), &[], &[("authorization", &auth)], &json!({"option_index":0,"choice":"Collapsible pill"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(cl_ans.status, 200);
+    let cl_ans_v: Value = serde_json::from_slice(&cl_ans.body).unwrap();
+    assert_eq!((&cl_ans_v["ok"], &cl_ans_v["saved_preference"]), (&json!(true), &json!(true)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tel_tid)).unwrap()["status"]), "working");
+    assert!(hive.db.get("select value from memory where tier='profile' and key='drawer_layout'", &[]).is_some_and(|r| s(&r["value"]).contains("collapsible pills")));
+    assert!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{tel_tid}"))).is_some_and(|r| s(&r["status"]) == "resolved"));
     let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
     assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
     // Reactive A2A long-poll inbox (?task=<id>&wait=5) wakes immediately when another session calls POST /api/tasks/:id/message.

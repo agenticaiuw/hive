@@ -890,4 +890,35 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let q_after = hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(q_tid)).unwrap();
     assert_eq!(s(&q_after["status"]), "working", "overdue queued /goal task with agent_id must flip to working on tick()");
     assert!(s(&q_after["need"]).is_empty(), "overdue queued /goal task must clear (at:...) need on resume");
+    // Dropped task must cascade to active child subagents and ignore non-owner revival messages (e.g. late orchestrator replies).
+    let d_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','audit','{}','direct','')", &[]);
+    let d_parent = hive.add_task(d_req, &json!({"title":"Parent Audit","quote":"audit","nodes":["vm"],"status":"working"}));
+    let dc_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','wave',?,'direct','')", args!(json!({"parent_task_id": d_parent}).to_string()));
+    let d_child = hive.add_task(dc_req, &json!({"title":"Child Wave","quote":"wave","nodes":["vm"],"status":"working"}));
+    let d_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Audit','working',1,1)", args!(d_parent));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(d_aid, d_parent));
+    hive.drop_task(d_parent);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(d_parent)).unwrap()["status"]), "dropped");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(d_child)).unwrap()["status"]), "dropped", "dropping parent must cascade to active child tasks");
+    hive.message_task(d_parent, 0, "Late orchestrator check", "orchestrator").unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(d_parent)).unwrap()["status"]), "dropped", "non-owner messages must never revive a dropped task");
+    hive.message_task(d_parent, 0, "Resume it", "owner").unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(d_parent)).unwrap()["status"]), "working", "explicit owner message may still revive a dropped task");
+    // Background mac_screenshot must release Mac input lock after the call so it never starves mac_take_over or other agents.
+    hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-bg','mac','Mac','[{\"name\":\"mac_screenshot\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"lock\":\"input\"}]',?)", args!(now()));
+    let _ = hive.run_tool("mac_screenshot", &json!({"app":"Photos"}), d_aid, d_parent);
+    assert!(!hive.locks.lock().unwrap().contains_key("mac-bg input"), "transient mac_screenshot must release mac input lock after call");
+    // Approving a permission card must trigger a reactive inbox wakeup event for external sessions and wake paused workers; external_idle must release Mac input locks.
+    let ext_tid = hive.add_task(0, &json!({"title":"Ext approval test","mode":"external","agent":"antigravity:apr-sess"}));
+    let ext_aid = hive.db.get("select agent_id from tasks where id=?", args!(ext_tid)).unwrap()["agent_id"].as_i64().unwrap();
+    let apr = ops::create_approval(&hive, (ext_tid, ext_aid), ("mac_take_over", "take_over"), ("Need mouse", "5m", "ph-1"), ("", ""));
+    ops::decide_approval(&hive, &s(&apr["id"]), &json!({"action":"approve"})).unwrap();
+    let inbox = hive.db.all("select text from messages where to_agent=? and kind='inbox' and seen=0", args!(ext_aid));
+    assert!(inbox.iter().any(|m| s(&m["text"]).contains("[approval]") && s(&m["text"]).contains("APPROVED")), "decide_approval must trigger reactive inbox event for external session");
+    hive.locks.lock().unwrap().insert("mac-bg input".into(), (ext_aid, now() - 500));
+    hive.external_idle(ext_aid);
+    let hb = hive.wait_until(3000, || hive.db.get("select id from calls where tool='mac_hand_back' and node='mac-bg' and agent_id=?", args!(ext_aid))).expect("external_idle must dispatch mac_hand_back");
+    hive.db.run("update calls set status='done', result='{}' where id=?", args!(hb["id"].clone()));
+    hive.bump();
+    assert!(hive.wait_until(3000, || (!hive.locks.lock().unwrap().contains_key("mac-bg input")).then_some(())).is_some(), "external_idle must release Mac input lock after hand_back");
 }

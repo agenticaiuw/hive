@@ -247,13 +247,12 @@ impl StreamParser {
                                 let msg = s(&st["message"]).trim().to_string();
                                 out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":subagent_status(&s(&st["status"])),"prompt":prompt,"summary":short(&msg, 360)}).to_string()));
                             }
-                        } else {
+                        } else if !(it["receiver_thread_ids"].as_array().or_else(|| it["receiverThreadIds"].as_array()).is_none_or(|a| a.is_empty()) && (tool == "wait" || iid.starts_with("item_"))) {
                             let ids: Vec<String> = it["receiver_thread_ids"].as_array().or_else(|| it["receiverThreadIds"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                             let st = if tool == "close_agent" { "done" } else if is_done && !matches!(tool.as_str(), "spawn_agent" | "send_input" | "send_message") { subagent_status(&s(&it["status"])) } else { "working" };
                             let nick = ["nickname", "agent_nickname", "receiver_agent_nickname"].iter().map(|k| s(&it[*k])).find(|v| !v.is_empty()).unwrap_or_default();
                             for tid in if ids.is_empty() { vec![if iid.is_empty() { "subagent".into() } else { iid }] } else { ids } {
-                                let name = label(&tid, &nick);
-                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":st,"prompt":prompt,"summary":""}).to_string()));
+                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":label(&tid, &nick),"status":st,"prompt":prompt,"summary":""}).to_string()));
                             }
                         }
                     }

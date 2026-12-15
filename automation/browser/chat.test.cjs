@@ -77,4 +77,18 @@ test('Knowledge Base renders 6 operational categories without boilerplate subtit
   assert.ok(htmlOp.includes('5 acks · 12 shown'));
   const htmlHabits = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'habits_prefs', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
   assert.ok(htmlHabits.includes('4 shown') && !htmlHabits.includes('0 acks'));
+  // Clickable bi-directional usage history + Ambient Manager Decision Inbox / Undo / Research Backing.
+  const { usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml } = await load();
+  const uHtml = usageHistoryHtml([{ kind: 'ack', task_id: 42, session_title: 'Build feature', trigger: 'end_turn', note: 'guided fix', at: 1000 }], false, 2000, () => '1s', esc);
+  assert.ok(uHtml.includes('Build feature') && uHtml.includes('openChat(42)') && uHtml.includes('Open session'));
+  const health = { rules: { active: 10, archived: 2 }, memories: { active: 25, archived: 4 }, open_decisions: [{ id: 7, title: 'Port conflict', scope: '', data: { summary: '8080 vs 9000', recommendation: 'keep_newer' } }], archived: { rules: [{ id: 3, text: 'Old rule' }], memories: [], objects: [] }, research_backing: [{ area: 'Active Acknowledgments', summary: 'Counts active acks.', sources: ['MemRL (2025)'] }] };
+  assert.ok(managerBtnHtml(health).includes('Manager · 1'));
+  const mHtml = knowledgeManagerHtml(health, true, 'research', false, x => x, esc);
+  assert.ok(mHtml.includes('Port conflict') && mHtml.includes('resolveDecision(7') && mHtml.includes('MemRL (2025)'));
+  const aHtml = knowledgeManagerHtml(health, true, 'archived', false, x => x, esc);
+  assert.ok(aHtml.includes("restoreArchived('rule',3)"));
+  // Proactive 1-click clarification cards.
+  const { clarifyNeedsHtml } = await load();
+  const cHtml = clarifyNeedsHtml({ id: 9, clarify: { options: [{ label: 'Quiet drawer', detail: 'Collapsed', recommended: true }, { label: 'Inline banner', detail: 'Always visible', recommended: false }] } }, 'Choose UI placement', esc);
+  assert.ok(cHtml.includes('★ Quiet drawer') && cHtml.includes('answerClarify(9,0)') && cHtml.includes('answerClarify(9,1)'));
 });

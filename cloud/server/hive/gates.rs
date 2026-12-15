@@ -144,23 +144,18 @@ impl Hive {
             t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
         let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
+        let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
         if !mem_hits.is_empty() {
-            let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
             crate::memory::record_exposures(&self.db, &mids);
             t += "\nRelevant memory (cite `[M<id>]` or call `memory(action='ack')` ONLY when it genuinely guided your decision):\n";
-            for m in &mem_hits {
-                t += &format_memory_hit(m);
-            }
+            for m in &mem_hits { t += &format_memory_hit(m); }
         }
         let (ss_count, ss_text) = active_session_state(self, &nodes, &site, &app, &folder, &proj);
-        if ss_count > 0 {
-            t += &format!("\nActive session constraints (`session_state`):\n{ss_text}");
-        }
-        let tid = task["id"].as_i64().unwrap_or(0);
-        let aid = task["agent_id"].as_i64().unwrap_or(0);
-        if tid > 0 || !rule_ids.is_empty() {
+        if ss_count > 0 { t += &format!("\nActive session constraints (`session_state`):\n{ss_text}"); }
+        let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
+        if tid > 0 || !rule_ids.is_empty() || !mids.is_empty() {
             let note = format!("rules:{}, memory:{}, session_state:{ss_count}", rule_ids.len(), mem_hits.len());
-            ops::record_context_inject(self, tid, aid, "task_start", &rule_ids, &note);
+            ops::record_telemetry_event(self, tid, aid, "task_start", "shown", &rule_ids, &mids, &note);
         }
         if nodes.iter().any(|n| n == "browser") {
             let mut hosts: Vec<String> =
@@ -301,10 +296,11 @@ impl Hive {
             if !hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low)) { continue; }
             let rid = r["id"].as_i64().unwrap_or(0);
             match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
-                Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); }
+                Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
                 Err(err) => {
                     self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
                     ops::record_rule_acks(self, &[rid], false);
+                    ops::record_telemetry_event(self, task, agent, "check_cmd", "fail", &[rid], &[], cmd.trim());
                     return Err(("check_cmd failed", format!("Rule R{rid} check_cmd (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(cmd.trim(), 80))));
                 }
             }
@@ -327,6 +323,9 @@ impl Hive {
         let outcome_txt = s(&end["outcome"]);
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
+        if !cited_rules.is_empty() || !cited_mems.is_empty() {
+            ops::record_telemetry_event(self, task, agent, "end_turn", "ack", &cited_rules, &cited_mems, &short(&outcome_txt, 240));
+        }
         if !cited_rules.is_empty() {
             ops::record_rule_acks(self, &cited_rules, true);
             self.log(agent, task, 0, "cite", &format!("Acknowledged rules: {}", cited_rules.iter().map(|id| format!("[R{id}]")).collect::<Vec<_>>().join(", ")));
@@ -538,7 +537,7 @@ impl Hive {
                 if is_goal {
                     if let Some(wait_secs) = Self::parse_quota_reset_secs(&why, now()) {
                         let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
-                        self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=?",
+                        self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
                             args!(why.clone(), format!("Auto-resuming in {mins}m after quota reset (at:{resume_at})"), format!("[queued] Quota limit reached — auto-resuming in {mins}m"), now(), task));
                         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
                         self.log(agent, task, 0, "hive", &format!("Quota limit reached ({why}). Goal mode scheduled auto-resume in {mins}m."));
@@ -551,7 +550,7 @@ impl Hive {
                             let wait_secs = (n.min(5) as u64) * 120;
                             let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
                             if low.contains("request blocked") || n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
-                            self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=?",
+                            self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
                                 args!(why.clone(), format!("Transient provider stream drop — auto-retrying in {mins}m (at:{resume_at})"), format!("[queued] Provider stream dropped — retrying in {mins}m"), now(), task));
                             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
                             self.log(agent, task, 0, "hive", &format!("Transient stream error ({why}). Goal mode retrying in {mins}m (attempt {n}/12)."));
@@ -578,7 +577,7 @@ impl Hive {
 
     fn mark_needs(&self, agent: i64, task: i64, why: &str, need: &str) {
         self.db.run(
-            "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
+            "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
             args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
         );
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));

@@ -647,6 +647,14 @@ struct Composer: View {
                     if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
                         Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
                     }
+                    if !t.clarifyOptions.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(t.clarifyOptions) { opt in
+                                Button(opt.recommended ? "★ \(opt.label)" : opt.label) { s.answerClarification(task: t.id, option: opt) }
+                                    .buttonStyle(Pill(primary: opt.recommended)).help(opt.detail.isEmpty ? opt.label : opt.detail)
+                            }
+                        }.padding(.top, 4)
+                    }
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
             }

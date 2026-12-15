@@ -20,6 +20,7 @@ private func hiveTriggerLabel(_ raw: String) -> String {
     case let s: return s.replacingOccurrences(of: "_", with: " ")
     }
 }
+struct ClarifyOption: Identifiable, Equatable { var id: Int { index }; let index: Int; let label, detail: String; let recommended: Bool }
 struct TaskItem: Identifiable, Equatable {
     let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
     var sessionTitle = ""
@@ -29,6 +30,7 @@ struct TaskItem: Identifiable, Equatable {
     var agentId = 0, agentRole = "", agentKind = "", agentName = "", provider = "", agentModel = "", agentEffort = ""
     var toolCalls = 0, toolErrors = 0, tokens = 0
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
+    var clarifyOptions: [ClarifyOption] = []
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = parts.first else { return "" }
@@ -290,7 +292,7 @@ struct RuleItem: Identifiable, Equatable {
 }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable {
-    let id: Int; let section, key, value, group: String; let origin: DataOrigin
+    let id: Int; var memId = 0; let section, key, value, group: String; let origin: DataOrigin
     var category = ""; var exposures = 0; var acks = 0
     static let categories: Set<String> = ["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"]
     var domain: String {
@@ -298,6 +300,34 @@ struct Fact: Identifiable, Equatable {
         if section == "Playbooks" { return "playbooks" }
         let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return Self.categories.contains(c) ? c : "habits_prefs"
+    }
+}
+struct UsageEvent: Identifiable, Equatable {
+    let id: String; let at: Int64; let taskId: Int; let sessionTitle, project, trigger, kind, note: String
+    static func parse(_ r: [String: Any], idx: Int) -> UsageEvent {
+        let at = (r["at"] as? NSNumber)?.int64Value ?? 0, tid = (r["task_id"] as? NSNumber)?.intValue ?? 0
+        return UsageEvent(id: "\(at)-\(tid)-\(idx)", at: at, taskId: tid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "")
+    }
+}
+struct ManagerDecision: Identifiable, Equatable { let id: Int; let title, scope, summary, recommendation: String; let urgent: Bool }
+struct ArchivedItem: Identifiable, Equatable { var id: String { "\(kind):\(itemId)" }; let kind: String; let itemId: Int; let title: String }
+struct ResearchBackingItem: Identifiable, Equatable { var id: String { area }; let area, summary: String; let sources: [String] }
+struct KnowledgeHealth: Equatable {
+    let activeRules, archivedRules, activeMemories, archivedMemories: Int
+    let decisions: [ManagerDecision]; let archived: [ArchivedItem]; let research: [ResearchBackingItem]
+    static func parse(_ d: [String: Any]) -> KnowledgeHealth {
+        let rr = d["rules"] as? [String: Any] ?? [:], mm = d["memories"] as? [String: Any] ?? [:], arch = d["archived"] as? [String: Any] ?? [:]
+        let num = { (o: [String: Any], k: String) in (o[k] as? NSNumber)?.intValue ?? 0 }
+        let decs = (d["open_decisions"] as? [[String: Any]] ?? []).compactMap { o -> ManagerDecision? in
+            let id = num(o, "id"); guard id > 0 else { return nil }; let dat = o["data"] as? [String: Any] ?? [:]
+            return ManagerDecision(id: id, title: o["title"] as? String ?? "", scope: o["scope"] as? String ?? "", summary: dat["summary"] as? String ?? "", recommendation: dat["recommendation"] as? String ?? "", urgent: (dat["urgent"] as? Bool) ?? false)
+        }
+        var items: [ArchivedItem] = []
+        for r in (arch["rules"] as? [[String: Any]] ?? []).prefix(12) { let id = num(r, "id"); if id > 0 { items.append(ArchivedItem(kind: "rule", itemId: id, title: "R\(id): \(r["text"] as? String ?? "")")) } }
+        for m in (arch["memories"] as? [[String: Any]] ?? []).prefix(15) { let id = num(m, "id"); if id > 0 { items.append(ArchivedItem(kind: "memory", itemId: id, title: "\((m["key"] as? String ?? "").replacingOccurrences(of: "_", with: " ")): \(m["value"] as? String ?? "")")) } }
+        for o in (arch["objects"] as? [[String: Any]] ?? []).prefix(10) { let id = num(o, "id"); if id > 0 { items.append(ArchivedItem(kind: "object", itemId: id, title: "\(o["kind"] as? String ?? "item"): \(o["title"] as? String ?? "#\(id)")")) } }
+        let res = (d["research_backing"] as? [[String: Any]] ?? []).map { ResearchBackingItem(area: $0["area"] as? String ?? "", summary: $0["summary"] as? String ?? "", sources: $0["sources"] as? [String] ?? []) }
+        return KnowledgeHealth(activeRules: num(rr, "active"), archivedRules: num(rr, "archived"), activeMemories: num(mm, "active"), archivedMemories: num(mm, "archived"), decisions: decs, archived: items, research: res)
     }
 }
 struct SavedCredential: Identifiable, Equatable {

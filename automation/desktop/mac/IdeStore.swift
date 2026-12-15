@@ -116,6 +116,10 @@ final class IdeStore: ObservableObject {
     @Published var ruleCheck = ""
     @Published var auditPlan: CodebaseAuditPlan? = nil
     @Published var loadingAuditPlan = false
+    @Published var knowledgeHealth: KnowledgeHealth? = nil
+    @Published var runningConsolidation = false
+    @Published var usageCache: [String: [UsageEvent]] = [:]
+    @Published var usageLoading: Set<String> = []
     // Whether Hive Server answers (from /api/state and the daemon's ~/.config/hive/status.json), and macOS permission resets.
     @Published var serverOnline = true
     @Published var connectionError = ""
@@ -388,7 +392,10 @@ final class IdeStore: ObservableObject {
                             checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
                             diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                             contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "",
-                            contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0
+                            contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
+                            clarifyOptions: ((r["clarify"] as? [String: Any])?["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in
+                                let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
+                            }
                         )
                     }
                     if next != tasks { tasks = next }
@@ -447,7 +454,7 @@ final class IdeStore: ObservableObject {
                         let key: String = text("key")?.replacingOccurrences(of: "_", with: " ") ?? text("name") ?? text("title") ?? text("host") ?? ""
                         let value: String = text("value") ?? text("steps") ?? ["relation", "email", "phone", "org", "notes"].compactMap(text).joined(separator: " · ")
                         let grp: String = sec == "contacts" ? (text("org") ?? text("relation") ?? "Other") : (sec == "playbooks" ? (text("host") ?? "") : "")
-                        next.append(Fact(id: next.count, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any]),
+                        next.append(Fact(id: next.count, memId: (r["id"] as? NSNumber)?.intValue ?? 0, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any]),
                                          category: text("category") ?? "", exposures: (r["exposures"] as? NSNumber)?.intValue ?? 0, acks: (r["acks"] as? NSNumber)?.intValue ?? 0))
                     }
                 }
@@ -459,6 +466,10 @@ final class IdeStore: ObservableObject {
                     let next = rows.map(SavedCredential.init)
                     if next != credentials { credentials = next }
                 }
+            }
+            if page == .rules || page == .knowledge, let h = await api("GET", "/api/knowledge/health") as? [String: Any] {
+                let parsed = KnowledgeHealth.parse(h)
+                if parsed != knowledgeHealth { knowledgeHealth = parsed }
             }
             if page == .accounts { applyAccounts(await api("GET", "/api/accounts")) }
             if models.isEmpty || providers.allSatisfy({ $0.defaultModel.isEmpty }) { refreshProviders() }
