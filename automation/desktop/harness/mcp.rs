@@ -631,6 +631,7 @@ mod tests {
         assert!(init.to_string().contains("add_task") && init["result"]["capabilities"]["resources"].is_object());
         let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
         assert_eq!(tlist.len(), 13);
+        assert!(tlist.iter().all(|t| t["icons"].as_array().is_some_and(|ic| !ic.is_empty())), "every MCP tool must carry Hive icons");
         let status_meta = &tlist.iter().find(|t| t["name"] == "task_status").unwrap()["_meta"];
         assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
         assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
@@ -645,10 +646,11 @@ mod tests {
         assert_eq!(Session::new("antigravity", "/work/my app".into()).name, Session::new("antigravity", "/work/my app".into()).name);
         let rlist = send(json!({"id":20,"method":"resources/list"}));
         assert_eq!(rlist["result"]["resources"][0]["uri"], MCP_TASKS_URI);
+        assert!(rlist["result"]["resources"][0]["icons"].as_array().is_some_and(|ic| !ic.is_empty()));
         let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":MCP_TASKS_URI}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
-        assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("ui/initialize"));
-        assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("hive-stage"));
+        let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out"));
         let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix","quote":"fix"}}}));
         assert!(add_raw["result"]["isError"] == false && add_raw["result"].get("structuredContent").is_none());
         let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));

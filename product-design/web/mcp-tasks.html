@@ -105,7 +105,7 @@ button:disabled{opacity:.45;cursor:default}
 <div id="err" class="err" hidden></div>
 <script>
 const $=id=>document.getElementById(id);
-let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[],sessions:[]},showDone=false,busy=false,pane='tasks',userPickedPane=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},wsUnsaved=null,wsTimer=0;
+let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[],sessions:[]},showDone=false,listBusy=false,pane='tasks',userPickedPane=false,userPickedSession=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},viewReqKey='',viewLoadedKey='',tasksSig='',wsUnsaved=null,wsTimer=0;
 /*HIVE_KIT_VIZ*/
 const flushWsState=()=>{clearTimeout(wsTimer);if(wsUnsaved&&activeView.task){const p=wsUnsaved;wsUnsaved=null;callPanel({action:'view_state',task:activeView.task,payload:p},true);}};
 window.hive={
@@ -137,8 +137,9 @@ window.hive={
   point:()=>{},
   viz,
 };
-function mountView(v){
+function mountView(v,reqKey=''){
   if(!v||!v.html)return;
+  if(reqKey)viewLoadedKey=reqKey;
   if(activeView.task===v.task&&activeView.rev===v.rev&&activeView.html===v.html)return;
   activeView={task:v.task,rev:v.rev||0,html:v.html,state:v.state||{}};
   window.hive.state=Object.assign({},v.state||{});
@@ -151,9 +152,13 @@ function mountView(v){
 }
 
 function post(msg){window.parent.postMessage(msg,'*');}
-function rpc(method,params){
+function rpc(method,params,ms=12000){
   const id=++seq;
-  return new Promise((res,rej)=>{pending.set(id,{res,rej});post({jsonrpc:'2.0',id,method,params});});
+  return new Promise((res,rej)=>{
+    const t=setTimeout(()=>{if(pending.delete(id))rej(new Error('Request timed out'));},ms);
+    pending.set(id,{res:v=>{clearTimeout(t);res(v);},rej:e=>{clearTimeout(t);rej(e);}});
+    post({jsonrpc:'2.0',id,method,params});
+  });
 }
 function applyContext(ctx){
   if(!ctx)return;
@@ -171,7 +176,7 @@ function rowHtml(t){
   const done=t.status==='done';
   const det=detailOf(t);
   return `<div class="item ${esc(t.status)}">
-    <button class="chk" data-done="${t.id}" ${done||busy?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
+    <button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
     <div class="body">
       <div class="top"><span class="title">${esc(t.title)}</span>${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>
       ${det?`<div class="meta">${esc(det)}</div>`:''}
@@ -184,6 +189,27 @@ function setPane(p,explicit=false){
   pane=p;$('tab-tasks').classList.toggle('on',p==='tasks');$('tab-ws').classList.toggle('on',p==='ws');
   $('tasks-pane').hidden=p!=='tasks';$('ws-pane').hidden=p!=='ws';notifySize();
 }
+function paintDoneList(){
+  const done=state.tasks.filter(t=>t.status==='done');
+  $('done-btn').hidden=!done.length;
+  $('done-btn').textContent=`${showDone?'▾':'▸'} ${done.length} completed`;
+  $('done').hidden=!showDone||!done.length;
+  $('done').innerHTML=showDone?done.map(rowHtml).join(''):'';
+  notifySize();
+}
+async function ensureView(viewTask){
+  if(!viewTask)return;
+  const key=`${viewTask.id}:${viewTask.view_rev||0}`;
+  if(viewLoadedKey===key||viewReqKey===key)return;
+  viewReqKey=key;
+  try{
+    const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:{action:'view',task:viewTask.id,session:userPickedSession?state.session:'',folder:state.folder}});
+    const sc=r&&r.structuredContent;
+    if(sc&&sc.view&&sc.view.html)mountView(sc.view,key);
+    else viewLoadedKey=key;
+  }catch(_){viewLoadedKey=key;}
+  finally{if(viewReqKey===key)viewReqKey='';}
+}
 function render(next){
   if(next&&typeof next==='object'){
     if(next.session)state.session=next.session;
@@ -192,7 +218,7 @@ function render(next){
     if(Array.isArray(next.tasks))state.tasks=next.tasks;
     if(Array.isArray(next.sessions))state.sessions=next.sessions;
     if(next.defaultPane&&!userPickedPane)setPane(next.defaultPane,false);
-    if(next.view)mountView(next.view);
+    if(next.view&&next.view.html)mountView(next.view,`${next.view.task||0}:${next.view.rev||0}`);
   }
   const open=state.tasks.filter(t=>t.status!=='done'&&t.status!=='dropped');
   const done=state.tasks.filter(t=>t.status==='done');
@@ -200,7 +226,7 @@ function render(next){
   $('wdot').hidden=!viewTask;
   if(viewTask){
     if(!userPickedPane)setPane('ws',false);
-    if(activeView.task!==viewTask.id||activeView.rev!==(viewTask.view_rev||0))callPanel({action:'view',task:viewTask.id},true);
+    ensureView(viewTask);
   }else if(pane==='ws'&&!activeView.html){
     $('ws-stage').innerHTML='<div class="empty">No live Workspace published for this session yet. Switch sessions above or ask the agent to publish one.</div>';
   }
@@ -211,25 +237,32 @@ function render(next){
     opts.push({key,label:(s.project?`${s.project} · `:'')+(s.title||`#${s.id}`).slice(0,32)});
   }
   $('sess-pick').hidden=opts.length<2;
-  if(opts.length>=2)$('sess-pick').innerHTML=opts.map(o=>`<option value="${esc(o.key)}"${o.key===state.session?' selected':''}>${esc(o.label)}</option>`).join('');
+  if(opts.length>=2){
+    const pickHtml=opts.map(o=>`<option value="${esc(o.key)}"${o.key===state.session?' selected':''}>${esc(o.label)}</option>`).join('');
+    if($('sess-pick').innerHTML!==pickHtml)$('sess-pick').innerHTML=pickHtml;
+  }
   $('cnt').hidden=!open.length; $('cnt').textContent=String(open.length);
   $('proj').hidden=!state.project||opts.length>=2; $('proj').textContent=state.project||'';
-  $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
-  $('done-btn').hidden=!done.length;
-  $('done-btn').textContent=`${showDone?'▾':'▸'} ${done.length} completed`;
-  $('done').hidden=!showDone||!done.length;
-  $('done').innerHTML=showDone?done.map(rowHtml).join(''):'';
-  notifySize();
+  const sig=JSON.stringify([state.session,showDone,open.map(t=>[t.id,t.status,t.title,t.progress,t.why,t.need,t.has_view]),done.map(t=>[t.id,t.title,t.outcome])]);
+  if(sig!==tasksSig){
+    tasksSig=sig;
+    $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
+    paintDoneList();
+  }
 }
 function setErr(m){$('err').hidden=!m;$('err').textContent=m||'';notifySize();}
 async function callPanel(args,silent=false){
-  busy=true;if(!silent){$('ref').disabled=true;setErr('');}
+  const isList=!args||args.action==='list';
+  if(isList&&listBusy&&silent)return;
+  if(isList)listBusy=true;
+  if(!silent){$('ref').disabled=true;setErr('');}
   try{
-    const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:Object.assign({session:state.session,folder:state.folder},args)});
+    const base={session:userPickedSession?state.session:'',folder:state.folder};
+    const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:Object.assign(base,args)});
     if(r&&r.structuredContent)render(r.structuredContent);
     if(!silent&&r&&r.isError)setErr(r.content&&r.content[0]&&r.content[0].text||'Action failed');
   }catch(e){if(!silent)setErr(String(e&&e.message||e));}
-  finally{busy=false;$('ref').disabled=false;render();}
+  finally{if(isList)listBusy=false;if(!silent)$('ref').disabled=false;}
 }
 let lastH=0,lastW=0;
 function notifySize(){
@@ -251,16 +284,16 @@ window.addEventListener('message',ev=>{
 });
 $('open').onclick=ev=>{
   const v=ev.target.closest('button[data-view]');
-  if(v){setPane('ws',true);callPanel({action:'view',task:Number(v.dataset.view)});return;}
+  if(v){setPane('ws',true);viewLoadedKey='';callPanel({action:'view',task:Number(v.dataset.view)});return;}
   const b=ev.target.closest('button[data-done]');
   if(b&&!b.disabled)callPanel({action:'done',task:Number(b.dataset.done)});
 };
 $('tab-tasks').onclick=()=>setPane('tasks',true);
 $('tab-ws').onclick=()=>setPane('ws',true);
-$('sess-pick').onchange=ev=>{state.session=ev.target.value;activeView={task:0,rev:-1,html:'',state:{}};callPanel({action:'list',session:state.session});};
+$('sess-pick').onchange=ev=>{userPickedSession=true;state.session=ev.target.value;activeView={task:0,rev:-1,html:'',state:{}};viewLoadedKey='';viewReqKey='';tasksSig='';callPanel({action:'list',session:state.session});};
 $('open-app').onclick=()=>{const tid=activeView.task||(state.tasks.find(t=>t.status!=='done'&&t.status!=='dropped')||state.tasks[0]||{}).id||0;callPanel({action:'open_app',task:tid},true);};
-$('done-btn').onclick=()=>{showDone=!showDone;render();};
-$('ref').onclick=()=>callPanel({action:'list'});
+$('done-btn').onclick=()=>{showDone=!showDone;tasksSig='';paintDoneList();};
+$('ref').onclick=()=>{viewLoadedKey='';tasksSig='';callPanel({action:'list'});};
 $('add').onsubmit=ev=>{
   ev.preventDefault();
   const title=$('inp').value.trim(); if(!title)return;
@@ -275,8 +308,8 @@ new ResizeObserver(notifySize).observe(document.body);
     applyContext(init&&init.hostContext);
     post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}});
     render();
-    if(!state.tasks.length)callPanel({action:'list'});
-    setInterval(()=>{if(!busy&&!document.hidden)callPanel({action:'list'},true);},3000);
+    callPanel({action:'list'});
+    setInterval(()=>{if(!listBusy&&!document.hidden)callPanel({action:'list'},true);},3000);
   }catch(e){setErr('Connect failed: '+(e&&e.message||e));}
 })();
 </script>

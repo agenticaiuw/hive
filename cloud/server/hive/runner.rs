@@ -232,21 +232,28 @@ impl StreamParser {
                     }
                     "collab_agent_tool_call" | "collabToolCall" | "collab_tool_call" => {
                         let (tool, prompt, iid) = (s(&it["tool"]), short(s(&it["prompt"]).trim(), 320), s(&it["id"]));
-                        let mut label = |tid: &str| self.subagents.entry(tid.into()).or_insert_with(|| {
-                            let p = prompt.lines().next().unwrap_or("").trim();
-                            if !p.is_empty() { short(p, 72) } else { format!("Subagent {}", short(tid, 12)) }
-                        }).clone();
+                        let mut label = |tid: &str, nick: &str| {
+                            let cur = self.subagents.entry(tid.into()).or_insert_with(|| {
+                                let p = prompt.lines().next().unwrap_or("").trim();
+                                if !nick.is_empty() { nick.into() } else if !p.is_empty() { short(p, 72) } else { format!("Subagent {}", short(tid, 12)) }
+                            });
+                            if !nick.is_empty() && cur.starts_with("Subagent ") { *cur = nick.into(); }
+                            cur.clone()
+                        };
                         if let Some(states) = it["agents_states"].as_object().or_else(|| it["agentsStates"].as_object()).filter(|m| !m.is_empty()) {
                             for (tid, st) in states {
-                                let name = label(tid);
-                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":subagent_status(&s(&st["status"])),"prompt":prompt,"summary":short(s(&st["message"]).trim(), 360)}).to_string()));
+                                let nick = ["nickname", "agent_nickname", "name"].iter().map(|k| s(&st[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+                                let name = label(tid, &nick);
+                                let msg = s(&st["message"]).trim().to_string();
+                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":subagent_status(&s(&st["status"])),"prompt":prompt,"summary":short(&msg, 360)}).to_string()));
                             }
                         } else {
                             let ids: Vec<String> = it["receiver_thread_ids"].as_array().or_else(|| it["receiverThreadIds"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                             let st = if tool == "close_agent" { "done" } else if is_done && !matches!(tool.as_str(), "spawn_agent" | "send_input" | "send_message") { subagent_status(&s(&it["status"])) } else { "working" };
+                            let nick = ["nickname", "agent_nickname", "receiver_agent_nickname"].iter().map(|k| s(&it[*k])).find(|v| !v.is_empty()).unwrap_or_default();
                             for tid in if ids.is_empty() { vec![if iid.is_empty() { "subagent".into() } else { iid }] } else { ids } {
-                                let name = label(&tid);
-                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":st,"prompt":prompt,"summary":short(&s(&it["status"]), 120)}).to_string()));
+                                let name = label(&tid, &nick);
+                                out.push(Ev::Log("subagent", json!({"id":tid,"tool":tool,"name":name,"status":st,"prompt":prompt,"summary":""}).to_string()));
                             }
                         }
                     }

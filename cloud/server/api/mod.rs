@@ -1136,6 +1136,72 @@ fn codex_homes(hive: &Hive) -> Vec<std::path::PathBuf> {
     dirs.into_iter().filter(|d| d.is_dir() && seen.insert(d.clone())).collect()
 }
 
+fn is_generic_sub_summary(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "" | "completed" | "inprogress" | "in_progress" | "running" | "working" | "done" | "pending" | "closed")
+}
+
+fn subagent_tail_activity(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 { return String::new(); }
+    let start = len.saturating_sub(32_768);
+    if f.seek(SeekFrom::Start(start)).is_err() { return String::new(); }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() { return String::new(); }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let payload = if v["payload"].is_object() { &v["payload"] } else { &v };
+        if let Some(t) = payload["type"].as_str() {
+            if t == "function_call" || t == "custom_tool_call" {
+                let raw = s(&payload["name"]);
+                let name = raw.strip_prefix("mcp__hive__").unwrap_or(&raw);
+                let args = s(&payload["arguments"]);
+                let inp = s(&payload["input"]);
+                let body = if !args.is_empty() { &args } else { &inp };
+                let hint = if name == "exec" || name == "exec_command" || name == "shell_command" {
+                    let low = body.to_ascii_lowercase();
+                    if low.contains("browser_") { "Inspecting browser tabs & sites" }
+                    else if low.contains("type_password") { "Checking saved vault logins" }
+                    else if low.contains("mac_apple") || low.contains("\"mail\"") || low.contains("mail") { "Reading Mail, Calendar & Contacts" }
+                    else if low.contains("\"notes\"") { "Reading Apple Notes" }
+                    else if low.contains("messages") || low.contains("line") { "Inspecting messaging apps" }
+                    else if low.contains("memory") { "Updating Knowledge Base memory" }
+                    else if low.contains("objects") { "Updating structured Knowledge Base" }
+                    else if low.contains("git ") || low.contains("gh ") { "Scanning git repos & GitHub" }
+                    else { "Running command" }
+                } else if !name.is_empty() {
+                    return format!("Using {}", name.replace('_', " "));
+                } else { "" };
+                if !hint.is_empty() { return hint.into(); }
+            }
+            if t == "agent_message" || (t == "message" && s(&payload["role"]) == "assistant") {
+                let msg = payload["message"].as_str().map(str::to_string).unwrap_or_else(|| {
+                    payload["content"].as_array().into_iter().flatten()
+                        .filter_map(|c| c["text"].as_str())
+                        .collect::<Vec<_>>().join(" ")
+                });
+                let clean = msg.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{')).unwrap_or("");
+                if !clean.is_empty() { return hive_protocol::short(clean, 140); }
+            }
+        }
+        if v["type"] == "assistant" {
+            for b in v["message"]["content"].as_array().into_iter().flatten().rev() {
+                if b["type"] == "tool_use" {
+                    let n = s(&b["name"]);
+                    if !n.is_empty() { return format!("Using {}", n.strip_prefix("mcp__hive__").unwrap_or(&n).replace('_', " ")); }
+                }
+                if b["type"] == "text" {
+                    let clean = s(&b["text"]).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+                    if !clean.is_empty() { return hive_protocol::short(&clean, 140); }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn codex_subagents_in(codex_dir: &std::path::Path, parent: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
     let mut dbs: Vec<_> = std::fs::read_dir(codex_dir).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("state_") && n.ends_with(".sqlite"))).collect();
@@ -1145,10 +1211,14 @@ pub(crate) fn codex_subagents_in(codex_dir: &std::path::Path, parent: &str, devi
     let Ok(mut stmt) = conn.prepare("WITH RECURSIVE sub(cid,d) AS (SELECT child_thread_id,1 FROM thread_spawn_edges WHERE parent_thread_id=?1 UNION SELECT e.child_thread_id,s.d+1 FROM thread_spawn_edges e JOIN sub s ON e.parent_thread_id=s.cid WHERE s.d<4) SELECT t.id,coalesce(t.agent_nickname,''),coalesce(t.agent_role,''),coalesce(t.title,''),coalesce(t.first_user_message,''),coalesce(t.preview,''),coalesce(t.model,''),coalesce(t.reasoning_effort,''),coalesce(t.updated_at_ms,t.updated_at*1000,0),coalesce(t.rollout_path,''),coalesce((SELECT status FROM thread_spawn_edges WHERE child_thread_id=t.id LIMIT 1),'') FROM threads t WHERE t.id IN (SELECT cid FROM sub) OR (t.id!=?1 AND instr(coalesce(t.source,''),?1)>0) ORDER BY coalesce(t.updated_at_ms,t.updated_at*1000,0) DESC LIMIT 32") else { return vec![] };
     let Ok(rows) = stmt.query_map([parent], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,i64>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?))) else { return vec![] };
     rows.flatten().map(|(id, nick, role, title, first, prev, model, eff, updated, rp, edge)| {
-        let name = if !nick.is_empty() && !role.is_empty() { format!("{nick} · {role}") } else if !nick.is_empty() { nick } else if !title.is_empty() { hive_protocol::short(&title, 72) } else if !first.is_empty() { hive_protocol::short(first.lines().next().unwrap_or(&first), 72) } else { format!("Subagent {}", hive_protocol::short(&id, 10)) };
+        let role_clean = if matches!(role.trim(), "" | "default") { "" } else { role.trim() };
+        let name = if !nick.is_empty() && !role_clean.is_empty() { format!("{nick} · {role_clean}") } else if !nick.is_empty() { nick } else if !title.is_empty() { hive_protocol::short(&title, 72) } else if !first.is_empty() && !first.starts_with("You are a Hive worker") { hive_protocol::short(first.lines().next().unwrap_or(&first), 72) } else { format!("Subagent {}", hive_protocol::short(&id, 10)) };
         let st = if !working || edge == "closed" || now() - updated >= 180_000 { "done" } else { "working" };
         let path = std::path::PathBuf::from(&rp);
-        (json!({"id":id,"kind":"inner","task_id":0,"name":name,"status":st,"model":model,"effort":eff,"has_history":!rp.is_empty() && path.is_file(),"prompt":hive_protocol::short(first.trim(),240),"summary":hive_protocol::short(prev.trim(),240),"device":device,"updated":updated}), path)
+        let live = if path.is_file() { subagent_tail_activity(&path) } else { String::new() };
+        let sum = if !live.is_empty() { live.clone() } else if !is_generic_sub_summary(&prev) { hive_protocol::short(prev.trim(), 200) } else if !title.is_empty() && !title.starts_with("You are a Hive worker") { hive_protocol::short(title.trim(), 160) } else { String::new() };
+        let prompt_clean = if first.trim().starts_with("You are a Hive worker") { String::new() } else { hive_protocol::short(first.trim(), 240) };
+        (json!({"id":id,"kind":"inner","task_id":0,"name":name,"status":st,"model":model,"effort":eff,"has_history":!rp.is_empty() && path.is_file(),"prompt":prompt_clean,"summary":sum,"activity":live,"device":device,"updated":updated}), path)
     }).collect()
 }
 
@@ -1159,7 +1229,8 @@ fn claude_subagents_in(home: &std::path::Path, sid: &str, device: &str, working:
             let p = ent.path();
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()).filter(|_| p.extension().and_then(|e| e.to_str()) == Some("jsonl")) else { continue };
             let updated = p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-            out.push((json!({"id":stem,"kind":"inner","task_id":0,"name":stem,"status":if working && now()-updated<120_000 {"working"} else {"done"},"model":"","effort":"","has_history":true,"prompt":"","summary":"","device":device,"updated":updated}), p));
+            let live = subagent_tail_activity(&p);
+            out.push((json!({"id":stem,"kind":"inner","task_id":0,"name":stem,"status":if working && now()-updated<120_000 {"working"} else {"done"},"model":"","effort":"","has_history":true,"prompt":"","summary":live,"activity":live,"device":device,"updated":updated}), p));
         }
     }
     out
@@ -1171,7 +1242,19 @@ fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Val
     let mut upsert = |e: Value| {
         let k = s(&e["id"]); if k.is_empty() { return; }
         if let Some(&i) = idx.get(&k) {
-            for f in ["status","summary","model","effort"] { if !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
+            let new_name = s(&e["name"]);
+            let cur_name = s(&list[i]["name"]);
+            if !new_name.is_empty() && !new_name.starts_with("Subagent ") && (cur_name.is_empty() || cur_name.starts_with("Subagent ")) {
+                list[i]["name"] = json!(new_name);
+            }
+            for f in ["status","model","effort"] { if !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
+            let new_act = s(&e["activity"]);
+            if !is_generic_sub_summary(&new_act) { list[i]["activity"] = json!(new_act); }
+            let new_sum = s(&e["summary"]);
+            if !is_generic_sub_summary(&new_sum) { list[i]["summary"] = json!(new_sum); }
+            else if is_generic_sub_summary(&s(&list[i]["summary"])) && !is_generic_sub_summary(&s(&list[i]["activity"])) {
+                list[i]["summary"] = list[i]["activity"].clone();
+            }
             if !s(&e["prompt"]).is_empty() && s(&list[i]["prompt"]).is_empty() { list[i]["prompt"] = e["prompt"].clone(); }
             if e["has_history"] == true { list[i]["has_history"] = json!(true); }
             if e["updated"].as_i64().unwrap_or(0) > list[i]["updated"].as_i64().unwrap_or(0) { list[i]["updated"] = e["updated"].clone(); }
@@ -1180,7 +1263,9 @@ fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Val
     for r in log.iter().filter(|r| s(&r["who"]) == "subagent") {
         let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
         let k = if s(&v["id"]).is_empty() { format!("s-{}", r["id"]) } else { s(&v["id"]) };
-        upsert(json!({"id":k,"kind":"inner","task_id":0,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":if s(&v["status"]).is_empty() {"working".into()} else {s(&v["status"])},"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":s(&v["summary"]),"device":device,"updated":r["at"].as_i64().unwrap_or(0)}));
+        let sum = s(&v["summary"]);
+        let clean_sum = if is_generic_sub_summary(&sum) { String::new() } else { sum };
+        upsert(json!({"id":k,"kind":"inner","task_id":0,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":if s(&v["status"]).is_empty() {"working".into()} else {s(&v["status"])},"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":r["at"].as_i64().unwrap_or(0)}));
     }
     if let Some(t) = task {
         let (thread, kind, working) = (s(&t["agent_thread"]), s(&t["agent_kind"]), s(&t["status"]) == "working");

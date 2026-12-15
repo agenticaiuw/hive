@@ -150,8 +150,12 @@ pub fn hive_icons() -> Value {
     ])
 }
 
+pub fn hive_tool_icons() -> Value {
+    json!([{"src": "https://raw.githubusercontent.com/agenticaiuw/hive/main/product-design/icon.png", "mimeType": "image/png", "sizes": ["180x180"]}])
+}
+
 pub fn tool_with_meta(name: &str, description: &str, props: Value, required: &[&str], meta: Option<Value>) -> Value {
-    let mut t = json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
+    let mut t = json!({"name":name,"description":description,"icons":hive_tool_icons(),"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}});
     if let Some(m) = meta {
         t["_meta"] = m;
     }
@@ -653,7 +657,7 @@ pub mod mcp {
             "ping" => ok(json!({})),
             "tools/list" => ok(json!({"tools":tools()})),
             "resources/list" if !resources.is_empty() => {
-                let list: Vec<Value> = resources.iter().map(|r| json!({"uri":r.uri,"name":r.name,"mimeType":r.mime,"_meta":r.meta})).collect();
+                let list: Vec<Value> = resources.iter().map(|r| json!({"uri":r.uri,"name":r.name,"mimeType":r.mime,"icons":crate::hive_icons(),"_meta":r.meta})).collect();
                 ok(json!({"resources":list}))
             }
             "resources/read" if !resources.is_empty() => {
@@ -695,7 +699,7 @@ pub mod mcp {
                 (&json!("2025-06-18"), &json!("use it well"))
             );
             assert_eq!(init["result"]["serverInfo"]["icons"][0]["mimeType"], "image/svg+xml");
-            assert!(crate::tool("add_task", "d", json!({}), &[])["icons"].is_null());
+            assert_eq!(crate::tool("add_task", "d", json!({}), &[])["icons"][0]["mimeType"], "image/png");
             assert_eq!(
                 a(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}})).unwrap()["result"]
                     ["protocolVersion"],

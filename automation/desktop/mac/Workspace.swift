@@ -173,22 +173,23 @@ struct SubagentsBar: View {
     @ObservedObject var s: IdeStore
     var body: some View {
         if !s.subagents.isEmpty {
+            let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
             VStack(alignment: .leading, spacing: 6) {
                 SectionLabel(text: "Subagents", count: s.subagents.count).padding(.leading, -6)
                 Card {
                     ForEach(Array(s.subagents.enumerated()), id: \.element.id) { i, sub in
                         if i > 0 { Hair() }
+                        let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ") : ""
+                        let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
                                     if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
-                                    let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
-                                    if !spec.isEmpty { Tag(text: spec) }
-                                    if !sub.device.isEmpty { Tag(text: sub.device) }
+                                    if !diffSpec.isEmpty { Tag(text: diffSpec) }
+                                    if !diffDev.isEmpty { Tag(text: diffDev) }
                                 }
-                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
-                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
+                                if !sub.liveLine.isEmpty { Text(sub.liveLine).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
                             }
                             Spacer(minLength: 6)
                             Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
@@ -205,6 +206,7 @@ struct SubagentsRail: View {
     @Binding var open: Bool
     @State private var openedSteps: Set<Int> = []
     var body: some View {
+        let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
         VStack(spacing: 0) {
             if let sub = s.inspectedSubagent {
                 HStack(spacing: 8) {
@@ -221,8 +223,6 @@ struct SubagentsRail: View {
                 HStack(spacing: 6) {
                     Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(14, .semibold)).lineLimit(1)
                     if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
-                    let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
-                    if !spec.isEmpty { Tag(text: spec).lineLimit(1) }
                     Spacer(minLength: 0)
                 }.padding(.horizontal, 14).padding(.bottom, 10)
                 Hair()
@@ -240,29 +240,27 @@ struct SubagentsRail: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(s.subagents) { sub in
-                            VStack(alignment: .leading, spacing: 7) {
+                            let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ") : ""
+                            let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 6) {
                                     Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .semibold)).lineLimit(1)
                                     if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
                                     Spacer(minLength: 0)
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                 }
-                                let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
-                                if !spec.isEmpty || !sub.device.isEmpty {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        if !spec.isEmpty { Tag(text: spec).lineLimit(1) }
-                                        if !sub.device.isEmpty { Tag(text: sub.device).lineLimit(1).truncationMode(.middle) }
+                                Text(sub.liveLine.isEmpty ? (sub.status == "done" ? "Finished — click to inspect history" : "Working…") : sub.liveLine)
+                                    .font(inter(12)).foregroundStyle(sub.liveLine.isEmpty ? Ink.faint : Ink.muted).lineLimit(3)
+                                if !diffSpec.isEmpty || !diffDev.isEmpty {
+                                    HStack(spacing: 4) {
+                                        if !diffSpec.isEmpty { Tag(text: diffSpec).lineLimit(1) }
+                                        if !diffDev.isEmpty { Tag(text: diffDev).lineLimit(1).truncationMode(.middle) }
                                     }
                                 }
-                                let info = sub.summary.isEmpty ? sub.prompt : sub.summary
-                                if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(3) }
-                                HStack(spacing: 6) {
-                                    Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
-                                    Spacer(minLength: 0)
-                                }.padding(.top, 2)
                             }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
                                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                                 .contentShape(RoundedRectangle(cornerRadius: 12))
-                                .onTapGesture { s.openSubagentHistory(sub) }
+                                .onTapGesture { s.openSubagentHistory(sub) }.handCursor()
                         }
                     }.padding(12)
                 }

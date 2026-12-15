@@ -123,16 +123,24 @@ struct ApprovalItem: Identifiable, Equatable {
     var rescue: Bool { tool == "human_rescue" }
 }
 struct SubagentItem: Identifiable, Equatable {
-    let id, kind, name, status, prompt, summary, device, model, effort: String
+    let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
         id = s("id"); kind = s("kind"); name = s("name"); status = s("status")
-        prompt = s("prompt"); summary = s("summary"); device = s("device")
+        prompt = s("prompt"); summary = s("summary"); activity = s("activity"); device = s("device")
         model = s("model"); effort = s("effort")
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
+    }
+    var liveLine: String {
+        let generic: Set<String> = ["", "completed", "inprogress", "in_progress", "running", "working", "done", "pending", "closed"]
+        for cand in [activity, summary, prompt] {
+            let t = cand.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !generic.contains(t.lowercased()) { return t }
+        }
+        return ""
     }
 }
 struct DataOrigin: Equatable {
