@@ -1404,7 +1404,7 @@ mod tests {
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
         let pa = personal_audit_plan_for("total");
         let pap = personal_audit_prompt(&pa);
-        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Deep (~3–6 hr)") && pap.contains("Adversarial Blind-Spot Critic") && pap.contains("Uncurated Cognitive Artifacts") && pap.contains("STRICT REDACTION") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Deep (~3–6 hr)"));
+        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("ZERO SCREEN TAKEOVER") && pap.contains("NEVER invent ad-hoc object kinds") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Deep (~3–6 hr)") && pap.contains("Adversarial Blind-Spot Critic") && pap.contains("Uncurated Cognitive Artifacts") && pap.contains("STRICT REDACTION") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Background-only"));
         assert_eq!(extract_memory_citations("Used [M14] and [m3] ([M14])"), vec![14, 3]);
         assert!(is_negative_guardrail("Never force-push main") && is_negative_guardrail("Do not use paid API keys") && !is_negative_guardrail("Prefer Safari as main browser"));
         let pa_excl = json!({"depth": "total", "exclude": ["photos", "public_web"]});
@@ -1416,9 +1416,9 @@ mod tests {
         assert_eq!(personal_audit_depth_id("quick"), "thorough");
         assert_eq!(personal_audit_depth_id("standard"), "thorough");
         assert_eq!(personal_audit_depth_id("deep"), "total");
-        assert!(eval_personal_audit_depth_gap("total", 0, 20, 10, &["photos".into()]).is_some());
-        assert!(eval_personal_audit_depth_gap("total", 7, 450, 230, &[]).is_none());
-        assert!(eval_personal_audit_depth_gap("thorough", 1, 70, 40, &[]).is_none());
+        assert!(eval_personal_audit_depth_gap("total", 0, 20, &["photos".into()]).is_some());
+        assert!(eval_personal_audit_depth_gap("total", 7, 350, &[]).is_none());
+        assert!(eval_personal_audit_depth_gap("thorough", 1, 60, &[]).is_none());
         let projs = vec![("hive".into(), "/Users/you/hive".into()), ("omni_codec".into(), "/Users/you/omni_codec".into())];
         let aliases = vec![("/Users/you/image_compression".into(), "/Users/you/omni_codec".into())];
         assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/you/hive");

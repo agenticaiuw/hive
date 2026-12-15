@@ -546,6 +546,7 @@ impl Hive {
             let mut p = hive_protocol::rules::personal_audit_plan_for(depth);
             if b["personal_audit"]["exclude"].is_array() { p["exclude"] = b["personal_audit"]["exclude"].clone(); }
             if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
+            if b["personal_audit"]["allow_screen"].as_bool() == Some(true) { p["allow_screen"] = json!(true); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
             p["depth"] = json!(depth);
             Some(p)

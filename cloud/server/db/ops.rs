@@ -1189,16 +1189,16 @@ pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &
     let (lim, k, sc, st, q) = (limit.clamp(1, 200), kind.trim(), clean_object_scope(scope), status.trim(), query.trim());
     let rows = if !q.is_empty() {
         let fts = crate::memory::fts_query(q, true);
-        if fts.is_empty() { vec![] } else { hive.db.all("select o.* from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and (?2='' or lower(o.kind)=lower(?2)) and (?3='' or lower(o.scope)=lower(?3)) and (?4='' or lower(o.status)=lower(?4)) order by bm25(objects_fts), o.updated desc limit ?5", args!(fts, k, sc, st, lim)) }
+        if fts.is_empty() { vec![] } else { hive.db.all("select o.* from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and (?2='' or lower(o.kind)=lower(?2)) and (?3='' or lower(o.scope)=lower(?3)) and ((?4='' and o.status not in ('deleted','archived')) or ?4='all' or lower(o.status)=lower(?4)) order by bm25(objects_fts), o.updated desc limit ?5", args!(fts, k, sc, st, lim)) }
     } else {
-        hive.db.all("select * from objects where (?1='' or lower(kind)=lower(?1)) and (?2='' or lower(scope)=lower(?2)) and (?3='' or lower(status)=lower(?3)) order by updated desc, id desc limit ?4", args!(k, sc, st, lim))
+        hive.db.all("select * from objects where (?1='' or lower(kind)=lower(?1)) and (?2='' or lower(scope)=lower(?2)) and ((?3='' and status not in ('deleted','archived')) or ?3='all' or lower(status)=lower(?3)) order by updated desc, id desc limit ?4", args!(k, sc, st, lim))
     };
     rows.into_iter().map(hydrate_object).collect()
 }
 
 pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
     hive.db.all(
-        "select kind, count(*) as count, max(updated) as updated from objects where status!='deleted' group by kind order by updated desc limit 50",
+        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow') group by kind order by updated desc limit 50",
         &[],
     )
 }

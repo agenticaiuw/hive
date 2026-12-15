@@ -432,20 +432,15 @@ impl Hive {
             }) {
             return None;
         }
-        let started_at = row["at"].as_i64().unwrap_or(0);
         let waves_done = self.db.get("select count(*) as n from log where task_id=? and who='gate' and text like 'audit depth wave%'", args!(task))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
         let log_actions = self.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','subagent')", args!(task))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
         let call_actions = self.db.get("select count(*) as n from calls where agent_id=? or agent_id in (select id from agents where task_id=?)", args!(agent, task))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let mem_saved = self.db.get("select count(*) as n from memory where updated>=?", args!(started_at))
-            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let obj_saved = self.db.get("select count(*) as n from objects where updated>=? and kind not in ('note','transcript','nudge','life_pulse','manager_decision')", args!(started_at))
-            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
         let excluded: Vec<String> = ctx["personal_audit_exclude"].as_array().into_iter().flatten()
             .filter_map(|v| v.as_str().map(str::to_string)).collect();
-        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, mem_saved + obj_saved, &excluded)
+        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, &excluded)
     }
 
     fn goal_nudge_cap(&self, task: i64) -> usize {
@@ -453,7 +448,7 @@ impl Hive {
         let depth = self.db.get("select context from requests where id=?", args!(rid))
             .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
             .map(|c| s(&c["personal_audit_depth"])).unwrap_or_default();
-        if depth.trim().is_empty() { 12 } else { hive_protocol::rules::personal_audit_depth_targets(&depth).4 }
+        if depth.trim().is_empty() { 12 } else { hive_protocol::rules::personal_audit_depth_targets(&depth).3 }
     }
 
     pub(super) fn is_goal_task(&self, task: i64) -> bool {
