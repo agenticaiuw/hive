@@ -177,8 +177,72 @@ pub fn give_back() {
 pub fn handed() -> bool {
     check_handed().is_ok()
 }
+pub fn list_apps() -> String {
+    let mut running = Vec::new();
+    if let Ok(wins) = windows("") {
+        for (_, d) in wins {
+            let owner = d.split("'s window").next().unwrap_or(&d).trim().to_string();
+            if !owner.is_empty() && !running.iter().any(|x: &String| x.eq_ignore_ascii_case(&owner)) {
+                running.push(owner);
+            }
+        }
+    }
+    let mut installed = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_default();
+    for dir in ["/Applications", "/System/Applications", &format!("{home}/Applications")] {
+        for ent in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("app") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if !installed.iter().any(|x: &String| x.eq_ignore_ascii_case(stem)) {
+                        installed.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    installed.sort_by_key(|s| s.to_ascii_lowercase());
+    format!(
+        "Open windows ({}): {}\nInstalled apps ({}): {}",
+        running.len(),
+        if running.is_empty() { "(none)".into() } else { running.join(", ") },
+        installed.len(),
+        installed.join(", ")
+    )
+}
+
+fn ensure_app_windows(app: &str) -> Result<Vec<(Target, String)>, String> {
+    if let Ok(found) = windows(app) {
+        return Ok(found);
+    }
+    let name = app.trim();
+    if name.is_empty() {
+        return Err("Give an app name to open (call mac_input(action=\"list_apps\") to see installed apps).".into());
+    }
+    let st = Command::new("open").args(["-g", "-a", name]).stdout(Stdio::null()).stderr(Stdio::piped()).output();
+    if let Ok(o) = &st {
+        if !o.status.success() {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return Err(if err.is_empty() { format!("Could not open app '{name}'.") } else { err });
+        }
+    }
+    for _ in 0..12 {
+        pause(250);
+        if let Ok(found) = windows(name) {
+            return Ok(found);
+        }
+    }
+    Err(format!("{name} opened in the background but has no visible window yet."))
+}
+
+pub fn open_app(app: &str) -> Result<String, String> {
+    let wins = ensure_app_windows(app)?;
+    let first = wins.first().map(|(_, d)| d.as_str()).unwrap_or(app);
+    Ok(format!("Opened in background: {first}. Call mac_input(action=\"read\", app=\"{}\") or mac_screenshot(app=\"{}\") to inspect.", app.trim(), app.trim()))
+}
+
 pub fn find_app_target(app: &str) -> Result<(AppTarget, String), String> {
-    windows(app)?
+    ensure_app_windows(app)?
         .into_iter()
         .find_map(|(t, d)| match t {
             Target::App(a) => Some((a, d)),
@@ -562,10 +626,10 @@ fn windows(app: &str) -> Result<Vec<(Target, String)>, String> {
             })
             .collect();
     wins.sort_by_key(|w| (w.1.is_empty(), w.3));
-    let exact = wins.iter().any(|w| w.0.to_lowercase() == want);
+    let exact = !want.is_empty() && wins.iter().any(|w| w.0.to_lowercase() == want);
     let found: Vec<_> = wins
         .iter()
-        .filter(|w| if exact { w.0.to_lowercase() == want } else { w.0.to_lowercase().contains(&want) })
+        .filter(|w| want.is_empty() || if exact { w.0.to_lowercase() == want } else { w.0.to_lowercase().contains(&want) })
         .map(|(o, title, t, _)| (*t, if title.is_empty() { o.clone() } else { format!("{o}'s window \"{title}\"") }))
         .collect();
     if found.is_empty() {
@@ -579,7 +643,7 @@ pub fn screenshot(app: &str) -> Result<Value, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't prepare screenshot dir: {e}"))?;
     let file = dir.join(format!("hive-shot-{}.jpg", std::process::id()));
     let p = file.to_string_lossy().into_owned();
-    let tries = if app.trim().is_empty() { vec![(Target::Mac, String::new())] } else { windows(app)? };
+    let tries = if app.trim().is_empty() { vec![(Target::Mac, String::new())] } else { ensure_app_windows(app)? };
     let mut failed = Vec::new();
     let (t, what, width) = tries
         .into_iter()
@@ -956,7 +1020,7 @@ mod ax {
     static CACHE: Mutex<UiCache> = Mutex::new(UiCache { target: None, elems: Vec::new() });
 
     fn walk(el: &CfRef, depth: usize, visited: &mut usize, out: &mut Vec<CachedElem>) {
-        if depth > 16 || *visited >= 1500 || out.len() >= MAX_ITEMS {
+        if depth > 28 || *visited >= 3000 || out.len() >= MAX_ITEMS {
             return;
         }
         *visited += 1;
@@ -1020,7 +1084,7 @@ mod ax {
             ch = attr_children(el.ptr(), "AXChildren");
         }
         for c in &ch {
-            if *visited >= 1500 || out.len() >= MAX_ITEMS {
+            if *visited >= 3000 || out.len() >= MAX_ITEMS {
                 break;
             }
             walk(c, depth + 1, visited, out);
@@ -1256,5 +1320,11 @@ mod control_tests {
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("The owner took back Mac control"));
         assert!(!handed());
+    }
+
+    #[test]
+    fn lists_installed_mac_apps() {
+        let out = list_apps();
+        assert!(out.contains("Installed apps (") && out.contains("Safari"));
     }
 }

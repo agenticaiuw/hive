@@ -847,6 +847,18 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
     assert!(s(&parow["quote"]).contains("DEEP / EXHAUSTIVE") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
     assert!(s(&parow["view_html"]).contains("Personal Knowledge Audit") && parow["view_rev"].as_i64() == Some(1));
+    // Normal direct sessions also inherit connected device kinds (browser/mac/phone) by default so agents can open & use apps out of the box.
+    let ds = hive.start_direct_session(&json!({"prompt": "Check LINE and Safari"})).unwrap();
+    let dsnodes = s(&hive.db.get("select nodes from tasks where id=?", args!(ds["id"].clone())).unwrap()["nodes"]);
+    assert!(dsnodes.contains("browser") && dsnodes.contains("mac") && dsnodes.contains("phone"), "direct nodes={dsnodes}");
+    // External MCP device(action="call") is NOT blocked by require_node even when the external task only listed ["mac"].
+    let ext_req = hive.db.run("insert into requests(at,node,agent,text) values(1,'mac','antigravity:s1','hi')", &[]);
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:s1','idle',1,1)", &[]);
+    let ext_tid = hive.add_task(ext_req, &json!({"title":"Ext","nodes":["mac"],"mode":"external"}));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(ext_aid, ext_tid));
+    hive.db.run("update nodes set tools='[{\"name\":\"browser_tabs\"}]', seen=0 where id='b1'", &[]);
+    let err = hive.call_device_tool("browser_tabs", &json!({}), "antigravity:s1").unwrap_err();
+    assert!(err.contains("offline") && !err.contains("not granted node"), "external device call must bypass require_node: {err}");
     // Non-verify typo failure clears on next succeeding command, while verify failure stays sticky until verified.
     hive.record_evidence(91, false, "cat /tmp/missing.", Some("cat /tmp/missing.: No such file".into()));
     hive.record_evidence(91, false, "cat /tmp/real.txt", None);

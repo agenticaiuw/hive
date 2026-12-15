@@ -414,6 +414,30 @@ pub fn press_ui(index: usize) -> Result<String, String> {
     Ok(format!("Clicked [{index}] {} {:?} at ({cx:.0}, {cy:.0}).", elem.role, elem.label))
 }
 
+pub fn list_apps() -> String {
+    let out = powershell("Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    format!("Open windows: {}", if out.is_empty() { "(none)".into() } else { out })
+}
+
+pub fn open_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() {
+        return Err("Give an app name or executable to open.".into());
+    }
+    let out = powershell("Start-Process -FilePath $env:HIVE_APP")
+        .env("HIVE_APP", name)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Opened {name}."))
+}
+
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     let (hwnd, rid, elem) = cached_win(index)?;
     if !rid.is_empty() {

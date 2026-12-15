@@ -123,7 +123,7 @@ impl Hive {
         let (aid, tid) = ops::resolve_session_agent(self, sname)
             .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
-        let (ok, text, images) = self.run_tool(name, args, aid, tid);
+        let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
         let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
         if hand_back || (!had_dev_lock && name != "mac_take_over") {
             self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
@@ -292,6 +292,17 @@ impl Hive {
         agent: i64,
         task: i64,
     ) -> (bool, String, Vec<String>) {
+        self.run_tool_opts(name, a, agent, task, true)
+    }
+
+    fn run_tool_opts(
+        self: &Arc<Self>,
+        name: &str,
+        a: &Value,
+        agent: i64,
+        task: i64,
+        check_node: bool,
+    ) -> (bool, String, Vec<String>) {
         let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
         let rec = |st: &str, out: &str| {
             self.log(
@@ -305,7 +316,7 @@ impl Hive {
         };
         rec("inProgress", "");
         let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
-        match self.tool_inner(name, a, agent, task).and_then(|v| {
+        match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| {
             if v["error"].is_null() {
                 Ok(v)
             } else {
@@ -466,7 +477,12 @@ impl Hive {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_inner(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
+        self.tool_inner_opts(name, a, agent, task, true)
+    }
+
+    fn tool_inner_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let loop_sig = crate::api::hash(&format!("{name}:{a}"));
         self.check_loop_breaker(agent, &loop_sig)?;
         if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
@@ -480,12 +496,12 @@ impl Hive {
                 }
             }
         }
-        let res = self.tool_dispatch(name, a, agent, task);
+        let res = self.tool_dispatch(name, a, agent, task, check_node);
         self.record_loop_call(agent, loop_sig, res.is_ok());
         res
     }
 
-    fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
+    fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
         match name {
             "inspect" => {
@@ -498,7 +514,9 @@ impl Hive {
                     .map(|v| json!(v.to_string()));
             }
             "browser_devices" => {
-                self.require_node(task, "browser")?;
+                if check_node {
+                    self.require_node(task, "browser")?;
+                }
                 return Ok(json!(serde_json::to_string(&self.db.all("select id, coalesce(display_name,name) as name, seen from nodes where kind='browser' order by seen desc", &[])).unwrap()));
             }
             "handoff" => {
@@ -602,7 +620,7 @@ impl Hive {
                 for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] {
                     args[k] = json!(v);
                 }
-                let r = self.tool_inner(target, &args, agent, task)?;
+                let r = self.tool_inner_opts(target, &args, agent, task, check_node)?;
                 return Ok(if r["error"].is_null() {
                     json!(format!(
                         "Typed saved {kind} for {} with {tool}.",
@@ -623,7 +641,9 @@ impl Hive {
                 return Ok(json!(format!("Saved as R{rid}.")));
             }
             "page_code" => {
-                self.require_node(task, "browser")?;
+                if check_node {
+                    self.require_node(task, "browser")?;
+                }
                 return ops::set_page_code(self, a["rule"].as_i64().unwrap_or(0), &s(&a["css"]), &s(&a["js"]))
                     .map(|m| json!(m));
             }
@@ -678,11 +698,15 @@ impl Hive {
                 .find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).map(|t| (n.clone(), t)))
         }
         .ok_or(format!("Hive has no tool called {name}"))?;
-        self.require_node(task, &s(&node["kind"]))?;
+        if check_node {
+            self.require_node(task, &s(&node["kind"]))?;
+        }
         if node["name"] == "Safari on iPhone" {
             self.take_lock(&format!("{PHONE_ID} touch"), agent)?;
         }
-        let mac_input = node["kind"] == "mac"
+        let read_only_ui = matches!(name, "mac_input" | "windows_input")
+            && matches!(s(&a["action"]).as_str(), "read" | "list_apps");
+        let mac_input = !read_only_ui && node["kind"] == "mac"
             && matches!(
                 name,
                 "mac_screenshot"
@@ -696,7 +720,7 @@ impl Hive {
                     | "mac_type_password"
                     | "mac_authenticate"
             );
-        if let Some(lock) = if mac_input { Some("input") } else { decl["lock"].as_str() } {
+        if let Some(lock) = if read_only_ui { None } else if mac_input { Some("input") } else { decl["lock"].as_str() } {
             self.take_lock(&format!("{} {lock}", s(&node["id"])), agent)?;
         }
         let mut args = if matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password") {

@@ -382,14 +382,14 @@ mod common {
         };
         shot["lock"] = json!("input");
         let acts = if cfg!(target_os = "macos") {
-            "read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
+            "list_apps|open|read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
         } else {
-            "read|press|set_value|click|drag|scroll|type|key"
+            "list_apps|open|read|press|set_value|click|drag|scroll|type|key"
         };
         let mut input = tool(
             &format!("{k}_input"),
-            &format!("Drive UI/input on {on}: {acts} (keys e.g. {}).", os::KEYS),
-            json!({"action":s(acts),"app":s("App"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
+            &format!("Inspect & drive apps/UI on {on}: {acts}. `open` and `read(app=...)` auto-launch apps in the background without stealing focus (keys e.g. {}).", os::KEYS),
+            json!({"action":s(acts),"app":s("App name, e.g. LINE, Messages, Contacts, Mail, Safari"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
             &["action"],
         );
         input["lock"] = json!("input");
@@ -441,6 +441,8 @@ mod common {
         let op = if op == "input" { st("action") } else { op };
         match op {
             "screenshot" => os::screenshot(st("app")),
+            "list_apps" => done(&os::list_apps()),
+            "open" => done(&os::open_app(st("app"))?),
             "read" => done(&os::read_ui(st("app"), st("query"))?),
             "press" => done(&os::press_ui(a["index"].as_u64().ok_or("press requires index")? as usize)?),
             "set_value" => {
