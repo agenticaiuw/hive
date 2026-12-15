@@ -538,6 +538,7 @@ final class IdeStore: ObservableObject {
                 got = resp["log"] as? [[String: Any]]
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
                 if selectedChat == tid && subs != subagents { subagents = subs }
+                if selectedChat == tid && inspectedSubagent != nil { refreshInspectedSubagent() }
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
                    let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
                     tasks[idx].tokens = tok

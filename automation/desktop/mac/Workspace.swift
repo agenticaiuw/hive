@@ -190,7 +190,6 @@ struct SubagentsBar: View {
                             }
                             Spacer(minLength: 6)
                             Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
-                            if sub.kind != "child_task" { Button("Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill()) }
                         }.padding(.horizontal, 14).padding(.vertical, 10)
                     }
                 }
@@ -212,6 +211,8 @@ struct SubagentsRail: View {
                             .foregroundStyle(Ink.muted).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
+                    Button { s.refreshInspectedSubagent() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 12)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
+                        .buttonStyle(HandPlain()).handCursor().help("Refresh subagent history")
                     Button { open = false } label: { Image(systemName: "sidebar.right").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
                         .buttonStyle(HandPlain()).handCursor().help("Collapse subagents")
                 }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -254,11 +255,12 @@ struct SubagentsRail: View {
                                 if !info.isEmpty { Text(info).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(3) }
                                 HStack(spacing: 6) {
                                     Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
-                                    if sub.kind != "child_task" { Button("Check in") { s.checkInSubagent(sub) }.buttonStyle(Pill()) }
                                     Spacer(minLength: 0)
                                 }.padding(.top, 2)
                             }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
                                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                                .contentShape(RoundedRectangle(cornerRadius: 12))
+                                .onTapGesture { s.openSubagentHistory(sub) }
                         }
                     }.padding(12)
                 }
@@ -290,15 +292,22 @@ struct SubagentHistoryBody: View {
                 if !sub.summary.isEmpty { Text(sub.summary).font(inter(12.5)).foregroundStyle(Ink.text).multilineTextAlignment(.center) }
             }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(rows) { row in
-                        switch row {
-                        case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
-                        case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(rows) { row in
+                            switch row {
+                            case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                            case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                            }
                         }
-                    }
-                }.padding(14)
+                        Color.clear.frame(height: 1).id("sub-bottom")
+                    }.padding(14)
+                }
+                .onAppear { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: sub.id) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: s.subagentLog.last?.id) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: s.subagentLog.count) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
             }
         }
     }
@@ -316,6 +325,7 @@ struct SubagentHistorySheet: View {
                 let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
                 if !spec.isEmpty { Tag(text: spec) }
                 Spacer()
+                Button("Refresh") { s.refreshInspectedSubagent() }.buttonStyle(Pill())
                 Button("Close") { s.inspectedSubagent = nil }.buttonStyle(Pill())
             }.padding(.horizontal, 18).padding(.vertical, 12)
             Hair()

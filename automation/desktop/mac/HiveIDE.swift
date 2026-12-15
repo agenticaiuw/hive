@@ -339,6 +339,7 @@ enum HiveInstance {
             return false
         }
         if movedOld { try? fm.removeItem(at: old) }
+        registerSafariExtension(in: dest.path)
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         open.arguments = ["-g", "-n", dest.path, "--args", "--replace", "--background"]
@@ -353,6 +354,16 @@ enum HiveInstance {
             try? detach.run()
         }
         return true
+    }
+
+    static func registerSafariExtension(in bundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path) {
+        let appex = (bundlePath as NSString).appendingPathComponent("Contents/PlugIns/Safari.appex")
+        guard bundlePath == installedApp, FileManager.default.fileExists(atPath: appex) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let add = Process(); add.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit"); add.arguments = ["-a", appex]
+            add.standardOutput = FileHandle.nullDevice; add.standardError = FileHandle.nullDevice
+            try? add.run(); add.waitUntilExit()
+        }
     }
 
     static func enforceSingleInstance() {
@@ -474,6 +485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showDesktopWindow()
         }
         Task { @MainActor in
+            HiveInstance.registerSafariExtension()
             IdeStore.shared.loadNotesCache()
             IdeStore.shared.recordLifePulse("app_start")
             IdeStore.shared.syncAppleCalendarOverlay()

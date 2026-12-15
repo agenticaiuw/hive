@@ -406,12 +406,14 @@ extension IdeStore {
             subagentLog = Self.entries(resp["log"] as? [[String: Any]] ?? [], inTask: true)
         }
     }
-    func checkInSubagent(_ sub: SubagentItem) {
-        if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
-        guard let tid = selectedChat, tid > 0 else { return }
+    func refreshInspectedSubagent() {
+        guard let sub = inspectedSubagent, sub.kind != "child_task", let tid = selectedChat, tid > 0 else { return }
+        let enc = sub.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sub.id
         Task {
-            _ = await api("POST", "/api/tasks/\(tid)/message", body: ["text": "Quick check-in on subagent \(sub.name): give a 2-sentence status update on what it found or finished so far."], timeout: 30)
-            flash("Checked in with \(sub.name)"); refreshChat()
+            guard let resp = await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30) as? [String: Any],
+                  inspectedSubagent?.id == sub.id else { return }
+            let next = Self.entries(resp["log"] as? [[String: Any]] ?? [], inTask: true)
+            if next != subagentLog { subagentLog = next }
         }
     }
     func resolveTargetPath(_ raw: String, scope: String = "") -> String? {

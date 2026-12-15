@@ -18,6 +18,26 @@ if [ "$1" = "windows" ]; then
   fi
   exit 0
 fi
+if [ "$1" = "mac-install" ]; then
+  shift; src=${1:-target/Hive.app}; dest=${2:-/Applications/Hive.app}
+  [ -d "$src" ] || { echo "Missing bundle: $src" >&2; exit 1; }
+  if [ "${HIVE_ALLOW_UNNOTARIZED:-0}" != "1" ] && ! spctl -a -t exec -vv "$src" >/dev/null 2>&1; then
+    echo "Refusing to install unnotarized $src (Safari hides unnotarized extensions). Run package.sh mac first." >&2; exit 1
+  fi
+  staged="${dest}.new"; old="${dest}.old"
+  rm -rf "$staged" "$old"; ditto --noqtn "$src" "$staged"
+  if [ -d "$dest" ]; then mv "$dest" "$old"; fi
+  if ! mv "$staged" "$dest"; then [ -d "$old" ] && mv "$old" "$dest"; rm -rf "$staged"; exit 1; fi
+  rm -rf "$old" /tmp/Hive.app.old.* 2>/dev/null || true
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" >/dev/null 2>&1 || true
+  if [ -d "$dest/Contents/PlugIns/Safari.appex" ]; then
+    /usr/bin/pluginkit -a "$dest/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
+    /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
+  fi
+  open -g -n "$dest" --args --replace --background
+  echo "Installed notarized $dest"
+  exit 0
+fi
 [ "$1" = "mac" ] && shift
 out=${1:-target/Hive.app}; bin=${2:-target/release/hive}; server=${3:-target/release/hive-server}
 new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d)
@@ -62,9 +82,19 @@ printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>co
 id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ { print $2; exit }')
 sign() { if [ -n "$id" ]; then codesign -f -s "$id" -o runtime --timestamp "$@" || { [ -z "$CI" ] && codesign -f -s "$id" -o runtime --timestamp=none "$@"; }; else codesign -f -s - "$@"; fi; }
 sign --entitlements "$tmp/app.plist" "$new/Contents/MacOS/hive"; sign "$new/Contents/MacOS/hive-server"; sign --entitlements "$tmp/sandbox.plist" "$ext"; sign --entitlements "$tmp/app.plist" "$new"
-[ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
 if [ -z "$CI" ] && [ -n "$id" ] && [ "${HIVE_SKIP_NOTARIZE:-0}" != "1" ] && xcrun notarytool history --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" >/dev/null 2>&1; then
-  ditto -c -k --keepParent "$out" "$tmp/app.zip" && xcrun notarytool submit "$tmp/app.zip" --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" --wait && xcrun stapler staple "$out"
+  ditto -c -k --keepParent "$new" "$tmp/app.zip"
+  ok=0
+  for try in 1 2 3; do
+    if xcrun notarytool submit "$tmp/app.zip" --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" --wait >"$tmp/notary.log" 2>&1 && grep -q "status: Accepted" "$tmp/notary.log"; then
+      cat "$tmp/notary.log"; ok=1; break
+    fi
+    cat "$tmp/notary.log" >&2
+    [ "$try" -lt 3 ] && sleep 5
+  done
+  if [ "$ok" != "1" ]; then rm -rf "$new" "$tmp"; echo "Notarization failed after 3 attempts; preserving existing $out" >&2; exit 1; fi
+  xcrun stapler staple "$new" && xcrun stapler validate "$new" && spctl -a -t exec -vv "$new"
 fi
+[ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
 rm -rf "$tmp"
 echo "$out"

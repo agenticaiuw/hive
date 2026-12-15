@@ -1057,12 +1057,13 @@ function renderSubRail() {
     const body = openSub.loading ? '<small style="color:var(--faint)">Loading subagent history…</small>' : openSub.rows.length
       ? openSub.rows.map(r => r.who === 'owner' ? `<div class="msg me"><div>${esc(r.text)}</div></div>` : r.who === 'tool' ? `<div class="step">${esc(stepInfo(r).label)}</div>` : `<div class="msg"><div class="who">${esc(openSub.name || 'Subagent')}</div>${md(r.text)}</div>`).join('')
       : '<small style="color:var(--faint)">No recorded messages for this subagent yet.</small>';
-    rail.innerHTML = `<div id="sub-rail-head"><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:12px" onclick="closeSubHistory()">‹ Subagents</button><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(openSub.name || 'Subagent')}</span>${hideBtn}</div><div id="sub-rail-body">${body}</div>`;
+    rail.innerHTML = `<div id="sub-rail-head"><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:12px" onclick="closeSubHistory()">‹ Subagents</button><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(openSub.name || 'Subagent')}</span><button type="button" class="btn end" style="min-height:26px;padding:0 8px;font-size:12px" onclick="refreshSubHistory()" title="Refresh subagent history">↻</button><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:12px" onclick="toggleSubRail(false)" title="Collapse subagents">Hide ›</button></div><div id="sub-rail-body">${body}</div>`;
+    const sb = $('#sub-rail-body'); if (sb && !openSub.loading) sb.scrollTop = sb.scrollHeight;
     return;
   }
   rail.innerHTML = `<div id="sub-rail-head"><span>Subagents</span><span class="count">${subagents.length}</span>${hideBtn}</div><div id="sub-rail-body">${subagents.map((s, i) => {
     const spec = [s.model, s.effort === 'xhigh' ? 'Extra high' : s.effort].filter(Boolean).join(' · ');
-    return `<div class="sub-card"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}</div>${spec || s.device ? `<div class="sub-card-top">${spec ? `<i class="badge">${esc(spec)}</i>` : ''}${s.device ? `<i class="badge">${esc(s.device)}</i>` : ''}</div>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}<div class="acts"><button type="button" class="btn" onclick="openSubagentHistory(${i})">${s.kind === 'child_task' ? 'Open ›' : 'History ›'}</button>${s.kind === 'child_task' ? '' : `<button type="button" class="btn" onclick="checkInSubagent(${i})">Check in</button>`}</div></div>`;
+    return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}</div>${spec || s.device ? `<div class="sub-card-top">${spec ? `<i class="badge">${esc(spec)}</i>` : ''}${s.device ? `<i class="badge">${esc(s.device)}</i>` : ''}</div>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}<div class="acts"><button type="button" class="btn" onclick="event.stopPropagation();openSubagentHistory(${i})">${s.kind === 'child_task' ? 'Open ›' : 'History ›'}</button></div></div>`;
   }).join('')}</div>`;
 }
 function renderObjectiveDash() {
@@ -1214,11 +1215,10 @@ async function openSubagentHistory(i) {
   } catch (e) { note(e.message); openSub = null; renderSubRail(); }
 }
 function closeSubHistory() { openSub = null; renderSubRail(); }
-async function checkInSubagent(i) {
-  const s = subagents[i]; if (!s) return;
-  if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
-  if (!chat) return;
-  await api(`/api/tasks/${chat}/message`, { text: `Quick check-in on subagent ${s.name || 'subagent'}: give a 2-sentence status update on what it found or finished so far.` }).then(() => { note(`Checked in with ${s.name || 'subagent'}`); loadChat(false); }, e => note(e.message));
+async function refreshSubHistory() {
+  if (!openSub || !chat) return;
+  const id = openSub.id;
+  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; openSub.rows = r.log || []; renderSubRail(); } } catch (e) { note(e.message); }
 }
 async function startAudit(btn) {
   const p = auditPlan; if (!p) return;
@@ -1406,7 +1406,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, checkInSubagent, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, toggleLearn, toggleLearnStep, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, toggleLearn, toggleLearnStep, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

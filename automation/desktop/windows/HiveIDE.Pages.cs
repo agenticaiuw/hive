@@ -471,20 +471,14 @@ public sealed partial class MainWindow {
         _subSig = sig; _subagents.Clear(); _subagents.AddRange(next);
         RenderSubRail();
     }
-    private async Task OpenSubagentHistoryAsync(SubagentItem sub) {
+    private async Task OpenSubagentHistoryAsync(SubagentItem sub, bool reload = false) {
         if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
-        if (_openSubId == sub.Id) { _openSubId = null; _openSubLog = []; RenderSubRail(); return; }
+        if (!reload && _openSubId == sub.Id) { _openSubId = null; _openSubLog = []; RenderSubRail(); return; }
         if (_selectedChat is not { } tid || tid <= 0) return;
-        _subRailOpen = true; _openSubId = sub.Id; _openSubLog = []; RenderSubRail();
+        _subRailOpen = true; _openSubId = sub.Id; if (!reload) _openSubLog = []; RenderSubRail();
         if (await ApiAsync("GET", $"/api/tasks/{tid}/subagent/{Uri.EscapeDataString(sub.Id)}", null, 30) is JsonObject resp && resp["log"] is JsonArray arr && _openSubId == sub.Id) {
             _openSubLog = Entries(arr, true); RenderSubRail();
         }
-    }
-    private async Task CheckInSubagentAsync(SubagentItem sub) {
-        if (sub.Kind == "child_task" && sub.TaskId > 0) { await OpenTaskAsync(sub.TaskId); return; }
-        if (_selectedChat is not { } tid || tid <= 0) return;
-        await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = $"Quick check-in on subagent {sub.Name}: give a 2-sentence status update on what it found or finished so far." }, 30);
-        SetStatus($"Checked in with {sub.Name}"); await RefreshChatAsync();
     }
     private void RenderSubRail() {
         var show = _page == "chat" && _selectedChat is > 0 && _subagents.Count > 0 && !OnHome;
@@ -503,13 +497,15 @@ public sealed partial class MainWindow {
         var hide = Quiet("Hide ›", () => { _subRailOpen = false; RenderSubRail(); return Task.CompletedTask; });
         if (openSub != null) {
             var back = Quiet("‹ Subagents", () => { _openSubId = null; _openSubLog = []; RenderSubRail(); return Task.CompletedTask; });
-            var top = DockPair(hide, Dock.Right, back); top.Margin = new(12, 10, 12, 8);
+            var right = Row(); AddChildren(right, Quiet("↻", () => OpenSubagentHistoryAsync(openSub, true)), hide);
+            var top = DockPair(right, Dock.Right, back); top.Margin = new(12, 10, 12, 8);
             var title = Lbl(openSub.Name.Length > 0 ? openSub.Name : "Subagent", Fg, 13.5, true, new(14, 0, 14, 8));
             AddChildren(_subStack, top, title, Hair());
             var box = new StackPanel { Margin = new(14, 10, 14, 14) };
             if (_openSubLog.Count == 0) box.Children.Add(Lbl("Loading subagent history…", Faint, 12.5));
             else foreach (var e in _openSubLog.TakeLast(60)) box.Children.Add(Lbl($"{(e.Who == "owner" ? "Prompt" : e.Who == "tool" ? "Step" : openSub.Name)}: {(e.Text.Length > 320 ? e.Text[..320] + "…" : e.Text)}", e.Who == "tool" ? Faint : Muted, 12, m: new(0, 3, 0, 3)));
             _subStack.Children.Add(box);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => _subScroll.ScrollToBottom());
             return;
         }
         var hdr = DockPair(hide, Dock.Right, Section("Subagents", _subagents.Count)); hdr.Margin = new(12, 4, 12, 6);
@@ -527,7 +523,6 @@ public sealed partial class MainWindow {
             if (info.Length > 0) card.Children.Add(new TextBlock { Text = info, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 48, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 0, 0, 6) });
             var acts = Row();
             acts.Children.Add(Pill(sub.Kind == "child_task" ? "Open ›" : "History ›", () => OpenSubagentHistoryAsync(sub)));
-            if (sub.Kind != "child_task") { var cbtn = Pill("Check in", () => CheckInSubagentAsync(sub)); cbtn.Margin = new(6, 0, 0, 0); acts.Children.Add(cbtn); }
             card.Children.Add(acts);
             var cbox = CardBox(card); cbox.Margin = new(0, 0, 0, 10); list.Children.Add(cbox);
         }
