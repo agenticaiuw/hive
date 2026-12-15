@@ -1147,36 +1147,17 @@ fn subagent_tail_activity(path: &std::path::Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == 0 { return String::new(); }
-    let start = len.saturating_sub(32_768);
-    if f.seek(SeekFrom::Start(start)).is_err() { return String::new(); }
+    if len == 0 || f.seek(SeekFrom::Start(len.saturating_sub(131_072))).is_err() { return String::new(); }
     let mut buf = Vec::new();
     if f.read_to_end(&mut buf).is_err() { return String::new(); }
-    let text = String::from_utf8_lossy(&buf);
-    for line in text.lines().rev() {
+    // Return ONLY direct assistant chat text — never raw tool/shell/wait logs.
+    for line in String::from_utf8_lossy(&buf).lines().rev() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let payload = if v["payload"].is_object() { &v["payload"] } else { &v };
         if let Some(t) = payload["type"].as_str() {
-            if t == "function_call" || t == "custom_tool_call" {
-                let raw = s(&payload["name"]);
-                let name = raw.strip_prefix("mcp__hive__").unwrap_or(&raw);
-                let args = s(&payload["arguments"]);
-                let inp = s(&payload["input"]);
-                let body = if !args.is_empty() { &args } else { &inp };
-                if name == "exec" || name == "exec_command" || name == "shell_command" {
-                    let parsed = serde_json::from_str::<Value>(body).ok();
-                    let cmd = parsed.as_ref().and_then(|o| o["cmd"].as_str().or(o["command"].as_str())).unwrap_or(body);
-                    let first = cmd.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                    return if first.is_empty() { "Running command".into() } else { format!("Running `{}`", hive_protocol::short(first, 80)) };
-                } else if !name.is_empty() {
-                    return format!("Using {}", name.replace('_', " "));
-                }
-            }
             if t == "agent_message" || (t == "message" && s(&payload["role"]) == "assistant") {
                 let msg = payload["message"].as_str().map(str::to_string).unwrap_or_else(|| {
-                    payload["content"].as_array().into_iter().flatten()
-                        .filter_map(|c| c["text"].as_str())
-                        .collect::<Vec<_>>().join(" ")
+                    payload["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join(" ")
                 });
                 let clean = msg.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{')).unwrap_or("");
                 if !clean.is_empty() { return hive_protocol::short(clean, 140); }
@@ -1184,10 +1165,6 @@ fn subagent_tail_activity(path: &std::path::Path) -> String {
         }
         if v["type"] == "assistant" {
             for b in v["message"]["content"].as_array().into_iter().flatten().rev() {
-                if b["type"] == "tool_use" {
-                    let n = s(&b["name"]);
-                    if !n.is_empty() { return format!("Using {}", n.strip_prefix("mcp__hive__").unwrap_or(&n).replace('_', " ")); }
-                }
                 if b["type"] == "text" {
                     let clean = s(&b["text"]).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
                     if !clean.is_empty() { return hive_protocol::short(&clean, 140); }
@@ -1272,8 +1249,8 @@ fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Val
         let aname = s(&t["agent_name"]);
         for ch in hive.db.all("select t.id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.progress,t.outcome,t.updated,t.request_id,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 20", args!(tid, aname)) {
             let cid = ch["id"].as_i64().unwrap_or(0);
-            let sr = { let o = s(&ch["outcome"]); if !o.is_empty() { o } else { s(&ch["progress"]) } };
-            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"name":s(&ch["title"]),"status":s(&ch["status"]),"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":hive_protocol::short(&s(&ch["quote"]),240),"summary":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}));
+            let sr = hive.db.get("select text from log where task_id=? and who in ('agent','done','needs you') and text not like '%{\"%' order by id desc limit 1", args!(cid)).map(|r| s(&r["text"])).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| s(&ch["outcome"]));
+            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"name":s(&ch["title"]),"status":s(&ch["status"]),"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":hive_protocol::short(&s(&ch["quote"]),240),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}));
         }
     }
     list.sort_by(|a, b| b["updated"].as_i64().unwrap_or(0).cmp(&a["updated"].as_i64().unwrap_or(0)));
