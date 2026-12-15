@@ -398,6 +398,12 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
     if kills_hive && !relaunches_hive {
         return Some("killing Hive.app without an approved swap/relaunch (ask owner first, or swap + reopen /Applications/Hive.app in one flow)");
     }
+    if norm.contains("/applications/hive.app")
+        && ["cp ", "mv ", "ditto ", "rsync "].iter().any(|k| norm.contains(k))
+        && !norm.contains("package.sh mac-install")
+    {
+        return Some("raw overwrite of /Applications/Hive.app (use `sh automation/desktop/package.sh mac-install` so notarization & Safari extension stay intact)");
+    }
     let osa_send = norm.contains("osascript")
         && (norm.contains("messages") || norm.contains("mail"))
         && (has_word(&norm, "send") || norm.contains("make new outgoing message"));
@@ -1251,6 +1257,8 @@ mod tests {
 
         assert!(is_one_way_shell("killall HiveIDE").is_some());
         assert!(is_one_way_shell("killall HiveIDE && open -g -a /Applications/Hive.app --args --background").is_none());
+        assert!(is_one_way_shell("cp -R target/Hive.app /Applications/Hive.app").is_some());
+        assert!(is_one_way_shell("sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app").is_none());
         assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to send msg'").is_some());
         assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'").is_none());
         assert!(is_one_way_shell("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"Bob\"'").is_some());

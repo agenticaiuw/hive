@@ -187,7 +187,7 @@ struct TopBar: View {
                 tabButton("Ideas", on: s.onHome) { s.openHive() }
                 tabButton("Agents", on: s.page == .agents, count: s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count) { s.show(.agents) }
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
-                tabButton("Data", on: s.page == .knowledge) { s.show(.knowledge) }
+                tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
                 tabButton("Devices", on: s.page == .devices) { s.show(.devices) }
             }
             Spacer(minLength: 8)
@@ -315,8 +315,7 @@ enum HiveInstance {
         let here = Bundle.main.bundleURL.standardizedFileURL
         guard shouldSelfInstall(bundlePath: here.path) else { return false }
         let dest = URL(fileURLWithPath: installedApp)
-        let staged = URL(fileURLWithPath: installedApp + ".new")
-        let old = URL(fileURLWithPath: "/Applications/Hive.old")
+        let staged = URL(fileURLWithPath: "/Applications/.Hive.app.staging")
         let fm = FileManager.default
         try? fm.removeItem(at: staged)
         let copy = Process()
@@ -325,20 +324,16 @@ enum HiveInstance {
         guard (try? copy.run()) != nil else { return false }
         copy.waitUntilExit()
         guard copy.terminationStatus == 0 else { try? fm.removeItem(at: staged); return false }
-        try? fm.removeItem(at: old)
-        var movedOld = false
-        if fm.fileExists(atPath: dest.path) {
-            do { try fm.moveItem(at: dest, to: old); movedOld = true }
-            catch { try? fm.removeItem(at: staged); return false }
-        }
         do {
-            try fm.moveItem(at: staged, to: dest)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staged, backupItemName: nil, options: [.usingNewMetadataOnly])
+            } else {
+                try fm.moveItem(at: staged, to: dest)
+            }
         } catch {
-            if movedOld { try? fm.moveItem(at: old, to: dest) }
             try? fm.removeItem(at: staged)
             return false
         }
-        if movedOld { try? fm.removeItem(at: old) }
         registerSafariExtension(in: dest.path)
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")

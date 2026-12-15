@@ -308,11 +308,11 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
-    func startPersonalAudit(steps: [[String: Any]], focus: String) {
+    func startPersonalAudit(steps: [[String: Any]], depth: String, focus: String) {
         var body: [String: Any] = [
             "title": "Learn About Me — Personal Knowledge Audit",
             "node": "mac",
-            "personal_audit": ["steps": steps, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
+            "personal_audit": ["steps": steps, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
         ]
         if !provider.isEmpty { body["provider"] = provider }
         if !activeModel.isEmpty { body["model"] = activeModel }
@@ -321,8 +321,8 @@ extension IdeStore {
             guard let r = await api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
                   let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { return }
             flash("Started Learn About Me audit")
-            refreshState()
             open(task: tid)
+            refreshState()
         }
     }
     func refreshMacPasswordStatus() {
@@ -822,7 +822,7 @@ extension IdeStore {
         Task {
             defer { reflecting = false }
             let tz = TimeZone.current.identifier
-            guard let req = await api("POST", "/api/requests", body: ["text": "Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Local timezone: \(tz). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions. Use action=\"reminder\" with ISO-8601 `due` (with local offset) for single-moment cues like bedtime/wake; use action=\"calendar_block\" ONLY for real duration work/study blocks with ISO-8601 `start` & `end` and `calendar:\"Hive\"`; use `focus_rule` with `sites` array; `task` with `prompt`; `collapse_notes` with `note_ids`+`merged_text`. Zero long essays.\n\n\(recent)", "node": "mac"]) as? [String: Any],
+            guard let req = await api("POST", "/api/requests", body: ["text": "Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Apple Calendar/Reminders overlay (calendar_sync). Local timezone: \(tz). Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles and concrete follow-up actions. NEVER merge, rewrite, or collapse my raw notes. Use action=\"reminder\" with ISO-8601 `due` (with local offset) for single-moment cues like bedtime/wake; use action=\"calendar_block\" ONLY for real duration work/study blocks with ISO-8601 `start` & `end` and `calendar:\"Hive\"`; use `focus_rule` with `sites` array; `task` with `prompt`. Zero long essays.\n\n\(recent)", "node": "mac"]) as? [String: Any],
                   let rid = (req["id"] as? NSNumber)?.intValue else {
                 reflectNote = lastFailure.isEmpty ? "Couldn’t reach Hive to reflect." : lastFailure; return
             }
@@ -853,10 +853,12 @@ extension IdeStore {
                 let res = await projectNudgeToApple(n.action, title: (d["event_title"] as? String) ?? (d["title"] as? String) ?? n.title, data: d)
                 if !res.ok { nudges.insert(n, at: 0); flash(res.message); return }
                 _ = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "done"])
+                reflectUndo = res.undo.map { u in var m = u; m["nudge_id"] = n.id; return m }
                 reflectNote = res.message; flash(res.message)
                 lastCalendarSync = .distantPast; syncAppleCalendarOverlay()
             } else if let r = await api("POST", "/api/life/act", body: ["id": n.id, "mode": "do", "node": "mac"]) as? [String: Any] {
                 let msg = (r["summary"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Applied"
+                reflectUndo = r["undo"] as? [String: Any]
                 reflectNote = msg; flash(msg)
             } else {
                 nudges.insert(n, at: 0)
@@ -864,7 +866,21 @@ extension IdeStore {
             }
         }
     }
-    private func projectNudgeToApple(_ kind: String, title: String, data: [String: Any]) async -> (ok: Bool, message: String) {
+    func undoLastReflectAction() {
+        guard let u = reflectUndo else { return }
+        reflectUndo = nil
+        Task {
+            if let aid = u["apple_id"] as? String, let akind = u["apple_kind"] as? String {
+                let store = EKEventStore()
+                if akind == "event", let ev = store.event(withIdentifier: aid) { try? store.remove(ev, span: .thisEvent, commit: true) }
+                else if akind == "reminder", let rem = store.calendarItem(withIdentifier: aid) as? EKReminder { try? store.remove(rem, commit: true) }
+                lastCalendarSync = .distantPast; syncAppleCalendarOverlay()
+            }
+            _ = await api("POST", "/api/life/undo", body: u)
+            reflectNote = "Undid last action."; flash("Undid last action."); refreshState()
+        }
+    }
+    private func projectNudgeToApple(_ kind: String, title: String, data: [String: Any]) async -> (ok: Bool, message: String, undo: [String: Any]?) {
         let store = EKEventStore(), iso = ISO8601DateFormatter(), isoF = ISO8601DateFormatter()
         isoF.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let parseDate = { (k: String) -> Date? in (data[k] as? String).flatMap { isoF.date(from: $0) ?? iso.date(from: $0) } }
@@ -873,22 +889,22 @@ extension IdeStore {
         let ent: EKEntityType = useEvent ? .event : .reminder
         if EKEventStore.authorizationStatus(for: ent) != .fullAccess {
             let granted = (try? await (ent == .event ? store.requestFullAccessToEvents() : store.requestFullAccessToReminders())) ?? false
-            guard granted else { return (false, "Allow Calendar/Reminders access in System Settings") }
+            guard granted else { return (false, "Allow Calendar/Reminders access in System Settings", nil) }
         }
         let notesTxt = (data["why"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (data["suggestion"] as? String)
         if useEvent, let st = start, let en = end, let cal = hiveEventCalendar(in: store, preferred: data["calendar"] as? String ?? "") {
             let dup = store.events(matching: store.predicateForEvents(withStart: st.addingTimeInterval(-300), end: en.addingTimeInterval(300), calendars: [cal]))
                 .contains { ($0.title ?? "").caseInsensitiveCompare(title) == .orderedSame }
-            if dup { return (true, "Already in \(cal.title) calendar") }
+            if dup { return (true, "Already in \(cal.title) calendar", nil) }
             let ev = EKEvent(eventStore: store); ev.title = title; ev.calendar = cal; ev.startDate = st; ev.endDate = en; ev.notes = notesTxt
-            return (try? store.save(ev, span: .thisEvent, commit: true)) != nil ? (true, "Added to \(cal.title) calendar") : (false, "Couldn’t save calendar event")
+            return (try? store.save(ev, span: .thisEvent, commit: true)) != nil ? (true, "Added to \(cal.title) calendar", ["apple_kind": "event", "apple_id": ev.eventIdentifier ?? ""]) : (false, "Couldn’t save calendar event", nil)
         }
         if let cal = store.defaultCalendarForNewReminders() {
             let rem = EKReminder(eventStore: store); rem.title = title; rem.calendar = cal; rem.notes = notesTxt
             if let due = parseDate("due") ?? start { rem.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due) }
-            return (try? store.save(rem, commit: true)) != nil ? (true, "Added as single-line Reminder") : (false, "Couldn’t save reminder")
+            return (try? store.save(rem, commit: true)) != nil ? (true, "Added as single-line Reminder", ["apple_kind": "reminder", "apple_id": rem.calendarItemIdentifier]) : (false, "Couldn’t save reminder", nil)
         }
-        return (false, "No writable calendar or reminders list found")
+        return (false, "No writable calendar or reminders list found", nil)
     }
     func handActiveNote() {
         Task {

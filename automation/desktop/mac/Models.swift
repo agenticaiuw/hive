@@ -135,10 +135,31 @@ struct SubagentItem: Identifiable, Equatable {
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
     }
 }
+struct DataOrigin: Equatable {
+    let taskId: Int; let sessionTitle, source, context: String; let recordedAt: Int64
+    static let empty = DataOrigin(taskId: 0, sessionTitle: "", source: "", context: "", recordedAt: 0)
+    init(taskId: Int, sessionTitle: String, source: String, context: String, recordedAt: Int64) {
+        self.taskId = taskId; self.sessionTitle = sessionTitle; self.source = source; self.context = context; self.recordedAt = recordedAt
+    }
+    init(_ raw: [String: Any]?) {
+        guard let r = raw else { self = .empty; return }
+        taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
+        sessionTitle = r["session_title"] as? String ?? ""
+        source = r["source"] as? String ?? ""
+        context = r["context"] as? String ?? ""
+        recordedAt = (r["recorded_at"] as? NSNumber)?.int64Value ?? 0
+    }
+    var label: String {
+        if !sessionTitle.isEmpty && !source.isEmpty && sessionTitle != source { return "\(sessionTitle) · \(source)" }
+        return !sessionTitle.isEmpty ? sessionTitle : source
+    }
+    var isEmpty: Bool { taskId <= 0 && sessionTitle.isEmpty && source.isEmpty && context.isEmpty }
+}
 struct ObjectItem: Identifiable, Equatable {
     let id: Int; let kind, scope, status, title, summary: String; let hasView: Bool
     let text: String, taskId, requestId: Int, updated: Int64
     let why, action, actionLabel, actionSummary, dataJson: String
+    let origin: DataOrigin
     init(_ r: [String: Any]) {
         let data = r["data"] as? [String: Any] ?? [:], num = { (v: Any?) in (v as? NSNumber)?.intValue ?? 0 }, str = { (k: String) in r[k] as? String ?? "" }
         id = num(r["id"]); kind = str("kind"); scope = str("scope"); status = str("status").isEmpty ? "open" : str("status")
@@ -148,12 +169,14 @@ struct ObjectItem: Identifiable, Equatable {
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
         why = data["why"] as? String ?? ""; action = data["action"] as? String ?? ""
         actionLabel = str("action_label"); actionSummary = str("action_summary")
+        origin = DataOrigin((r["origin"] as? [String: Any]) ?? (data["_origin"] as? [String: Any]))
         dataJson = (try? JSONSerialization.data(withJSONObject: data)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
     static func cleanSummary(kind: String, server: String, data: [String: Any]) -> String {
         if kind == "transcript" { return "" }
         if !server.isEmpty { return server }
         return data.sorted { $0.key < $1.key }.compactMap { k, v -> String? in
+            if k == "_origin" { return nil }
             if let s = v as? String, !s.isEmpty { return "\(k.replacingOccurrences(of: "_", with: " ")): \(String(s.prefix(100)))" }
             if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return "\(k.replacingOccurrences(of: "_", with: " ")): \(n)" }
             if let a = v as? [Any] { return "\(a.count) \(k.replacingOccurrences(of: "_", with: " "))" }
@@ -164,7 +187,7 @@ struct ObjectItem: Identifiable, Equatable {
         self.id = id; kind = "note"; self.scope = scope; self.status = status
         title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
         summary = ""; hasView = false; self.text = text; taskId = 0; requestId = 0; self.updated = updated
-        why = ""; action = ""; actionLabel = ""; actionSummary = ""; dataJson = "{}"
+        why = ""; action = ""; actionLabel = ""; actionSummary = ""; origin = .empty; dataJson = "{}"
     }
     var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
@@ -253,7 +276,17 @@ struct RuleItem: Identifiable, Equatable {
     }
 }
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
-struct Fact: Identifiable, Equatable { let id: Int; let section, key, value: String }
+struct Fact: Identifiable, Equatable {
+    let id: Int; let section, key, value, group: String; let origin: DataOrigin
+    var domain: String {
+        if section == "Contacts" { return "contacts" }
+        if section == "Playbooks" { return "playbooks" }
+        let k = "\(key) \(value)".lowercased()
+        if ["pref", "style", "habit", "wellbeing", "focus", "model", "notes", "sleep", "design", "ui ", "voice", "audio", "recording"].contains(where: { k.contains($0) }) { return "preferences" }
+        if ["project", "repo", "codec", "hub", "workflow", "stack", "arch", "bucky", "hive", "pnp", "formal", "research", "code", "git"].contains(where: { k.contains($0) }) { return "projects" }
+        return "identity"
+    }
+}
 struct SavedCredential: Identifiable, Equatable {
     let kind, site, username, label, brand, last4: String
     var id: String { kind == "card" ? "card:\(label)" : "login:\(site):\(username)" }

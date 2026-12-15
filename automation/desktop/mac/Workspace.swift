@@ -52,6 +52,8 @@ struct Workspace: View {
                     } else if s.dashboard && !s.inFolder {
                         if let t = s.task {
                             ObjectiveDashboardView(t: t, s: s).id(t.id)
+                        } else if s.selectedChat != nil {
+                            VStack(spacing: 8) { Spinner(); Text("Starting agent…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             HomeView(s: s)
                         }

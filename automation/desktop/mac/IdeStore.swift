@@ -27,6 +27,7 @@ final class IdeStore: ObservableObject {
     @Published var loadingSubagent = false
     @Published var reflecting = false
     @Published var reflectNote = ""
+    @Published var reflectUndo: [String: Any]? = nil
     @Published var busyNudgeIds: Set<Int> = []
     @Published var idea = ""
     @Published var selectedNoteId: Int? = nil
@@ -445,7 +446,8 @@ final class IdeStore: ObservableObject {
                         let text = { (k: String) -> String? in (r[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
                         let key: String = text("key")?.replacingOccurrences(of: "_", with: " ") ?? text("name") ?? text("title") ?? text("host") ?? ""
                         let value: String = text("value") ?? text("steps") ?? ["relation", "email", "phone", "org", "notes"].compactMap(text).joined(separator: " · ")
-                        next.append(Fact(id: next.count, section: title, key: key, value: value))
+                        let grp: String = sec == "contacts" ? (text("org") ?? text("relation") ?? "Other") : (sec == "playbooks" ? (text("host") ?? "") : "")
+                        next.append(Fact(id: next.count, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any])))
                     }
                 }
                 if next != facts { facts = next }

@@ -291,7 +291,8 @@ struct HomeView: View {
                         if s.reflecting { Spinner() }
                         Text(s.reflectNote.isEmpty ? "Reviewing your notes, calendar & sleep rhythm…" : s.reflectNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
                         Spacer(minLength: 6)
-                        if !s.reflecting { Button { s.reflectNote = "" } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
+                        if !s.reflecting, s.reflectUndo != nil { Button("Undo") { s.undoLastReflectAction() }.buttonStyle(Pill()) }
+                        if !s.reflecting { Button { s.reflectNote = ""; s.reflectUndo = nil } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
                     }.padding(.horizontal, 16).padding(.vertical, 7).background(Ink.side)
                     Hair()
                 }
@@ -431,17 +432,20 @@ struct AgentsPage: View {
 }
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
-    @State private var tab: String
-    init(s: IdeStore) { self.s = s; _tab = State(initialValue: s.searchResult.isEmpty ? "all" : s.searchResult) }
+    @State private var category: String?
+    init(s: IdeStore) { self.s = s; _category = State(initialValue: s.searchResult.isEmpty ? nil : s.searchResult) }
+    @State private var query = ""
+    @State private var expandedOrigin: String? = nil
     @State private var confirmObj: Int? = nil
     @State private var confirmCred: String? = nil
     @State private var showLearn = false
+    @State private var learnDepth = "deep"
     @State private var learnFocus = ""
     @State private var learnSteps: [(id: String, title: String, detail: String, on: Bool)] = [
         ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
         ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
         ("people_calendar", "Map people, calendar & commitments", "Read Calendar, Reminders, Contacts, and recent threads for schedules & key people", true),
-        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and site playbooks into Memory + live Profile Workspace", true),
+        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and playbooks with origins into Knowledge Base + Profile Workspace", true),
     ]
     @State private var showAddLogin = false
     @State private var credQuery = ""
@@ -451,26 +455,91 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
+    @ViewBuilder private func originDrawer(_ o: DataOrigin) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !o.source.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Source").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
+                    Text(o.source).font(inter(12)).foregroundStyle(Ink.text).textSelection(.enabled)
+                }
+            }
+            if !o.sessionTitle.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Session").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
+                    Text(o.sessionTitle + (o.recordedAt > 0 ? " · \(IdeStore.ago(s.now, o.recordedAt))" : "")).font(inter(12)).foregroundStyle(Ink.muted)
+                }
+            }
+            if !o.context.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Context").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading)
+                    Text(o.context).font(inter(12)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                }
+            }
+            if o.taskId > 0 {
+                Button("Open source session ›") { s.open(task: o.taskId) }.buttonStyle(Pill()).padding(.top, 2)
+            }
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+    }
+    @ViewBuilder private func factRow(_ f: Fact) -> some View {
+        let oid = "fact:\(f.id)"
+        let open = expandedOrigin == oid
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(f.key).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(f.value).font(inter(14)).foregroundStyle(Ink.muted).lineSpacing(3).lineLimit(open ? 20 : 4).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if !f.origin.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.turn.down.right").font(.system(size: 10)).foregroundStyle(Ink.faint)
+                            Text(f.origin.label.isEmpty ? f.origin.context : f.origin.label).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
+                            if f.origin.recordedAt > 0 { Text("· \(IdeStore.ago(s.now, f.origin.recordedAt))").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                            Spacer(minLength: 4)
+                            Text(open ? "Hide origin" : "Origin ›").font(inter(11.5, .medium)).foregroundStyle(Ink.honey)
+                        }
+                    }
+                }
+            }
+            if open { originDrawer(f.origin) }
+        }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { expandedOrigin = open ? nil : oid }
+    }
+    private func categoryCard(id: String, icon: String, title: String, count: Int, preview: String) -> some View {
+        Button { category = id; expandedOrigin = nil } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.honey)
+                    Text(title).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
+                    Spacer()
+                    Text("\(count)").font(inter(11.5, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
+                }
+                Text(preview.isEmpty ? "No entries yet" : preview).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(HandPlain()).handCursor()
+    }
     var body: some View {
-        let baseSecs = ["Facts", "Contacts", "Playbooks"].filter { sec in s.facts.contains { $0.section == sec } }
-        let pills = [("all", "All"), ("vault", "Saved Logins")] + baseSecs.map { ($0.lowercased(), $0) } + s.objectKinds.map { ("obj:\($0.kind)", $0.kind.replacingOccurrences(of: "_", with: " ")) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let doms: [(id: String, icon: String, title: String, rows: [Fact])] = [
+            ("identity", "person.text.rectangle", "Identity & Goals", s.facts.filter { $0.domain == "identity" }),
+            ("projects", "hammer", "Projects & Craft", s.facts.filter { $0.domain == "projects" }),
+            ("preferences", "slider.horizontal.3", "Preferences & Habits", s.facts.filter { $0.domain == "preferences" }),
+            ("contacts", "person.2", "People & Contacts", s.facts.filter { $0.section == "Contacts" }),
+            ("playbooks", "globe", "Site Playbooks", s.facts.filter { $0.section == "Playbooks" }),
+        ]
         PageColumn(maxWidth: 1040) {
             HStack(spacing: 10) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(pills, id: \.0) { k, lbl in
-                            Button { tab = k } label: {
-                                Text(lbl).font(inter(12.5, tab == k ? .semibold : .medium)).foregroundStyle(tab == k ? Ink.text : Ink.muted)
-                                    .padding(.horizontal, 11).frame(height: 28).background(tab == k ? Ink.on : Ink.card, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(tab == k ? Ink.strong : Ink.line))
-                            }.buttonStyle(HandPlain())
-                        }
-                    }.padding(.vertical, 2)
+                if category != nil {
+                    Button { category = nil; expandedOrigin = nil } label: {
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Knowledge Base").font(inter(13, .medium)) }
+                    }.buttonStyle(Pill())
                 }
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Ink.faint)
+                    TextField("Search Knowledge Base…", text: $query).textFieldStyle(.plain).font(inter(13))
+                    if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
+                }.padding(.horizontal, 10).frame(height: 30).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
                 Button { showLearn.toggle() } label: {
                     HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Learn About Me") }
                 }.buttonStyle(Pill(primary: true)).help("Launch agents to learn about you across your browser, projects, and calendar")
-            }.padding(.bottom, 6)
+            }.padding(.bottom, 8)
             if showLearn {
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
@@ -479,13 +548,19 @@ struct KnowledgePage: View {
                             Spacer()
                             Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
-                        Text("Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build a rich knowledge base for all future work.")
-                            .font(inter(12.5)).foregroundStyle(Ink.muted)
+                        HStack(spacing: 6) {
+                            Text("Exploration depth:").font(inter(12, .medium)).foregroundStyle(Ink.muted)
+                            ForEach([("quick", "Quick (~5m)"), ("standard", "Standard (~15m)"), ("deep", "Deep (Exhaustive)")], id: \.0) { id, lbl in
+                                Button { learnDepth = id } label: {
+                                    Text(lbl).font(inter(12, learnDepth == id ? .semibold : .medium)).foregroundStyle(learnDepth == id ? Ink.onHoney : Ink.muted)
+                                        .padding(.horizontal, 10).frame(height: 26).background(learnDepth == id ? Ink.honey : Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(learnDepth == id ? Ink.honey : Ink.line))
+                                }.buttonStyle(HandPlain())
+                            }
+                        }
                         ForEach(learnSteps.indices, id: \.self) { idx in
                             Button { learnSteps[idx].on.toggle() } label: {
                                 HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square")
-                                        .font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint).padding(.top, 2)
+                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square").font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint).padding(.top, 2)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(learnSteps[idx].title).font(inter(13, .medium)).foregroundStyle(Ink.text)
                                         Text(learnSteps[idx].detail).font(inter(12)).foregroundStyle(Ink.muted)
@@ -501,14 +576,48 @@ struct KnowledgePage: View {
                             Button("Start learning") {
                                 let payload = learnSteps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "enabled": $0.on] as [String: Any] }
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(steps: payload, focus: f)
+                                s.startPersonalAudit(steps: payload, depth: learnDepth, focus: f)
                             }.buttonStyle(Pill(primary: true)).disabled(!learnSteps.contains { $0.on })
                             Button("Close") { showLearn = false }.buttonStyle(Pill())
                         }
                     }.padding(14)
                 }.padding(.bottom, 8)
             }
-            if tab == "all" || tab == "vault" {
+            if !q.isEmpty {
+                let mf = s.facts.filter { "\($0.key) \($0.value) \($0.origin.source) \($0.origin.sessionTitle)".lowercased().contains(q) }
+                let mo = s.objects.filter { "\($0.kind) \($0.title) \($0.summary) \($0.text) \($0.origin.source)".lowercased().contains(q) }
+                if !mf.isEmpty {
+                    SectionLabel(text: "Matching Knowledge", count: mf.count).padding(.leading, -6)
+                    Card { ForEach(Array(mf.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } }
+                }
+                if !mo.isEmpty {
+                    SectionLabel(text: "Matching Captured Data", count: mo.count).padding(.leading, -6)
+                    Card { ForEach(Array(mo.prefix(40).enumerated()), id: \.element.id) { i, o in if i > 0 { Hair() }; objectRow(o) } }
+                }
+                if mf.isEmpty && mo.isEmpty {
+                    Text("No entries match “\(query)”.").font(inter(13)).foregroundStyle(Ink.faint).padding(.top, 20)
+                }
+            } else if category == nil {
+                SectionLabel(text: "Your Knowledge").padding(.leading, -6)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
+                    ForEach(doms, id: \.id) { d in
+                        let prev = d.rows.prefix(3).map(\.key).joined(separator: " · ")
+                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count, preview: prev)
+                    }
+                    let vaultPrev = (s.macPasswordSaved ? "Mac Keychain saved · " : "") + "\(s.credentials.count) encrypted website logins"
+                    categoryCard(id: "vault", icon: "key.fill", title: "Saved Logins & Keychain", count: s.credentials.count, preview: vaultPrev)
+                }.padding(.bottom, 10)
+                if !s.objectKinds.isEmpty {
+                    SectionLabel(text: "Captured Data").padding(.leading, -6)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
+                        ForEach(s.objectKinds) { kc in
+                            let first = s.objects.first { $0.kind == kc.kind }
+                            let prev = first.map { $0.kind == "transcript" ? String($0.text.prefix(90)) : ($0.title.isEmpty ? $0.summary : $0.title) } ?? ""
+                            categoryCard(id: "obj:\(kc.kind)", icon: kc.kind == "transcript" ? "waveform" : "doc.text", title: kc.kind.replacingOccurrences(of: "_", with: " ").capitalized, count: kc.count, preview: prev)
+                        }
+                    }
+                }
+            } else if category == "vault" {
                 HStack {
                     SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
                     Spacer()
@@ -522,8 +631,7 @@ struct KnowledgePage: View {
                                     Circle().fill(s.macPasswordSaved ? Ink.good : Ink.faint).frame(width: 7, height: 7)
                                     Text("Mac login password").font(inter(14, .medium))
                                 }
-                                Text(s.macPasswordSaved ? "Saved locally in macOS Keychain — agents can blind-type it for macOS prompts without seeing it." : "Save in macOS Keychain so agents can authenticate macOS prompts blindly.")
-                                    .font(inter(12)).foregroundStyle(Ink.muted)
+                                Text(s.macPasswordSaved ? "Saved locally in macOS Keychain — agents can blind-type it for macOS prompts without seeing it." : "Save in macOS Keychain so agents can authenticate macOS prompts blindly.").font(inter(12)).foregroundStyle(Ink.muted)
                             }
                             Spacer()
                             Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
@@ -532,132 +640,99 @@ struct KnowledgePage: View {
                         if showMacPw {
                             Hair()
                             HStack(spacing: 8) {
-                                SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw)
-                                    .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
-                                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                Button("Save to Keychain") {
-                                    let pw = macPw; macPw = ""
-                                    if s.saveMacPassword(pw) { showMacPw = false }
-                                }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
+                                SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                Button("Save to Keychain") { let pw = macPw; macPw = ""; if s.saveMacPassword(pw) { showMacPw = false } }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
                             }.padding(.horizontal, 14).padding(.vertical, 10)
                         }
                         if showAddLogin {
                             Hair()
                             VStack(spacing: 8) {
                                 HStack(spacing: 8) {
-                                    TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
-                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                    TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
-                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                 }
                                 HStack(spacing: 8) {
-                                    SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
-                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                     Button(savingLogin ? "Saving…" : "Save login") {
-                                        let (st, us, pw) = (loginSite, loginUser, loginPass)
-                                        savingLogin = true; loginPass = ""
-                                        Task {
-                                            if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }
-                                            savingLogin = false
-                                        }
+                                        let (st, us, pw) = (loginSite, loginUser, loginPass); savingLogin = true; loginPass = ""
+                                        Task { if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }; savingLogin = false }
                                     }.buttonStyle(Pill(primary: true)).disabled(savingLogin || loginSite.trimmingCharacters(in: .whitespaces).isEmpty || loginPass.isEmpty)
                                 }
                             }.padding(.horizontal, 14).padding(.vertical, 10)
                         }
-                        if tab != "vault" {
-                            Hair()
-                            HStack(spacing: 12) {
-                                Text(s.credentials.isEmpty ? "No website logins saved in your encrypted vault yet." : "\(s.credentials.count) saved website logins in your encrypted vault — agents can sign in blindly without seeing passwords.")
-                                    .font(inter(12.5)).foregroundStyle(Ink.muted)
-                                Spacer()
-                                if !s.credentials.isEmpty { Button("Manage all ›") { tab = "vault" }.buttonStyle(Pill()) }
-                            }.padding(.horizontal, 14).padding(.vertical, 11)
-                        } else if s.credentials.isEmpty {
-                            Hair()
-                            Text("No website logins in your encrypted vault yet. Add a login above so agents can sign into websites automatically without ever seeing your password.")
-                                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).padding(.vertical, 11)
-                        } else {
-                            let q = credQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let matched = q.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(q) || $0.username.lowercased().contains(q) || $0.label.lowercased().contains(q) }
+                        if !s.credentials.isEmpty {
+                            let cq = credQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let matched = cq.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(cq) || $0.username.lowercased().contains(cq) || $0.label.lowercased().contains(cq) }
                             Hair()
                             HStack(spacing: 8) {
-                                TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30)
-                                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                 if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
                             }.padding(.horizontal, 14).padding(.vertical, 9)
                             ForEach(matched.prefix(80)) { c in
                                 Hair()
                                 HStack(spacing: 12) {
-                                    if c.kind == "card" {
-                                        Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
-                                        Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted)
-                                        Spacer()
-                                    } else {
+                                    if c.kind == "card" { Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading); Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted); Spacer() }
+                                    else {
                                         Text(c.site).font(inter(14, .medium)).frame(width: 210, alignment: .leading).lineLimit(1)
                                         Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted).lineLimit(1)
                                         Spacer()
-                                        DeleteButton(armed: confirmCred == c.id) {
-                                            if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id }
-                                        }
+                                        DeleteButton(armed: confirmCred == c.id) { if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id } }
                                     }
                                 }.padding(.horizontal, 14).padding(.vertical, 9)
                             }
                         }
                     }
-                }.padding(.bottom, 6)
-            }
-            ForEach(["Facts", "Contacts", "Playbooks"], id: \.self) { section in
-                let rows = s.facts.filter { $0.section == section }
-                if !rows.isEmpty && (tab == "all" || tab == section.lowercased()) {
-                    SectionLabel(text: section).padding(.leading, -6)
-                    Card {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, f in
-                            if i > 0 { Hair() }
-                            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                                Text(f.key).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
-                                Text(f.value).font(inter(14)).foregroundStyle(Ink.muted).lineSpacing(3).lineLimit(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }.padding(.horizontal, 14).padding(.vertical, 11)
-                        }
-                    }
                 }
-            }
-            ForEach(s.objectKinds) { kc in
-                let rows = s.objects.filter { $0.kind == kc.kind }
-                if !rows.isEmpty && (tab == "all" || tab == "obj:\(kc.kind)") {
-                    SectionLabel(text: kc.kind.replacingOccurrences(of: "_", with: " "), count: kc.count).padding(.leading, -6)
-                    Card {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, o in
-                            if i > 0 { Hair() }
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    if o.kind == "transcript" {
-                                        Text(o.text.isEmpty ? o.title : o.text).font(inter(14)).foregroundStyle(Ink.text).lineSpacing(2).lineLimit(4).textSelection(.enabled)
-                                        let when = IdeStore.ago(s.now, o.updated)
-                                        if !when.isEmpty { Text(when).font(inter(11.5)).foregroundStyle(Ink.faint) }
-                                    } else {
-                                        HStack(spacing: 6) {
-                                            Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
-                                            if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
-                                            if o.status != "open" { Tag(text: o.status) }
-                                        }
-                                        if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
-                                    }
-                                }
-                                Spacer()
-                                if o.kind == "transcript" {
-                                    Button("Copy") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(o.text, forType: .string)
-                                    }.buttonStyle(Pill())
-                                }
-                                if o.hasView { Button("Open view") { s.openObjectView(o.id) }.buttonStyle(Pill()) }
-                                DeleteButton(armed: confirmObj == o.id) { if confirmObj == o.id { s.deleteObject(o.id); confirmObj = nil } else { confirmObj = o.id } }
-                            }.padding(.horizontal, 14).padding(.vertical, 11)
-                        }
+            } else if let cat = category, let dom = doms.first(where: { $0.id == cat }) {
+                if cat == "contacts" {
+                    let grouped = Dictionary(grouping: dom.rows, by: { $0.group.isEmpty ? "Other" : $0.group }).sorted { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }
+                    ForEach(grouped, id: \.key) { grp, rows in
+                        SectionLabel(text: grp, count: rows.count).padding(.leading, -6)
+                        Card { ForEach(Array(rows.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } }
                     }
+                } else {
+                    SectionLabel(text: dom.title, count: dom.rows.count).padding(.leading, -6)
+                    if dom.rows.isEmpty { Text("No entries in \(dom.title) yet.").font(inter(13)).foregroundStyle(Ink.faint).padding(.top, 12) }
+                    else { Card { ForEach(Array(dom.rows.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } } }
                 }
+            } else if let cat = category, cat.hasPrefix("obj:") {
+                let kind = String(cat.dropFirst(4))
+                let rows = s.objects.filter { $0.kind == kind }
+                SectionLabel(text: kind.replacingOccurrences(of: "_", with: " ").capitalized, count: rows.count).padding(.leading, -6)
+                Card { ForEach(Array(rows.enumerated()), id: \.element.id) { i, o in if i > 0 { Hair() }; objectRow(o) } }
             }
         }
+    }
+    @ViewBuilder private func objectRow(_ o: ObjectItem) -> some View {
+        let oid = "obj:\(o.id)"
+        let open = expandedOrigin == oid
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    if o.kind == "transcript" {
+                        Text(o.text.isEmpty ? o.title : o.text).font(inter(14)).foregroundStyle(Ink.text).lineSpacing(2).lineLimit(4).textSelection(.enabled)
+                    } else {
+                        HStack(spacing: 6) {
+                            Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
+                            if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
+                            if o.status != "open" { Tag(text: o.status) }
+                        }
+                        if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
+                    }
+                    HStack(spacing: 6) {
+                        if !o.origin.isEmpty { Text(o.origin.label.isEmpty ? o.origin.context : o.origin.label).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) }
+                        let when = IdeStore.ago(s.now, o.updated)
+                        if !when.isEmpty { Text("· \(when)").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                        if !o.origin.isEmpty { Text(open ? "Hide origin" : "Origin ›").font(inter(11.5, .medium)).foregroundStyle(Ink.honey) }
+                    }
+                }
+                Spacer()
+                if o.kind == "transcript" { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(o.text, forType: .string) }.buttonStyle(Pill()) }
+                if o.hasView { Button("Open view") { s.openObjectView(o.id) }.buttonStyle(Pill()) }
+                DeleteButton(armed: confirmObj == o.id) { if confirmObj == o.id { s.deleteObject(o.id); confirmObj = nil } else { confirmObj = o.id } }
+            }
+            if open { originDrawer(o.origin) }
+        }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { if !o.origin.isEmpty { expandedOrigin = open ? nil : oid } }
     }
 }
 

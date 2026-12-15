@@ -493,6 +493,20 @@ impl Hive {
                         self.log(agent, task, 0, "hive", &format!("Quota limit reached ({why}). Goal mode scheduled auto-resume in {mins}m."));
                         self.schedule_quota_resume(task, wait_secs); self.bump(); return;
                     }
+                    let low = why.to_ascii_lowercase();
+                    if ["stream disconnected", "request blocked", "connection reset", "unexpected eof", "timed out", "502", "503", "504"].iter().any(|k| low.contains(k)) {
+                        let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+                        if n <= 4 {
+                            let wait_secs = (n as u64) * 180;
+                            let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
+                            if low.contains("request blocked") { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
+                            self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=?",
+                                args!(why.clone(), format!("Transient provider stream drop — auto-retrying in {mins}m (at:{resume_at})"), format!("[queued] Provider stream dropped — retrying in {mins}m"), now(), task));
+                            self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                            self.log(agent, task, 0, "hive", &format!("Transient stream error ({why}). Goal mode retrying in {mins}m (attempt {n}/4)."));
+                            self.schedule_quota_resume(task, wait_secs); self.bump(); return;
+                        }
+                    }
                 }
                 self.mark_needs(agent, task, &why, Self::needs_action_for(&why));
             }

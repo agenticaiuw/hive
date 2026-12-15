@@ -24,12 +24,21 @@ if [ "$1" = "mac-install" ]; then
   if [ "${HIVE_ALLOW_UNNOTARIZED:-0}" != "1" ] && ! spctl -a -t exec -vv "$src" >/dev/null 2>&1; then
     echo "Refusing to install unnotarized $src (Safari hides unnotarized extensions). Run package.sh mac first." >&2; exit 1
   fi
-  staged="${dest}.new"; old="${dest}.old"
-  rm -rf "$staged" "$old"; ditto --noqtn "$src" "$staged"
-  if [ -d "$dest" ]; then mv "$dest" "$old"; fi
-  if ! mv "$staged" "$dest"; then [ -d "$old" ] && mv "$old" "$dest"; rm -rf "$staged"; exit 1; fi
-  rm -rf "$old" /tmp/Hive.app.old.* 2>/dev/null || true
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" >/dev/null 2>&1 || true
+  lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  staged="${dest%/*}/.Hive.app.staging.$$"
+  rm -rf "$staged"; ditto --noqtn "$src" "$staged"
+  if [ -d "$dest" ]; then
+    swift -e 'import Foundation; let fm = FileManager.default; _ = try fm.replaceItemAt(URL(fileURLWithPath: CommandLine.arguments[1]), withItemAt: URL(fileURLWithPath: CommandLine.arguments[2]), backupItemName: nil, options: [.usingNewMetadataOnly])' "$dest" "$staged"
+  else
+    mv "$staged" "$dest"
+  fi
+  for old in /tmp/Hive.app.old.* "$src"; do
+    [ -d "$old" ] || continue
+    [ -d "$old/Contents/PlugIns/Safari.appex" ] && /usr/bin/pluginkit -r "$old/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
+    "$lsreg" -u "$old" >/dev/null 2>&1 || true
+  done
+  rm -rf /tmp/Hive.app.old.* 2>/dev/null || true
+  "$lsreg" -f "$dest" >/dev/null 2>&1 || true
   if [ -d "$dest/Contents/PlugIns/Safari.appex" ]; then
     /usr/bin/pluginkit -a "$dest/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
     /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
