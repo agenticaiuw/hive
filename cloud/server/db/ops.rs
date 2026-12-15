@@ -663,7 +663,7 @@ pub fn reinstall(hive: &Hive, actor: Actor, pull: bool) -> Result<crate::vm::Rei
     Ok(res)
 }
 
-pub const SESSION_NAME_SQL: &str = "(a.name=?1 or a.name in (?2,'claude:'||?2,'codex:'||?2,'antigravity:'||?2,'cursor:'||?2,'gemini:'||?2))";
+pub const SESSION_NAME_SQL: &str = "(a.name=?1 or a.name=?2 or (instr(a.name,':')>0 and substr(a.name,instr(a.name,':')+1)=?2))";
 
 pub fn session_args(session: &str) -> (&str, &str) {
     let raw = session.trim();

@@ -244,22 +244,15 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
         Engine::Antigravity { .. } => AGY_PLANNER,
     };
     let raw_eff = context["effort"].as_str().unwrap_or("default");
-    if !matches!(raw_eff, "" | "default" | "fast" | "deep" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "max") {
-        return Err("Unknown reasoning effort.".into());
-    }
     let effort = normalize_effort(eng, raw_eff, default.1);
+    let raw_m = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
     if matches!(eng, Engine::Antigravity { .. }) {
-        let raw = context["model"].as_str().filter(|s| !s.is_empty());
-        let base = raw.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
+        let base = raw_m.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
         let resolved = resolve_agy_model(raw_models, base, &effort)
-            .ok_or_else(|| format!("Model '{}' is not available for this provider.", raw.unwrap_or(base)))?;
+            .unwrap_or_else(|| raw_m.unwrap_or(default.0).to_string());
         return Ok((resolved, effort));
     }
-    let model = context["model"].as_str().filter(|s| !s.is_empty()).unwrap_or(default.0);
-    if model != default.0 && !raw_models.iter().any(|m| m == model) {
-        return Err(format!("Model '{model}' is not available for this provider."));
-    }
-    Ok((model.into(), effort))
+    Ok((raw_m.unwrap_or(default.0).into(), effort))
 }
 
 pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
@@ -408,6 +401,26 @@ impl Hive {
                         out = parse_codex_models(&text);
                         if !out.is_empty() {
                             break;
+                        }
+                    }
+                }
+            }
+            "claude" => {
+                let mut paths = vec![self.state.join("claude/settings.json")];
+                if !self.is_stub() {
+                    if let Ok(home) = std::env::var("HOME") {
+                        paths.push(PathBuf::from(home).join(".claude/settings.json"));
+                    }
+                }
+                for path in paths {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                push_unique(&mut out, m);
+                            }
+                            for m in v["availableModels"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                push_unique(&mut out, m.trim());
+                            }
                         }
                     }
                 }

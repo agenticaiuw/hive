@@ -900,6 +900,8 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let cdir = state.join("codex");
     std::fs::create_dir_all(&cdir).unwrap();
     let rollout = cdir.join("rollout-sub-1.jsonl");
+    std::fs::write(&rollout, "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"wc -l pipeline.rs\\\"}\"}}\n").unwrap();
+    assert_eq!(subagent_tail_activity(&rollout), "Running `wc -l pipeline.rs`");
     std::fs::write(&rollout, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"Review CSS\"}]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"Found 3 unused rules.\"}]}}\n").unwrap();
     let cdb = rusqlite::Connection::open(cdir.join("state_5.sqlite")).unwrap();
     cdb.execute_batch("CREATE TABLE threads(id TEXT,agent_nickname TEXT,agent_role TEXT,title TEXT,first_user_message TEXT,preview TEXT,model TEXT,reasoning_effort TEXT,updated_at INTEGER,updated_at_ms INTEGER,rollout_path TEXT,source TEXT); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT,status TEXT);").unwrap();

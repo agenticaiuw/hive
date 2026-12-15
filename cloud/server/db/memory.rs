@@ -139,25 +139,10 @@ fn index_row(db: &Db, tier: &str, ref_id: &str, key_or_host: &str, body: &str) {
 
 pub const KB_CATEGORIES: &[&str] = &["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"];
 
-/// Classify a profile fact into 1 of 6 agent-operational slots (CoALA / Letta) instead of an Identity junk drawer.
-pub fn classify_category(key: &str, value: &str, explicit: &str) -> &'static str {
+/// Validate an operational memory category (never guess via hardcoded keyword tables).
+pub fn classify_category(_key: &str, _value: &str, explicit: &str) -> &'static str {
     let ex = explicit.trim().to_ascii_lowercase();
-    if let Some(&c) = KB_CATEGORIES.iter().find(|&&c| c == ex) { return c; }
-    let (k, kv) = (key.trim().to_ascii_lowercase(), format!("{key} {value}").to_ascii_lowercase());
-    let hk = |ws: &[&str]| ws.iter().any(|w| k.contains(w));
-    let hkv = |ws: &[&str]| ws.iter().any(|w| kv.contains(w));
-    if hk(&["approval", "authorship", "decision_style", "learning_feedback", "guardrail", "boundary", "operating_style", "style", "feedback", "visibility", "attribution", "policy", "workflow_rule"]) { "operating_style" }
-    else if hk(&["schedule", "calendar", "commitment", "deadline", "meeting", "decisions_", "correspondence", "academic_context", "semester", "term", "upcoming", "office_hour"]) { "commitments" }
-    else if hk(&["developer", "device", "badger", "vm", "server", "repo", "project", "codec", "hive", "hub_workflow", "hardware", "stack", "tool", "github", "keychain", "safari", "browser", "cli", "editor", "operating_priorities"]) { "environment" }
-    else if hk(&["family", "parent", "mother", "father", "sibling", "brother", "sister", "elementary", "middle_school", "high_school", "hometown", "early_leadership", "course_history", "biography", "born", "childhood", "alumni", "origin_story", "milestone"]) { "biography" }
-    else if hk(&["club", "org", "leadership", "role", "grant", "team", "member", "officer", "mission", "disambiguation", "name_history", "affiliation", "university", "advisor"]) { "people_orgs" }
-    else if hk(&["communication", "channel", "language", "habit", "sleep", "focus", "routine", "place", "travel", "food", "restaurant", "music", "media", "hobby", "spending", "shopping", "email", "phone", "address", "pref", "taste", "health"]) { "habits_prefs" }
-    else if hkv(&["never ", "always ", "approval", "impersonate", "attribute the agent", "underlying mechanism"]) { "operating_style" }
-    else if hkv(&["scheduled", "meeting", "weekly", "semester", "exam", "due ", "reminder"]) { "commitments" }
-    else if hkv(&["github", "xcode", "apple developer", "macbook", "oracle", "sqlite", "rust", "repository", "codebase"]) { "environment" }
-    else if hkv(&["club", "executive", "president", "founder", "organization", "committee", "uw-madison"]) { "people_orgs" }
-    else if hkv(&["elementary", "high school", "parents", "sibling", "grew up", "graduated"]) { "biography" }
-    else { "habits_prefs" }
+    KB_CATEGORIES.iter().copied().find(|&c| c == ex).unwrap_or("habits_prefs")
 }
 
 fn default_stability(cat: &str) -> f64 { match cat { "operating_style" | "biography" | "people_orgs" => 120.0, "commitments" => 14.0, "environment" => 60.0, _ => 45.0 } }
@@ -214,12 +199,6 @@ pub fn extract_source_hint(text: &str) -> String {
         let rest = t[i + 7..].trim();
         let hit = rest[..rest.find(['.', '\n']).unwrap_or(rest.len())].trim();
         if !hit.is_empty() { return short(hit, 120); }
-    }
-    for pat in ["Hub outreach #", "site-defaults.ts", "Apple Calendar", "Apple Reminders", "freedom.to"] {
-        if let Some(i) = t.find(pat) {
-            let rest = &t[i..];
-            return short(rest[..rest.find(['.', '\n', ';']).unwrap_or(rest.len())].trim(), 120);
-        }
     }
     for tok in t.split_whitespace() {
         let c = tok.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | '.' | '"' | '\''));
@@ -821,22 +800,19 @@ mod tests {
 
     #[test]
     fn classifies_operational_categories_separates_exposures_from_acks_and_restores_archives() {
-        assert_eq!(classify_category("apple_developer_program", "Enrolled for signing", ""), "environment");
-        assert_eq!(classify_category("approval_and_visibility", "Show action before approval", ""), "operating_style");
-        assert_eq!(classify_category("club_schedule_context", "Meetings Sunday 4pm", ""), "commitments");
-        assert_eq!(classify_category("club_role_expectations", "Executive board role", ""), "people_orgs");
-        assert_eq!(classify_category("early_leadership", "High school robotics", ""), "biography");
-        assert_eq!(classify_category("communication_channels", "LINE family chat", ""), "habits_prefs");
+        assert_eq!(classify_category("any_key", "any value", "environment"), "environment");
+        assert_eq!(classify_category("any_key", "any value", "operating_style"), "operating_style");
+        assert_eq!(classify_category("any_key", "any value", "unknown_slot"), "habits_prefs");
         let db = Db::open(":memory:");
-        save_profile(&db, "approval_and_visibility", "Show exact recipient before outbound approval").unwrap();
-        let row = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        exec(&db, &json!({"action":"save_profile","key":"approval_style","value":"Show exact recipient before outbound approval","category":"operating_style"})).unwrap();
+        let row = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();
         let mid = row["id"].as_i64().unwrap();
         assert_eq!((row["category"].as_str(), row["exposures"].as_i64(), row["acks"].as_i64()), (Some("operating_style"), Some(0), Some(0)));
         record_exposures(&db, &[mid, mid, mid]);
-        let after_exp = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        let after_exp = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();
         assert_eq!((after_exp["exposures"].as_i64(), after_exp["acks"].as_i64()), (Some(3), Some(0)));
         exec(&db, &json!({"action":"ack","ids":[mid],"helpful":true})).unwrap();
-        let after_ack = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        let after_ack = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();
         assert_eq!((after_ack["exposures"].as_i64(), after_ack["acks"].as_i64()), (Some(3), Some(1)));
         assert!(after_ack["utility"].as_f64().unwrap() > after_exp["utility"].as_f64().unwrap());
         exec(&db, &json!({"action":"archive","id":mid,"reason":"duplicate"})).unwrap();

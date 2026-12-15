@@ -396,7 +396,7 @@ mod common {
         let mut input = tool(
             &format!("{k}_input"),
             &format!("Inspect & drive apps/UI on {on}: {acts}. `open` and `read(app=...)` auto-launch apps in the background without stealing focus (keys e.g. {}).", os::KEYS),
-            json!({"action":s(acts),"app":s("App name, e.g. LINE, Messages, Contacts, Mail, Safari"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
+            json!({"action":s(acts),"app":s("App name discovered via list_apps"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
             &["action"],
         );
         input["lock"] = json!("input");

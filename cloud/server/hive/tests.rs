@@ -39,13 +39,17 @@ fn chat_model_and_effort_selection_validates_provider_and_defaults() {
         chat_selection_with_models(&agy, &json!({"model":"claude-opus-5-5","effort":"xhigh"}), &parsed_agy).unwrap(),
         ("claude-opus-5-5-high".into(), "xhigh".into())
     );
+    // Future/unlisted models pass through cleanly instead of being blocked by a static allowlist.
     let codex = Engine::Codex { cmd: String::new(), env: vec![] };
     let claude = Engine::Claude { cmd: String::new(), env: vec![] };
+    assert_eq!(chat_selection_with_models(&claude, &json!({"model":"claude-future-9","effort":"high"}), &[]).unwrap(), ("claude-future-9".into(), "high".into()));
+    assert_eq!(chat_selection_with_models(&codex, &json!({"model":"gpt-future-9","effort":"xhigh"}), &[]).unwrap(), ("gpt-future-9".into(), "xhigh".into()));
+    assert_eq!(chat_selection_with_models(&agy, &json!({"model":"gemini-future-9","effort":"high"}), &parsed_agy).unwrap(), ("gemini-future-9".into(), "high".into()));
     assert_eq!(super::normalize_effort(&codex, "default", "medium"), "medium");
     assert_eq!(super::normalize_effort(&codex, "ultra", "medium"), "ultra");
     assert_eq!(super::normalize_effort(&claude, "ultra", "medium"), "max");
     assert_eq!(super::normalize_effort(&agy, "ultra", "medium"), "max");
-    assert!(Hive::needs_action_for("This content was flagged for possible cybersecurity risk. If you're doing authorized security work, apply for Daybreak access.").contains("safety filter"));
+    assert!(Hive::needs_action_for("This content was flagged for possible cybersecurity risk.").contains("safety filter"));
     assert!(Hive::needs_action_for("401 Unauthorized: invalid token").contains("Sign in to this provider again"));
 
     let hive = mk(None);

@@ -46,7 +46,7 @@ pub mod hook_state {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 
-    const CUES: &[&str] = &["never ", "always ", "don't ", "stop doing", "minimum lines", "remember to", "instead of"];
+    const CUES: &[&str] = &["never ", "always ", "don't ", "must ", "instead of"];
 
     pub fn default_path() -> PathBuf { hive_protocol::conf_path("hook-state") }
     fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "local" } else { s } }
@@ -1041,7 +1041,7 @@ pub mod hook {
             out += &format!("Post-compaction recovery: finish all open tasks via `end_task`. {DONE_INVARIANT}\n");
             return emit(agy, out_event, &out);
         }
-        let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || prompt.len() > 2500;
+        let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || e["is_subagent"] == true || e["agent_type"].as_str().is_some_and(|a| !a.is_empty());
         let from_owner = !prompt.is_empty() && !is_subagent && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.prompt_repeated(session, fnv1a(prompt)) {
             let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
@@ -1059,7 +1059,7 @@ pub mod hook {
                 if !mem.is_empty() { out += &format!("Relevant Hive memory:\n{mem}\n"); }
                 hook_state::record_prompt(&state_path, session, prompt);
                 hook_state::set_flag_val(&state_path, session, "acted", false);
-                hook_state::set_flag_val(&state_path, session, "turn_question", prompt.contains('?'));
+                hook_state::set_flag_val(&state_path, session, "turn_question", prompt.contains('?') || prompt.contains('？'));
                 if is_substantive_prompt(prompt) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
                 let tl = open_task_lines(&tasks);
                 if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }

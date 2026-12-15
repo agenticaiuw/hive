@@ -44,6 +44,7 @@ if [ "$1" = "mac-install" ]; then
     /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
   fi
   open -g -n "$dest" --args --replace --background
+  [ -x "$dest/Contents/MacOS/hive" ] && "$dest/Contents/MacOS/hive" daemon --background >/dev/null 2>&1 || true
   echo "Installed notarized $dest"
   exit 0
 fi

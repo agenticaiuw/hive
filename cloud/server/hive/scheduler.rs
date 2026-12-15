@@ -429,17 +429,22 @@ impl Hive {
             let raw = if !p.trim().is_empty() { p.trim().to_string() } else { s(&req_ctx["provider"]).trim().to_string() };
             if !raw.is_empty() {
                 raw
-            } else {
+            } else if !model.is_empty() {
                 let low = model.to_ascii_lowercase();
-                if low.starts_with("claude") || low.contains("fable") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku") {
-                    "claude".into()
-                } else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") || low.contains("codex") || low.contains("astra") {
-                    "codex".into()
-                } else if low.starts_with("gemini") || low.contains("neon") || low.contains("agy") {
-                    "antigravity".into()
-                } else {
-                    String::new()
-                }
+                let base = super::strip_effort_suffix(&low);
+                ["claude", "codex", "antigravity"].into_iter().find(|&p| {
+                    self.raw_provider_models(p).iter().any(|m| {
+                        let ml = m.to_ascii_lowercase();
+                        ml == low || super::strip_effort_suffix(&ml) == base
+                    })
+                }).map(String::from).unwrap_or_else(|| {
+                    if low.starts_with("claude") { "claude".into() }
+                    else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") || low.contains("codex") { "codex".into() }
+                    else if low.starts_with("gemini") { "antigravity".into() }
+                    else { String::new() }
+                })
+            } else {
+                String::new()
             }
         };
         let dep_ids = Self::parse_depends_on(&t["depends_on"]);
@@ -829,7 +834,7 @@ impl Hive {
                 short(done_title, 90), short(outcome, 300), short(&dep_title, 90)
             );
             let aid = row["agent_id"].as_i64().unwrap_or(0);
-            let is_external = aid > 0 && self.db.get("select kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["kind"]) == "claude");
+            let is_external = aid > 0 && self.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude");
             if is_external {
                 self.db.run("update tasks set status='working', progress=?, updated=? where id=?", args!(format!("[unblocked] #{done_id} done"), now(), dep_tid));
                 let _ = self.message_task(dep_tid, 0, &note, "hive-dependency");

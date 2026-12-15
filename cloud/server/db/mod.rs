@@ -269,7 +269,7 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
     }
     for row in hive.db.all("select slug, coalesce(path,'') as path from projects", &[]) {
         let (sl, p) = (s(&row["slug"]), s(&row["path"]));
-        let is_junk = sl.starts_with('/') || sl.contains("scratch-workspaces") || sl.contains(".t3/scratch") || sl.contains("/private/tmp/");
+        let is_junk = sl.starts_with('/') || sl.contains("scratch") || sl.contains("/tmp/") || sl.contains("/.");
         if is_junk {
             hive.db.run("delete from projects where slug=?", args!(sl));
             projects_cleaned += 1;

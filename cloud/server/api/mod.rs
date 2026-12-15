@@ -816,15 +816,24 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     if sites.is_empty() {
                         sites = s(&data["site"]).split(',').map(|x| x.trim().trim_start_matches("site:").to_string()).filter(|x| !x.is_empty()).collect();
                     }
-                    if sites.is_empty() { sites = ["instagram.com", "tiktok.com", "youtube.com", "x.com", "reddit.com"].into_iter().map(String::from).collect(); }
+                    if sites.is_empty() {
+                        sites = crate::memory::extract_hosts(&format!("{} {}", s(&row["title"]), s(&data["why"])));
+                    }
                     let secs = data["pause_seconds"].as_i64().or_else(|| data["delay_seconds"].as_i64()).unwrap_or(10).clamp(3, 30);
+                    let custom_css = s(&data["css"]);
                     let mut rids = Vec::new();
-                    for site in &sites {
-                        let (css, js) = focus_page_code(site, secs);
-                        let rtext = format!("Focus mode on {site}: strip infinite feed/reels + {secs}s breath pause");
-                        let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
-                        let _ = ops::set_page_code(hive, rid, &css, &js);
+                    if sites.is_empty() {
+                        let rtext = format!("Focus pause ({secs}s): {}", s(&row["title"]));
+                        let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), "") { Ok(id) => id, Err(e) => return Res::err(400, &e) };
                         rids.push(rid);
+                    } else {
+                        for site in &sites {
+                            let (css, js) = focus_page_code(site, secs, &custom_css);
+                            let rtext = format!("Focus mode on {site}: {secs}s intentional pause");
+                            let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
+                            let _ = ops::set_page_code(hive, rid, &css, &js);
+                            rids.push(rid);
+                        }
                     }
                     result["rule_id"] = json!(rids[0]);
                     result["rule_ids"] = json!(rids);
@@ -1039,24 +1048,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     }
 }
 
-fn focus_page_code(site: &str, secs: i64) -> (String, String) {
-    let low = site.to_ascii_lowercase();
-    let css = if low.contains("youtube") {
-        "ytd-browse[page-subtype='home'] #contents, ytd-reel-shelf-renderer, a[title='Shorts'], #related { display:none !important; }".into()
-    } else if low.contains("instagram") {
-        "a[href*='/reels'], a[href*='/explore'], main section main { visibility:hidden !important; }".into()
-    } else if low.contains("tiktok") {
-        "[data-e2e='recommend-list-item-container'], [data-e2e='nav-foryou'] { display:none !important; }".into()
-    } else if low.contains("x.com") || low.contains("twitter") {
-        "[aria-label='Timeline: Your Home Timeline'], [data-testid='sidebarColumn'] { display:none !important; }".into()
-    } else {
-        String::new()
-    };
+fn focus_page_code(site: &str, secs: i64, custom_css: &str) -> (String, String) {
     let site_js = serde_json::to_string(&site).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c");
     let js = format!(
         "(() => {{ if (sessionStorage.getItem('hive_focus_ok')) return; const site={site_js}; const d=document.createElement('div'); d.style='position:fixed;inset:0;z-index:2147483647;background:#14110f;color:#f6f1e6;display:grid;place-items:center;font:500 18px/1.5 -apple-system,sans-serif;text-align:center;padding:24px'; let n={secs}; const b=document.createElement('button'); b.disabled=true; b.style='margin-top:16px;padding:10px 18px;border-radius:99px;border:1px solid #48413a;background:#1c1916;color:#f6f1e6;font:600 14px -apple-system,sans-serif;cursor:pointer'; const t=document.createElement('div'); const wrap=document.createElement('div'); wrap.append(t,b); d.append(wrap); document.documentElement.append(d); const tick=()=>{{ t.textContent=n>0?`Take a breath (${{n}}s) — still want to open ${{site}}?`:`Still want to open ${{site}}?`; b.textContent=n>0?`Wait ${{n}}s`:'Continue intentionally'; b.disabled=n>0; if(n-->0) setTimeout(tick,1000); }}; b.onclick=()=>{{ sessionStorage.setItem('hive_focus_ok','1'); d.remove(); }}; tick(); }})();"
     );
-    (css, js)
+    (custom_css.trim().into(), js)
 }
 
 fn server_host_label() -> String {
@@ -1162,21 +1159,14 @@ fn subagent_tail_activity(path: &std::path::Path) -> String {
                 let args = s(&payload["arguments"]);
                 let inp = s(&payload["input"]);
                 let body = if !args.is_empty() { &args } else { &inp };
-                let hint = if name == "exec" || name == "exec_command" || name == "shell_command" {
-                    let low = body.to_ascii_lowercase();
-                    if low.contains("browser_") { "Inspecting browser tabs & sites" }
-                    else if low.contains("type_password") { "Checking saved vault logins" }
-                    else if low.contains("mac_apple") || low.contains("\"mail\"") || low.contains("mail") { "Reading Mail, Calendar & Contacts" }
-                    else if low.contains("\"notes\"") { "Reading Apple Notes" }
-                    else if low.contains("messages") || low.contains("line") { "Inspecting messaging apps" }
-                    else if low.contains("memory") { "Updating Knowledge Base memory" }
-                    else if low.contains("objects") { "Updating structured Knowledge Base" }
-                    else if low.contains("git ") || low.contains("gh ") { "Scanning git repos & GitHub" }
-                    else { "Running command" }
+                if name == "exec" || name == "exec_command" || name == "shell_command" {
+                    let parsed = serde_json::from_str::<Value>(body).ok();
+                    let cmd = parsed.as_ref().and_then(|o| o["cmd"].as_str().or(o["command"].as_str())).unwrap_or(body);
+                    let first = cmd.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                    return if first.is_empty() { "Running command".into() } else { format!("Running `{}`", hive_protocol::short(first, 80)) };
                 } else if !name.is_empty() {
                     return format!("Using {}", name.replace('_', " "));
-                } else { "" };
-                if !hint.is_empty() { return hint.into(); }
+                }
             }
             if t == "agent_message" || (t == "message" && s(&payload["role"]) == "assistant") {
                 let msg = payload["message"].as_str().map(str::to_string).unwrap_or_else(|| {

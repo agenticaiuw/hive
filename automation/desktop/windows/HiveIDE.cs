@@ -940,7 +940,7 @@ public sealed partial class MainWindow : Window {
         if (prov == "claude") { var a = new List<string> { "-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions" }; if (mode != "plan") a.Add("--dangerously-skip-permissions"); if (sid != null) a.AddRange(["--resume", sid]); return a; }
         var ag = new List<string> { "--output-format", "stream-json" };
         if (mode != "plan") ag.Add("--dangerously-skip-permissions"); else ag.AddRange(["--mode", "plan"]);
-        if (effort is "fast" or "deep") ag.AddRange(["--effort", effort == "fast" ? "low" : "high"]);
+        if (!string.IsNullOrWhiteSpace(effort) && effort != "default") ag.AddRange(["--effort", effort == "fast" ? "low" : effort == "deep" ? "high" : effort]);
         if (sid != null) ag.AddRange(["--conversation", sid]);
         ag.AddRange(["--print", text]); return ag;
     }

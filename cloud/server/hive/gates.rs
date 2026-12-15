@@ -11,14 +11,6 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words) — zero long essays, zero streak guilt. NEVER merge, rewrite, or collapse the owner's raw notes (notes are sacred raw thoughts). Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness, creative exploration in troughs, cut social jetlag. Required `data` fields by `action`: `reminder` (USE THIS for single moments like bedtime/wake/pings — shows as one line, NEVER a 1h block): `{action:\"reminder\", title, due:\"<ISO-8601 with local TZ>\", why}`; `calendar_block` (ONLY real duration blocks): `{action:\"calendar_block\", title, start:\"<ISO-8601 with TZ>\", end:\"<ISO-8601 with TZ>\", calendar:\"Hive\", why}`; `focus_rule`: `{action:\"focus_rule\", sites:[\"instagram.com\",\"tiktok.com\",...], pause_seconds:10, why}`; `task`: `{action:\"task\", prompt, why}`.\n";
-
-pub(super) fn life_kernel_for(text: &str) -> &'static str {
-    let low = text.to_ascii_lowercase();
-    const CUES: &[&str] = &["reflect", "diary", "diaries", "habit", "sleep", "screen time", "screentime", "nudge", "circadian", "life_pulse", "calendar_sync", "time block", "focus_rule", "distract", "tiktok", "instagram", "shorts", "my notes"];
-    if CUES.iter().any(|c| low.contains(c)) { LIFE_KERNEL } else { "" }
-}
-
 pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, String)> {
     if end["done"] != true {
         return None;
@@ -223,7 +215,6 @@ impl Hive {
                 t += &format!("\n- Hive repo at {}; lock files before editing, verify tests, then reinstall.", repo.display());
             }
         }
-        t += life_kernel_for(&prompt_low);
         for n in self.db.all("select kind, notes from nodes order by seen desc", &[]) {
             if nodes.contains(&s(&n["kind"])) && !s(&n["notes"]).is_empty() {
                 t += &format!("\n- {}", s(&n["notes"]));
@@ -374,7 +365,7 @@ impl Hive {
 
     pub(crate) fn needs_action_for(err: &str) -> &'static str {
         let low = err.to_ascii_lowercase();
-        if ["cybersecurity risk", "flagged for possible", "content policy", "safety filter", "daybreak", "try rephrasing"].iter().any(|k| low.contains(k)) {
+        if ["cybersecurity risk", "flagged for possible", "content policy", "safety filter", "try rephrasing"].iter().any(|k| low.contains(k)) {
             "The provider's safety filter blocked that prompt phrasing — rephrase the request or switch provider and reply to retry."
         } else if ["limit", "quota", "429", "rate_limit", "overloaded", "billing"].iter().any(|k| low.contains(k)) {
             "Wait for the usage limit reset, switch model/provider, or reply to retry."

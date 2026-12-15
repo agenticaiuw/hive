@@ -97,7 +97,6 @@ impl Hive {
         if hidden > 0 {
             t += &format!("(+{hidden} scoped rules loaded per worker; call inspect(kind=\"rules\") if needed)\n");
         }
-        t += gates::life_kernel_for(&s(&req["text"]));
         t += if self.repo.is_some() { "\nNodes: vm, hive" } else { "\nNodes: vm" };
         for n in
             self.db.all("select id,kind,coalesce(display_name,name) as name,seen from nodes order by kind", &[])
