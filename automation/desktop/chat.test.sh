@@ -212,15 +212,16 @@ struct ChatTests {
         let noisyRule = RuleItem.parse(["id": 79, "text": "Prefer tabs", "scope": "", "exposures": 20, "acks": 0, "enforcement_mode": "active_guidance", "unused_noise": true])
         precondition(noisyRule.unusedNoise && !noisyRule.isGuardrail && noisyRule.exposures == 20, "RuleItem must parse unused_noise flag")
         let opFact = Fact(id: 1, section: "Facts", key: "approval style", value: "ask first", group: "", origin: .empty, category: "operating_style", exposures: 12, acks: 4)
-        let bioFact = Fact(id: 2, section: "Facts", key: "hometown", value: "Madison", group: "", origin: .empty)
+        let bioFact = Fact(id: 2, section: "Facts", key: "hometown", value: "Madison", group: "", origin: .empty, category: "biography")
+        let fallbackFact = Fact(id: 4, section: "Facts", key: "misc", value: "tea", group: "", origin: .empty)
         let contactFact = Fact(id: 3, section: "Contacts", key: "Alex", value: "teammate", group: "Club", origin: .empty, category: "people_orgs", exposures: 3, acks: 1)
         precondition(opFact.domain == "operating_style" && opFact.acks == 4 && opFact.exposures == 12, "Fact must honor explicit operational category and utility counters")
-        precondition(bioFact.domain == "biography" && contactFact.domain == "contacts", "Fact must fall back to 6 operational categories and preserve Contacts section")
+        precondition(bioFact.domain == "biography" && fallbackFact.domain == "habits_prefs" && contactFact.domain == "contacts", "Fact must trust server categories without keyword guessing and preserve Contacts section")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")
     }
 }
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must use single-window Window scene, never WindowGroup" >&2; exit 1; }
-grep -q 'Deep Search (10,000×)' automation/desktop/mac/Pages.swift && ! grep -q 'Quick (~5m)' automation/desktop/mac/Pages.swift || { echo "FAIL: Learn About Me must expose 100x/1,000x/10,000x tiers without shallow Quick/Standard options" >&2; exit 1; }
+grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Learn About Me must use time estimates without 100x/10,000x or boilerplate KB subtitles" >&2; exit 1; }
 "$testdir/chat-tests"

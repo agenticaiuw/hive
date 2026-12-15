@@ -853,11 +853,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let parow = hive.db.get("select nodes, quote, effort, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
     let panodes = s(&parow["nodes"]);
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("DEEP SEARCH") && s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("Do NOT assume a fixed brand list") && s(&parow["quote"]).contains("photo libraries") && s(&parow["quote"]).contains("commerce") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
-    assert!(s(&parow["view_html"]).contains("Deep Search · 10,000×") && parow["view_rev"].as_i64() == Some(1));
-    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Learn About Me tiers must run in /goal mode");
+    assert!(s(&parow["quote"]).contains("Deep (~3–6 hr)") && !s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("Do NOT assume a fixed brand list") && s(&parow["quote"]).contains("photo libraries") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["view_html"]).contains("Deep (~3–6 hr)") && parow["view_rev"].as_i64() == Some(1));
+    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Learn About Me depths must run in /goal mode");
     let pa_broad = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
-    assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad (100x) tier must also run in /goal mode");
+    assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad depth must also run in /goal mode");
     // Normal direct sessions also inherit connected device kinds (browser/mac/phone) by default so agents can open & use apps out of the box.
     let ds = hive.start_direct_session(&json!({"prompt": "Check LINE and Safari"})).unwrap();
     let dsnodes = s(&hive.db.get("select nodes from tasks where id=?", args!(ds["id"].clone())).unwrap()["nodes"]);

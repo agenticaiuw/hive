@@ -297,14 +297,7 @@ struct Fact: Identifiable, Equatable {
         if section == "Contacts" { return "contacts" }
         if section == "Playbooks" { return "playbooks" }
         let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if Self.categories.contains(c) { return c }
-        let k = "\(key) \(value)".lowercased()
-        if ["approval", "authorship", "decision", "guardrail", "boundary", "style", "feedback", "visibility", "attribution", "policy"].contains(where: { k.contains($0) }) { return "operating_style" }
-        if ["schedule", "calendar", "commitment", "deadline", "meeting", "semester", "term", "upcoming", "correspondence", "academic"].contains(where: { k.contains($0) }) { return "commitments" }
-        if ["developer", "device", "vm", "server", "repo", "project", "codec", "hive", "hardware", "stack", "tool", "github", "keychain", "safari", "browser", "cli", "editor"].contains(where: { k.contains($0) }) { return "environment" }
-        if ["family", "parent", "sibling", "elementary", "high school", "hometown", "biography", "childhood", "alumni", "milestone", "course history"].contains(where: { k.contains($0) }) { return "biography" }
-        if ["club", "org", "leadership", "role", "grant", "team", "member", "officer", "mission", "affiliation", "university", "advisor"].contains(where: { k.contains($0) }) { return "people_orgs" }
-        return "habits_prefs"
+        return Self.categories.contains(c) ? c : "habits_prefs"
     }
 }
 struct SavedCredential: Identifiable, Equatable {

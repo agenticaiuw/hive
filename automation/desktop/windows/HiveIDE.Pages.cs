@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -17,22 +18,20 @@ public sealed partial class MainWindow {
     private bool _showLearn, _showAddLogin;
     private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
     private (string Summary, JsonNode Undo)? _lastUndo;
-    private readonly List<(string Id, string Title, string Detail, bool Sensitive, bool On)> _learnSteps = [
-        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)", false, true),
-        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)", false, true),
-        ("local_workspace", "Local files, creative work, projects & notes", "Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes", false, true),
-        ("family_biography", "Biography, family, roots & life history", "Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages", true, false),
-        ("maps_orders", "Places, travel, commerce, media & interests", "Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)", true, false),
-        ("photos_visual", "Photos, media libraries & visual trail", "Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
-        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)", true, false),
+    private readonly List<(string Id, string Title, bool On)> _learnSteps = [
+        ("browser_accounts", "Browser & online accounts", true),
+        ("communications_calendar", "Mail, messages, contacts & calendar", true),
+        ("files_apps", "Files, projects & local apps", true),
+        ("photos_media", "Photos & media libraries", false),
+        ("finances", "Finances & receipts", false),
     ];
     private void ApplyLearnDepth(string d) {
         _learnDepth = d;
-        bool is3 = d is "exhaustive" or "total", is4 = d == "total";
+        bool withMedia = d is "exhaustive" or "total", withFin = d == "total";
         for (var i = 0; i < _learnSteps.Count; i++) {
             var s = _learnSteps[i];
-            var on = s.Id == "finance_spending" ? is4 : s.Id is "family_biography" or "maps_orders" or "photos_visual" ? is3 : true;
-            _learnSteps[i] = (s.Id, s.Title, s.Detail, s.Sensitive, on);
+            var on = s.Id == "finances" ? withFin : s.Id == "photos_media" ? withMedia : true;
+            _learnSteps[i] = (s.Id, s.Title, on);
         }
     }
     private async Task LoadCredentialsAsync() {
@@ -43,7 +42,7 @@ public sealed partial class MainWindow {
     }
     private async Task StartPersonalAuditAsync() {
         var steps = new JsonArray();
-        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["detail"] = s.Detail, ["sensitive"] = s.Sensitive, ["enabled"] = s.On });
+        foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["enabled"] = s.On });
         var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
         if (_provider.Length > 0) body["provider"] = _provider;
         if (_effort != "default") body["effort"] = _effort;
@@ -502,7 +501,7 @@ public sealed partial class MainWindow {
         }
     }
     private void RenderSubRail() {
-        var show = _page == "chat" && _selectedChat is > 0 && _subagents.Count > 0 && !OnHome;
+        var show = _page == "chat" && _selectedChat is > 0 && _subagents.Count > 0 && !OnBoard;
         _subRail.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         _subStack.Children.Clear();
         if (!show) return;
@@ -518,7 +517,7 @@ public sealed partial class MainWindow {
         var hide = Quiet("Hide ›", () => { _subRailOpen = false; RenderSubRail(); return Task.CompletedTask; });
         if (openSub != null) {
             var back = Quiet("‹ Subagents", () => { _openSubId = null; _openSubLog = []; RenderSubRail(); return Task.CompletedTask; });
-            var right = Row(); AddChildren(right, Quiet("↻", () => OpenSubagentHistoryAsync(openSub, true)), hide);
+            var right = Row(0, 0, 0, 0); AddChildren(right, Quiet("↻", () => OpenSubagentHistoryAsync(openSub, true)), hide);
             var top = DockPair(right, Dock.Right, back); top.Margin = new(12, 10, 12, 8);
             var title = Lbl(openSub.Name.Length > 0 ? openSub.Name : "Subagent", Fg, 13.5, true, new(14, 0, 14, 8));
             AddChildren(_subStack, top, title, Hair());
@@ -583,14 +582,7 @@ public sealed partial class MainWindow {
         if (f.Section == "Contacts") return "contacts";
         if (f.Section == "Playbooks") return "playbooks";
         var cat = f.Category.Trim().ToLowerInvariant();
-        if (cat is "operating_style" or "commitments" or "environment" or "people_orgs" or "biography" or "habits_prefs") return cat;
-        var k = f.Key.ToLowerInvariant();
-        if (Regex.IsMatch(k, "approval|authorship|decision|guardrail|boundary|style|feedback|visibility|attribution|policy")) return "operating_style";
-        if (Regex.IsMatch(k, "schedule|calendar|commitment|deadline|meeting|correspondence|academic|semester|term|upcoming")) return "commitments";
-        if (Regex.IsMatch(k, "developer|device|badger|vm|server|repo|project|codec|hive|hardware|stack|tool|github|keychain|safari|browser|cli|editor")) return "environment";
-        if (Regex.IsMatch(k, "family|parent|sibling|elementary|high school|hometown|biography|childhood|alumni|milestone|course history")) return "biography";
-        if (Regex.IsMatch(k, "club|org|leadership|role|grant|team|member|officer|mission|affiliation|university|advisor")) return "people_orgs";
-        return "habits_prefs";
+        return cat is "operating_style" or "commitments" or "environment" or "people_orgs" or "biography" or "habits_prefs" ? cat : "habits_prefs";
     }
     private FrameworkElement OriginDrawer(DataOrigin? o) {
         var box = new StackPanel { Margin = new(0, 6, 0, 0) };
@@ -673,15 +665,15 @@ public sealed partial class MainWindow {
             }
         } else if (_page == "knowledge") {
             var domains = new[] {
-                ("operating_style", "Working Style & Guardrails", "How agents act, approve, attribute & communicate — CoALA/Letta profile"),
-                ("commitments", "Commitments & Schedules", "Active roles, schedules & time-bound deadlines — TTL-aware"),
-                ("environment", "Projects, Tools & Environment", "Devices, accounts, repos & workflows — loaded JIT on matching context"),
-                ("people_orgs", "People & Organizations", "Teams, clubs, roles & affiliations — loaded JIT on entity mention"),
-                ("biography", "Background & Life History", "Education, family, hometowns & milestones — cold retrieval only"),
-                ("habits_prefs", "Habits, Places & Preferences", "Communication channels, routines, tastes & interests"),
-                ("contacts", "People & Contacts", "Collaborators, teammates, advisors & organizations"),
-                ("playbooks", "Site Playbooks", "Verified navigation & workflow recipes across sites"),
-                ("vault", "Saved Logins", "Encrypted blind-fill website logins (passwords never exposed)"),
+                ("operating_style", "Working Style & Guardrails"),
+                ("commitments", "Commitments & Schedules"),
+                ("environment", "Projects, Tools & Environment"),
+                ("people_orgs", "People & Organizations"),
+                ("biography", "Background & Life History"),
+                ("habits_prefs", "Habits, Places & Preferences"),
+                ("contacts", "People & Contacts"),
+                ("playbooks", "Site Playbooks"),
+                ("vault", "Saved Logins"),
             };
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
@@ -693,34 +685,26 @@ public sealed partial class MainWindow {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
                 box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
                 var drow = Row(0, 6, 0, 8);
-                foreach (var (did, dlbl) in new[] { ("thorough", "Broad (100×)"), ("exhaustive", "Exhaustive (1,000×)"), ("total", "Deep Search (10,000×)") }) {
+                foreach (var (did, dlbl) in new[] { ("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)") }) {
                     var on = _learnDepth == did;
                     var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { ApplyLearnDepth(did); RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
                     db.Margin = new(0, 0, 6, 0); drow.Children.Add(db);
                 }
                 box.Children.Add(drow);
-                var hasSens = _learnSteps.Any(x => x.Sensitive && x.On);
-                var (dTitle, dBody, dWarn) = _learnDepth switch {
-                    "total" => ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true),
-                    "exhaustive" => ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true),
-                    _ => ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.", hasSens),
-                };
-                box.Children.Add(new Border { Background = dWarn ? HoneyBg : Bg, BorderBrush = dWarn ? Honey : Line, BorderThickness = new(1), CornerRadius = new(8), Padding = new(10, 8, 10, 8), Margin = new(0, 0, 0, 8), Child = new StackPanel { Children = { Lbl(dTitle, dWarn ? Honey : Fg, 12.5, true), new TextBlock { Text = dBody, Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) } } } });
+                box.Children.Add(new TextBlock { Text = "Strictly read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 8) });
                 for (var i = 0; i < _learnSteps.Count; i++) {
                     var idx = i; var st = _learnSteps[idx];
-                    var hdr = Row(0, 0, 0, 0); hdr.Children.Add(Lbl(st.Title, Fg, 13, true));
-                    if (st.Sensitive) { var sChip = Chip("Sensitive", Honey, HoneyBg); sChip.Margin = new(6, 0, 0, 0); hdr.Children.Add(sChip); }
-                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = new StackPanel { Children = { hdr, Lbl(st.Detail, Muted, 12) } } };
-                    cb.Checked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, st.Detail, st.Sensitive, true); RenderPage(); };
-                    cb.Unchecked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, st.Detail, st.Sensitive, false); RenderPage(); };
+                    var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = Lbl(st.Title, Fg, 13, true) };
+                    cb.Checked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, true); RenderPage(); };
+                    cb.Unchecked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, false); RenderPage(); };
                     box.Children.Add(cb);
                 }
                 var focusBox = Edit(13); focusBox.Text = _learnFocus;
                 focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
-                var focusWrap = Field(focusBox, "Optional focus (e.g. career, creative work, family, interests, habits, places…)", 34); focusWrap.Margin = new(0, 4, 0, 10);
+                var focusWrap = Field(focusBox, "Optional focus…", 34); focusWrap.Margin = new(0, 4, 0, 10);
                 box.Children.Add(focusWrap);
                 var acts = Row(0, 0, 0, 0);
-                var goLbl = _learnDepth == "total" ? "Start Deep Search (10,000×)" : _learnDepth == "exhaustive" ? "Start Exhaustive (1,000×)" : "Start Broad (100×)";
+                var goLbl = _learnDepth == "total" ? "Start (~3–6 hr)" : _learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)";
                 var start = Pill(goLbl, StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
                 AddChildren(acts, start, Pill("Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
                 box.Children.Add(acts);
@@ -778,11 +762,10 @@ public sealed partial class MainWindow {
                 } else if (_dataTab == "all") {
                     kbBody.Children.Add(Section("Personal Knowledge"));
                     var grid = new WrapPanel { Margin = new(0, 4, 0, 8) };
-                    foreach (var (did, title, detail) in domains) {
+                    foreach (var (did, title) in domains) {
                         var cnt = did == "vault" ? _creds.Count : _facts.Count(f => FactDomain(f) == did);
                         var inner = new StackPanel { Margin = new(14, 11, 14, 11), Width = 290 };
                         inner.Children.Add(DockPair(Chip(cnt.ToString(), Muted, HoverBg), Dock.Right, Lbl(title, Fg, 14, true)));
-                        inner.Children.Add(new TextBlock { Text = detail, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) });
                         var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
                         b.Click += (_, _) => { _dataTab = did; _kbOpenId = ""; RenderPage(); };
                         grid.Children.Add(b);
@@ -794,7 +777,9 @@ public sealed partial class MainWindow {
                         foreach (var kc in _objectKinds) {
                             var inner = new StackPanel { Margin = new(14, 10, 14, 10), Width = 290 };
                             inner.Children.Add(DockPair(Chip(kc.Count.ToString(), Muted, HoverBg), Dock.Right, Lbl(kc.Kind.Replace('_', ' '), Fg, 13.5, true)));
-                            inner.Children.Add(Lbl("Click to explore & inspect source origins", Faint, 11.5, m: new(0, 4, 0, 0)));
+                            var first = _objects.FirstOrDefault(o => o.Kind == kc.Kind);
+                            var prev = first == null ? "" : (first.Kind == "transcript" ? first.Text : (first.Title.Length > 0 ? first.Title : first.Summary)).Trim();
+                            if (prev.Length > 0) inner.Children.Add(new TextBlock { Text = prev.Length > 90 ? prev[..90] + "…" : prev, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) });
                             var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
                             b.Click += (_, _) => { _dataTab = $"obj:{kc.Kind}"; _kbOpenId = ""; RenderPage(); };
                             kgrid.Children.Add(b);
@@ -1028,7 +1013,7 @@ public sealed partial class MainWindow {
         _quitting = true;
         _updateTimer.Stop();
         try {
-            Process.Start(new ProcessStartInfo(exe, "--background") { UseShellExecute = false });
+            Process.Start(new ProcessStartInfo(exe ?? "", "--background") { UseShellExecute = false });
             _tray?.Dispose();
             Application.Current.Shutdown();
         } catch { _quitting = false; _updateTimer.Start(); }

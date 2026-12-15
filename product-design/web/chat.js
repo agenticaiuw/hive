@@ -44,60 +44,45 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
 }
 
 export const DEFAULT_LEARN_STEPS = [
-  { id: 'browser_platforms', title: 'Browser, search history & saved accounts', detail: 'Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)', sensitive: false, enabled: true },
-  { id: 'people_calendar', title: 'Multi-year mail, messaging, contacts & calendar', detail: 'Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)', sensitive: false, enabled: true },
-  { id: 'local_workspace', title: 'Local files, creative work, projects & notes', detail: 'Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes', sensitive: false, enabled: true },
-  { id: 'family_biography', title: 'Biography, family, roots & life history', detail: 'Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages', sensitive: true, enabled: false },
-  { id: 'maps_orders', title: 'Places, travel, commerce, media & interests', detail: 'Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)', sensitive: true, enabled: false },
-  { id: 'photos_visual', title: 'Photos, media libraries & visual trail', detail: 'Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)', sensitive: true, enabled: false },
-  { id: 'finance_spending', title: 'Financial records, receipts & spending habits', detail: 'Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)', sensitive: true, enabled: false },
+  { id: 'browser_accounts', title: 'Browser & online accounts', enabled: true },
+  { id: 'communications_calendar', title: 'Mail, messages, contacts & calendar', enabled: true },
+  { id: 'files_apps', title: 'Files, projects & local apps', enabled: true },
+  { id: 'photos_media', title: 'Photos & media libraries', enabled: false },
+  { id: 'finances', title: 'Finances & receipts', enabled: false },
 ];
 export function learnStepsForDepth(depth, prev = DEFAULT_LEARN_STEPS) {
-  const is3 = depth === 'exhaustive' || depth === 'total', is4 = depth === 'total';
-  return prev.map(s => ({ ...s, enabled: s.id === 'finance_spending' ? is4 : ['family_biography', 'maps_orders', 'photos_visual'].includes(s.id) ? is3 : true }));
+  const withMedia = depth === 'exhaustive' || depth === 'total', withFin = depth === 'total';
+  return prev.map(s => ({ ...s, enabled: s.id === 'finances' ? withFin : s.id === 'photos_media' ? withMedia : true }));
 }
 
 export const KB_DOMAINS = [
-  { id: 'operating_style', title: 'Working Style & Guardrails', detail: 'How agents act, approve, attribute & communicate — CoALA/Letta profile' },
-  { id: 'commitments', title: 'Commitments & Schedules', detail: 'Active roles, schedules & time-bound deadlines — TTL-aware' },
-  { id: 'environment', title: 'Projects, Tools & Environment', detail: 'Devices, accounts, repos & workflows — loaded JIT on matching context' },
-  { id: 'people_orgs', title: 'People & Organizations', detail: 'Teams, clubs, roles & affiliations — loaded JIT on entity mention' },
-  { id: 'biography', title: 'Background & Life History', detail: 'Education, family, hometowns & milestones — cold retrieval only' },
-  { id: 'habits_prefs', title: 'Habits, Places & Preferences', detail: 'Communication channels, routines, tastes & interests' },
-  { id: 'contacts', title: 'People & Contacts', detail: 'Collaborators, teammates, advisors & organizations' },
-  { id: 'playbooks', title: 'Site Playbooks', detail: 'Verified navigation & workflow recipes across sites' },
-  { id: 'vault', title: 'Saved Logins', detail: 'Encrypted blind-fill website logins (passwords never exposed)' },
+  { id: 'operating_style', title: 'Working Style & Guardrails' },
+  { id: 'commitments', title: 'Commitments & Schedules' },
+  { id: 'environment', title: 'Projects, Tools & Environment' },
+  { id: 'people_orgs', title: 'People & Organizations' },
+  { id: 'biography', title: 'Background & Life History' },
+  { id: 'habits_prefs', title: 'Habits, Places & Preferences' },
+  { id: 'contacts', title: 'People & Contacts' },
+  { id: 'playbooks', title: 'Site Playbooks' },
+  { id: 'vault', title: 'Saved Logins' },
 ];
 const KB_CATS = new Set(['operating_style', 'commitments', 'environment', 'people_orgs', 'biography', 'habits_prefs']);
 
-export function factDomain(section, key, category = '') {
+export function factDomain(section, _key, category = '') {
   if (section === 'contacts') return 'contacts';
   if (section === 'playbooks') return 'playbooks';
   const cat = String(category || '').trim().toLowerCase();
-  if (KB_CATS.has(cat)) return cat;
-  const k = String(key || '').toLowerCase();
-  if (/(approval|authorship|decision_style|learning_feedback|guardrail|boundary|operating_style|style|feedback|visibility|attribution|policy|workflow_rule)/.test(k)) return 'operating_style';
-  if (/(schedule|calendar|commitment|deadline|meeting|decisions_|correspondence|academic_context|semester|term|upcoming|office_hour)/.test(k)) return 'commitments';
-  if (/(developer|device|badger|vm|server|repo|project|codec|hive|hub_workflow|hardware|stack|tool|github|keychain|safari|browser|cli|editor|operating_priorities)/.test(k)) return 'environment';
-  if (/(family|parent|mother|father|sibling|brother|sister|elementary|middle_school|high_school|hometown|early_leadership|course_history|biography|born|childhood|alumni|origin_story|milestone)/.test(k)) return 'biography';
-  if (/(club|org|leadership|role|grant|team|member|officer|mission|disambiguation|name_history|affiliation|university|advisor)/.test(k)) return 'people_orgs';
-  return 'habits_prefs';
+  return KB_CATS.has(cat) ? cat : 'habits_prefs';
 }
 
 export function personalAuditCardHtml(open, steps, focus, depth, esc) {
   if (!open) return '';
   const d = ['thorough', 'exhaustive', 'total'].includes(depth) ? depth : 'thorough';
-  const depths = [['thorough', 'Broad (100×)'], ['exhaustive', 'Exhaustive (1,000×)'], ['total', 'Deep Search (10,000×)']];
+  const depths = [['thorough', 'Broad (~20 min)'], ['exhaustive', 'Thorough (~1–2 hr)'], ['total', 'Deep (~3–6 hr)']];
   const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
-  const hasSens = steps.some(s => s.sensitive && s.enabled);
-  const disc = d === 'total'
-    ? ['Deep Search (10,000× · 4 OOM) — Complete Personal Discovery', 'Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.', true]
-    : d === 'exhaustive'
-      ? ['Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests', 'Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.', true]
-      : ['Broad (100× · 2 OOM) — Deep Life & Work Sweep', 'Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.', hasSens];
-  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b>${s.sensitive ? ' <span class="badge" style="color:var(--honey);background:rgba(240,180,58,.15)">Sensitive</span>' : ''}<small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
-  const goLbl = d === 'total' ? 'Start Deep Search (10,000×)' : d === 'exhaustive' ? 'Start Exhaustive (1,000×)' : 'Start Broad (100×)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Search depth</small><div class="rules-pills">${dBtns}</div></div><div style="padding:10px 12px;border-radius:10px;margin:0 0 10px;font-size:12px;line-height:1.45;background:${disc[2] ? 'rgba(240,180,58,.1)' : 'var(--bg)'};border:1px solid ${disc[2] ? 'rgba(240,180,58,.45)' : 'var(--line)'}"><b style="display:block;margin-bottom:2px;color:${disc[2] ? 'var(--honey)' : 'var(--fg)'}">${esc(disc[0])}</b><span style="color:var(--muted)">${esc(disc[1])}</span></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. career, creative work, family, interests, habits, places…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:center;margin:7px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span>${esc(s.title)}</span></label>`).join('');
+  const goLbl = d === 'total' ? 'Start (~3–6 hr)' : d === 'exhaustive' ? 'Start (~1–2 hr)' : 'Start (~20 min)';
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 10px">${dBtns}</div><p style="margin:0 0 10px;font-size:12px;color:var(--muted)">Strictly read-only. Account numbers, card numbers, and secrets are never stored.</p>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus…" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -188,9 +173,13 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, open
   if (tab === 'all') {
     const domCards = KB_DOMAINS.map(d => {
       const cnt = d.id === 'vault' ? creds.length : facts.filter(f => f.domain === d.id).length;
-      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab('${d.id}')"><div class="rule-card-top"><b>${esc(d.title)}</b><span class="count end">${cnt}</span></div><p style="margin:4px 0 0;color:var(--muted);font-size:12.5px">${esc(d.detail)}</p></button>`;
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab('${d.id}')"><div class="rule-card-top"><b>${esc(d.title)}</b><span class="count end">${cnt}</span></div></button>`;
     }).join('');
-    const kindCards = (kinds || []).map(k => `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div><p style="margin:4px 0 0;color:var(--muted);font-size:12.5px">Click to explore &amp; inspect source origins</p></button>`).join('');
+    const kindCards = (kinds || []).map(k => {
+      const first = objects.find(o => o.kind === k.kind);
+      const prev = first ? String(first.kind === 'transcript' ? (first.data?.text || '') : (first.title || first.summary || '')).trim().slice(0, 90) : '';
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">${esc(prev)}</p>` : ''}</button>`;
+    }).join('');
     return topBar
       + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
       + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');

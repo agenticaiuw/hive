@@ -454,32 +454,22 @@ struct KnowledgePage: View {
     @State private var showLearn = false
     @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
-    @State private var learnSteps: [(id: String, title: String, detail: String, sensitive: Bool, on: Bool)] = [
-        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)", false, true),
-        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)", false, true),
-        ("local_workspace", "Local files, creative work, projects & notes", "Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes", false, true),
-        ("family_biography", "Biography, family, roots & life history", "Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages", true, false),
-        ("maps_orders", "Places, travel, commerce, media & interests", "Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)", true, false),
-        ("photos_visual", "Photos, media libraries & visual trail", "Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
-        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)", true, false),
+    @State private var learnSteps: [(id: String, title: String, on: Bool)] = [
+        ("browser_accounts", "Browser & online accounts", true),
+        ("communications_calendar", "Mail, messages, contacts & calendar", true),
+        ("files_apps", "Files, projects & local apps", true),
+        ("photos_media", "Photos & media libraries", false),
+        ("finances", "Finances & receipts", false),
     ]
     private func applyLearnDepth(_ d: String) {
         learnDepth = d
-        let is3 = d == "exhaustive" || d == "total", is4 = d == "total"
+        let withMedia = d == "exhaustive" || d == "total", withFin = d == "total"
         for i in learnSteps.indices {
             switch learnSteps[i].id {
-            case "family_biography", "maps_orders", "photos_visual": learnSteps[i].on = is3
-            case "finance_spending": learnSteps[i].on = is4
+            case "photos_media": learnSteps[i].on = withMedia
+            case "finances": learnSteps[i].on = withFin
             default: learnSteps[i].on = true
             }
-        }
-    }
-    private var learnDisclosure: (title: String, body: String, sensitive: Bool) {
-        let hasSens = learnSteps.contains { $0.sensitive && $0.on }
-        switch learnDepth {
-        case "total": return ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true)
-        case "exhaustive": return ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true)
-        default: return ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.", hasSens)
         }
     }
     @State private var showAddLogin = false
@@ -544,30 +534,32 @@ struct KnowledgePage: View {
             if open { originDrawer(f.origin) }
         }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { expandedOrigin = open ? nil : oid }
     }
-    private func categoryCard(id: String, icon: String, title: String, count: Int, preview: String) -> some View {
+    private func categoryCard(id: String, icon: String, title: String, count: Int, preview: String = "") -> some View {
         Button { category = id; expandedOrigin = nil } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.honey)
                     Text(title).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer()
                     Text("\(count)").font(inter(11.5, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
                 }
-                Text(preview.isEmpty ? "No entries yet" : preview).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                if !preview.isEmpty {
+                    Text(preview).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                }
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(HandPlain()).handCursor()
     }
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let doms: [(id: String, icon: String, title: String, detail: String, rows: [Fact])] = [
-            ("operating_style", "slider.horizontal.3", "Working Style & Guardrails", "How agents act, approve, attribute & communicate — CoALA/Letta profile", s.facts.filter { $0.domain == "operating_style" }),
-            ("commitments", "calendar.badge.clock", "Commitments & Schedules", "Active roles, schedules & time-bound deadlines — TTL-aware", s.facts.filter { $0.domain == "commitments" }),
-            ("environment", "wrench.and.screwdriver", "Projects, Tools & Environment", "Devices, accounts, repos & workflows — loaded JIT on matching context", s.facts.filter { $0.domain == "environment" }),
-            ("people_orgs", "building.2", "People & Organizations", "Teams, clubs, roles & affiliations — loaded JIT on entity mention", s.facts.filter { $0.domain == "people_orgs" }),
-            ("biography", "book.closed", "Background & Life History", "Education, family, hometowns & milestones — cold retrieval only", s.facts.filter { $0.domain == "biography" }),
-            ("habits_prefs", "sparkles", "Habits, Places & Preferences", "Communication channels, routines, tastes & interests", s.facts.filter { $0.domain == "habits_prefs" }),
-            ("contacts", "person.2", "People & Contacts", "Collaborators, teammates, advisors & organizations", s.facts.filter { $0.section == "Contacts" }),
-            ("playbooks", "globe", "Site Playbooks", "Verified navigation & workflow recipes across sites", s.facts.filter { $0.section == "Playbooks" }),
+        let doms: [(id: String, icon: String, title: String, rows: [Fact])] = [
+            ("operating_style", "slider.horizontal.3", "Working Style & Guardrails", s.facts.filter { $0.domain == "operating_style" }),
+            ("commitments", "calendar.badge.clock", "Commitments & Schedules", s.facts.filter { $0.domain == "commitments" }),
+            ("environment", "wrench.and.screwdriver", "Projects, Tools & Environment", s.facts.filter { $0.domain == "environment" }),
+            ("people_orgs", "building.2", "People & Organizations", s.facts.filter { $0.domain == "people_orgs" }),
+            ("biography", "book.closed", "Background & Life History", s.facts.filter { $0.domain == "biography" }),
+            ("habits_prefs", "sparkles", "Habits, Places & Preferences", s.facts.filter { $0.domain == "habits_prefs" }),
+            ("contacts", "person.2", "People & Contacts", s.facts.filter { $0.section == "Contacts" }),
+            ("playbooks", "globe", "Site Playbooks", s.facts.filter { $0.section == "Playbooks" }),
         ]
         PageColumn(maxWidth: 1040) {
             HStack(spacing: 10) {
@@ -594,43 +586,31 @@ struct KnowledgePage: View {
                             Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
                         HStack(spacing: 6) {
-                            Text("Search depth:").font(inter(12, .medium)).foregroundStyle(Ink.muted)
-                            ForEach([("thorough", "Broad (100×)"), ("exhaustive", "Exhaustive (1,000×)"), ("total", "Deep Search (10,000×)")], id: \.0) { id, lbl in
+                            ForEach([("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)")], id: \.0) { id, lbl in
                                 Button { applyLearnDepth(id) } label: {
                                     Text(lbl).font(inter(12, learnDepth == id ? .semibold : .medium)).foregroundStyle(learnDepth == id ? Ink.onHoney : Ink.muted)
                                         .padding(.horizontal, 10).frame(height: 26).background(learnDepth == id ? Ink.honey : Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(learnDepth == id ? Ink.honey : Ink.line))
                                 }.buttonStyle(HandPlain())
                             }
                         }
-                        let disc = learnDisclosure
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(disc.title).font(inter(12.5, .semibold)).foregroundStyle(disc.sensitive ? Ink.honey : Ink.text)
-                            Text(disc.body).font(inter(11.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(disc.sensitive ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(disc.sensitive ? Ink.honey.opacity(0.45) : Ink.line))
+                        Text("Strictly read-only. Account numbers, card numbers, and secrets are never stored.")
+                            .font(inter(12)).foregroundStyle(Ink.muted)
                         ForEach(learnSteps.indices, id: \.self) { idx in
                             Button { learnSteps[idx].on.toggle() } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square").font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint).padding(.top, 2)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(learnSteps[idx].title).font(inter(13, .medium)).foregroundStyle(Ink.text)
-                                            if learnSteps[idx].sensitive { Tag(text: "Sensitive", color: Ink.honey, fill: Ink.honeyBg) }
-                                        }
-                                        Text(learnSteps[idx].detail).font(inter(12)).foregroundStyle(Ink.muted)
-                                    }
+                                HStack(spacing: 8) {
+                                    Image(systemName: learnSteps[idx].on ? "checkmark.square.fill" : "square").font(.system(size: 14)).foregroundStyle(learnSteps[idx].on ? Ink.honey : Ink.faint)
+                                    Text(learnSteps[idx].title).font(inter(13, .medium)).foregroundStyle(Ink.text)
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain())
                         }
-                        TextField("Optional focus (e.g. career, creative work, family, interests, habits, places…)", text: $learnFocus)
+                        TextField("Optional focus…", text: $learnFocus)
                             .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
                             .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         HStack(spacing: 8) {
-                            let goLabel = learnDepth == "total" ? "Start Deep Search (10,000×)" : (learnDepth == "exhaustive" ? "Start Exhaustive (1,000×)" : "Start Broad (100×)")
+                            let goLabel = learnDepth == "total" ? "Start (~3–6 hr)" : (learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)")
                             Button(goLabel) {
-                                let payload = learnSteps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "sensitive": $0.sensitive, "enabled": $0.on] as [String: Any] }
+                                let payload = learnSteps.map { ["id": $0.id, "title": $0.title, "enabled": $0.on] as [String: Any] }
                                 showLearn = false; let f = learnFocus; learnFocus = ""
                                 s.startPersonalAudit(steps: payload, depth: learnDepth, focus: f)
                             }.buttonStyle(Pill(primary: true)).disabled(!learnSteps.contains { $0.on })
@@ -657,10 +637,9 @@ struct KnowledgePage: View {
                 SectionLabel(text: "Your Knowledge").padding(.leading, -6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
                     ForEach(doms, id: \.id) { d in
-                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count, preview: d.detail)
+                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count)
                     }
-                    let vaultPrev = (s.macPasswordSaved ? "Mac Keychain saved · " : "") + "\(s.credentials.count) encrypted website logins"
-                    categoryCard(id: "vault", icon: "key.fill", title: "Saved Logins & Keychain", count: s.credentials.count, preview: vaultPrev)
+                    categoryCard(id: "vault", icon: "key.fill", title: "Saved Logins & Keychain", count: s.credentials.count)
                 }.padding(.bottom, 10)
                 if !s.objectKinds.isEmpty {
                     SectionLabel(text: "Captured Data").padding(.leading, -6)

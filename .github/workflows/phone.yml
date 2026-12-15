@@ -11,6 +11,9 @@ on:
       name: { description: "Device name", required: false, default: iPhone }
 permissions:
   contents: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   ipa:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
