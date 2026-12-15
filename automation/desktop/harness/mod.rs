@@ -736,7 +736,8 @@ pub mod hook {
     }
     fn send_telemetry(hive: Hive, ids: &[i64], trigger: &str, session: &str, note: &str, passed: bool) {
         if ids.is_empty() { return; }
-        let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": ids, "passed": passed, "trigger": trigger, "session": session, "note": note})));
+        let kind = if trigger == "check" || !passed { "check" } else { "exposure" };
+        let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": ids, "passed": passed, "kind": kind, "trigger": trigger, "session": session, "note": note})));
     }
     fn inject_rules(out: &mut String, raw_rs: &Value, trigger: &str, folder: &str, prompt: &str, full: bool, reachable: bool, hive: Hive, session: &str, seen: &mut SeenCache) {
         let filtered: Value = if !full && !session.is_empty() {
@@ -764,23 +765,25 @@ pub mod hook {
         let q: String = prompt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|w| w.len() >= 2).take(10).collect::<Vec<_>>().join(" ");
         if q.len() < 3 { return String::new(); }
         let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=3", urlencode(&q)), None) else { return String::new() };
-        let (mut lines, mut used) = (Vec::new(), 0usize);
+        let (mut lines, mut used, mut mids) = (Vec::new(), 0usize, Vec::new());
         for m in res["results"].as_array().into_iter().flatten().take(3) {
             let tier = m["tier"].as_str().unwrap_or("");
             if tier == "playbook" && m["stale"].as_bool() == Some(true) { continue; }
+            let mid = m["id"].as_i64().unwrap_or(0);
+            let mp = if mid > 0 { format!("[M{mid}] ") } else { String::new() };
             let (tag, line) = match tier {
                 "profile" => {
-                    let (k, v) = (m["key"].as_str().unwrap_or(""), m["value"].as_str().unwrap_or(""));
-                    (format!("profile:{k}:{}", fnv1a(v)), format!("- [profile] {k}: {v}"))
+                    let (k, v, c) = (m["key"].as_str().unwrap_or(""), m["value"].as_str().unwrap_or(""), m["category"].as_str().unwrap_or("profile"));
+                    (format!("profile:{k}:{}", fnv1a(v)), format!("- {mp}[{c}] {k}: {v}"))
                 }
                 "contact" => {
                     let name = m["name"].as_str().unwrap_or("");
                     let meta: Vec<&str> = ["relation", "email", "phone", "org", "notes"].iter().filter_map(|k| m[*k].as_str().filter(|s| !s.trim().is_empty())).collect();
-                    let txt = if meta.is_empty() { format!("- [contact] {name}") } else { format!("- [contact] {name}: {}", meta.join(", ")) };
+                    let txt = if meta.is_empty() { format!("- {mp}[contact] {name}") } else { format!("- {mp}[contact] {name}: {}", meta.join(", ")) };
                     (format!("contact:{}:{}", m["id"], fnv1a(&txt)), txt)
                 }
                 "playbook" => {
-                    let txt = format!("- [playbook:{}] {}: {}", m["host"].as_str().unwrap_or(""), m["title"].as_str().unwrap_or(""), m["steps"].as_str().unwrap_or(""));
+                    let txt = format!("- {mp}[playbook:{}] {}: {}", m["host"].as_str().unwrap_or(""), m["title"].as_str().unwrap_or(""), m["steps"].as_str().unwrap_or(""));
                     (format!("playbook:{}:{}", m["id"], fnv1a(&txt)), txt)
                 }
                 _ => {
@@ -794,7 +797,11 @@ pub mod hook {
             let clen = capped.chars().count();
             if used + clen + usize::from(!lines.is_empty()) > 400 { break; }
             used += clen + usize::from(!lines.is_empty());
+            if mid > 0 { mids.push(mid); }
             lines.push(capped);
+        }
+        if !mids.is_empty() {
+            let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": [], "memory_ids": mids, "kind": "exposure", "trigger": "memory_recall", "session": session})));
         }
         lines.join("\n")
     }

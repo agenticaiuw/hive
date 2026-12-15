@@ -337,7 +337,8 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     hive.db.run("update agents set status='working' where id=1", &[]);
     hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":format!("Updated db.rs safely [R{r_db}]"),"why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
-    assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]), format!("Cited rules in outcome: [R{r_db}]"));
+    assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]), format!("Acknowledged rules: [R{r_db}]"));
+    assert_eq!(hive.db.get("select acks from rules where id=?", args!(r_db)).unwrap()["acks"], 1);
 
     // Cumulative multi-commit diff exceeding bloat threshold triggers bloat_report_from in check_completion_gates.
     let base_sha = String::from_utf8_lossy(&Command::new("git").args(["-C", &repo.to_string_lossy(), "rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
@@ -375,8 +376,11 @@ fn worker_and_planner_prompts_filter_rules_and_inject_memory_and_session_state()
     let instr = hive.instructions(&task);
     assert!(instr.contains("Keep codec lossless") && !instr.contains("PreToolUse only warning") && !instr.contains("Check cmd only"));
     assert!(instr.contains("Prefer AV1 lossless codec preset") && instr.contains("Never drop baseline tests"));
-    assert_eq!(hive.db.get("select hits from rules where id=?", args!(r_keep)).unwrap()["hits"], 1);
-    assert_eq!(hive.db.get("select hits from rules where id=?", args!(r_pre)).unwrap()["hits"], 0);
+    let r_row = hive.db.get("select exposures, acks from rules where id=?", args!(r_keep)).unwrap();
+    assert_eq!((&r_row["exposures"], &r_row["acks"]), (&json!(1), &json!(0)));
+    assert_eq!(hive.db.get("select exposures from rules where id=?", args!(r_pre)).unwrap()["exposures"], 0);
+    let m_row = hive.db.get("select exposures, acks from memory where tier='profile' and key='codec_target'", &[]).unwrap();
+    assert_eq!((&m_row["exposures"], &m_row["acks"]), (&json!(1), &json!(0)));
     let ctx_log: Value = serde_json::from_str(&s(&hive.db.get("select text from log where task_id=? and who='context'", args!(tid)).unwrap()["text"])).unwrap();
     assert_eq!(ctx_log["trigger"], "task_start");
     assert!(ctx_log["rule_ids"].as_array().unwrap().contains(&json!(r_keep)));

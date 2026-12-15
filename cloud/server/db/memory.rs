@@ -137,6 +137,42 @@ fn index_row(db: &Db, tier: &str, ref_id: &str, key_or_host: &str, body: &str) {
     );
 }
 
+pub const KB_CATEGORIES: &[&str] = &["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"];
+
+/// Classify a profile fact into 1 of 6 agent-operational slots (CoALA / Letta) instead of an Identity junk drawer.
+pub fn classify_category(key: &str, value: &str, explicit: &str) -> &'static str {
+    let ex = explicit.trim().to_ascii_lowercase();
+    if let Some(&c) = KB_CATEGORIES.iter().find(|&&c| c == ex) { return c; }
+    let (k, kv) = (key.trim().to_ascii_lowercase(), format!("{key} {value}").to_ascii_lowercase());
+    let hk = |ws: &[&str]| ws.iter().any(|w| k.contains(w));
+    let hkv = |ws: &[&str]| ws.iter().any(|w| kv.contains(w));
+    if hk(&["approval", "authorship", "decision_style", "learning_feedback", "guardrail", "boundary", "operating_style", "style", "feedback", "visibility", "attribution", "policy", "workflow_rule"]) { "operating_style" }
+    else if hk(&["schedule", "calendar", "commitment", "deadline", "meeting", "decisions_", "correspondence", "academic_context", "semester", "term", "upcoming", "office_hour"]) { "commitments" }
+    else if hk(&["developer", "device", "badger", "vm", "server", "repo", "project", "codec", "hive", "hub_workflow", "hardware", "stack", "tool", "github", "keychain", "safari", "browser", "cli", "editor", "operating_priorities"]) { "environment" }
+    else if hk(&["family", "parent", "mother", "father", "sibling", "brother", "sister", "elementary", "middle_school", "high_school", "hometown", "early_leadership", "course_history", "biography", "born", "childhood", "alumni", "origin_story", "milestone"]) { "biography" }
+    else if hk(&["club", "org", "leadership", "role", "grant", "team", "member", "officer", "mission", "disambiguation", "name_history", "affiliation", "university", "advisor"]) { "people_orgs" }
+    else if hk(&["communication", "channel", "language", "habit", "sleep", "focus", "routine", "place", "travel", "food", "restaurant", "music", "media", "hobby", "spending", "shopping", "email", "phone", "address", "pref", "taste", "health"]) { "habits_prefs" }
+    else if hkv(&["never ", "always ", "approval", "impersonate", "attribute the agent", "underlying mechanism"]) { "operating_style" }
+    else if hkv(&["scheduled", "meeting", "weekly", "semester", "exam", "due ", "reminder"]) { "commitments" }
+    else if hkv(&["github", "xcode", "apple developer", "macbook", "oracle", "sqlite", "rust", "repository", "codebase"]) { "environment" }
+    else if hkv(&["club", "executive", "president", "founder", "organization", "committee", "uw-madison"]) { "people_orgs" }
+    else if hkv(&["elementary", "high school", "parents", "sibling", "grew up", "graduated"]) { "biography" }
+    else { "habits_prefs" }
+}
+
+fn default_stability(cat: &str) -> f64 { match cat { "operating_style" | "biography" | "people_orgs" => 120.0, "commitments" => 14.0, "environment" => 60.0, _ => 45.0 } }
+
+/// ACT-R base-level activation + Ebbinghaus retrievability + Beta-smoothed utility (active acks only).
+pub fn utility_metrics(acks: i64, exposures: i64, helpful: i64, fails: i64, last_ack: i64, updated: i64, ack_ts: &[i64], stability: f64, now_ms: i64) -> (f64, f64, f64, f64) {
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    let u = (acks.max(0) as f64 + 1.0) / (exposures.max(0) as f64 + 5.0);
+    let e = (helpful.max(0) as f64 - fails.max(0) as f64) / (helpful.max(0) as f64 + fails.max(0) as f64 + 2.0);
+    let s_act: f64 = ack_ts.iter().filter(|&&t| t > 0).map(|&t| (((now_ms - t).max(0) as f64 / 3_600_000.0).max(0.1)).powf(-0.5)).sum();
+    let ref_ts = if last_ack > 0 { last_ack } else { updated };
+    let dt_days = if ref_ts > 0 { ((now_ms - ref_ts).max(0) as f64) / 86_400_000.0 } else { 30.0 };
+    (r2(u), r2(e), r2(if s_act > 0.0 { s_act.ln() } else { -2.5 }), r2((-dt_days / stability.max(3.0)).exp()))
+}
+
 fn meta_obj(r: &Value) -> Value { serde_json::from_str(&s(&r["meta"])).unwrap_or_else(|_| json!({})) }
 fn origin_from_meta(m: &Value, updated: i64) -> Value {
     let o = &m["_origin"];
@@ -148,17 +184,28 @@ fn origin_from_meta(m: &Value, updated: i64) -> Value {
         json!({"task_id":0,"session_title":"","source":"","context":"","recorded_at":updated})
     }
 }
+fn add_telemetry(mut v: Value, r: &Value, m: &Value, cat: &str) -> Value {
+    let (exp, acks, uses, fails) = (r["exposures"].as_i64().unwrap_or(0), r["acks"].as_i64().unwrap_or(0), r["uses"].as_i64().unwrap_or(0), r["fails"].as_i64().unwrap_or(0));
+    let (last_ack, upd, arch) = (r["last_ack"].as_i64().unwrap_or(0), r["updated"].as_i64().unwrap_or(0), r["archived_at"].as_i64().unwrap_or(0));
+    let ts: Vec<i64> = m["_ack_ts"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+    let (u, _, _, reb) = utility_metrics(acks, exp, uses.max(acks), fails, last_ack, upd, &ts, m["_stability_s"].as_f64().unwrap_or_else(|| default_stability(cat)), now());
+    if let Some(o) = v.as_object_mut() {
+        for (k, val) in [("category", json!(cat)), ("exposures", json!(exp)), ("acks", json!(acks)), ("uses", json!(uses)), ("fails", json!(fails)), ("utility", json!(u)), ("retrievability", json!(reb)), ("last_exposed", json!(r["last_exposed"].as_i64().unwrap_or(0))), ("last_ack", json!(last_ack)), ("archived_at", json!(arch)), ("superseded_by", json!(r["superseded_by"].as_i64().unwrap_or(0))), ("status", json!(if arch > 0 { "archived" } else { "active" }))] { o.insert(k.into(), val); }
+    }
+    v
+}
 fn profile_json(r: &Value) -> Value {
     let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
-    json!({"id":r["id"],"key":r["key"],"value":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)})
+    let cat = classify_category(&s(&r["key"]), &s(&r["value"]), m["category"].as_str().unwrap_or(""));
+    add_telemetry(json!({"id":r["id"],"key":r["key"],"value":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, cat)
 }
 fn contact_json(r: &Value) -> Value {
     let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
-    json!({"id":r["id"],"name":r["key"],"relation":r["title"],"email":m["email"].as_str().unwrap_or(""),"phone":m["phone"].as_str().unwrap_or(""),"org":m["org"].as_str().unwrap_or(""),"notes":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)})
+    add_telemetry(json!({"id":r["id"],"name":r["key"],"relation":r["title"],"email":m["email"].as_str().unwrap_or(""),"phone":m["phone"].as_str().unwrap_or(""),"org":m["org"].as_str().unwrap_or(""),"notes":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, "contacts")
 }
 fn playbook_json(r: &Value) -> Value {
     let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
-    json!({"id":r["id"],"host":r["key"],"title":r["title"],"steps":r["value"],"selectors":m["selectors"].as_str().unwrap_or(""),"uses":r["uses"],"fails":r["fails"],"verified_at":r["verified_at"],"updated":upd,"origin":origin_from_meta(&m, upd)})
+    add_telemetry(json!({"id":r["id"],"host":r["key"],"title":r["title"],"steps":r["value"],"selectors":m["selectors"].as_str().unwrap_or(""),"verified_at":r["verified_at"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, "playbooks")
 }
 
 pub fn extract_source_hint(text: &str) -> String {
@@ -245,26 +292,23 @@ pub fn backfill_origins(db: &Db) -> Value {
     let mems = db.all("select * from memory where not (tier='profile' and key='chat.selection')", &[]);
     for r in &mems {
         let mut m = meta_obj(r);
-        let cur = &m["_origin"];
-        if cur["task_id"].as_i64().unwrap_or(0) > 0 && (!s(&cur["source"]).is_empty() || !s(&cur["session_title"]).is_empty()) { continue; }
-        let (key, title, val, upd) = (s(&r["key"]), s(&r["title"]), s(&r["value"]), r["updated"].as_i64().unwrap_or(0));
-        let hint = extract_source_hint(&format!("{key} {title} {val} {} {}", s(&m["org"]), s(&m["email"])));
-        let matched = if cur["task_id"].as_i64().unwrap_or(0) > 0 {
-            let tid = cur["task_id"].as_i64().unwrap_or(0);
-            task_origin_info(db, tid).map(|(st, sr, cx)| (tid, st, sr, cx))
-        } else {
-            match_task_for_timestamp(db, upd, &[key, title, val])
-        };
-        let (tid, st, m_src, m_ctx) = matched.unwrap_or((0, String::new(), String::new(), String::new()));
-        let src = [s(&cur["source"]), hint, m_src, st.clone(), "Saved owner memory".into()].into_iter().find(|x| !x.is_empty()).unwrap();
-        let ctx = [s(&cur["context"]), m_ctx, format!("Recorded in Hive {} memory", s(&r["tier"]))].into_iter().find(|x| !x.is_empty()).unwrap();
-        let origin = json!({"task_id": tid, "session_title": if !s(&cur["session_title"]).is_empty() { s(&cur["session_title"]) } else { st }, "source": src, "context": ctx, "recorded_at": if upd > 0 { upd } else { now() }});
-        if cur != &origin {
+        let (cur, key, title, val, upd) = (&m["_origin"].clone(), s(&r["key"]), s(&r["title"]), s(&r["value"]), r["updated"].as_i64().unwrap_or(0));
+        let mut dirty = false;
+        if s(&r["tier"]) == "profile" && !KB_CATEGORIES.contains(&m["category"].as_str().unwrap_or("")) {
             if !m.is_object() { m = json!({}); }
-            m["_origin"] = origin;
-            db.run("update memory set meta=? where id=?", args!(m.to_string(), r["id"].clone()));
-            mem_upd += 1;
+            m["category"] = json!(classify_category(&key, &val, m["category"].as_str().unwrap_or("")));
+            dirty = true;
         }
+        if !(cur["task_id"].as_i64().unwrap_or(0) > 0 && (!s(&cur["source"]).is_empty() || !s(&cur["session_title"]).is_empty())) {
+            let hint = extract_source_hint(&format!("{key} {title} {val} {} {}", s(&m["org"]), s(&m["email"])));
+            let matched = if cur["task_id"].as_i64().unwrap_or(0) > 0 { task_origin_info(db, cur["task_id"].as_i64().unwrap_or(0)).map(|(st, sr, cx)| (cur["task_id"].as_i64().unwrap_or(0), st, sr, cx)) } else { match_task_for_timestamp(db, upd, &[key, title, val]) };
+            let (tid, st, m_src, m_ctx) = matched.unwrap_or((0, String::new(), String::new(), String::new()));
+            let src = [s(&cur["source"]), hint, m_src, st.clone(), "Saved owner memory".into()].into_iter().find(|x| !x.is_empty()).unwrap();
+            let ctx = [s(&cur["context"]), m_ctx, format!("Recorded in Hive {} memory", s(&r["tier"]))].into_iter().find(|x| !x.is_empty()).unwrap();
+            let origin = json!({"task_id": tid, "session_title": if !s(&cur["session_title"]).is_empty() { s(&cur["session_title"]) } else { st }, "source": src, "context": ctx, "recorded_at": if upd > 0 { upd } else { now() }});
+            if cur != &origin { if !m.is_object() { m = json!({}); } m["_origin"] = origin; dirty = true; }
+        }
+        if dirty { db.run("update memory set meta=? where id=?", args!(m.to_string(), r["id"].clone())); mem_upd += 1; }
     }
     let objs = db.all("select id, kind, title, data_json, created, updated from objects where kind!='approval_allow'", &[]);
     for r in &objs {
@@ -322,7 +366,7 @@ fn fts_body(r: &Value) -> String {
 
 pub fn sync_fts(db: &Db) {
     let mut want: Vec<(String, String, String, String)> = db
-        .all("select * from memory", &[])
+        .all("select * from memory where coalesce(archived_at,0)=0", &[])
         .into_iter()
         .map(|r| {
             let t = s(&r["tier"]);
@@ -379,16 +423,68 @@ pub fn save_profile_with_origin(db: &Db, key: &str, value: &str, a: &Value) -> R
     let (k, v) = (key.trim(), value.trim());
     if k.is_empty() || v.is_empty() { return Err("Give both key and value.".into()); }
     if looks_like_secret(k, v) { return Err("Refused to store a secret or card in plain memory; use the encrypted credential vault (hive-cred).".into()); }
+    let ex_cat = s(&a["category"]);
     if let Some(row) = db.get("select id, meta from memory where tier='profile' and key=?", args!(k)) {
         let mut m = meta_obj(&row);
         if !m.is_object() { m = json!({}); }
+        m["category"] = json!(classify_category(k, v, if ex_cat.is_empty() { m["category"].as_str().unwrap_or("") } else { &ex_cat }));
+        if let Some(vu) = a["valid_until"].as_i64().filter(|&x| x > 0) { m["valid_until"] = json!(vu); }
         m["_origin"] = build_origin(db, a, &m["_origin"], v);
-        db.run("update memory set value=?, meta=?, updated=? where id=?", args!(v, m.to_string(), now(), row["id"].clone()));
+        db.run("update memory set value=?, meta=?, archived_at=0, superseded_by=0, updated=? where id=?", args!(v, m.to_string(), now(), row["id"].clone()));
     } else {
-        db.run("insert into memory(tier, key, value, meta, updated) values('profile',?,?,?,?)", args!(k, v, json!({"_origin": build_origin(db, a, &Value::Null, v)}).to_string(), now()));
+        let mut m = json!({"category": classify_category(k, v, &ex_cat), "_origin": build_origin(db, a, &Value::Null, v)});
+        if let Some(vu) = a["valid_until"].as_i64().filter(|&x| x > 0) { m["valid_until"] = json!(vu); }
+        db.run("insert into memory(tier, key, value, meta, updated) values('profile',?,?,?,?)", args!(k, v, m.to_string(), now()));
     }
     index_row(db, "profile", k, k, v);
     Ok("Saved.".into())
+}
+
+pub fn record_exposures(db: &Db, ids: &[i64]) {
+    let ts = now();
+    for &id in ids { if id > 0 { db.run("update memory set exposures=coalesce(exposures,0)+1, last_exposed=? where id=? and coalesce(archived_at,0)=0", args!(ts, id)); } }
+}
+
+pub fn record_acks(db: &Db, ids: &[i64], helpful: bool) -> usize {
+    let (ts, mut n) = (now(), 0usize);
+    for &id in ids {
+        let Some(row) = (id > 0).then(|| db.get("select id, key, value, meta from memory where id=?", args!(id))).flatten() else { continue };
+        let mut m = meta_obj(&row);
+        if !m.is_object() { m = json!({}); }
+        let cat = classify_category(&s(&row["key"]), &s(&row["value"]), m["category"].as_str().unwrap_or(""));
+        if helpful {
+            let mut list: Vec<i64> = m["_ack_ts"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            list.push(ts);
+            if list.len() > 32 { list = list.split_off(list.len() - 32); }
+            m["_ack_ts"] = json!(list);
+            m["_stability_s"] = json!((m["_stability_s"].as_f64().unwrap_or_else(|| default_stability(cat)) * 1.35).min(365.0));
+            db.run("update memory set acks=coalesce(acks,0)+1, uses=coalesce(uses,0)+1, last_ack=?, meta=? where id=?", args!(ts, m.to_string(), id));
+        } else {
+            db.run("update memory set fails=coalesce(fails,0)+1, last_ack=?, meta=? where id=?", args!(ts, m.to_string(), id));
+        }
+        n += 1;
+    }
+    n
+}
+
+pub fn archive_row(db: &Db, id: i64, superseded_by: i64, reason: &str) -> Result<Value, String> {
+    let row = db.get("select * from memory where id=?", args!(id)).ok_or_else(|| format!("No memory #{id}."))?;
+    let mut m = meta_obj(&row);
+    if !m.is_object() { m = json!({}); }
+    if !reason.trim().is_empty() { m["_archive_reason"] = json!(short(reason.trim(), 200)); }
+    let ts = now();
+    db.run("update memory set archived_at=?, superseded_by=?, meta=? where id=?", args!(ts, superseded_by.max(0), m.to_string(), id));
+    let (tier, rid) = (s(&row["tier"]), if s(&row["tier"]) == "profile" { s(&row["key"]) } else { id.to_string() });
+    db.run("delete from memory_fts where tier=? and ref_id=?", args!(tier, rid));
+    Ok(json!({"ok": true, "id": id, "archived_at": ts, "superseded_by": superseded_by.max(0)}))
+}
+
+pub fn restore_row(db: &Db, id: i64) -> Result<Value, String> {
+    let row = db.get("select * from memory where id=?", args!(id)).ok_or_else(|| format!("No memory #{id}."))?;
+    db.run("update memory set archived_at=0, superseded_by=0, updated=? where id=?", args!(now(), id));
+    let (tier, rid) = (s(&row["tier"]), if s(&row["tier"]) == "profile" { s(&row["key"]) } else { id.to_string() });
+    index_row(db, &tier, &rid, &s(&row["key"]), &fts_body(&row));
+    Ok(json!({"ok": true, "id": id, "restored": true}))
 }
 
 pub fn save_contact(db: &Db, a: &Value) -> Result<Value, String> {
@@ -481,7 +577,7 @@ pub fn report_playbook(db: &Db, id: i64, ok: bool) -> Result<String, String> {
     }
     let ts = now();
     if ok {
-        db.run("update memory set uses=uses+1, fails=0, verified_at=?, updated=? where id=?", args!(ts, ts, id));
+        db.run("update memory set uses=uses+1, acks=coalesce(acks,0)+1, fails=0, last_ack=?, verified_at=?, updated=? where id=?", args!(ts, ts, ts, id));
         Ok(format!("Playbook #{id} verified."))
     } else {
         db.run("update memory set fails=fails+1, updated=? where id=?", args!(ts, id));
@@ -545,33 +641,18 @@ pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
     } else {
         db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? and tier=? order by score limit ?", args!(fq, tier, scan))
     };
-    hits.into_iter()
-        .filter_map(|h| {
-            let rid = s(&h["ref_id"]);
-            match s(&h["tier"]).as_str() {
-                "profile" => Some(json!({"tier":"profile","key":h["key_or_host"],"value":h["body"]})),
-                "contact" => db
-                    .get("select * from memory where id=? and tier='contact'", args!(rid.parse::<i64>().unwrap_or(0)))
-                    .map(|r| {
-                        let mut c = contact_json(&r);
-                        c["tier"] = json!("contact");
-                        c
-                    }),
-                "playbook" => db
-                    .get(
-                        "select * from memory where id=? and tier='playbook' and fails < ?",
-                        args!(rid.parse::<i64>().unwrap_or(0), STALE_FAILS),
-                    )
-                    .map(|r| {
-                        let mut p = playbook_json(&r);
-                        p["tier"] = json!("playbook");
-                        p
-                    }),
-                _ => Some(h),
-            }
-        })
-        .take(limit as usize)
-        .collect()
+    let mut scored: Vec<(f64, Value)> = hits.into_iter().filter_map(|h| {
+        let (rid, bm25) = (s(&h["ref_id"]), h["score"].as_f64().unwrap_or(0.0));
+        let row = match s(&h["tier"]).as_str() {
+            "profile" => db.get("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(rid)).map(|r| { let mut p = profile_json(&r); p["tier"] = json!("profile"); p }),
+            "contact" => db.get("select * from memory where id=? and tier='contact' and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0))).map(|r| { let mut c = contact_json(&r); c["tier"] = json!("contact"); c }),
+            "playbook" => db.get("select * from memory where id=? and tier='playbook' and fails < ? and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0), STALE_FAILS)).map(|r| { let mut p = playbook_json(&r); p["tier"] = json!("playbook"); p }),
+            _ => None,
+        }?;
+        Some((bm25 - row["utility"].as_f64().unwrap_or(0.2) * 1.2 - row["retrievability"].as_f64().unwrap_or(0.5) * 0.4, row))
+    }).collect();
+    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(limit as usize).map(|(_, v)| v).collect()
 }
 
 pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
@@ -585,8 +666,16 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
         "save_profile" => save_profile_with_origin(db, &s(&a["key"]), &s(&a["value"]), a).map(|m| json!({"ok":true,"message":m})),
         "save_contact" => save_contact(db, a).map(|row| json!({"ok":true,"contact":row})),
         "save_playbook" => save_playbook(db, a).map(|row| json!({"ok":true,"playbook":row})),
-        "report_playbook" => report_playbook(db, a["id"].as_i64().unwrap_or(0), a["ok"].as_bool().unwrap_or(true))
-            .map(|m| json!({"ok":true,"message":m})),
+        "report_playbook" => report_playbook(db, a["id"].as_i64().unwrap_or(0), a["ok"].as_bool().unwrap_or(true)).map(|m| json!({"ok":true,"message":m})),
+        "ack" => {
+            let mut ids: Vec<i64> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            if let Some(one) = a["id"].as_i64().filter(|&x| x > 0) { if !ids.contains(&one) { ids.push(one); } }
+            if ids.is_empty() { return Err("Give id or ids to acknowledge.".into()); }
+            let helpful = a["helpful"].as_bool().or_else(|| a["ok"].as_bool()).unwrap_or(true);
+            Ok(json!({"ok": true, "acknowledged": record_acks(db, &ids, helpful), "helpful": helpful}))
+        }
+        "archive" => archive_row(db, a["id"].as_i64().unwrap_or(0), a["superseded_by"].as_i64().unwrap_or(0), &s(&a["reason"])),
+        "restore" => restore_row(db, a["id"].as_i64().unwrap_or(0)),
         "delete" => {
             let tier = s(&a["tier"]).trim().to_ascii_lowercase();
             match tier.as_str() {
@@ -629,25 +718,25 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
 fn get(db: &Db, tier: &str, key: &str, host: &str, id: i64) -> Result<Value, String> {
     let (k, h) = (key.trim(), host.trim());
     match tier.trim().to_ascii_lowercase().as_str() {
-        "profile" => Ok(json!({"profile": if k.is_empty() { db.all("select id, key, value, updated, meta from memory where tier='profile' order by key", &[]) } else { db.all("select id, key, value, updated, meta from memory where tier='profile' and key=?", args!(k)) }.iter().map(profile_json).collect::<Vec<_>>()})),
+        "profile" => Ok(json!({"profile": if k.is_empty() { db.all("select * from memory where tier='profile' and coalesce(archived_at,0)=0 order by key", &[]) } else { db.all("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(k)) }.iter().map(profile_json).collect::<Vec<_>>()})),
         "contact" => {
             let rows = if id > 0 { db.all("select * from memory where id=? and tier='contact'", args!(id)) }
-                else if !k.is_empty() { db.all("select * from memory where tier='contact' and lower(key) like lower(?) order by key", args!(format!("%{k}%"))) }
-                else { db.all("select * from memory where tier='contact' order by key limit 200", &[]) };
+                else if !k.is_empty() { db.all("select * from memory where tier='contact' and coalesce(archived_at,0)=0 and lower(key) like lower(?) order by key", args!(format!("%{k}%"))) }
+                else { db.all("select * from memory where tier='contact' and coalesce(archived_at,0)=0 order by key limit 200", &[]) };
             Ok(json!({"contacts": rows.iter().map(contact_json).collect::<Vec<_>>()}))
         }
         "playbook" => {
             if !h.is_empty() && id <= 0 { return Ok(json!({"playbooks": playbooks_for_host(db, h)})); }
             let rows = if id > 0 { db.all("select * from memory where id=? and tier='playbook'", args!(id)) }
-                else { db.all("select * from memory where tier='playbook' order by fails asc, uses desc, updated desc limit 200", &[]) };
+                else { db.all("select * from memory where tier='playbook' and coalesce(archived_at,0)=0 order by fails asc, uses desc, updated desc limit 200", &[]) };
             Ok(json!({"playbooks": rows.iter().map(playbook_json).collect::<Vec<_>>()}))
         }
-        "" if !k.is_empty() => Ok(json!({"profile": db.all("select id, key, value, updated, meta from memory where tier='profile' and key=?", args!(k)).iter().map(profile_json).collect::<Vec<_>>()})),
+        "" if !k.is_empty() => Ok(json!({"profile": db.all("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(k)).iter().map(profile_json).collect::<Vec<_>>()})),
         "" if !h.is_empty() => Ok(json!({"playbooks": playbooks_for_host(db, h)})),
         "" => Ok(json!({
-            "profile": db.all("select id, key, value, updated, meta from memory where tier='profile' order by key", &[]).iter().map(profile_json).collect::<Vec<_>>(),
-            "contacts": db.all("select * from memory where tier='contact' order by key limit 200", &[]).iter().map(contact_json).collect::<Vec<_>>(),
-            "playbooks": db.all("select * from memory where tier='playbook' order by fails asc, uses desc limit 200", &[]).iter().map(playbook_json).collect::<Vec<_>>()
+            "profile": db.all("select * from memory where tier='profile' and coalesce(archived_at,0)=0 order by key", &[]).iter().map(profile_json).collect::<Vec<_>>(),
+            "contacts": db.all("select * from memory where tier='contact' and coalesce(archived_at,0)=0 order by key limit 200", &[]).iter().map(contact_json).collect::<Vec<_>>(),
+            "playbooks": db.all("select * from memory where tier='playbook' and coalesce(archived_at,0)=0 order by fails asc, uses desc limit 200", &[]).iter().map(playbook_json).collect::<Vec<_>>()
         })),
         other => Err(format!("Unknown memory tier '{other}'.")),
     }
@@ -728,5 +817,31 @@ mod tests {
         assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Mac ~/omni_codec README")));
         let obj_d: Value = serde_json::from_str(&s(&db.get("select data_json from objects where kind='calendar_sync'", &[]).unwrap()["data_json"])).unwrap();
         assert_eq!(obj_d["_origin"]["source"].as_str(), Some("Apple Calendar & Reminders"));
+    }
+
+    #[test]
+    fn classifies_operational_categories_separates_exposures_from_acks_and_restores_archives() {
+        assert_eq!(classify_category("apple_developer_program", "Enrolled for signing", ""), "environment");
+        assert_eq!(classify_category("approval_and_visibility", "Show action before approval", ""), "operating_style");
+        assert_eq!(classify_category("club_schedule_context", "Meetings Sunday 4pm", ""), "commitments");
+        assert_eq!(classify_category("club_role_expectations", "Executive board role", ""), "people_orgs");
+        assert_eq!(classify_category("early_leadership", "High school robotics", ""), "biography");
+        assert_eq!(classify_category("communication_channels", "LINE family chat", ""), "habits_prefs");
+        let db = Db::open(":memory:");
+        save_profile(&db, "approval_and_visibility", "Show exact recipient before outbound approval").unwrap();
+        let row = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        let mid = row["id"].as_i64().unwrap();
+        assert_eq!((row["category"].as_str(), row["exposures"].as_i64(), row["acks"].as_i64()), (Some("operating_style"), Some(0), Some(0)));
+        record_exposures(&db, &[mid, mid, mid]);
+        let after_exp = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        assert_eq!((after_exp["exposures"].as_i64(), after_exp["acks"].as_i64()), (Some(3), Some(0)));
+        exec(&db, &json!({"action":"ack","ids":[mid],"helpful":true})).unwrap();
+        let after_ack = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_and_visibility"})).unwrap()["profile"][0].clone();
+        assert_eq!((after_ack["exposures"].as_i64(), after_ack["acks"].as_i64()), (Some(3), Some(1)));
+        assert!(after_ack["utility"].as_f64().unwrap() > after_exp["utility"].as_f64().unwrap());
+        exec(&db, &json!({"action":"archive","id":mid,"reason":"duplicate"})).unwrap();
+        assert!(search(&db, "recipient approval", "profile", 5).is_empty());
+        exec(&db, &json!({"action":"restore","id":mid})).unwrap();
+        assert_eq!(search(&db, "recipient approval", "profile", 5).len(), 1);
     }
 }

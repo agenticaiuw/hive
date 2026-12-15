@@ -135,10 +135,19 @@ pub fn rule_is_noisy(hits: i64, overrides: i64) -> bool {
 }
 
 pub fn hydrate_rule(mut r: Value) -> Value {
-    let h = r["hits"].as_i64().unwrap_or(0);
-    let o = r["overrides"].as_i64().unwrap_or(0);
+    let (h, o) = (r["hits"].as_i64().unwrap_or(0), r["overrides"].as_i64().unwrap_or(0));
+    let exp = r["exposures"].as_i64().unwrap_or(0).max(h);
+    let acks = r["acks"].as_i64().unwrap_or(0);
+    let raw_mode = s(&r["enforcement_mode"]);
+    let mode = if !raw_mode.is_empty() { raw_mode } else if hive_protocol::rules::is_negative_guardrail(&s(&r["text"])) { "negative_guardrail".into() } else { "active_guidance".into() };
+    let u = (((acks.max(0) as f64 + 1.0) / (exp.max(0) as f64 + 5.0)) * 100.0).round() / 100.0;
     r["overrides"] = json!(o);
-    r["noisy"] = json!(rule_is_noisy(h, o));
+    r["exposures"] = json!(exp);
+    r["acks"] = json!(acks);
+    r["enforcement_mode"] = json!(mode);
+    r["utility"] = json!(u);
+    r["unused_noise"] = json!(mode == "active_guidance" && exp >= 15 && acks == 0);
+    r["noisy"] = json!(rule_is_noisy(acks.max(1), o));
     r
 }
 
@@ -361,21 +370,37 @@ pub fn consume_approval(hive: &Hive, id: &str, task: i64, payload_hash: &str) ->
     used
 }
 
-pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
-    let ts = now();
-    let mut changed = false;
+pub fn record_rule_exposures(hive: &Hive, ids: &[i64]) {
+    let (ts, mut changed) = (now(), false);
     for &id in ids {
         if id > 0 {
-            hive.db.run(
-                "update rules set hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?",
-                args!(i64::from(!passed), ts, id),
-            );
+            hive.db.run("update rules set exposures=coalesce(exposures,0)+1, last_hit=? where id=?", args!(ts, id));
             changed = true;
         }
     }
-    if changed {
-        hive.bump();
+    if changed { hive.bump(); }
+}
+
+pub fn record_rule_acks(hive: &Hive, ids: &[i64], passed: bool) {
+    let (ts, mut changed) = (now(), false);
+    for &id in ids {
+        if id > 0 {
+            hive.db.run("update rules set acks=coalesce(acks,0)+?, hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_ack=?, last_hit=? where id=?", args!(i64::from(passed), i64::from(!passed), ts, ts, id));
+            changed = true;
+        }
     }
+    if changed { hive.bump(); }
+}
+
+pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
+    let (ts, mut changed) = (now(), false);
+    for &id in ids {
+        if id > 0 {
+            hive.db.run("update rules set hits=coalesce(hits,0)+1, exposures=coalesce(exposures,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?", args!(i64::from(!passed), ts, id));
+            changed = true;
+        }
+    }
+    if changed { hive.bump(); }
 }
 
 pub fn record_context_inject(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {

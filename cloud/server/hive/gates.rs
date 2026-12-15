@@ -45,13 +45,11 @@ pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'stati
 }
 
 pub(super) fn format_memory_hit(m: &Value) -> String {
+    let mid = m["id"].as_i64().map(|n| if n > 0 { format!("[M{n}] ") } else { String::new() }).unwrap_or_default();
     match s(&m["tier"]).as_str() {
-        "profile" => format!("- [profile] {}: {}\n", s(&m["key"]), short(&s(&m["value"]), 200)),
-        "contact" => format!(
-            "- [contact] {} ({}, {}): {}\n",
-            s(&m["name"]), s(&m["relation"]), s(&m["email"]), short(&s(&m["notes"]), 160)
-        ),
-        "playbook" => format!("- [playbook] {} ({}): {}\n", s(&m["host"]), s(&m["title"]), short(&s(&m["steps"]), 200)),
+        "profile" => format!("- {mid}[{}] {}: {}\n", { let c = s(&m["category"]); if c.is_empty() { "profile".into() } else { c } }, s(&m["key"]), short(&s(&m["value"]), 200)),
+        "contact" => format!("- {mid}[contact] {} ({}, {}): {}\n", s(&m["name"]), s(&m["relation"]), s(&m["email"]), short(&s(&m["notes"]), 160)),
+        "playbook" => format!("- {mid}[playbook] {} ({}): {}\n", s(&m["host"]), s(&m["title"]), short(&s(&m["steps"]), 200)),
         _ => String::new(),
     }
 }
@@ -148,14 +146,16 @@ impl Hive {
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
         let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 900);
         if !rule_ids.is_empty() {
-            ops::record_rule_telemetry(self, &rule_ids, true);
+            ops::record_rule_exposures(self, &rule_ids);
         }
         if !rules.is_empty() {
-            t += &format!("\nRules (cite `[R<id>]` when enforcing):\n{rules}\n");
+            t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
         let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
         if !mem_hits.is_empty() {
-            t += "\nRelevant memory:\n";
+            let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
+            crate::memory::record_exposures(&self.db, &mids);
+            t += "\nRelevant memory (cite `[M<id>]` or call `memory(action='ack')` ONLY when it genuinely guided your decision):\n";
             for m in &mem_hits {
                 t += &format_memory_hit(m);
             }
@@ -310,10 +310,10 @@ impl Hive {
             if !hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low)) { continue; }
             let rid = r["id"].as_i64().unwrap_or(0);
             match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
-                Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_telemetry(self, &[rid], true); }
+                Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); }
                 Err(err) => {
                     self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
-                    ops::record_rule_telemetry(self, &[rid], false);
+                    ops::record_rule_acks(self, &[rid], false);
                     return Err(("check_cmd failed", format!("Rule R{rid} check_cmd (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(cmd.trim(), 80))));
                 }
             }
@@ -333,7 +333,18 @@ impl Hive {
                 }
             }
         }
-        if !diff_files.is_empty() || edited {
+        let outcome_txt = s(&end["outcome"]);
+        let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
+        let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
+        if !cited_rules.is_empty() {
+            ops::record_rule_acks(self, &cited_rules, true);
+            self.log(agent, task, 0, "cite", &format!("Acknowledged rules: {}", cited_rules.iter().map(|id| format!("[R{id}]")).collect::<Vec<_>>().join(", ")));
+        }
+        if !cited_mems.is_empty() {
+            crate::memory::record_acks(&self.db, &cited_mems, true);
+            self.log(agent, task, 0, "cite", &format!("Acknowledged memory: {}", cited_mems.iter().map(|id| format!("[M{id}]")).collect::<Vec<_>>().join(", ")));
+        }
+        if (!diff_files.is_empty() || edited) && cited_rules.is_empty() && risk_tier == 2 {
             let ctx_rows = self.db.all("select text from log where task_id=? and who='context' order by id desc limit 10", args!(task));
             let active_ids: std::collections::HashSet<i64> = if ctx_rows.is_empty() { Default::default() } else { self.db.all("select id from rules where active=1", &[]).into_iter().filter_map(|r| r["id"].as_i64()).collect() };
             let mut injected: Vec<i64> = ctx_rows.into_iter().filter_map(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok())
@@ -341,9 +352,7 @@ impl Hive {
                 .filter(|id| *id > 0 && active_ids.contains(id)).collect();
             injected.sort_unstable(); injected.dedup();
             if !injected.is_empty() {
-                let cited = hive_protocol::rules::extract_rule_citations(&s(&end["outcome"]));
-                if !cited.is_empty() { self.log(agent, task, 0, "cite", &format!("Cited rules in outcome: {}", cited.iter().map(|id| format!("[R{id}]")).collect::<Vec<_>>().join(", "))); }
-                else if risk_tier == 2 { self.log(agent, task, 0, "cite", &format!("warn: Tier-2 diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", "))); }
+                self.log(agent, task, 0, "cite", &format!("warn: Tier-2 diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
             }
         }
         if !is_external && !self.is_stub() && s(&task_row["view_html"]).trim().is_empty() {

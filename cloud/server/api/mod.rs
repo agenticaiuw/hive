@@ -755,18 +755,19 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
         ("POST", ["api", "rules", "telemetry"]) => {
             let ids: Vec<i64> = b["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-            let passed = b["passed"].as_bool().unwrap_or(true);
+            let mids: Vec<i64> = b["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            let (passed, kind) = (b["passed"].as_bool().unwrap_or(true), s(&b["kind"]));
             let trigger = { let t = s(&b["trigger"]); if t.trim().is_empty() { "on_prompt".into() } else { t } };
             let (mut tid, mut aid) = (b["task_id"].as_i64().unwrap_or(0), 0i64);
-            if tid > 0 {
-                aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-            } else if let Some((rtid, raid)) = ops::resolve_active_session_task(hive, &s(&b["session"])) {
-                tid = rtid;
-                aid = raid;
+            if tid > 0 { aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0); }
+            else if let Some((rtid, raid)) = ops::resolve_active_session_task(hive, &s(&b["session"])) { tid = rtid; aid = raid; }
+            match kind.as_str() {
+                "ack" | "check" => { ops::record_rule_acks(hive, &ids, passed); if !mids.is_empty() { crate::memory::record_acks(&hive.db, &mids, passed); } }
+                "exposure" => { ops::record_rule_exposures(hive, &ids); if !mids.is_empty() { crate::memory::record_exposures(&hive.db, &mids); } }
+                _ => { ops::record_rule_telemetry(hive, &ids, passed); if !mids.is_empty() { crate::memory::record_exposures(&hive.db, &mids); } }
             }
-            ops::record_rule_telemetry(hive, &ids, passed);
             ops::record_context_inject(hive, tid, aid, &trigger, &ids, &s(&b["note"]));
-            Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len()}))
+            Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
