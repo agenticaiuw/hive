@@ -749,8 +749,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_import(hive, &b)),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
         ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
-        ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid}) }), 400),
+        ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); crate::db::manager::emit_event(hive, "rule_added", &s(&b["scope"]), rid, &s(&b["text"])); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) }), 400),
         ("POST", ["api", "rules", "consolidate"]) => Res::json(&crate::db::consolidate_rules(hive, &b)),
+        ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
+        ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::db::manager::run_hygiene(hive) } else { crate::db::manager::run_manager_cycle(hive) }),
+        ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::db::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
+        ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::db::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),
         ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).inspect(|_| { if b.get("check_cmd").is_some() || b.get("when").is_some() { ops::set_rule_meta(hive, id(2), &s(&b["check_cmd"]), &b["when"]); } }), 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
         ("POST", ["api", "rules", "telemetry"]) => {
@@ -780,7 +784,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
-        ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
+        ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::db::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
         ("POST", ["api", "memory", "backfill"]) => { let r = crate::memory::backfill_origins(&hive.db); hive.bump(); Res::json(&r) }
         ("POST", ["api", "life", "sync"]) => {
             let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };

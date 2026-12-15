@@ -66,6 +66,21 @@ impl Hive {
                 std::thread::sleep(Duration::from_secs(12 * 3600));
             });
         }
+        {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let mut last_run = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if me.is_stub() { continue; }
+                    let pending = me.db.get("select count(*) as n from objects where kind='hive_event' and status='open'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+                    if pending >= 3 || (pending > 0 && last_run.elapsed() >= Duration::from_secs(90)) || last_run.elapsed() >= Duration::from_secs(6 * 3600) {
+                        let _ = crate::db::manager::run_manager_cycle(&me);
+                        last_run = std::time::Instant::now();
+                    }
+                }
+            });
+        }
         if let Some(repo) = self.repo.clone() {
             let me = self.clone();
             std::thread::spawn(move || loop {
