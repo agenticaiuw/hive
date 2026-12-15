@@ -258,7 +258,7 @@ async function callPanel(args,silent=false){
   if(isList)listBusy=now;
   if(!silent){$('ref').disabled=true;setErr('');}
   try{
-    const base={session:state.session||'',folder:state.folder};
+    const base={session:userPickedSession?(state.session||''):'',folder:state.folder};
     const payload=Object.assign(base,args);
     let r;
     try{r=await rpc('tools/call',{name:'tasks_panel_action',arguments:payload});}

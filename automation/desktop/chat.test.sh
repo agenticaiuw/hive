@@ -205,7 +205,18 @@ struct ChatTests {
         precondition(subMeta.model == "gpt-6.3-astra" && subMeta.effort == "max" && subMeta.hasHistory, "SubagentItem must preserve model, effort, and hasHistory")
         let gpApproval = ApprovalItem(id: "ap-gp", taskId: 1, tool: "mac_shell", action: "git_push", summary: "Push", targetApp: "", targetUrl: "", status: "pending", taskTitle: "Audit", detail: "git push origin audit/foo")
         precondition(!gpApproval.canAlwaysAllow, "git_push approvals must always require explicit Approve once")
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting")
+        let guardrailRule = RuleItem.parse(["id": 77, "text": "Never force-push main", "scope": "", "hits": 4, "exposures": 18, "acks": 0, "enforcement_mode": "negative_guardrail", "unused_noise": false])
+        precondition(guardrailRule.isGuardrail && guardrailRule.exposures == 18 && guardrailRule.acks == 0 && !guardrailRule.unusedNoise, "RuleItem must parse negative_guardrail telemetry")
+        let activeRule = RuleItem.parse(["id": 78, "text": "Run tests", "scope": "", "hits": 5, "acks": 3, "unused_noise": false])
+        precondition(!activeRule.isGuardrail && activeRule.enforcementMode == "active_guidance" && activeRule.exposures == 5 && activeRule.acks == 3, "RuleItem must fall back exposures to hits and default enforcement_mode")
+        let noisyRule = RuleItem.parse(["id": 79, "text": "Prefer tabs", "scope": "", "exposures": 20, "acks": 0, "enforcement_mode": "active_guidance", "unused_noise": true])
+        precondition(noisyRule.unusedNoise && !noisyRule.isGuardrail && noisyRule.exposures == 20, "RuleItem must parse unused_noise flag")
+        let opFact = Fact(id: 1, section: "Facts", key: "approval style", value: "ask first", group: "", origin: .empty, category: "operating_style", exposures: 12, acks: 4)
+        let bioFact = Fact(id: 2, section: "Facts", key: "hometown", value: "Madison", group: "", origin: .empty)
+        let contactFact = Fact(id: 3, section: "Contacts", key: "Alex", value: "teammate", group: "Club", origin: .empty, category: "people_orgs", exposures: 3, acks: 1)
+        precondition(opFact.domain == "operating_style" && opFact.acks == 4 && opFact.exposures == 12, "Fact must honor explicit operational category and utility counters")
+        precondition(bioFact.domain == "biography" && contactFact.domain == "contacts", "Fact must fall back to 6 operational categories and preserve Contacts section")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")
     }
 }
 SWIFT

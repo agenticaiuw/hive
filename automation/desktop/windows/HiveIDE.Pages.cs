@@ -18,13 +18,13 @@ public sealed partial class MainWindow {
     private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
     private (string Summary, JsonNode Undo)? _lastUndo;
     private readonly List<(string Id, string Title, string Detail, bool Sensitive, bool On)> _learnSteps = [
-        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, browsing/search history & vault logins you use across email, code, docs, social, school/work & media (read-only)", false, true),
-        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in mail, chat, contacts, calendar & reminders app to map relationships, recurring commitments & rhythms (read-only)", false, true),
-        ("local_workspace", "Local files, projects, creative work & notes", "Inspect repositories, documents, downloads, cloud-synced folders, installed tools & Hive notes without altering raw notes", false, true),
-        ("family_biography", "Biography, family, education & career history", "Cross-reference multi-year archives, contacts & documents for family & close circle, schooling & career milestones, hometowns & languages", true, false),
-        ("maps_orders", "Location history, travel, commerce & tastes", "Discover whichever maps, travel, delivery, shopping, dining, media & hobby services you use to understand places, routines & tastes (read-only)", true, false),
-        ("photos_visual", "Photos, media libraries & visual location trail", "Open whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
-        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for spending patterns (redacts account/card/SSN numbers)", true, false),
+        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)", false, true),
+        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)", false, true),
+        ("local_workspace", "Local files, creative work, projects & notes", "Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes", false, true),
+        ("family_biography", "Biography, family, roots & life history", "Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages", true, false),
+        ("maps_orders", "Places, travel, commerce, media & interests", "Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)", true, false),
+        ("photos_visual", "Photos, media libraries & visual trail", "Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
+        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)", true, false),
     ];
     private void ApplyLearnDepth(string d) {
         _learnDepth = d;
@@ -582,10 +582,15 @@ public sealed partial class MainWindow {
     private static string FactDomain(Fact f) {
         if (f.Section == "Contacts") return "contacts";
         if (f.Section == "Playbooks") return "playbooks";
+        var cat = f.Category.Trim().ToLowerInvariant();
+        if (cat is "operating_style" or "commitments" or "environment" or "people_orgs" or "biography" or "habits_prefs") return cat;
         var k = f.Key.ToLowerInvariant();
-        if (Regex.IsMatch(k, "project|repo|hive|graft|codec|match|codebase|research|stack|tool|hardware|github|app|build|paper|course|work")) return "projects";
-        if (Regex.IsMatch(k, "pref|style|model|habit|wellbeing|focus|sleep|note|workflow|ui|voice|meeting|routine|schedule|design|editor|communication")) return "preferences";
-        return "identity";
+        if (Regex.IsMatch(k, "approval|authorship|decision|guardrail|boundary|style|feedback|visibility|attribution|policy")) return "operating_style";
+        if (Regex.IsMatch(k, "schedule|calendar|commitment|deadline|meeting|correspondence|academic|semester|term|upcoming")) return "commitments";
+        if (Regex.IsMatch(k, "developer|device|badger|vm|server|repo|project|codec|hive|hardware|stack|tool|github|keychain|safari|browser|cli|editor")) return "environment";
+        if (Regex.IsMatch(k, "family|parent|sibling|elementary|high school|hometown|biography|childhood|alumni|milestone|course history")) return "biography";
+        if (Regex.IsMatch(k, "club|org|leadership|role|grant|team|member|officer|mission|affiliation|university|advisor")) return "people_orgs";
+        return "habits_prefs";
     }
     private FrameworkElement OriginDrawer(DataOrigin? o) {
         var box = new StackPanel { Margin = new(0, 6, 0, 0) };
@@ -645,9 +650,12 @@ public sealed partial class MainWindow {
                         refBtn.ToolTip = refsOpen ? "Hide linked files" : "Show linked files"; refBtn.Margin = new(0, 0, 6, 4); meta.Children.Add(refBtn);
                     }
                     void addChip(string txt, Brush fg, Brush bg, string? tip = null) { var c = Chip(txt, fg, bg); c.Margin = new(0, 0, 6, 4); if (tip != null) c.ToolTip = tip; meta.Children.Add(c); }
+                    var exp = Math.Max(r.Exposures, r.Hits);
                     if (r.Noisy) addChip(r.Overrides > 0 ? $"noisy · {r.Overrides} override{(r.Overrides == 1 ? "" : "s")}" : "noisy", Honey, HoneyBg, $"Flagged as not useful {r.Overrides} time{(r.Overrides == 1 ? "" : "s")}");
-                    if (r.Hits > 0) addChip($"{r.Hits} hit{(r.Hits == 1 ? "" : "s")}", Faint, HoverBg);
-                    else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg);
+                    if (r.EnforcementMode == "negative_guardrail") addChip("guardrail", Muted, HoverBg, "Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias");
+                    if (r.Acks > 0) addChip($"{r.Acks} ack{(r.Acks == 1 ? "" : "s")} · {exp} shown", Muted, HoverBg, "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry");
+                    else if (exp > 0) addChip($"0 acks · {exp} shown", r.UnusedNoise ? Honey : Faint, r.UnusedNoise ? HoneyBg : HoverBg, r.UnusedNoise ? $"Shown {exp} times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)" : "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry");
+                    else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg, "No recorded rule exposures or acknowledgments yet");
                     if (r.Fails > 0) addChip($"{r.Fails} fail{(r.Fails == 1 ? "" : "s")}", Alert, AlertBg);
                     if (meta.Children.Count > 0) body.Children.Add(meta);
                     if (refsOpen && r.CodeRefs is { Count: > 0 } openList) {
@@ -665,12 +673,15 @@ public sealed partial class MainWindow {
             }
         } else if (_page == "knowledge") {
             var domains = new[] {
-                ("identity", "Identity & Goals", "Who you are, roles, affiliations & core goals"),
-                ("projects", "Projects & Craft", "Active repositories, products & engineering tools"),
-                ("preferences", "Preferences & Habits", "Workflows, models, routines & working style"),
-                ("contacts", "People & Contacts", "Collaborators, teammates, advisors & orgs"),
-                ("playbooks", "Site Playbooks", "Verified navigation & workflow recipes"),
-                ("vault", "Saved Logins", "Encrypted blind-fill logins (passwords never shown)"),
+                ("operating_style", "Working Style & Guardrails", "How agents act, approve, attribute & communicate — CoALA/Letta profile"),
+                ("commitments", "Commitments & Schedules", "Active roles, schedules & time-bound deadlines — TTL-aware"),
+                ("environment", "Projects, Tools & Environment", "Devices, accounts, repos & workflows — loaded JIT on matching context"),
+                ("people_orgs", "People & Organizations", "Teams, clubs, roles & affiliations — loaded JIT on entity mention"),
+                ("biography", "Background & Life History", "Education, family, hometowns & milestones — cold retrieval only"),
+                ("habits_prefs", "Habits, Places & Preferences", "Communication channels, routines, tastes & interests"),
+                ("contacts", "People & Contacts", "Collaborators, teammates, advisors & organizations"),
+                ("playbooks", "Site Playbooks", "Verified navigation & workflow recipes across sites"),
+                ("vault", "Saved Logins", "Encrypted blind-fill website logins (passwords never exposed)"),
             };
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
@@ -690,9 +701,9 @@ public sealed partial class MainWindow {
                 box.Children.Add(drow);
                 var hasSens = _learnSteps.Any(x => x.Sensitive && x.On);
                 var (dTitle, dBody, dWarn) = _learnDepth switch {
-                    "total" => ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true),
-                    "exhaustive" => ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Tastes", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & education/career history, location/travel/commerce/media services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true),
-                    _ => ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, browsing/search history, multi-year mail/messaging/contacts/calendar apps, and local repos & documents. Sensitive biography, location/commerce, photo, and financial tracks stay off unless enabled below.", hasSens),
+                    "total" => ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true),
+                    "exhaustive" => ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true),
+                    _ => ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.", hasSens),
                 };
                 box.Children.Add(new Border { Background = dWarn ? HoneyBg : Bg, BorderBrush = dWarn ? Honey : Line, BorderThickness = new(1), CornerRadius = new(8), Padding = new(10, 8, 10, 8), Margin = new(0, 0, 0, 8), Child = new StackPanel { Children = { Lbl(dTitle, dWarn ? Honey : Fg, 12.5, true), new TextBlock { Text = dBody, Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) } } } });
                 for (var i = 0; i < _learnSteps.Count; i++) {
@@ -704,9 +715,10 @@ public sealed partial class MainWindow {
                     cb.Unchecked += (_, _) => { _learnSteps[idx] = (st.Id, st.Title, st.Detail, st.Sensitive, false); RenderPage(); };
                     box.Children.Add(cb);
                 }
-                var focusBox = new TextBox { Text = _learnFocus, Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 6, 8, 6), Margin = new(0, 4, 0, 10) };
+                var focusBox = Edit(13); focusBox.Text = _learnFocus;
                 focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
-                box.Children.Add(focusBox);
+                var focusWrap = Field(focusBox, "Optional focus (e.g. career, creative work, family, interests, habits, places…)", 34); focusWrap.Margin = new(0, 4, 0, 10);
+                box.Children.Add(focusWrap);
                 var acts = Row(0, 0, 0, 0);
                 var goLbl = _learnDepth == "total" ? "Start Deep Search (10,000×)" : _learnDepth == "exhaustive" ? "Start Exhaustive (1,000×)" : "Start Broad (100×)";
                 var start = Pill(goLbl, StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
@@ -724,7 +736,15 @@ public sealed partial class MainWindow {
                         var fid = $"f:{f.Section}:{f.Key}"; var open = _kbOpenId == fid;
                         var col = new StackPanel { Margin = new(14, 10, 14, 10) };
                         var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
-                        col.Children.Add(new DockPanel { Children = { Docked(key, Dock.Left), new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, LineHeight = 21 } } });
+                        var row = new DockPanel(); row.Children.Add(Docked(key, Dock.Left));
+                        if (f.Acks > 0 || f.Exposures > 0) {
+                            var uc = Chip(f.Acks > 0 ? $"{f.Acks} ack{(f.Acks == 1 ? "" : "s")} · {f.Exposures} shown" : $"{f.Exposures} shown", f.Acks > 0 ? Muted : Faint, HoverBg);
+                            uc.Margin = new(10, 0, 0, 0); uc.VerticalAlignment = VerticalAlignment.Top;
+                            uc.ToolTip = f.Acks > 0 ? "Active agent acknowledgments vs passive prompt injections" : "Passive prompt exposures without explicit acknowledgment";
+                            row.Children.Add(Docked(uc, Dock.Right));
+                        }
+                        row.Children.Add(new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
+                        col.Children.Add(row);
                         if (f.Origin is { IsEmpty: false } o && o.Label.Length > 0) col.Children.Add(Lbl($"From: {o.Label}", Faint, 11.5, m: new(0, 4, 0, 0)));
                         if (open) col.Children.Add(OriginDrawer(f.Origin));
                         var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });

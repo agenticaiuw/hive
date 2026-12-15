@@ -765,6 +765,7 @@ function ruleListHtml() {
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
     + groups[s].map(r => {
       const trigs = ruleTriggers(r), hits = Number(r.hits || 0), fails = Number(r.fails || 0), isTweak = ruleTab(r) === 'tweaks', hasCheck = !!String(r.check_cmd || '').trim();
+      const acks = Number(r.acks || 0), exposures = Math.max(Number(r.exposures || 0), hits), mode = String(r.enforcement_mode || 'active_guidance'), unusedNoise = Boolean(r.unused_noise);
       const refs = Array.isArray(r.code_refs) ? r.code_refs.filter(x => x && x.path) : [], isOpen = expandedRefs.has(r.id);
       const overrides = Number(r.overrides || 0), noisy = Boolean(r.noisy);
       const trigHtml = trigs.map(t => {
@@ -777,8 +778,10 @@ function ruleListHtml() {
         const lbl = overrides > 0 ? `noisy · ${plural(overrides, 'override')}` : 'noisy';
         telBadges.push(`<i class="badge warn" title="Flagged as not useful ${esc(plural(overrides, 'time'))}">${esc(lbl)}</i>`);
       }
-      if (hits > 0) telBadges.push(`<i class="badge" title="Matched ${esc(plural(hits, 'time'))}">${esc(plural(hits, 'hit'))}</i>`);
-      else if (!isTweak && !hasCheck && !fails) telBadges.push(`<i class="badge unused" title="No recorded rule hits yet">unused</i>`);
+      if (mode === 'negative_guardrail') telBadges.push('<i class="badge" title="Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias">guardrail</i>');
+      if (acks > 0) telBadges.push(`<i class="badge" title="Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry">${esc(plural(acks, 'ack'))} · ${exposures} shown</i>`);
+      else if (exposures > 0) telBadges.push(`<i class="badge ${unusedNoise ? 'warn' : 'unused'}" title="${esc(unusedNoise ? `Shown ${exposures} times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)` : 'Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry')}">0 acks · ${exposures} shown</i>`);
+      else if (!isTweak && !hasCheck && !fails) telBadges.push('<i class="badge unused" title="No recorded rule exposures or acknowledgments yet">unused</i>');
       if (fails > 0) telBadges.push(`<i class="badge fail" title="Failed ${esc(plural(fails, 'time'))}">${esc(plural(fails, 'fail'))}</i>`);
       if (telBadges.length) telBadges[0] = telBadges[0].replace('class="badge', 'class="badge end');
       const telHtml = telBadges.join('');

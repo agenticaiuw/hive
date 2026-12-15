@@ -442,12 +442,13 @@ final class IdeStore: ObservableObject {
                 for (sec, title) in [("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks")] {
                     for r in m[sec] as? [[String: Any]] ?? [] {
                         // The app's own saved model choice isn't knowledge.
-                        if sec == "profile", let k = r["key"] as? String, k == "chat.selection" { continue }
+                        if sec == "profile", let k = r["key"] as? String, k == "chat.selection" || k.hasPrefix("ledger:") { continue }
                         let text = { (k: String) -> String? in (r[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
                         let key: String = text("key")?.replacingOccurrences(of: "_", with: " ") ?? text("name") ?? text("title") ?? text("host") ?? ""
                         let value: String = text("value") ?? text("steps") ?? ["relation", "email", "phone", "org", "notes"].compactMap(text).joined(separator: " · ")
                         let grp: String = sec == "contacts" ? (text("org") ?? text("relation") ?? "Other") : (sec == "playbooks" ? (text("host") ?? "") : "")
-                        next.append(Fact(id: next.count, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any])))
+                        next.append(Fact(id: next.count, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any]),
+                                         category: text("category") ?? "", exposures: (r["exposures"] as? NSNumber)?.intValue ?? 0, acks: (r["acks"] as? NSNumber)?.intValue ?? 0))
                     }
                 }
                 if next != facts { facts = next }

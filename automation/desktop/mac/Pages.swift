@@ -98,15 +98,24 @@ struct RulesPage: View {
     }
 
     @ViewBuilder private func ruleMetaRight(_ r: RuleItem, _ hasCheck: Bool) -> some View {
+        let exp = max(r.exposures, r.hits)
         if r.noisy {
             Tag(text: r.overrides > 0 ? "noisy · \(r.overrides) override\(r.overrides == 1 ? "" : "s")" : "noisy", color: Ink.honey, fill: Ink.honeyBg)
                 .fixedSize().help("Flagged as not useful \(r.overrides) time\(r.overrides == 1 ? "" : "s")")
         }
-        if r.hits > 0 {
-            Tag(text: "\(r.hits) hit\(r.hits == 1 ? "" : "s")", color: Ink.faint, fill: Ink.hover).fixedSize().help("Matched \(r.hits) time\(r.hits == 1 ? "" : "s")")
+        if r.isGuardrail {
+            Tag(text: "guardrail", color: Ink.muted, fill: Ink.hover).fixedSize()
+                .help("Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias")
+        }
+        if r.acks > 0 {
+            Tag(text: "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown", color: Ink.muted, fill: Ink.hover).fixedSize()
+                .help("Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry")
+        } else if exp > 0 {
+            Tag(text: "0 acks · \(exp) shown", color: r.unusedNoise ? Ink.honey : Ink.faint, fill: r.unusedNoise ? Ink.honeyBg : Ink.hover).fixedSize()
+                .help(r.unusedNoise ? "Shown \(exp) times with 0 active acknowledgments — candidate for refinement or pruning (ACE/ACT-R telemetry)" : "Active agent acknowledgments vs passive prompt injections — ACE/ACT-R telemetry")
         } else if !r.isExtension && !hasCheck && r.fails == 0 {
             Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint).padding(.horizontal, 7).padding(.vertical, 2)
-                .overlay(Capsule().strokeBorder(Ink.line)).fixedSize().help("No recorded rule hits yet")
+                .overlay(Capsule().strokeBorder(Ink.line)).fixedSize().help("No recorded rule exposures or acknowledgments yet")
         }
         if r.fails > 0 {
             Tag(text: "\(r.fails) fail\(r.fails == 1 ? "" : "s")", color: Ink.alert, fill: Ink.alertBg).fixedSize().help("Failed \(r.fails) time\(r.fails == 1 ? "" : "s")")
@@ -116,7 +125,7 @@ struct RulesPage: View {
     private func ruleCard(_ r: RuleItem) -> some View {
         let trigs = r.triggers, hasCheck = !r.checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let refs = r.codeRefs, refsOpen = expandedRefs.contains(r.id), hasLeft = !trigs.isEmpty || !refs.isEmpty
-        let hasRight = r.noisy || r.hits > 0 || r.fails > 0 || (!r.isExtension && !hasCheck)
+        let hasRight = r.noisy || r.isGuardrail || r.acks > 0 || max(r.exposures, r.hits) > 0 || r.fails > 0 || (!r.isExtension && !hasCheck)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("R\(r.id)").font(mono(11)).foregroundStyle(Ink.faint).fixedSize()
@@ -446,13 +455,13 @@ struct KnowledgePage: View {
     @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
     @State private var learnSteps: [(id: String, title: String, detail: String, sensitive: Bool, on: Bool)] = [
-        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, browsing/search history & vault logins you use across email, code, docs, social, school/work & media (read-only)", false, true),
-        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in mail, chat, contacts, calendar & reminders app to map relationships, recurring commitments & rhythms (read-only)", false, true),
-        ("local_workspace", "Local files, projects, creative work & notes", "Inspect repositories, documents, downloads, cloud-synced folders, installed tools & Hive notes without altering raw notes", false, true),
-        ("family_biography", "Biography, family, education & career history", "Cross-reference multi-year archives, contacts & documents for family & close circle, schooling & career milestones, hometowns & languages", true, false),
-        ("maps_orders", "Location history, travel, commerce & tastes", "Discover whichever maps, travel, delivery, shopping, dining, media & hobby services you use to understand places, routines & tastes (read-only)", true, false),
-        ("photos_visual", "Photos, media libraries & visual location trail", "Open whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
-        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for spending patterns (redacts account/card/SSN numbers)", true, false),
+        ("browser_platforms", "Browser, search history & saved accounts", "Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)", false, true),
+        ("people_calendar", "Multi-year mail, messaging, contacts & calendar", "Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)", false, true),
+        ("local_workspace", "Local files, creative work, projects & notes", "Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes", false, true),
+        ("family_biography", "Biography, family, roots & life history", "Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages", true, false),
+        ("maps_orders", "Places, travel, commerce, media & interests", "Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)", true, false),
+        ("photos_visual", "Photos, media libraries & visual trail", "Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)", true, false),
+        ("finance_spending", "Financial records, receipts & spending habits", "Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)", true, false),
     ]
     private func applyLearnDepth(_ d: String) {
         learnDepth = d
@@ -468,9 +477,9 @@ struct KnowledgePage: View {
     private var learnDisclosure: (title: String, body: String, sensitive: Bool) {
         let hasSens = learnSteps.contains { $0.sensitive && $0.on }
         switch learnDepth {
-        case "total": return ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true)
-        case "exhaustive": return ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Tastes", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & education/career history, location/travel/commerce/media services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true)
-        default: return ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, browsing/search history, multi-year mail/messaging/contacts/calendar apps, and local repos & documents. Sensitive biography, location/commerce, photo, and financial tracks stay off unless enabled below.", hasSens)
+        case "total": return ("Deep Search (10,000× · 4 OOM) — Complete Personal Discovery", "Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.", true)
+        case "exhaustive": return ("Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests", "Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.", true)
+        default: return ("Broad (100× · 2 OOM) — Deep Life & Work Sweep", "Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.", hasSens)
         }
     }
     @State private var showAddLogin = false
@@ -524,6 +533,13 @@ struct KnowledgePage: View {
                         }
                     }
                 }
+                if f.acks > 0 {
+                    Tag(text: "\(f.acks) ack\(f.acks == 1 ? "" : "s") · \(f.exposures) shown", color: Ink.muted, fill: Ink.hover).fixedSize()
+                        .help("Active agent acknowledgments vs passive prompt injections")
+                } else if f.exposures > 0 {
+                    Tag(text: "\(f.exposures) shown", color: Ink.faint, fill: Ink.hover).fixedSize()
+                        .help("Passive prompt exposures without explicit acknowledgment")
+                }
             }
             if open { originDrawer(f.origin) }
         }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { expandedOrigin = open ? nil : oid }
@@ -543,12 +559,15 @@ struct KnowledgePage: View {
     }
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let doms: [(id: String, icon: String, title: String, rows: [Fact])] = [
-            ("identity", "person.text.rectangle", "Identity & Goals", s.facts.filter { $0.domain == "identity" }),
-            ("projects", "hammer", "Projects & Craft", s.facts.filter { $0.domain == "projects" }),
-            ("preferences", "slider.horizontal.3", "Preferences & Habits", s.facts.filter { $0.domain == "preferences" }),
-            ("contacts", "person.2", "People & Contacts", s.facts.filter { $0.section == "Contacts" }),
-            ("playbooks", "globe", "Site Playbooks", s.facts.filter { $0.section == "Playbooks" }),
+        let doms: [(id: String, icon: String, title: String, detail: String, rows: [Fact])] = [
+            ("operating_style", "slider.horizontal.3", "Working Style & Guardrails", "How agents act, approve, attribute & communicate — CoALA/Letta profile", s.facts.filter { $0.domain == "operating_style" }),
+            ("commitments", "calendar.badge.clock", "Commitments & Schedules", "Active roles, schedules & time-bound deadlines — TTL-aware", s.facts.filter { $0.domain == "commitments" }),
+            ("environment", "wrench.and.screwdriver", "Projects, Tools & Environment", "Devices, accounts, repos & workflows — loaded JIT on matching context", s.facts.filter { $0.domain == "environment" }),
+            ("people_orgs", "building.2", "People & Organizations", "Teams, clubs, roles & affiliations — loaded JIT on entity mention", s.facts.filter { $0.domain == "people_orgs" }),
+            ("biography", "book.closed", "Background & Life History", "Education, family, hometowns & milestones — cold retrieval only", s.facts.filter { $0.domain == "biography" }),
+            ("habits_prefs", "sparkles", "Habits, Places & Preferences", "Communication channels, routines, tastes & interests", s.facts.filter { $0.domain == "habits_prefs" }),
+            ("contacts", "person.2", "People & Contacts", "Collaborators, teammates, advisors & organizations", s.facts.filter { $0.section == "Contacts" }),
+            ("playbooks", "globe", "Site Playbooks", "Verified navigation & workflow recipes across sites", s.facts.filter { $0.section == "Playbooks" }),
         ]
         PageColumn(maxWidth: 1040) {
             HStack(spacing: 10) {
@@ -605,7 +624,7 @@ struct KnowledgePage: View {
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain())
                         }
-                        TextField("Optional focus (e.g. family roots, past schools, travel, spending, startups…)", text: $learnFocus)
+                        TextField("Optional focus (e.g. career, creative work, family, interests, habits, places…)", text: $learnFocus)
                             .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
                             .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         HStack(spacing: 8) {
@@ -638,8 +657,7 @@ struct KnowledgePage: View {
                 SectionLabel(text: "Your Knowledge").padding(.leading, -6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
                     ForEach(doms, id: \.id) { d in
-                        let prev = d.rows.prefix(3).map(\.key).joined(separator: " · ")
-                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count, preview: prev)
+                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count, preview: d.detail)
                     }
                     let vaultPrev = (s.macPasswordSaved ? "Mac Keychain saved · " : "") + "\(s.credentials.count) encrypted website logins"
                     categoryCard(id: "vault", icon: "key.fill", title: "Saved Logins & Keychain", count: s.credentials.count, preview: vaultPrev)

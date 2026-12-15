@@ -241,16 +241,21 @@ struct CodebaseAuditPlan: Equatable {
 }
 struct RuleItem: Identifiable, Equatable {
     let id: Int; let text, scope, code: String
-    var checkCmd = "", whenJson = ""; var hits = 0, fails = 0
+    var checkCmd = "", whenJson = ""; var hits = 0, fails = 0, acks = 0, exposures = 0
+    var enforcementMode = "active_guidance"; var unusedNoise = false
     var codeRefs: [RuleCodeRef] = []; var overrides = 0; var noisy = false
+    var isGuardrail: Bool { enforcementMode == "negative_guardrail" }
     static func parse(_ r: [String: Any]) -> RuleItem {
         let refs: [RuleCodeRef] = (r["code_refs"] as? [[String: Any]] ?? []).compactMap {
             let p = ($0["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return p.isEmpty ? nil : RuleCodeRef(path: p, line: ($0["line"] as? NSNumber)?.intValue ?? 0, kind: ($0["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         }
         let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }, str = { (k: String) in r[k] as? String ?? "" }
+        let hits = num("hits"), mode = str("enforcement_mode")
         return RuleItem(id: num("id"), text: str("text"), scope: str("scope"), code: str("code"), checkCmd: str("check_cmd"), whenJson: str("when_json"),
-                        hits: num("hits"), fails: num("fails"), codeRefs: refs, overrides: num("overrides"), noisy: (r["noisy"] as? Bool) ?? (num("noisy") != 0))
+                        hits: hits, fails: num("fails"), acks: num("acks"), exposures: max(num("exposures"), hits),
+                        enforcementMode: mode.isEmpty ? "active_guidance" : mode, unusedNoise: (r["unused_noise"] as? Bool) ?? (num("unused_noise") != 0),
+                        codeRefs: refs, overrides: num("overrides"), noisy: (r["noisy"] as? Bool) ?? (num("noisy") != 0))
     }
     var isExtension: Bool { !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var triggers: [String] {
@@ -286,13 +291,20 @@ struct RuleItem: Identifiable, Equatable {
 struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64 }
 struct Fact: Identifiable, Equatable {
     let id: Int; let section, key, value, group: String; let origin: DataOrigin
+    var category = ""; var exposures = 0; var acks = 0
+    static let categories: Set<String> = ["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"]
     var domain: String {
         if section == "Contacts" { return "contacts" }
         if section == "Playbooks" { return "playbooks" }
+        let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if Self.categories.contains(c) { return c }
         let k = "\(key) \(value)".lowercased()
-        if ["pref", "style", "habit", "wellbeing", "focus", "model", "notes", "sleep", "design", "ui ", "voice", "audio", "recording"].contains(where: { k.contains($0) }) { return "preferences" }
-        if ["project", "repo", "codec", "hub", "workflow", "stack", "arch", "bucky", "hive", "pnp", "formal", "research", "code", "git"].contains(where: { k.contains($0) }) { return "projects" }
-        return "identity"
+        if ["approval", "authorship", "decision", "guardrail", "boundary", "style", "feedback", "visibility", "attribution", "policy"].contains(where: { k.contains($0) }) { return "operating_style" }
+        if ["schedule", "calendar", "commitment", "deadline", "meeting", "semester", "term", "upcoming", "correspondence", "academic"].contains(where: { k.contains($0) }) { return "commitments" }
+        if ["developer", "device", "vm", "server", "repo", "project", "codec", "hive", "hardware", "stack", "tool", "github", "keychain", "safari", "browser", "cli", "editor"].contains(where: { k.contains($0) }) { return "environment" }
+        if ["family", "parent", "sibling", "elementary", "high school", "hometown", "biography", "childhood", "alumni", "milestone", "course history"].contains(where: { k.contains($0) }) { return "biography" }
+        if ["club", "org", "leadership", "role", "grant", "team", "member", "officer", "mission", "affiliation", "university", "advisor"].contains(where: { k.contains($0) }) { return "people_orgs" }
+        return "habits_prefs"
     }
 }
 struct SavedCredential: Identifiable, Equatable {

@@ -51,4 +51,29 @@ test('Learn About Me offers 3 deep tiers (100x/1,000x/10,000x) with explicit sen
   assert.ok(deepSteps.every(s => s.enabled), 'Deep Search (10,000x) must enable all 7 tracks by default');
   const htmlDeep = personalAuditCardHtml(true, deepSteps, '', 'total', esc);
   assert.ok(htmlDeep.includes('photo libraries') && htmlDeep.includes('commerce') && htmlDeep.includes('financial') && htmlDeep.includes('redacted') && htmlDeep.includes('Start Deep Search (10,000×)'));
+  assert.ok(htmlDeep.includes('Optional focus (e.g. career, creative work, family, interests, habits, places…)'));
+});
+
+test('Knowledge Base renders 6 operational categories and active utility badges', async () => {
+  const { KB_DOMAINS, factDomain, normalizeMemoryFacts, knowledgePageHtml } = await load();
+  assert.deepEqual(KB_DOMAINS.map(d => d.id), ['operating_style', 'commitments', 'environment', 'people_orgs', 'biography', 'habits_prefs', 'contacts', 'playbooks', 'vault']);
+  assert.equal(factDomain('facts', 'custom_key', 'commitments'), 'commitments');
+  assert.equal(factDomain('facts', 'hometown'), 'biography');
+  const mem = {
+    profile: [
+      { key: 'approval_policy', value: 'Ask before external sends', category: 'operating_style', exposures: 12, acks: 5, utility: 0.35 },
+      { key: 'coffee_pref', value: 'Pour-over', category: 'habits_prefs', exposures: 4, acks: 0, utility: 0.11 },
+    ],
+    contacts: [{ id: 1, name: 'Sam', relation: 'Collaborator', exposures: 2, acks: 1 }],
+    playbooks: [],
+  };
+  const facts = normalizeMemoryFacts(mem);
+  assert.equal(facts[0].domain, 'operating_style'); assert.equal(facts[0].acks, 5); assert.equal(facts[0].exposures, 12);
+  const esc = s => String(s || '');
+  const htmlAll = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'all', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  assert.ok(htmlAll.includes('Working Style & Guardrails') && htmlAll.includes('Commitments & Schedules') && htmlAll.includes('Background & Life History'));
+  const htmlOp = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'operating_style', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  assert.ok(htmlOp.includes('5 acks · 12 shown'));
+  const htmlHabits = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'habits_prefs', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  assert.ok(htmlHabits.includes('4 shown') && !htmlHabits.includes('0 acks'));
 });

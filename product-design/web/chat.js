@@ -44,13 +44,13 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
 }
 
 export const DEFAULT_LEARN_STEPS = [
-  { id: 'browser_platforms', title: 'Browser, search history & saved accounts', detail: 'Discover whichever web accounts, bookmarks, browsing/search history & vault logins you use across email, code, docs, social, school/work & media (read-only)', sensitive: false, enabled: true },
-  { id: 'people_calendar', title: 'Multi-year mail, messaging, contacts & calendar', detail: 'Discover every installed or logged-in mail, chat, contacts, calendar & reminders app to map relationships, recurring commitments & rhythms (read-only)', sensitive: false, enabled: true },
-  { id: 'local_workspace', title: 'Local files, projects, creative work & notes', detail: 'Inspect repositories, documents, downloads, cloud-synced folders, installed tools & Hive notes without altering raw notes', sensitive: false, enabled: true },
-  { id: 'family_biography', title: 'Biography, family, education & career history', detail: 'Cross-reference multi-year archives, contacts & documents for family & close circle, schooling & career milestones, hometowns & languages', sensitive: true, enabled: false },
-  { id: 'maps_orders', title: 'Location history, travel, commerce & tastes', detail: 'Discover whichever maps, travel, delivery, shopping, dining, media & hobby services you use to understand places, routines & tastes (read-only)', sensitive: true, enabled: false },
-  { id: 'photos_visual', title: 'Photos, media libraries & visual location trail', detail: 'Open whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)', sensitive: true, enabled: false },
-  { id: 'finance_spending', title: 'Financial records, receipts & spending habits', detail: 'Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for spending patterns (redacts account/card/SSN numbers)', sensitive: true, enabled: false },
+  { id: 'browser_platforms', title: 'Browser, search history & saved accounts', detail: 'Discover whichever web accounts, bookmarks, search history & logins you use across work, craft, reading, media, social, health & hobbies (read-only)', sensitive: false, enabled: true },
+  { id: 'people_calendar', title: 'Multi-year mail, messaging, contacts & calendar', detail: 'Discover every installed or logged-in email, chat, contacts, calendar & reminders app to map relationships, commitments & life rhythms (read-only)', sensitive: false, enabled: true },
+  { id: 'local_workspace', title: 'Local files, creative work, projects & notes', detail: 'Discover and inspect local folders, cloud drives, documents, creative/professional projects, installed apps & Hive notes without altering raw notes', sensitive: false, enabled: true },
+  { id: 'family_biography', title: 'Biography, family, roots & life history', detail: 'Cross-reference multi-year archives, contacts & documents for family & close circle, career/craft, learning milestones, hometowns & languages', sensitive: true, enabled: false },
+  { id: 'maps_orders', title: 'Places, travel, commerce, media & interests', detail: 'Discover whichever maps, travel, dining, commerce, reading, podcasts, music, health & hobby services you use to understand places, routines & tastes (read-only)', sensitive: true, enabled: false },
+  { id: 'photos_visual', title: 'Photos, media libraries & visual trail', detail: 'Discover whichever local or cloud photo libraries & image folders exist to inspect GPS places, people, trips, screenshots & visual milestones (read-only)', sensitive: true, enabled: false },
+  { id: 'finance_spending', title: 'Financial records, receipts & spending habits', detail: 'Read-only scan of whichever bank/card portals, payment apps, statements & receipts exist for subscriptions & spending patterns (redacts account/card/SSN numbers)', sensitive: true, enabled: false },
 ];
 export function learnStepsForDepth(depth, prev = DEFAULT_LEARN_STEPS) {
   const is3 = depth === 'exhaustive' || depth === 'total', is4 = depth === 'total';
@@ -58,21 +58,30 @@ export function learnStepsForDepth(depth, prev = DEFAULT_LEARN_STEPS) {
 }
 
 export const KB_DOMAINS = [
-  { id: 'identity', title: 'Identity & Goals', detail: 'Who you are, roles, affiliations, education & core goals' },
-  { id: 'projects', title: 'Projects & Craft', detail: 'Active repositories, products, engineering tools & builds' },
-  { id: 'preferences', title: 'Preferences & Habits', detail: 'Workflows, models, routines, wellbeing & working style' },
+  { id: 'operating_style', title: 'Working Style & Guardrails', detail: 'How agents act, approve, attribute & communicate — CoALA/Letta profile' },
+  { id: 'commitments', title: 'Commitments & Schedules', detail: 'Active roles, schedules & time-bound deadlines — TTL-aware' },
+  { id: 'environment', title: 'Projects, Tools & Environment', detail: 'Devices, accounts, repos & workflows — loaded JIT on matching context' },
+  { id: 'people_orgs', title: 'People & Organizations', detail: 'Teams, clubs, roles & affiliations — loaded JIT on entity mention' },
+  { id: 'biography', title: 'Background & Life History', detail: 'Education, family, hometowns & milestones — cold retrieval only' },
+  { id: 'habits_prefs', title: 'Habits, Places & Preferences', detail: 'Communication channels, routines, tastes & interests' },
   { id: 'contacts', title: 'People & Contacts', detail: 'Collaborators, teammates, advisors & organizations' },
   { id: 'playbooks', title: 'Site Playbooks', detail: 'Verified navigation & workflow recipes across sites' },
   { id: 'vault', title: 'Saved Logins', detail: 'Encrypted blind-fill website logins (passwords never exposed)' },
 ];
+const KB_CATS = new Set(['operating_style', 'commitments', 'environment', 'people_orgs', 'biography', 'habits_prefs']);
 
-export function factDomain(section, key) {
+export function factDomain(section, key, category = '') {
   if (section === 'contacts') return 'contacts';
   if (section === 'playbooks') return 'playbooks';
+  const cat = String(category || '').trim().toLowerCase();
+  if (KB_CATS.has(cat)) return cat;
   const k = String(key || '').toLowerCase();
-  if (/(project|repo|hive|graft|codec|match|codebase|research|stack|tool|hardware|github|app|build|paper|course|work)/.test(k)) return 'projects';
-  if (/(pref|style|model|habit|wellbeing|focus|sleep|note|workflow|ui|voice|meeting|routine|schedule|design|editor|communication)/.test(k)) return 'preferences';
-  return 'identity';
+  if (/(approval|authorship|decision_style|learning_feedback|guardrail|boundary|operating_style|style|feedback|visibility|attribution|policy|workflow_rule)/.test(k)) return 'operating_style';
+  if (/(schedule|calendar|commitment|deadline|meeting|decisions_|correspondence|academic_context|semester|term|upcoming|office_hour)/.test(k)) return 'commitments';
+  if (/(developer|device|badger|vm|server|repo|project|codec|hive|hub_workflow|hardware|stack|tool|github|keychain|safari|browser|cli|editor|operating_priorities)/.test(k)) return 'environment';
+  if (/(family|parent|mother|father|sibling|brother|sister|elementary|middle_school|high_school|hometown|early_leadership|course_history|biography|born|childhood|alumni|origin_story|milestone)/.test(k)) return 'biography';
+  if (/(club|org|leadership|role|grant|team|member|officer|mission|disambiguation|name_history|affiliation|university|advisor)/.test(k)) return 'people_orgs';
+  return 'habits_prefs';
 }
 
 export function personalAuditCardHtml(open, steps, focus, depth, esc) {
@@ -82,13 +91,13 @@ export function personalAuditCardHtml(open, steps, focus, depth, esc) {
   const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
   const hasSens = steps.some(s => s.sensitive && s.enabled);
   const disc = d === 'total'
-    ? ['Deep Search (10,000× · 4 OOM) — Complete Personal Discovery', 'Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.', true]
+    ? ['Deep Search (10,000× · 4 OOM) — Complete Personal Discovery', 'Multi-hour /goal run with ≥8 recursive subagent waves. First discovers whichever apps, accounts, cloud drives, photo libraries, maps, commerce, media, and financial services you actually use, then builds a deep cited biography (all account/card/SSN numbers strictly redacted). Uncheck any track below to exclude it.', true]
     : d === 'exhaustive'
-      ? ['Exhaustive (1,000× · 3 OOM) — Full History, Places & Tastes', 'Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & education/career history, location/travel/commerce/media services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.', true]
-      : ['Broad (100× · 2 OOM) — Deep Life & Work Sweep', 'Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, browsing/search history, multi-year mail/messaging/contacts/calendar apps, and local repos & documents. Sensitive biography, location/commerce, photo, and financial tracks stay off unless enabled below.', hasSens];
+      ? ['Exhaustive (1,000× · 3 OOM) — Full History, Places & Interests', 'Multi-wave /goal run (≥4 waves) discovering your multi-year mail/messaging archives, biography & career/craft history, places/travel/commerce/media/hobby services, and photo Places/People/Trips metadata (read-only). Financial records stay off unless checked below.', true]
+      : ['Broad (100× · 2 OOM) — Deep Life & Work Sweep', 'Multi-wave /goal run (≥2 waves) discovering your active saved browser logins, search history, multi-year mail/messaging/contacts/calendar apps, and local files, projects & cloud drives. Sensitive biography, places/commerce, photo, and financial tracks stay off unless enabled below.', hasSens];
   const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b>${s.sensitive ? ' <span class="badge" style="color:var(--honey);background:rgba(240,180,58,.15)">Sensitive</span>' : ''}<small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
   const goLbl = d === 'total' ? 'Start Deep Search (10,000×)' : d === 'exhaustive' ? 'Start Exhaustive (1,000×)' : 'Start Broad (100×)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Search depth</small><div class="rules-pills">${dBtns}</div></div><div style="padding:10px 12px;border-radius:10px;margin:0 0 10px;font-size:12px;line-height:1.45;background:${disc[2] ? 'rgba(240,180,58,.1)' : 'var(--bg)'};border:1px solid ${disc[2] ? 'rgba(240,180,58,.45)' : 'var(--line)'}"><b style="display:block;margin-bottom:2px;color:${disc[2] ? 'var(--honey)' : 'var(--fg)'}">${esc(disc[0])}</b><span style="color:var(--muted)">${esc(disc[1])}</span></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. family roots, past schools, travel, spending, startups…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Search depth</small><div class="rules-pills">${dBtns}</div></div><div style="padding:10px 12px;border-radius:10px;margin:0 0 10px;font-size:12px;line-height:1.45;background:${disc[2] ? 'rgba(240,180,58,.1)' : 'var(--bg)'};border:1px solid ${disc[2] ? 'rgba(240,180,58,.45)' : 'var(--line)'}"><b style="display:block;margin-bottom:2px;color:${disc[2] ? 'var(--honey)' : 'var(--fg)'}">${esc(disc[0])}</b><span style="color:var(--muted)">${esc(disc[1])}</span></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. career, creative work, family, interests, habits, places…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -130,16 +139,18 @@ function originDrawerHtml(o, esc) {
 
 export function normalizeMemoryFacts(mem) {
   const out = [];
+  const tel = x => ({ exposures: Number(x.exposures || 0), acks: Number(x.acks || 0), utility: Number(x.utility || 0) });
   for (const x of (mem?.profile || [])) {
     if (!x?.key || x.key === 'chat.selection' || String(x.key).startsWith('ledger:')) continue;
-    out.push({ id: `f:${x.key}`, section: 'facts', domain: factDomain('facts', x.key), key: x.key.replace(/_/g, ' '), value: x.value || '', origin: x.origin || null });
+    const domain = factDomain('facts', x.key, x.category);
+    out.push({ id: `f:${x.key}`, section: 'facts', category: x.category || domain, domain, key: x.key.replace(/_/g, ' '), value: x.value || '', origin: x.origin || null, ...tel(x) });
   }
   for (const x of (mem?.contacts || [])) {
     const val = [x.relation, x.email, x.phone, x.org, x.notes].filter(Boolean).join(' · ');
-    out.push({ id: `c:${x.id || x.name}`, section: 'contacts', domain: 'contacts', key: x.name || '', value: val, origin: x.origin || null });
+    out.push({ id: `c:${x.id || x.name}`, section: 'contacts', category: 'contacts', domain: 'contacts', key: x.name || '', value: val, origin: x.origin || null, ...tel(x) });
   }
   for (const x of (mem?.playbooks || [])) {
-    out.push({ id: `p:${x.id || x.host}`, section: 'playbooks', domain: 'playbooks', key: x.title || x.host || '', value: x.steps || '', origin: x.origin || null });
+    out.push({ id: `p:${x.id || x.host}`, section: 'playbooks', category: 'playbooks', domain: 'playbooks', key: x.title || x.host || '', value: x.steps || '', origin: x.origin || null, ...tel(x) });
   }
   return out;
 }
@@ -150,7 +161,12 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, open
   const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><button type="button" class="btn primary end" onclick="toggleLearn()">Learn About Me</button></div>${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc)}`;
   const factRow = f => {
     const open = openId === f.id;
-    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span><small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
+    const util = f.acks > 0
+      ? `<i class="badge" title="Active agent acknowledgments vs passive prompt injections">${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown</i>`
+      : f.exposures > 0
+        ? `<i class="badge unused" title="Passive prompt exposures without explicit acknowledgment">${f.exposures} shown</i>`
+        : '';
+    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
   };
   const objCard = o => {
     const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;

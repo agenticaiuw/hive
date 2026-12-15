@@ -161,7 +161,7 @@ struct WorkspaceSearch: View {
                             hit("R\(r.id)", r.text) { s.show(.rules, result: "r\(r.id)") }
                         }
                         ForEach(s.facts.filter { matches("\($0.key) \($0.value)") }) { f in
-                            hit(f.section, "\(f.key) · \(f.value)") { s.show(.knowledge, result: f.section) }
+                            hit(f.section, "\(f.key) · \(f.value)") { s.show(.knowledge, result: f.domain) }
                         }
                         ForEach(s.objects.filter { matches("\($0.kind) \($0.title) \($0.summary)") }) { o in
                             hit(o.kind, "\(o.title) · \(o.summary)") { s.show(.knowledge, result: "obj:\(o.kind)") }

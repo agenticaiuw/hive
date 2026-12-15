@@ -37,7 +37,6 @@ pub fn rules(rows: &Value) -> String {
 
 fn tools() -> Vec<Value> {
     let tasks_ui = json!({"ui":{"resourceUri":MCP_TASKS_URI},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Tasks"},{"type":"global","title":"Hive"}]}});
-    let ws_ui = json!({"ui":{"resourceUri":MCP_TASKS_URI},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Workspace"}]}});
     let app_only = json!({ "ui": { "visibility": ["app"] } });
     vec![
         tool("device", "Control the owner's live connected devices & apps directly from this session — Safari/Chrome browser (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), Mac desktop apps & Apple Calendar/Reminders (mac_input action='list_apps'|'open'|'read'|'press'|'set_value'|'click'|'scroll'|'type'|'key' with app='LINE'|'Messages'|'Contacts'|'Mail'|..., mac_screenshot, mac_apple, mac_shell, mac_take_over), iPhone (phone_*), Windows (windows_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_input, mac_screenshot, mac_apple, phone_open_app"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
@@ -47,7 +46,7 @@ fn tools() -> Vec<Value> {
         tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need; cite [R<id>] or [M<id>] in outcome ONLY for rules/memories that genuinely guided your decision). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks & Workspace panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
         tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, view, view_action, view_state, open_app) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|view|view_action|view_state|open_app"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
-        tool_with_meta("ui", "Open or build a project-native interactive HTML Workspace for this session's task (shown live in both Hive Desktop and the Hive right sidebar) so the owner can visually explore structure, inspect details on demand, and directly manipulate/steer work (drag clips, explore dependency graphs, scrub timelines, compare metrics) instead of flat text. Commit to `idiom` and `controls` before `html`; call action='kit_guide' for Hive's zero-dependency offline primitives (`hive.viz.{graph,timeline,chart}`, `.hive-split`/`.hive-stage`/`.hive-inspector`/`.hive-kpis`/`.hive-matrix`/`.hive-clip`/`.hive-trim`, and `window.hive.{action,setState}`).", json!({"action":s("task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app"),"task":n("Task id (defaults to this session's latest active task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":{"type":"array","items":{"type":"string"},"description":"Interactive controls/manipulations wired in this Workspace (task_view)"},"html":s("Self-contained offline HTML (no external CDNs; include visual structure + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(ws_ui)),
+        tool("ui", "Open or build a project-native interactive HTML Workspace for this session's task (shown live in both Hive Desktop and the Hive Tasks right sidebar) so the owner can visually explore structure, inspect details on demand, and directly manipulate/steer work (drag clips, explore dependency graphs, scrub timelines, compare metrics) instead of flat text. Commit to `idiom` and `controls` before `html`; call action='kit_guide' for Hive's zero-dependency offline primitives (`hive.viz.{graph,timeline,chart}`, `.hive-split`/`.hive-stage`/`.hive-inspector`/`.hive-kpis`/`.hive-matrix`/`.hive-clip`/`.hive-trim`, and `window.hive.{action,setState}`).", json!({"action":s("task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app"),"task":n("Task id (defaults to this session's latest active task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":{"type":"array","items":{"type":"string"},"description":"Interactive controls/manipulations wired in this Workspace (task_view)"},"html":s("Self-contained offline HTML (no external CDNs; include visual structure + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("add_rule", "Save a personal/project rule (scope: project:/folder:/node:/site:/app: or \"\" rarely; NEVER save universal Hive behaviors, one-time task specs, or facts as rules; attach deterministic `when` {event,path_glob,tool_glob,cmd_prefix,domain,keywords} or `check_cmd`).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Deterministic trigger JSON {event, path_glob, tool_glob, cmd_prefix, domain, keywords}"}}), &["scope", "rule", "quote"]),
         tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
         tool("memory", "Proactively save, search & actively acknowledge durable, concise facts about the owner (`save_profile` with operational `category`: operating_style|commitments|environment|people_orgs|biography|habits_prefs — never secrets or one-off task logs), people (`save_contact`), and verified site workflows (`save_playbook`). Call `ack` with `ids` ONLY when a memory genuinely shaped your decision (helpful=true|false). Always pass `source` and brief `context` when saving.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|restore|delete"),"tier":s("profile|contact|playbook"),"category":s("operating_style|commitments|environment|people_orgs|biography|habits_prefs"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"ids":{"type":"array","items":{"type":"integer"},"description":"Memory IDs actively used/acknowledged"},"helpful":{"type":"boolean","description":"Whether the acknowledged memory helped (true) or misled/was stale (false)"},"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"source":s("Where this info came from"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"]),
@@ -56,6 +55,7 @@ fn tools() -> Vec<Value> {
     ]
 }
 
+#[derive(Clone)]
 pub struct Session { pub name: String, pub folder: String, pub pinned: bool }
 impl Session {
     fn claude(id: Option<String>, folder: &str) -> Option<Session> {
@@ -118,12 +118,24 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         }
     };
     let panel_state = |folder: &str, project: &str, sess_id: &str| -> Value {
-        let mut rows = if !sess_id.is_empty() {
-            hive("GET", &format!("/api/tasks?session={}", urlencode(sess_id)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        let mut eff_sess = sess_id.to_string();
+        let mut rows = if !eff_sess.is_empty() {
+            hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
         } else { Vec::new() };
         let sessions = hive("GET", "/api/sessions", None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        if rows.is_empty() && !sessions.is_empty() { rows = sessions.iter().take(20).cloned().collect(); }
-        json!({"session": sess_id, "project": project, "folder": folder, "tasks": rows, "sessions": sessions.into_iter().take(20).collect::<Vec<_>>()})
+        if rows.is_empty() && !sessions.is_empty() {
+            let picked = sessions.iter().find(|s| !project.is_empty() && s["project"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(project)))
+                .or_else(|| sessions.iter().find(|s| s["agent_name"].as_str().is_some_and(|a| a.contains(':'))))
+                .or_else(|| sessions.first());
+            if let Some(p) = picked {
+                if let Some(an) = p["agent_name"].as_str().filter(|a| !a.is_empty()) {
+                    eff_sess = an.split_once(':').map(|(_, r)| r).unwrap_or(an).to_string();
+                    rows = hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                }
+                if rows.is_empty() { rows = vec![p.clone()]; }
+            }
+        }
+        json!({"session": eff_sess, "project": project, "folder": folder, "tasks": rows, "sessions": sessions.into_iter().take(20).collect::<Vec<_>>()})
     };
     match name {
         "device" => match text("action").trim() {
@@ -605,6 +617,12 @@ pub fn start_http_daemon() {
     });
 }
 
+static HTTP_SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Session>>> = std::sync::OnceLock::new();
+static HTTP_LAST_CLIENT: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+fn http_sessions() -> &'static std::sync::Mutex<std::collections::HashMap<String, Session>> { HTTP_SESSIONS.get_or_init(Default::default) }
+fn http_last_client() -> &'static std::sync::Mutex<String> { HTTP_LAST_CLIENT.get_or_init(Default::default) }
+
 fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
     use std::io::Read;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
@@ -620,26 +638,30 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
     let mut lines = head.lines();
     let mut rp = lines.next().unwrap_or("").split_whitespace();
     let (method, path) = (rp.next().unwrap_or(""), rp.next().unwrap_or("").split('?').next().unwrap_or(""));
-    let (mut clen, mut host_ok, mut origin_ok) = (0usize, true, true);
+    let (mut clen, mut host_ok, mut origin_ok, mut req_sid) = (0usize, true, true, String::new());
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let (kl, vl) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
             if kl == "content-length" { clen = vl.parse().unwrap_or(0).min(2 * 1024 * 1024); }
             else if kl == "host" { host_ok = vl.starts_with("127.0.0.1") || vl.starts_with("localhost"); }
             else if kl == "origin" && !vl.is_empty() { origin_ok = vl.starts_with("http://127.0.0.1") || vl.starts_with("http://localhost"); }
+            else if kl == "mcp-session-id" { req_sid = v.trim().to_string(); }
         }
     }
-    let write_res = |s: &mut std::net::TcpStream, st: &str, ct: &str, body: &[u8]| {
-        let hdr = format!("HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", body.len());
+    let write_res = |s: &mut std::net::TcpStream, st: &str, ct: &str, extra: &str, body: &[u8]| {
+        let hdr = format!("HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{extra}\r\n", body.len());
         let _ = s.write_all(hdr.as_bytes()).and_then(|_| s.write_all(body)).and_then(|_| s.flush());
     };
-    if !host_ok || !origin_ok { write_res(&mut stream, "403 Forbidden", "text/plain", b"loopback only"); return; }
+    if !host_ok || !origin_ok { write_res(&mut stream, "403 Forbidden", "text/plain", "", b"loopback only"); return; }
     match (method, path) {
-        ("GET", "/favicon.ico" | "/icon.png") => write_res(&mut stream, "200 OK", "image/png", HIVE_ICON_PNG),
-        ("GET", "/health") => write_res(&mut stream, "200 OK", "application/json", br#"{"ok":true,"transport":"streamable-http"}"#),
-        ("OPTIONS", _) => write_res(&mut stream, "204 No Content", "text/plain", b""),
-        ("DELETE", "/mcp") => write_res(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#),
-        ("GET", "/mcp") => write_res(&mut stream, "405 Method Not Allowed", "text/plain", b"POST /mcp"),
+        ("GET", "/favicon.ico" | "/icon.png") => write_res(&mut stream, "200 OK", "image/png", "", HIVE_ICON_PNG),
+        ("GET", "/health") => write_res(&mut stream, "200 OK", "application/json", "", br#"{"ok":true,"transport":"streamable-http"}"#),
+        ("OPTIONS", _) => write_res(&mut stream, "204 No Content", "text/plain", "", b""),
+        ("DELETE", "/mcp") => {
+            if !req_sid.is_empty() { http_sessions().lock().unwrap().remove(&req_sid); }
+            write_res(&mut stream, "200 OK", "application/json", "", br#"{"ok":true}"#);
+        }
+        ("GET", "/mcp") => write_res(&mut stream, "405 Method Not Allowed", "text/plain", "", b"POST /mcp"),
         ("POST", "/mcp") => {
             let mut body = buf[head_end + 4..].to_vec();
             while body.len() < clen {
@@ -648,17 +670,43 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
                 body.extend_from_slice(&tmp[..n]);
             }
             body.truncate(clen);
-            let mut me = None;
+            let mut me = if !req_sid.is_empty() {
+                http_sessions().lock().unwrap().get(&req_sid).cloned()
+            } else {
+                let last = http_last_client().lock().unwrap().clone();
+                (!last.is_empty()).then(|| Session::new(&last, String::new()))
+            };
+            let mut extra_hdr = String::new();
             let reply = match serde_json::from_slice::<Value>(&body) {
-                Ok(m) => handle(&m, &mut me, "", hive),
+                Ok(m) => {
+                    if m["method"] == "initialize" {
+                        if let Some(cn) = m["params"]["clientInfo"]["name"].as_str().filter(|s| !s.is_empty()) {
+                            *http_last_client().lock().unwrap() = cn.to_string();
+                        }
+                        me = None;
+                    }
+                    let out = handle(&m, &mut me, "", hive);
+                    if let Some(sess) = me {
+                        if m["method"] == "initialize" {
+                            let sid = format!("hs-{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                            let mut map = http_sessions().lock().unwrap();
+                            if map.len() >= 64 { map.clear(); }
+                            map.insert(sid.clone(), sess);
+                            extra_hdr = format!("Mcp-Session-Id: {sid}\r\n");
+                        } else if !req_sid.is_empty() {
+                            http_sessions().lock().unwrap().insert(req_sid.clone(), sess);
+                        }
+                    }
+                    out
+                }
                 Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("not JSON: {e}")}})),
             };
             match reply {
-                Some(r) => write_res(&mut stream, "200 OK", "application/json", r.to_string().as_bytes()),
-                None => write_res(&mut stream, "202 Accepted", "text/plain", b""),
+                Some(r) => write_res(&mut stream, "200 OK", "application/json", &extra_hdr, r.to_string().as_bytes()),
+                None => write_res(&mut stream, "202 Accepted", "text/plain", &extra_hdr, b""),
             }
         }
-        _ => write_res(&mut stream, "404 Not Found", "text/plain", b"not found"),
+        _ => write_res(&mut stream, "404 Not Found", "text/plain", "", b"not found"),
     }
 }
 
@@ -710,8 +758,7 @@ mod tests {
         assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
         assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
         assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][1]["type"], "global");
-        let ui_meta = &tlist.iter().find(|t| t["name"] == "ui").unwrap()["_meta"];
-        assert_eq!(ui_meta["com.google.antigravity/ui"]["entrypoints"][0]["title"], "Hive Workspace");
+        assert!(tlist.iter().find(|t| t["name"] == "ui").unwrap().get("_meta").is_none());
         assert!(tlist.iter().find(|t| t["name"] == "add_task").unwrap().get("_meta").is_none());
         assert!(tlist.iter().find(|t| t["name"] == "end_task").unwrap().get("_meta").is_none());
         assert_eq!(tlist.iter().find(|t| t["name"] == "tasks_panel_action").unwrap()["_meta"]["ui"]["visibility"][0], "app");
@@ -818,12 +865,11 @@ mod tests {
     }
 
     #[test]
-    fn only_one_tool_registers_a_global_sidebar_entrypoint() {
-        let globals: Vec<String> = tools().into_iter().filter(|t| {
-            t["_meta"]["com.google.antigravity/ui"]["entrypoints"].as_array().into_iter().flatten()
-                .any(|e| e["type"] == "global")
+    fn only_one_tool_registers_sidebar_and_aux_pane_entrypoints() {
+        let with_ep: Vec<String> = tools().into_iter().filter(|t| {
+            t["_meta"]["com.google.antigravity/ui"]["entrypoints"].as_array().is_some_and(|a| !a.is_empty())
         }).filter_map(|t| t["name"].as_str().map(String::from)).collect();
-        assert_eq!(globals, vec!["task_status".to_string()], "duplicate global entrypoints create duplicate Hive sidebar icons: {globals:?}");
+        assert_eq!(with_ep, vec!["task_status".to_string()], "multiple tools with entrypoints spawn duplicate Hive sidebar icons & tabs: {with_ep:?}");
     }
 
     #[test]
@@ -845,8 +891,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&fav).starts_with("HTTP/1.1 200 OK") && fav.windows(4).any(|w| w == b"\x89PNG"));
         let evil = round(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes());
         assert!(String::from_utf8_lossy(&evil).starts_with("HTTP/1.1 403 Forbidden"));
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        let rpc = round(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity"}}}"#;
+        let init = round(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        let init_s = String::from_utf8_lossy(&init);
+        assert!(init_s.contains("Mcp-Session-Id: hs-") && init_s.contains("\"serverInfo\""));
+        let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let rpc = round(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{ping}", ping.len()).as_bytes());
         assert!(String::from_utf8_lossy(&rpc).contains("\"result\":{"));
     }
 }

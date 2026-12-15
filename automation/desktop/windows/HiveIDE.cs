@@ -121,11 +121,11 @@ sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int to
     public int GitCommits { get; } = gitCommits; public int FindingsTotal { get; } = findingsTotal; public bool HasPropertyTests { get; } = hasPropertyTests;
     public List<(string Dir, int Files, int Loc)> Dirs { get; } = dirs; public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
 }
-sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null) {
+sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null, int Acks = 0, int Exposures = 0, string EnforcementMode = "active_guidance", bool UnusedNoise = false) {
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
 }
 sealed record NodeItem(string Name, string Kind, long Seen);
-sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null);
+sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null, string Category = "", int Exposures = 0, int Acks = 0);
 sealed record AppItem(string Slug, string Title, string Description);
 sealed record HarnessItem(string Name, bool Installed, bool Mcp, bool Hooks);
 sealed class LocalThread {
@@ -503,7 +503,7 @@ public sealed partial class MainWindow : Window {
                 .Where(rf => rf.Path.Length > 0).ToList() ?? [];
             list.Add(new((int)Num(n, "id"), Str(n, "text"), Str(n, "scope"), Str(n, "code"), Str(n, "check_cmd").Trim(), Str(n, "when_json").Trim(),
                 (int)Num(n, "hits"), (int)Num(n, "fails"), (int)Num(n, "overrides"), Flag(n, "noisy") || Num(n, "noisy") != 0,
-                string.Join(",", refs.Select(rf => rf.Label)), refs));
+                string.Join(",", refs.Select(rf => rf.Label)), refs, (int)Num(n, "acks"), Math.Max((int)Num(n, "exposures"), (int)Num(n, "hits")), Str(n, "enforcement_mode") is { Length: > 0 } em ? em : "active_guidance", Flag(n, "unused_noise") || Num(n, "unused_noise") != 0));
         }
         return list;
     }
@@ -580,7 +580,7 @@ public sealed partial class MainWindow : Window {
                             string first(params string[] keys) => keys.Select(k => Str(r, k)).FirstOrDefault(v => v.Length > 0) ?? "";
                             var key = raw.Replace('_', ' '); if (key.Length == 0) key = first("name", "title", "host");
                             var value = first("value", "steps"); if (value.Length == 0) value = string.Join(" · ", new[] { "relation", "email", "phone", "org", "notes" }.Select(k => Str(r, k)).Where(v => v.Length > 0));
-                            _facts.Add(new(name, key, value, ParseOrigin(r?["origin"])));
+                            _facts.Add(new(name, key, value, ParseOrigin(r?["origin"]), Str(r, "category"), (int)Num(r, "exposures"), (int)Num(r, "acks")));
                         }
                 }
                 await LoadCredentialsAsync();
@@ -591,8 +591,8 @@ public sealed partial class MainWindow : Window {
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
             var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
-                "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.RefsKey}"),
-                "knowledge" => _facts.Select(x => x.Key + x.Value + (x.Origin?.Label ?? "")).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_learnDepth}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
+                "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
+                "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_learnDepth}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
                 "apps" => _apps.Select(x => x.Slug + x.Title + x.Description), "agents" => new[] { boardSig }, _ => Enumerable.Empty<string>()
             });
