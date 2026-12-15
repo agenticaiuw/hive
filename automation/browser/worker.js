@@ -1,5 +1,5 @@
 // Browser node worker: registers browser_* tools, executes agent tool calls, and applies site rules on page load.
-import { api, conf, isP2p, joinLocal, joinTicket, p2p, startP2p, switchToDesktop, p2pStorage as storage } from './hive.js';
+import { api, conf, isP2p, joinLocal, joinTicket, p2p, reconnectLocal, startP2p, p2pStorage as storage } from './hive.js';
 
 const str = (d) => ({ type: 'string', description: d }), num = (d) => ({ type: 'number', description: d });
 const tool = (name, description, properties, required, extra) => ({ name, description, inputSchema: { type: 'object', properties, required }, ...extra });
@@ -294,7 +294,7 @@ async function run(c, call) {
   await api(c, '/api/node/result', { id: call.id, result }).catch(() => {});
 }
 
-let running = false, p2pOffline = false;
+let running = false, offline = false;
 async function loop() {
   if (running) return; running = true;
   let retry = false;
@@ -305,17 +305,15 @@ async function loop() {
         await api(c, '/api/node/hello', { id: c.id, kind: 'browser', name: c.name, version: chrome.runtime.getManifest().version, notes: c.name === 'Safari on iPhone' ? NOTES + ' This is iPhone Safari. Use phone_open_app to open Safari if iOS has suspended the extension. Coordinate with the phone agent before native touch; both share the phone.' : NOTES, tools: TOOLS });
         hello = Date.now();
       }
-      p2pOffline = false;
+      offline = false;
       const call = await api(c, `/api/node/next?id=${encodeURIComponent(c.id)}`);
       if (call) run(c, call);
     }
   } catch (e) {
     console.warn('Hive:', e.message);
+    offline = true;
     const c = await conf();
-    if (c && isP2p(c.server)) {
-      p2pOffline = true;
-      if (await switchToDesktop(c).catch(() => null)) { p2pOffline = false; retry = true; }
-    }
+    if (c && await reconnectLocal(c).catch(() => null)) { offline = false; retry = true; }
   } finally { running = false; }
   if (retry) loop();
 }
@@ -328,7 +326,7 @@ loop();
 async function here() {
   const c = await conf();
   if (!c) { await joinLocal().catch(() => {}); return; }
-  if (p2pOffline && isP2p(c.server) && await switchToDesktop(c).catch(() => null)) p2pOffline = false;
+  if ((offline || isP2p(c.server)) && await reconnectLocal(c).catch(() => null)) { offline = false; loop(); }
 }
 here();
 

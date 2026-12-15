@@ -726,8 +726,9 @@ impl Hive {
         }
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
-        if s(&a["kind"]) == "claude" {
-            self.db.run("update tasks set status='idle', why=null, need=null, updated=? where id=? and status in ('needs','done','dropped')", args!(now(), task_id));
+        if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
+            self.db.run("update agents set status='working', updated=? where id=?", args!(now(), agent));
+            self.db.run("update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')", args!(now(), task_id));
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run(
                 "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",

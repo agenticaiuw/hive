@@ -813,8 +813,11 @@ pub mod hook {
         let (agy, session, folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
         if !session.is_empty() {
-            if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")).or_else(super::sessions_file) {
-                super::remember_session_at(&sf, harness, &folder, session);
+            let temp_test = seen_file.is_none() && (folder.contains("/T/hive-") || folder.contains("/tmp/hive-"));
+            if !temp_test {
+                if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")).or_else(super::sessions_file) {
+                    super::remember_session_at(&sf, harness, &folder, session);
+                }
             }
         }
         let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };

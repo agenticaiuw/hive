@@ -335,6 +335,8 @@ fn main() {
             if !background {
                 daemon_guard::watch_parent();
             }
+            p2p::set_daemon_mode();
+            p2p::start_watchdog();
             harness::mcp::start_http_daemon();
             connect::auto();
             loop {
@@ -799,12 +801,28 @@ mod p2p {
     const DOOR: &str = "127.0.0.1:8791";
     static DAEMON_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
     static CLI_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
+    static DAEMON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_daemon_mode() {
+        DAEMON_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn start_watchdog() {
+        std::thread::Builder::new().name("hive-p2p-watchdog".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some(c) = hive_protocol::load("node") {
+                if let Some(t) = hive_protocol::p2p::parse_ticket(&c.server) {
+                    if !door_open() { let _ = open(&t.endpoint_id); }
+                }
+            }
+        }).ok();
+    }
 
     pub fn dir() -> PathBuf {
         hive_protocol::conf_path("node").with_file_name("")
     }
 
-    fn door_open() -> bool {
+    pub fn door_open() -> bool {
         std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(250)).is_ok()
     }
 
@@ -825,6 +843,12 @@ mod p2p {
             c.server = format!("http://{DOOR}");
             return Some(c);
         }
+        if DAEMON_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(door) = open(&ticket.endpoint_id) {
+                c.server = door;
+                return Some(c);
+            }
+        }
         let slot = CLI_PROXY.get_or_init(|| Mutex::new(None));
         let mut guard = slot.lock().unwrap();
         if let Some((ref id, ref h)) = *guard {
@@ -840,22 +864,43 @@ mod p2p {
         Some(c)
     }
 
+    pub(crate) fn retry_bind<T, F: FnMut() -> Result<T, String>>(mut f: F, tries: usize, delay: Duration) -> Result<T, String> {
+        let mut last = String::new();
+        for i in 0..tries.max(1) {
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last = e;
+                    if i + 1 < tries { std::thread::sleep(delay); }
+                }
+            }
+        }
+        Err(last)
+    }
+
     pub fn open(endpoint_id: &str) -> Result<String, String> {
         let door = format!("http://{DOOR}");
         let slot = DAEMON_PROXY.get_or_init(|| Mutex::new(None));
         let mut guard = slot.lock().unwrap();
         if let Some((ref id, _)) = *guard {
-            if id == endpoint_id {
+            if id == endpoint_id && door_open() {
                 return Ok(door);
             }
         }
         *guard = None;
-        if door_open() {
+        let daemon = DAEMON_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        if !daemon && door_open() {
             return Ok(door);
         }
-        let handle = hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), endpoint_id, DOOR)?;
-        *guard = Some((endpoint_id.into(), handle));
-        Ok(door)
+        // In daemon mode, ALWAYS take ownership of 127.0.0.1:8791 (retrying while a dying predecessor closes the socket).
+        match retry_bind(|| hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), endpoint_id, DOOR), if daemon { 30 } else { 3 }, Duration::from_millis(100)) {
+            Ok(handle) => {
+                *guard = Some((endpoint_id.into(), handle));
+                Ok(door)
+            }
+            Err(_) if door_open() => Ok(door),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn fetch(asset: &str, name: &str) -> Result<PathBuf, String> {
@@ -1328,5 +1373,21 @@ mod instance_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
         drop(lock);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn p2p_retry_bind_takes_over_after_previous_holder_closes() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = holder.local_addr().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(holder);
+        });
+        let bound = super::p2p::retry_bind(
+            || std::net::TcpListener::bind(addr).map_err(|e| e.to_string()),
+            20,
+            std::time::Duration::from_millis(25),
+        );
+        assert!(bound.is_ok(), "daemon P2P proxy bind must retry cleanly while predecessor releases port");
     }
 }

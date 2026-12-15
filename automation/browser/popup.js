@@ -1,5 +1,5 @@
 // Toolbar popup: ask Hive about the current page, manage site rules, pair peer-to-peer via Iroh, and open the dashboard.
-import { DESKTOP, api, conf, isP2p, joinLocal, p2p, serverLabel, switchToDesktop } from './hive.js';
+import { DESKTOP, api, conf, isP2p, joinLocal, p2p, reconnectLocal, serverLabel } from './hive.js';
 import { attachments, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
 
@@ -116,18 +116,23 @@ async function work(c) {
   $('workBox').hidden = !tasks.length;
 }
 
-let session = 'checking', probing = false;
+let session = 'checking', probing = false, retryTimer = 0;
 async function checkSession() {
   if (probing) return; probing = true; let timer;
   try {
-    const c = await conf(); if (!c) { await joinLocal().catch(() => {}); return; }
+    let c = await conf();
+    if (!c) { c = await joinLocal().catch(() => null); if (!c) return; }
     try {
       const req = p2p.fetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
       const res = await Promise.race([req, new Promise(r => { timer = setTimeout(() => r(null), 7000); })]);
       session = res?.status === 200 && JSON.parse(res.body).ok === true ? 'connected' : 'offline';
     } catch { session = 'offline'; }
-    if (session === 'offline' && isP2p(c.server) && await switchToDesktop(c).catch(() => null)) session = 'connected';
-  } finally { clearTimeout(timer); probing = false; await renderPair(); }
+    if (session === 'offline' && await reconnectLocal(c).catch(() => null)) session = 'connected';
+  } finally {
+    clearTimeout(timer); probing = false; await renderPair();
+    clearTimeout(retryTimer);
+    if (session !== 'connected') retryTimer = setTimeout(checkSession, 3000);
+  }
 }
 
 async function renderPair() {

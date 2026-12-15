@@ -140,6 +140,34 @@ export async function switchToDesktop(c) {
   return pair(DESKTOP, '').catch(() => null);
 }
 
+/** Auto-heal browser connection whenever Hive Desktop (:8791) or Local Hive (:8790) comes back or rotates tokens. */
+export async function reconnectLocal(c) {
+  if (c && isP2p(c.server)) {
+    const sw = await switchToDesktop(c).catch(() => null);
+    if (sw) return sw;
+  }
+  const bases = c?.server === LOCAL ? [LOCAL, DESKTOP] : [DESKTOP, LOCAL];
+  for (const base of bases) {
+    if (!(await probeHealth(base))) continue;
+    if (c?.token) {
+      const me = await direct(`${base}/api/me`, { headers: { authorization: `Bearer ${c.token}` }, timeout: 3000 });
+      try {
+        if (me.status === 200 && JSON.parse(me.body).ok === true) {
+          const next = { ...c, server: base };
+          await chrome.storage.local.set({ hive: next, pairNote: '' });
+          return next;
+        }
+      } catch {}
+    }
+    try {
+      const paired = await pair(base, '');
+      await chrome.storage.local.set({ pairNote: '' });
+      return paired;
+    } catch {}
+  }
+  return null;
+}
+
 export async function joinTicket(raw) {
   const s = String(raw || '').trim();
   const t = parseTicket(s);

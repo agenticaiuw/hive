@@ -15,7 +15,7 @@ const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ answers = {}, fetch } = {}) {
   const seen = [], stored = {};
   const answer = (key) => answers[key] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
-  const lib = vm.runInNewContext(`${hiveSrc}\n({ DESKTOP, LOCAL, api, parseTicket, isP2p, serverLabel, joinTicket, joinLocal, switchToDesktop })`, {
+  const lib = vm.runInNewContext(`${hiveSrc}\n({ DESKTOP, LOCAL, api, parseTicket, isP2p, serverLabel, joinTicket, joinLocal, switchToDesktop, reconnectLocal })`, {
     URL, URLSearchParams, Response, AbortSignal, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
@@ -118,6 +118,17 @@ test('joinLocal auto-pairs via Hive Desktop :8791 proxy, joinTicket prefers :879
   assert.deepEqual([c2.server, c2.token, p2pCalls.length], [l2.DESKTOP, 'via-desk', 0]);
   assert.equal((await l2.joinTicket(`hive://${other}#paircode`)).server, `iroh://${other}`);
   assert.equal(p2pCalls.length, 1);
+  // reconnectLocal silently recovers when Desktop :8791 comes back or rotates token (no manual paste-link).
+  const { lib: lrec, stored: srec } = hive({
+    fetch: async (u) => {
+      if (u.endsWith('/health')) return new Response('{"ok":true}', { status: 200 });
+      if (u.endsWith('/api/me')) return new Response('{"error":"unauthorized"}', { status: 401 });
+      if (u.endsWith('/api/pair')) return new Response('{"token":"fresh-desk-tok"}', { status: 200 });
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const healed = await lrec.reconnectLocal({ server: lrec.DESKTOP, token: 'stale-tok', id: 'b-1', name: 'Safari' });
+  assert.deepEqual([healed?.server, healed?.token, srec.hive?.token], [lrec.DESKTOP, 'fresh-desk-tok', 'fresh-desk-tok']);
   const { lib: l3 } = hive({ answers: { [`iroh://${eid}/api/pair`]: { error: 'No addressing information available' } } });
   await assert.rejects(() => l3.joinTicket(`hive://${eid}#code123`), /relays may be blocked.*Keep Hive Desktop open/);
   const { lib: l4, stored: s4 } = hive({ fetch: async (u) => new Response(u.endsWith('/health') ? `{"ok":true,"endpoint_id":"${eid}"}` : '{"ok":true}', { status: 200 }) });

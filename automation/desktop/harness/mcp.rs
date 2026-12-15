@@ -45,7 +45,7 @@ fn tools() -> Vec<Value> {
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
         tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need; cite [R<id>] or [M<id>] in outcome ONLY for rules/memories that genuinely guided your decision). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action needed"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks & Workspace panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
-        tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, view, view_action, view_state, open_app) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|view|view_action|view_state|open_app"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
+        tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, resume, view, view_action, view_state, open_app) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|resume|view|view_action|view_state|open_app"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
         tool("ui", "Open or build a project-native interactive HTML Workspace for this session's task (shown live in both Hive Desktop and the Hive Tasks right sidebar) so the owner can visually explore structure, inspect details on demand, and directly manipulate/steer work (drag clips, explore dependency graphs, scrub timelines, compare metrics) instead of flat text. Commit to `idiom` and `controls` before `html`; call action='kit_guide' for Hive's zero-dependency offline primitives (`hive.viz.{graph,timeline,chart}`, `.hive-split`/`.hive-stage`/`.hive-inspector`/`.hive-kpis`/`.hive-matrix`/`.hive-clip`/`.hive-trim`, and `window.hive.{action,setState}`).", json!({"action":s("task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app"),"task":n("Task id (defaults to this session's latest active task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":{"type":"array","items":{"type":"string"},"description":"Interactive controls/manipulations wired in this Workspace (task_view)"},"html":s("Self-contained offline HTML (no external CDNs; include visual structure + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("add_rule", "Save a personal/project rule (scope: project:/folder:/node:/site:/app: or \"\" rarely; NEVER save universal Hive behaviors, one-time task specs, or facts as rules; attach deterministic `when` {event,path_glob,tool_glob,cmd_prefix,domain,keywords} or `check_cmd`).", json!({"scope":s("Scope"),"rule":s("Rule"),"quote":s("Quote"),"replaces":n("Rule id"),"check_cmd":s("Optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Deterministic trigger JSON {event, path_glob, tool_glob, cmd_prefix, domain, keywords}"}}), &["scope", "rule", "quote"]),
         tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project")}), &[]),
@@ -122,20 +122,18 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         let mut rows = if !eff_sess.is_empty() {
             hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
         } else { Vec::new() };
-        let sessions = hive("GET", "/api/sessions", None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        if rows.is_empty() && !sessions.is_empty() {
-            let picked = sessions.iter().find(|s| !project.is_empty() && s["project"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(project)))
-                .or_else(|| sessions.iter().find(|s| s["agent_name"].as_str().is_some_and(|a| a.contains(':'))))
-                .or_else(|| sessions.first());
-            if let Some(p) = picked {
+        // Strict per-session isolation: NEVER hijack another agent's tasks when this session is known.
+        // Only on a completely cold unpinned open (empty sess_id) match strictly by the same project.
+        if eff_sess.is_empty() && rows.is_empty() && !project.is_empty() {
+            let sessions = hive("GET", "/api/sessions", None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            if let Some(p) = sessions.iter().find(|s| s["project"].as_str().is_some_and(|pr| pr.eq_ignore_ascii_case(project))) {
                 if let Some(an) = p["agent_name"].as_str().filter(|a| !a.is_empty()) {
                     eff_sess = an.split_once(':').map(|(_, r)| r).unwrap_or(an).to_string();
                     rows = hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
                 }
-                if rows.is_empty() { rows = vec![p.clone()]; }
             }
         }
-        json!({"session": eff_sess, "project": project, "folder": folder, "tasks": rows, "sessions": sessions.into_iter().take(20).collect::<Vec<_>>()})
+        json!({"session": eff_sess, "project": project, "folder": folder, "tasks": rows})
     };
     match name {
         "device" => match text("action").trim() {
@@ -288,6 +286,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 if let Some(req) = a["request"].as_i64() { return ok_panel(hive("GET", &format!("/api/requests/{req}"), None)?.to_string(), panel); }
                 let sess_lines: Vec<String> = panel["tasks"].as_array().into_iter().flatten().map(line).collect();
                 if !sess_lines.is_empty() { return ok_panel(sess_lines.join("\n"), panel); }
+                if !sess_id.is_empty() { return ok_panel("This agent has no open tasks.".into(), panel); }
                 let open: Vec<String> = hive("GET", "/api/state", None)?["tasks"].as_array().into_iter().flatten().map(line).collect();
                 return ok_panel(if open.is_empty() { "This agent has no open tasks.".into() } else { open.join("\n") }, panel);
             };
@@ -334,6 +333,13 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     p[if ep == "action" { "action_result" } else { "state_result" }] = r;
                     ok_panel(format!("Saved workspace {ep}."), p)
                 }
+                "resume" => {
+                    let tid = id("task")?;
+                    let msg = a["payload"]["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                        .unwrap_or("Owner wants to clarify and continue this blocked task.");
+                    hive("POST", &format!("/api/tasks/{tid}/message"), Some(&json!({"text": msg})))?;
+                    ok_panel("Unblocked task.".into(), panel_state(&folder, &project, &sess_id))
+                }
                 "open_app" => {
                     let tid = a["task"].as_i64().unwrap_or(0);
                     let target = if tid > 0 { format!("hive://task/{tid}") } else { "hive://tasks".into() };
@@ -341,7 +347,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     crate::open(&target);
                     ok_panel(format!("Opened {target} in Hive."), panel_state(&folder, &project, &sess_id))
                 }
-                other => Err(format!("Unknown panel action '{other}' (use list|done|add|view|view_action|view_state|open_app).")),
+                other => Err(format!("Unknown panel action '{other}' (use list|done|add|resume|view|view_action|view_state|open_app).")),
             }
         }
         "ui" => {
@@ -874,6 +880,28 @@ mod tests {
             t["_meta"]["com.google.antigravity/ui"]["entrypoints"].as_array().is_some_and(|a| !a.is_empty())
         }).filter_map(|t| t["name"].as_str().map(String::from)).collect();
         assert_eq!(with_ep, vec!["task_status".to_string()], "multiple tools with entrypoints spawn duplicate Hive sidebar icons & tabs: {with_ep:?}");
+    }
+
+    #[test]
+    fn panel_isolates_sessions_and_resumes_blocked_tasks() {
+        let me = Session::claude(Some("sess-empty".into()), "/repo/hive").unwrap();
+        let calls = RefCell::new(Vec::new());
+        let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null)));
+            Ok(match p {
+                p if p.starts_with("/api/tasks?session=sess-empty") => json!([]),
+                "/api/sessions" => json!([{"id": 99, "project": "other", "agent_name": "antigravity:other-conv", "title": "Other agent"}]),
+                "/api/tasks/12/message" => json!({"ok": true}),
+                _ => json!({"ok": true}),
+            })
+        };
+        let (_, _, panel) = run("tasks_panel_action", &json!({"action": "list"}), &me, &hive).unwrap();
+        let p = panel.unwrap();
+        assert_eq!(p["session"], json!("sess-empty"));
+        assert_eq!(p["tasks"].as_array().unwrap().len(), 0, "empty known session must never hijack another agent's tasks");
+        let (msg, _, _) = run("tasks_panel_action", &json!({"action": "resume", "task": 12, "payload": {"text": "Use option A"}}), &me, &hive).unwrap();
+        assert!(msg.contains("Unblocked"));
+        assert!(calls.borrow().iter().any(|(c, b)| c == "POST /api/tasks/12/message" && b["text"] == "Use option A"));
     }
 
     #[test]
