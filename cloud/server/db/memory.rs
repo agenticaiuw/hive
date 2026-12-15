@@ -80,8 +80,28 @@ pub fn url_cred_spans(s: &str) -> Vec<(usize, usize)> {
     out
 }
 
+fn is_card_iin(d: &[u8]) -> bool {
+    let n = d.len();
+    if !(13..=19).contains(&n) { return false; }
+    let p2 = (d[0] - b'0') as u16 * 10 + (d[1] - b'0') as u16;
+    let p3 = p2 * 10 + (d[2] - b'0') as u16;
+    let p4 = p3 * 10 + (d[3] - b'0') as u16;
+    match d[0] {
+        b'4' => matches!(n, 13 | 16 | 19),
+        b'5' => ((51..=55).contains(&p2) && n == 16) || p2 == 50 || (56..=58).contains(&p2),
+        b'2' => (2221..=2720).contains(&p4) && n == 16,
+        b'3' => ((p2 == 34 || p2 == 37) && n == 15)
+            || ((3528..=3589).contains(&p4) && (16..=19).contains(&n))
+            || (((300..=305).contains(&p3) || p4 == 3095 || matches!(p2, 36 | 38 | 39)) && (14..=19).contains(&n)),
+        b'6' => ((p4 == 6011 || (644..=649).contains(&p3) || p2 == 65) && (16..=19).contains(&n))
+            || (p2 == 62 && (16..=19).contains(&n))
+            || p2 == 67,
+        _ => false,
+    }
+}
+
 pub fn luhn_pan_spans(s: &str) -> Vec<(usize, usize)> {
-    let is_luhn = |d: &[u8]| (13..=19).contains(&d.len()) && d.iter().rev().enumerate().map(|(i, &x)| { let v = (x - b'0') as u32; if i % 2 == 1 { let y = v * 2; if y > 9 { y - 9 } else { y } } else { v } }).sum::<u32>() % 10 == 0;
+    let is_luhn = |d: &[u8]| is_card_iin(d) && d.iter().rev().enumerate().map(|(i, &x)| { let v = (x - b'0') as u32; if i % 2 == 1 { let y = v * 2; if y > 9 { y - 9 } else { y } } else { v } }).sum::<u32>() % 10 == 0;
     let (b, mut g, mut out, mut i) = (s.as_bytes(), Vec::new(), Vec::new(), 0);
     while i < b.len() {
         if b[i].is_ascii_digit() {
@@ -731,10 +751,14 @@ mod tests {
                 && looks_like_secret("wifi_passcode", "1234")
                 && looks_like_secret("token", "sk-abcdefghijklmnopqrstuvwxyz1234")
                 && looks_like_secret("note", "my card is 4111 1111 1111 1111")
+                && looks_like_secret("note", "amex 3782-822463-10005")
+                && looks_like_secret("note", "mc 5555-5555-5555-4444")
         );
         assert!(
             !looks_like_secret("phone", "608-555-0199")
                 && !looks_like_secret("home_address", "123 Main St, Madison WI 53703")
+                && !looks_like_secret("meta", r#"{"recorded_at":1797346375009}"#)
+                && !looks_like_secret("note", "https://www.linkedin.com/feed/update/urn:li:activity:7402540729006551040/")
         );
     }
     #[test]

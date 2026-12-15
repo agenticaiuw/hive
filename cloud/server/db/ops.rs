@@ -1159,6 +1159,7 @@ fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, 
     let when_json = if b["when"].is_object() { b["when"].to_string() } else { pick("when_json", "").trim().to_string() };
     let check_cmd = pick("check_cmd", "").trim().to_string();
     let mut data_val = if b["data"].is_object() || b["data"].is_array() { b["data"].clone() } else { serde_json::from_str::<Value>(&pick("data_json", "{}")).unwrap_or_else(|_| json!({})) };
+    if crate::memory::looks_like_secret(&title, &data_val.to_string()) { return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into()); }
     if let Some(dm) = data_val.as_object_mut() {
         let prev_o = cur.as_ref().and_then(|c| serde_json::from_str::<Value>(&s(&c["data_json"])).ok()).map(|v| v["_origin"].clone()).unwrap_or(Value::Null);
         if b["_origin_task_id"].as_i64().unwrap_or(0) > 0 || !s(&b["_origin_session"]).is_empty() || !s(&b["source"]).is_empty() || !s(&b["context"]).is_empty() {
@@ -1167,7 +1168,6 @@ fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, 
     }
     let data_json = data_val.to_string();
     if data_json.len() > 256 * 1024 { return Err("Object JSON data must be under 256 KB.".into()); }
-    if crate::memory::looks_like_secret(&title, &data_json) { return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into()); }
     let view_html = pick("view_html", "");
     if view_html.len() > 512 * 1024 { return Err("Object view_html must be under 512 KB.".into()); }
     let t = fixed_updated.unwrap_or_else(now);
