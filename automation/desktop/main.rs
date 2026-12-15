@@ -36,6 +36,12 @@ mod os {
     pub fn screenshot(_app: &str) -> Result<Value, String> {
         unsupported()
     }
+    pub fn list_apps() -> String {
+        "Open windows: (unsupported on Linux)".into()
+    }
+    pub fn open_app(_app: &str) -> Result<String, String> {
+        unsupported()
+    }
     pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> {
         unsupported()
     }
