@@ -779,6 +779,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b), 400),
+        ("POST", ["api", "memory", "backfill"]) => { let r = crate::memory::backfill_origins(&hive.db); hive.bump(); Res::json(&r) }
         ("POST", ["api", "life", "sync"]) => {
             let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
             if kind == "calendar_sync" {
@@ -825,6 +826,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     }
                     result["rule_id"] = json!(rids[0]);
                     result["rule_ids"] = json!(rids);
+                    result["undo"] = json!({"nudge_id": nid, "action": "focus_rule", "rule_ids": rids});
                     result["summary"] = json!(format!("Added browser focus rule{} for {} (manage in Rules → Meta-extension)", if sites.len() == 1 { "" } else { "s" }, sites.join(", ")));
                 }
                 "task" => {
@@ -832,6 +834,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     let txt = { let t = s(&data["prompt"]); if !t.is_empty() { t } else if !items.is_empty() { format!("{}:\n{}", s(&row["title"]), items.join("\n")) } else { s(&row["title"]) } };
                     let req_id = hive.owner_request(&s(&b["node"]), &txt, &json!({}));
                     result["request_id"] = json!(req_id);
+                    result["undo"] = json!({"nudge_id": nid, "action": "task", "request_id": req_id});
                     result["summary"] = json!("Started a Hive agent (view in Agents)");
                 }
                 "collapse_notes" => {
@@ -841,10 +844,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     let title = merged.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Merged note").chars().take(240).collect::<String>();
                     if let Ok(created) = ops::put_object(hive, &json!({"kind": "note", "scope": "", "status": "open", "title": title, "data": {"text": merged, "merged_from": ids}})) {
                         result["note_id"] = created["id"].clone();
-                        for old_id in ids {
+                        for old_id in &ids {
                             hive.db.run("update objects set status='done', updated=? where id=? and kind='note'", args!(now(), old_id));
                         }
                         hive.bump();
+                        result["undo"] = json!({"nudge_id": nid, "action": "collapse_notes", "note_id": created["id"], "merged_from": ids});
                         result["summary"] = json!("Merged notes into one");
                     }
                 }
@@ -876,6 +880,35 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let _ = ops::update_object(hive, nid, &json!({"status": "done"}));
             Res::json(&result)
+        }
+        ("POST", ["api", "life", "undo"]) => {
+            let act = s(&b["action"]);
+            let nid = b["nudge_id"].as_i64().unwrap_or(0);
+            match act.as_str() {
+                "collapse_notes" => {
+                    for old_id in b["merged_from"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
+                        hive.db.run("update objects set status='open', updated=? where id=? and kind='note'", args!(now(), old_id));
+                    }
+                    if let Some(created) = b["note_id"].as_i64().filter(|&x| x > 0) { let _ = ops::delete_object(hive, created); }
+                }
+                "focus_rule" => {
+                    for rid in b["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
+                        let _ = ops::delete_rule(hive, Actor::owner(), rid);
+                    }
+                }
+                "task" => {
+                    if let Some(req_id) = b["request_id"].as_i64().filter(|&x| x > 0) {
+                        hive.db.run("update requests set status='dropped', reply='Undone by owner' where id=?", args!(req_id));
+                        for r in hive.db.all("select id from tasks where request_id=?", args!(req_id)) {
+                            if let Some(tid) = r["id"].as_i64() { hive.drop_task(tid); }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if nid > 0 { let _ = ops::update_object(hive, nid, &json!({"status": "open"})); }
+            hive.bump();
+            Res::json(&json!({"ok": true, "summary": "Undid last action."}))
         }
         ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
         ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b), 400),

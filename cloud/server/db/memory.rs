@@ -137,16 +137,175 @@ fn index_row(db: &Db, tier: &str, ref_id: &str, key_or_host: &str, body: &str) {
     );
 }
 
-fn meta_obj(r: &Value) -> Value {
-    serde_json::from_str(&s(&r["meta"])).unwrap_or_else(|_| json!({}))
+fn meta_obj(r: &Value) -> Value { serde_json::from_str(&s(&r["meta"])).unwrap_or_else(|_| json!({})) }
+fn origin_from_meta(m: &Value, updated: i64) -> Value {
+    let o = &m["_origin"];
+    if o.is_object() {
+        let mut out = o.clone();
+        if out["recorded_at"].as_i64().unwrap_or(0) <= 0 && updated > 0 { out["recorded_at"] = json!(updated); }
+        out
+    } else {
+        json!({"task_id":0,"session_title":"","source":"","context":"","recorded_at":updated})
+    }
+}
+fn profile_json(r: &Value) -> Value {
+    let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
+    json!({"id":r["id"],"key":r["key"],"value":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)})
 }
 fn contact_json(r: &Value) -> Value {
-    let m = meta_obj(r);
-    json!({"id":r["id"],"name":r["key"],"relation":r["title"],"email":m["email"].as_str().unwrap_or(""),"phone":m["phone"].as_str().unwrap_or(""),"org":m["org"].as_str().unwrap_or(""),"notes":r["value"],"updated":r["updated"]})
+    let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
+    json!({"id":r["id"],"name":r["key"],"relation":r["title"],"email":m["email"].as_str().unwrap_or(""),"phone":m["phone"].as_str().unwrap_or(""),"org":m["org"].as_str().unwrap_or(""),"notes":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)})
 }
 fn playbook_json(r: &Value) -> Value {
-    let m = meta_obj(r);
-    json!({"id":r["id"],"host":r["key"],"title":r["title"],"steps":r["value"],"selectors":m["selectors"].as_str().unwrap_or(""),"uses":r["uses"],"fails":r["fails"],"verified_at":r["verified_at"],"updated":r["updated"]})
+    let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
+    json!({"id":r["id"],"host":r["key"],"title":r["title"],"steps":r["value"],"selectors":m["selectors"].as_str().unwrap_or(""),"uses":r["uses"],"fails":r["fails"],"verified_at":r["verified_at"],"updated":upd,"origin":origin_from_meta(&m, upd)})
+}
+
+pub fn extract_source_hint(text: &str) -> String {
+    let t = text.trim();
+    if let Some(i) = t.to_ascii_lowercase().find("source:") {
+        let rest = t[i + 7..].trim();
+        let hit = rest[..rest.find(['.', '\n']).unwrap_or(rest.len())].trim();
+        if !hit.is_empty() { return short(hit, 120); }
+    }
+    for pat in ["Hub outreach #", "site-defaults.ts", "Apple Calendar", "Apple Reminders", "freedom.to"] {
+        if let Some(i) = t.find(pat) {
+            let rest = &t[i..];
+            return short(rest[..rest.find(['.', '\n', ';']).unwrap_or(rest.len())].trim(), 120);
+        }
+    }
+    for tok in t.split_whitespace() {
+        let c = tok.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | '.' | '"' | '\''));
+        if c.starts_with("~/") || c.starts_with("https://") || c.starts_with("http://") { return short(c, 120); }
+    }
+    String::new()
+}
+
+pub fn task_origin_info(db: &Db, task_id: i64) -> Option<(String, String, String)> {
+    if task_id <= 0 { return None; }
+    let r = db.get("select t.title, t.quote, t.project, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id))?;
+    let st = { let x = s(&r["session_title"]); if x.trim().is_empty() { s(&r["title"]) } else { x } };
+    let base = { let q = s(&r["quote"]); if !q.trim().is_empty() && q.trim() != "Imported session" { q } else { s(&r["title"]) } };
+    let ctx = short(base.lines().next().unwrap_or(&base).trim(), 200);
+    let src = { let p = s(&r["project"]); if !p.is_empty() { format!("Project: {p}") } else { s(&r["agent_name"]) } };
+    Some((short(st.trim(), 140), src, ctx))
+}
+
+pub fn build_origin(db: &Db, a: &Value, prev: &Value, fallback_text: &str) -> Value {
+    let prev_o = if prev.is_object() { prev } else { &Value::Null };
+    let mut tid = a["_origin_task_id"].as_i64().unwrap_or(0);
+    if tid <= 0 && !s(&a["_origin_session"]).trim().is_empty() {
+        tid = db.get("select t.id from tasks t join agents a on a.id=t.agent_id where a.name=? order by t.updated desc, t.id desc limit 1", args!(s(&a["_origin_session"]).trim()))
+            .and_then(|r| r["id"].as_i64()).unwrap_or(0);
+    }
+    if tid <= 0 { tid = prev_o["task_id"].as_i64().unwrap_or(0); }
+    let tinfo = task_origin_info(db, tid);
+    let session_title = tinfo.as_ref().map(|x| x.0.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| s(&prev_o["session_title"]));
+    let source = [short(s(&a["source"]).trim(), 160), extract_source_hint(fallback_text), s(&prev_o["source"]), tinfo.as_ref().map(|x| x.1.clone()).unwrap_or_default()]
+        .into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+    let context = [short(s(&a["context"]).trim(), 240), tinfo.as_ref().map(|x| x.2.clone()).unwrap_or_default(), s(&prev_o["context"])]
+        .into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+    json!({"task_id": tid, "session_title": session_title, "source": source, "context": context, "recorded_at": now()})
+}
+
+fn match_task_for_timestamp(db: &Db, ts: i64, terms: &[String]) -> Option<(i64, String, String, String)> {
+    let kws: Vec<String> = terms.iter().flat_map(|t| t.split(|c: char| !c.is_ascii_alphanumeric()))
+        .map(|w| w.to_ascii_lowercase()).filter(|w| w.len() >= 4).take(12).collect();
+    if ts > 0 {
+        let logs = db.all("select task_id, text, at from log where task_id>0 and at between ?1 and ?2 order by abs(at - ?3) limit 40", args!(ts - 600_000, ts + 120_000, ts));
+        let mut best: Option<(usize, i64, String)> = None;
+        for l in &logs {
+            let (tid, lt) = (l["task_id"].as_i64().unwrap_or(0), s(&l["text"]).to_ascii_lowercase());
+            let sc = kws.iter().filter(|k| lt.contains(k.as_str())).count();
+            if best.as_ref().is_none_or(|b| sc > b.0) { best = Some((sc, tid, short(s(&l["text"]).lines().next().unwrap_or("").trim(), 180))); }
+        }
+        if let Some((sc, tid, snip)) = best {
+            if sc > 0 || logs.first().is_some_and(|l| (l["at"].as_i64().unwrap_or(0) - ts).abs() <= 180_000) {
+                if let Some((st, src, ctx)) = task_origin_info(db, tid) { return Some((tid, st, src, if !ctx.is_empty() { ctx } else { snip })); }
+            }
+        }
+        let tasks = db.all("select id, title, quote, outcome from tasks where coalesce(quote,'')!='Imported session' and status!='dropped' and at <= ?1 + 60000 and coalesce(nullif(updated,0), at) >= ?1 - 900000 order by abs(coalesce(nullif(updated,0), at) - ?1) limit 12", args!(ts));
+        if let Some((_, tid)) = tasks.iter().map(|t| {
+            let blob = format!("{} {} {}", s(&t["title"]), s(&t["quote"]), s(&t["outcome"])).to_ascii_lowercase();
+            (kws.iter().filter(|k| blob.contains(k.as_str())).count(), t["id"].as_i64().unwrap_or(0))
+        }).max_by_key(|x| x.0) {
+            if let Some((st, src, ctx)) = task_origin_info(db, tid) { return Some((tid, st, src, ctx)); }
+        }
+    }
+    for kw in kws.iter().take(4) {
+        if let Some(tid) = db.get("select id from tasks where coalesce(quote,'')!='Imported session' and status!='dropped' and (lower(title) like ?1 or lower(quote) like ?1 or lower(coalesce(outcome,'')) like ?1) order by updated desc limit 1", args!(format!("%{kw}%"))).and_then(|r| r["id"].as_i64()) {
+            if let Some((st, src, ctx)) = task_origin_info(db, tid) { return Some((tid, st, src, ctx)); }
+        }
+    }
+    None
+}
+
+pub fn backfill_origins(db: &Db) -> Value {
+    let (mut mem_upd, mut obj_upd) = (0usize, 0usize);
+    let mems = db.all("select * from memory where not (tier='profile' and key='chat.selection')", &[]);
+    for r in &mems {
+        let mut m = meta_obj(r);
+        let cur = &m["_origin"];
+        if cur["task_id"].as_i64().unwrap_or(0) > 0 && (!s(&cur["source"]).is_empty() || !s(&cur["session_title"]).is_empty()) { continue; }
+        let (key, title, val, upd) = (s(&r["key"]), s(&r["title"]), s(&r["value"]), r["updated"].as_i64().unwrap_or(0));
+        let hint = extract_source_hint(&format!("{key} {title} {val} {} {}", s(&m["org"]), s(&m["email"])));
+        let matched = if cur["task_id"].as_i64().unwrap_or(0) > 0 {
+            let tid = cur["task_id"].as_i64().unwrap_or(0);
+            task_origin_info(db, tid).map(|(st, sr, cx)| (tid, st, sr, cx))
+        } else {
+            match_task_for_timestamp(db, upd, &[key, title, val])
+        };
+        let (tid, st, m_src, m_ctx) = matched.unwrap_or((0, String::new(), String::new(), String::new()));
+        let src = [s(&cur["source"]), hint, m_src, st.clone(), "Saved owner memory".into()].into_iter().find(|x| !x.is_empty()).unwrap();
+        let ctx = [s(&cur["context"]), m_ctx, format!("Recorded in Hive {} memory", s(&r["tier"]))].into_iter().find(|x| !x.is_empty()).unwrap();
+        let origin = json!({"task_id": tid, "session_title": if !s(&cur["session_title"]).is_empty() { s(&cur["session_title"]) } else { st }, "source": src, "context": ctx, "recorded_at": if upd > 0 { upd } else { now() }});
+        if cur != &origin {
+            if !m.is_object() { m = json!({}); }
+            m["_origin"] = origin;
+            db.run("update memory set meta=? where id=?", args!(m.to_string(), r["id"].clone()));
+            mem_upd += 1;
+        }
+    }
+    let objs = db.all("select id, kind, title, data_json, created, updated from objects where kind!='approval_allow'", &[]);
+    for r in &objs {
+        let mut d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+        let Some(dm) = d.as_object() else { continue };
+        let cur = dm.get("_origin").cloned().unwrap_or(Value::Null);
+        let (kind, title, ts) = (s(&r["kind"]), s(&r["title"]), r["created"].as_i64().filter(|&x| x > 0).unwrap_or_else(|| r["updated"].as_i64().unwrap_or(0)));
+        if !s(&cur["source"]).is_empty() && (cur["task_id"].as_i64().unwrap_or(0) > 0 || matches!(kind.as_str(), "calendar_sync" | "life_pulse" | "transcript" | "note" | "intent_audit" | "calendar_pending")) { continue; }
+        let (mut tid, mut st, mut src, mut ctx) = (cur["task_id"].as_i64().filter(|&x| x > 0).unwrap_or_else(|| d["task_id"].as_i64().unwrap_or(0)), s(&cur["session_title"]), s(&cur["source"]), s(&cur["context"]));
+        let native = match kind.as_str() {
+            "calendar_sync" => Some(("Apple Calendar & Reminders", "Automatic macOS EventKit overlay sync")),
+            "life_pulse" => Some(("Hive Desktop", "Passive wake, sleep, and app session signals")),
+            "transcript" => Some(("Hive Voice Dictation", "Recorded via quick voice dictation")),
+            "intent_audit" => Some(("Codebase Audit", "Deterministic repository intent scan")),
+            "calendar_pending" => Some(("Hive Reflect", "Queued calendar/reminder action awaiting Mac sync")),
+            "note" => Some((if !s(&d["url"]).is_empty() { "Browser Clip" } else { "Hive Ideas / Notes" }, if !s(&d["url"]).is_empty() { "Clipped from browser extension into Ideas" } else { "Written directly in Ideas / Notes" })),
+            _ => None,
+        };
+        if let Some((ns, nc)) = native {
+            if src.is_empty() { src = if kind == "note" && !s(&d["url"]).is_empty() { s(&d["url"]) } else if kind == "intent_audit" && !s(&d["folder"]).is_empty() { s(&d["folder"]) } else { ns.into() }; }
+            if ctx.is_empty() { ctx = nc.into(); }
+            if tid > 0 && st.is_empty() { if let Some((t_st, _, _)) = task_origin_info(db, tid) { st = t_st; } }
+        } else {
+            let matched = if tid > 0 { task_origin_info(db, tid).map(|(a, b, c)| (tid, a, b, c)) } else { match_task_for_timestamp(db, ts, &[title.clone(), kind.clone(), s(&d["why"]), s(&d["text"])]) };
+            if let Some((mtid, mst, msrc, mctx)) = matched {
+                tid = mtid;
+                if st.is_empty() { st = mst; }
+                if src.is_empty() { src = if !msrc.is_empty() { msrc } else { st.clone() }; }
+                if ctx.is_empty() { ctx = mctx; }
+            }
+            if src.is_empty() { src = if kind == "nudge" { "Hive Reflect".into() } else { format!("Hive {kind}") }; }
+            if ctx.is_empty() { ctx = if kind == "nudge" { "Suggested by Reflect over notes & rhythm".into() } else { short(&title, 180) }; }
+        }
+        let origin = json!({"task_id": tid, "session_title": st, "source": src, "context": ctx, "recorded_at": if ts > 0 { ts } else { now() }});
+        if cur != origin {
+            d["_origin"] = origin;
+            db.run("update objects set data_json=? where id=?", args!(d.to_string(), r["id"].clone()));
+            obj_upd += 1;
+        }
+    }
+    json!({"memory_updated": mem_upd, "objects_updated": obj_upd, "total_memory": mems.len(), "total_objects": objs.len()})
 }
 fn fts_body(r: &Value) -> String {
     let m = meta_obj(r);
@@ -215,20 +374,18 @@ pub fn import_peer_row(db: &Db, m: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
-pub fn save_profile(db: &Db, key: &str, value: &str) -> Result<String, String> {
+pub fn save_profile(db: &Db, key: &str, value: &str) -> Result<String, String> { save_profile_with_origin(db, key, value, &Value::Null) }
+pub fn save_profile_with_origin(db: &Db, key: &str, value: &str, a: &Value) -> Result<String, String> {
     let (k, v) = (key.trim(), value.trim());
-    if k.is_empty() || v.is_empty() {
-        return Err("Give both key and value.".into());
-    }
-    if looks_like_secret(k, v) {
-        return Err("Refused to store a secret or card in plain memory; use the encrypted credential vault (hive-cred).".into());
-    }
-    if let Some(id) =
-        db.get("select id from memory where tier='profile' and key=?", args!(k)).and_then(|r| r["id"].as_i64())
-    {
-        db.run("update memory set value=?, updated=? where id=?", args!(v, now(), id));
+    if k.is_empty() || v.is_empty() { return Err("Give both key and value.".into()); }
+    if looks_like_secret(k, v) { return Err("Refused to store a secret or card in plain memory; use the encrypted credential vault (hive-cred).".into()); }
+    if let Some(row) = db.get("select id, meta from memory where tier='profile' and key=?", args!(k)) {
+        let mut m = meta_obj(&row);
+        if !m.is_object() { m = json!({}); }
+        m["_origin"] = build_origin(db, a, &m["_origin"], v);
+        db.run("update memory set value=?, meta=?, updated=? where id=?", args!(v, m.to_string(), now(), row["id"].clone()));
     } else {
-        db.run("insert into memory(tier, key, value, updated) values('profile',?,?,?)", args!(k, v, now()));
+        db.run("insert into memory(tier, key, value, meta, updated) values('profile',?,?,?,?)", args!(k, v, json!({"_origin": build_origin(db, a, &Value::Null, v)}).to_string(), now()));
     }
     index_row(db, "profile", k, k, v);
     Ok("Saved.".into())
@@ -263,22 +420,16 @@ pub fn save_contact(db: &Db, a: &Value) -> Result<Value, String> {
             .and_then(|r| r["id"].as_i64())
     });
     let id = if let Some(id) = existing {
-        let cur = db
-            .get("select * from memory where id=? and tier='contact'", args!(id))
-            .map(|r| contact_json(&r))
-            .unwrap_or(json!({}));
+        let cur_row = db.get("select * from memory where id=? and tier='contact'", args!(id)).unwrap_or(json!({}));
+        let cur = contact_json(&cur_row);
         let pick = |new: &str, old: &Value| if new.is_empty() { s(old) } else { new.to_string() };
-        let meta = json!({"email":pick(&email,&cur["email"]),"phone":pick(&phone,&cur["phone"]),"org":pick(&org,&cur["org"])}).to_string();
-        db.run(
-            "update memory set key=?, title=?, value=?, meta=?, updated=? where id=?",
-            args!(name, pick(&rel, &cur["relation"]), pick(&notes, &cur["notes"]), meta, now(), id),
-        );
+        let origin = build_origin(db, a, &meta_obj(&cur_row)["_origin"], &notes);
+        let meta = json!({"email":pick(&email,&cur["email"]),"phone":pick(&phone,&cur["phone"]),"org":pick(&org,&cur["org"]),"_origin":origin}).to_string();
+        db.run("update memory set key=?, title=?, value=?, meta=?, updated=? where id=?", args!(name, pick(&rel, &cur["relation"]), pick(&notes, &cur["notes"]), meta, now(), id));
         id
     } else {
-        db.run(
-            "insert into memory(tier, key, title, value, meta, updated) values('contact',?,?,?,?,?)",
-            args!(name, rel, notes, json!({"email":email,"phone":phone,"org":org}).to_string(), now()),
-        )
+        let origin = build_origin(db, a, &Value::Null, &notes);
+        db.run("insert into memory(tier, key, title, value, meta, updated) values('contact',?,?,?,?,?)", args!(name, rel, notes, json!({"email":email,"phone":phone,"org":org,"_origin":origin}).to_string(), now()))
     };
     let raw = db.get("select * from memory where id=?", args!(id)).unwrap_or(json!({"id":id}));
     index_row(db, "contact", &id.to_string(), &s(&raw["key"]), &fts_body(&raw));
@@ -304,14 +455,12 @@ pub fn save_playbook(db: &Db, a: &Value) -> Result<Value, String> {
     if looks_like_secret("steps", &steps) || looks_like_secret("selectors", &selectors) {
         return Err("Refused to store a secret in a playbook.".into());
     }
-    let (ts, meta) = (now(), json!({"selectors":selectors}).to_string());
+    let ts = now();
     let existing = a["id"].as_i64().filter(|i| *i > 0).or_else(|| {
-        db.get(
-            "select id from memory where tier='playbook' and key=? and lower(title)=lower(?)",
-            args!(host, title),
-        )
-        .and_then(|r| r["id"].as_i64())
+        db.get("select id from memory where tier='playbook' and key=? and lower(title)=lower(?)", args!(host, title)).and_then(|r| r["id"].as_i64())
     });
+    let prev_o = existing.and_then(|id| db.get("select meta from memory where id=?", args!(id))).map(|r| meta_obj(&r)["_origin"].clone()).unwrap_or(Value::Null);
+    let meta = json!({"selectors":selectors,"_origin":build_origin(db, a, &prev_o, &steps)}).to_string();
     let id = if let Some(id) = existing {
         db.run(
             "update memory set key=?, title=?, value=?, meta=?, fails=0, verified_at=?, updated=? where id=?",
@@ -433,7 +582,7 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
         "" | "search" | "get" | "list" => {
             get(db, &s(&a["tier"]), &s(&a["key"]), &s(&a["host"]), a["id"].as_i64().unwrap_or(0))
         }
-        "save_profile" => save_profile(db, &s(&a["key"]), &s(&a["value"])).map(|m| json!({"ok":true,"message":m})),
+        "save_profile" => save_profile_with_origin(db, &s(&a["key"]), &s(&a["value"]), a).map(|m| json!({"ok":true,"message":m})),
         "save_contact" => save_contact(db, a).map(|row| json!({"ok":true,"contact":row})),
         "save_playbook" => save_playbook(db, a).map(|row| json!({"ok":true,"playbook":row})),
         "report_playbook" => report_playbook(db, a["id"].as_i64().unwrap_or(0), a["ok"].as_bool().unwrap_or(true))
@@ -480,41 +629,25 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
 fn get(db: &Db, tier: &str, key: &str, host: &str, id: i64) -> Result<Value, String> {
     let (k, h) = (key.trim(), host.trim());
     match tier.trim().to_ascii_lowercase().as_str() {
-        "profile" => Ok(
-            json!({"profile": if k.is_empty() { db.all("select key, value, updated from memory where tier='profile' order by key", &[]) } else { db.all("select key, value, updated from memory where tier='profile' and key=?", args!(k)) }}),
-        ),
+        "profile" => Ok(json!({"profile": if k.is_empty() { db.all("select id, key, value, updated, meta from memory where tier='profile' order by key", &[]) } else { db.all("select id, key, value, updated, meta from memory where tier='profile' and key=?", args!(k)) }.iter().map(profile_json).collect::<Vec<_>>()})),
         "contact" => {
-            let rows = if id > 0 {
-                db.all("select * from memory where id=? and tier='contact'", args!(id))
-            } else if !k.is_empty() {
-                db.all(
-                    "select * from memory where tier='contact' and lower(key) like lower(?) order by key",
-                    args!(format!("%{k}%")),
-                )
-            } else {
-                db.all("select * from memory where tier='contact' order by key limit 50", &[])
-            };
+            let rows = if id > 0 { db.all("select * from memory where id=? and tier='contact'", args!(id)) }
+                else if !k.is_empty() { db.all("select * from memory where tier='contact' and lower(key) like lower(?) order by key", args!(format!("%{k}%"))) }
+                else { db.all("select * from memory where tier='contact' order by key limit 200", &[]) };
             Ok(json!({"contacts": rows.iter().map(contact_json).collect::<Vec<_>>()}))
         }
         "playbook" => {
-            if !h.is_empty() && id <= 0 {
-                return Ok(json!({"playbooks": playbooks_for_host(db, h)}));
-            }
-            let rows = if id > 0 {
-                db.all("select * from memory where id=? and tier='playbook'", args!(id))
-            } else {
-                db.all("select * from memory where tier='playbook' order by fails asc, uses desc, updated desc limit 50", &[])
-            };
+            if !h.is_empty() && id <= 0 { return Ok(json!({"playbooks": playbooks_for_host(db, h)})); }
+            let rows = if id > 0 { db.all("select * from memory where id=? and tier='playbook'", args!(id)) }
+                else { db.all("select * from memory where tier='playbook' order by fails asc, uses desc, updated desc limit 200", &[]) };
             Ok(json!({"playbooks": rows.iter().map(playbook_json).collect::<Vec<_>>()}))
         }
-        "" if !k.is_empty() => {
-            Ok(json!({"profile": db.all("select key, value from memory where tier='profile' and key=?", args!(k))}))
-        }
+        "" if !k.is_empty() => Ok(json!({"profile": db.all("select id, key, value, updated, meta from memory where tier='profile' and key=?", args!(k)).iter().map(profile_json).collect::<Vec<_>>()})),
         "" if !h.is_empty() => Ok(json!({"playbooks": playbooks_for_host(db, h)})),
         "" => Ok(json!({
-            "profile": db.all("select key, value from memory where tier='profile' order by key", &[]),
-            "contacts": db.all("select * from memory where tier='contact' order by key limit 30", &[]).iter().map(contact_json).collect::<Vec<_>>(),
-            "playbooks": db.all("select * from memory where tier='playbook' order by fails asc, uses desc limit 30", &[]).iter().map(playbook_json).collect::<Vec<_>>()
+            "profile": db.all("select id, key, value, updated, meta from memory where tier='profile' order by key", &[]).iter().map(profile_json).collect::<Vec<_>>(),
+            "contacts": db.all("select * from memory where tier='contact' order by key limit 200", &[]).iter().map(contact_json).collect::<Vec<_>>(),
+            "playbooks": db.all("select * from memory where tier='playbook' order by fails asc, uses desc limit 200", &[]).iter().map(playbook_json).collect::<Vec<_>>()
         })),
         other => Err(format!("Unknown memory tier '{other}'.")),
     }
@@ -576,5 +709,24 @@ mod tests {
         db.run("update memory set value='999 Oak Rd, Madison WI' where tier='profile' and key='home_address'", &[]);
         sync_fts(&db);
         assert!(search(&db, "999 Oak", "profile", 5).iter().any(|h| h["key"] == "home_address"));
+    }
+
+    #[test]
+    fn captures_and_backfills_data_provenance_origins() {
+        let db = Db::open(":memory:");
+        let ts = now();
+        let tid = db.run("insert into tasks(request_id,project,title,quote,nodes,status,at,updated) values(0,'omni','Learn About Me — Personal Audit','Inspect ~/omni_codec and contacts','[\"vm\"]','working',?,?)", args!(ts, ts));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,0,'agent','Checked ~/omni_codec README and saved profile')", args!(ts, tid));
+        exec(&db, &json!({"action":"save_profile","key":"codec_goal","value":"High quality compression","source":"Mac ~/omni_codec README","context":"Verified from README","_origin_task_id":tid})).unwrap();
+        let got = exec(&db, &json!({"action":"get","tier":"profile","key":"codec_goal"})).unwrap();
+        assert_eq!((got["profile"][0]["origin"]["task_id"].as_i64(), got["profile"][0]["origin"]["source"].as_str(), got["profile"][0]["origin"]["session_title"].as_str()), (Some(tid), Some("Mac ~/omni_codec README"), Some("Learn About Me — Personal Audit")));
+        db.run("insert into memory(tier,key,value,meta,updated) values('profile','legacy_note','Works on codec. Source: Mac ~/omni_codec README.','{}',?)", args!(ts));
+        db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('calendar_sync','apple','open','Apple Calendar','{}',?,?)", args!(ts, ts));
+        let res = backfill_origins(&db);
+        assert!(res["memory_updated"].as_i64().unwrap_or(0) >= 1 && res["objects_updated"].as_i64().unwrap_or(0) >= 1);
+        let leg = exec(&db, &json!({"action":"get","tier":"profile","key":"legacy_note"})).unwrap();
+        assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Mac ~/omni_codec README")));
+        let obj_d: Value = serde_json::from_str(&s(&db.get("select data_json from objects where kind='calendar_sync'", &[]).unwrap()["data_json"])).unwrap();
+        assert_eq!(obj_d["_origin"]["source"].as_str(), Some("Apple Calendar & Reminders"));
     }
 }

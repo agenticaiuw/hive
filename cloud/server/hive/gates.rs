@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words) — zero long essays, zero streak guilt. Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness, creative exploration in troughs, cut social jetlag. Required `data` fields by `action`: `reminder` (USE THIS for single moments like bedtime/wake/pings — shows as one line, NEVER a 1h block): `{action:\"reminder\", title, due:\"<ISO-8601 with local TZ>\", why}`; `calendar_block` (ONLY real duration blocks): `{action:\"calendar_block\", title, start:\"<ISO-8601 with TZ>\", end:\"<ISO-8601 with TZ>\", calendar:\"Hive\", why}`; `focus_rule`: `{action:\"focus_rule\", sites:[\"instagram.com\",\"tiktok.com\",...], pause_seconds:10, why}`; `task`: `{action:\"task\", prompt, why}`; `collapse_notes`: `{action:\"collapse_notes\", note_ids:[...], merged_text, why}`.\n";
+const LIFE_KERNEL: &str = "\nLife & Behavioral Science JIT Kernel (notes/diaries/habits/sleep/focus): Output 1–3 tiny `objects(kind=\"nudge\", status=\"open\")` (title ≤12 words) — zero long essays, zero streak guilt. NEVER merge, rewrite, or collapse the owner's raw notes (notes are sacred raw thoughts). Read `life_pulse` + `calendar_sync`: schedule analytic work in peak alertness, creative exploration in troughs, cut social jetlag. Required `data` fields by `action`: `reminder` (USE THIS for single moments like bedtime/wake/pings — shows as one line, NEVER a 1h block): `{action:\"reminder\", title, due:\"<ISO-8601 with local TZ>\", why}`; `calendar_block` (ONLY real duration blocks): `{action:\"calendar_block\", title, start:\"<ISO-8601 with TZ>\", end:\"<ISO-8601 with TZ>\", calendar:\"Hive\", why}`; `focus_rule`: `{action:\"focus_rule\", sites:[\"instagram.com\",\"tiktok.com\",...], pause_seconds:10, why}`; `task`: `{action:\"task\", prompt, why}`.\n";
 
 pub(super) fn life_kernel_for(text: &str) -> &'static str {
     let low = text.to_ascii_lowercase();
@@ -243,9 +243,11 @@ impl Hive {
         } else if let Some(e) = failed {
             ev.last_failed = Some(e);
         } else if hive_protocol::rules::is_verify_command(cmd) {
-            ev.last_failed = None;
-            ev.edited = false;
-        } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|e| e.starts_with(&format!("{cmd}:"))) {
+            ev.last_failed = None; ev.edited = false;
+        } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
+            let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
+        }) {
             ev.last_failed = None;
         }
     }

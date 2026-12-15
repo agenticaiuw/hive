@@ -841,10 +841,19 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
     }
-    let pa = hive.start_direct_session(&json!({"personal_audit": {"focus": "focus on research & classes"}})).unwrap();
+    let pa = hive.start_direct_session(&json!({"personal_audit": {"depth": "deep", "focus": "focus on research & classes"}})).unwrap();
     let parow = hive.db.get("select nodes, quote, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
     let panodes = s(&parow["nodes"]);
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["quote"]).contains("DEEP / EXHAUSTIVE") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
     assert!(s(&parow["view_html"]).contains("Personal Knowledge Audit") && parow["view_rev"].as_i64() == Some(1));
+    // Non-verify typo failure clears on next succeeding command, while verify failure stays sticky until verified.
+    hive.record_evidence(91, false, "cat /tmp/missing.", Some("cat /tmp/missing.: No such file".into()));
+    hive.record_evidence(91, false, "cat /tmp/real.txt", None);
+    assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_none());
+    hive.record_evidence(91, false, "cargo test", Some("cargo test: failed".into()));
+    hive.record_evidence(91, false, "ls", None);
+    assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_some());
+    hive.record_evidence(91, false, "cargo test", None);
+    assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_none());
 }

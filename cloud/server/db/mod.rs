@@ -119,6 +119,7 @@ impl Db {
         .expect("repair message authors");
         let db = Db(Mutex::new(c), AtomicU64::new(0));
         crate::memory::sync_fts(&db);
+        let _ = crate::memory::backfill_origins(&db);
         db
     }
 

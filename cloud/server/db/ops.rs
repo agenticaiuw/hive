@@ -1143,7 +1143,7 @@ fn object_summary(kind: &str, d: &Value) -> String {
         return format!("{n} finding{}", if n == 1 { "" } else { "s" });
     }
     let Some(m) = d.as_object() else { return String::new() };
-    m.iter().filter(|(k, _)| !matches!(k.as_str(), "at" | "ts" | "updated" | "synced_at" | "target" | "mac_synced" | "cloud_snapshots"))
+    m.iter().filter(|(k, _)| !matches!(k.as_str(), "at" | "ts" | "updated" | "synced_at" | "target" | "mac_synced" | "cloud_snapshots" | "_origin"))
         .filter_map(|(k, v)| match v {
             Value::String(t) if !t.trim().is_empty() => Some(format!("{}: {}", hu(k), short(t.trim(), 100))),
             Value::Number(n) => Some(format!("{}: {n}", hu(k))),
@@ -1176,6 +1176,7 @@ fn hydrate_object(mut row: Value) -> Value {
     row["when"] = if raw_when.trim().is_empty() { Value::Null } else { serde_json::from_str::<Value>(&raw_when).unwrap_or(Value::Null) };
     row["has_view"] = json!(!s(&row["view_html"]).trim().is_empty());
     let kind = s(&row["kind"]);
+    row["origin"] = row["data"]["_origin"].clone();
     row["summary"] = json!(object_summary(&kind, &row["data"]));
     if kind == "nudge" {
         let (lbl, sum) = nudge_action_meta(&row["data"]);
@@ -1213,12 +1214,20 @@ fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, 
     let title = short(pick("title", "").trim(), 240);
     let when_json = if b["when"].is_object() { b["when"].to_string() } else { pick("when_json", "").trim().to_string() };
     let check_cmd = pick("check_cmd", "").trim().to_string();
-    let data_json = if b["data"].is_object() || b["data"].is_array() {
-        b["data"].to_string()
+    let mut data_val = if b["data"].is_object() || b["data"].is_array() {
+        b["data"].clone()
     } else {
-        let raw = pick("data_json", "{}");
-        if raw.trim().is_empty() { "{}".into() } else { raw }
+        serde_json::from_str::<Value>(&pick("data_json", "{}")).unwrap_or_else(|_| json!({}))
     };
+    if let Some(dm) = data_val.as_object_mut() {
+        let prev_o = cur.as_ref().and_then(|c| serde_json::from_str::<Value>(&s(&c["data_json"])).ok()).map(|v| v["_origin"].clone()).unwrap_or(Value::Null);
+        if b["_origin_task_id"].as_i64().unwrap_or(0) > 0 || !s(&b["_origin_session"]).is_empty() || !s(&b["source"]).is_empty() || !s(&b["context"]).is_empty() {
+            dm.insert("_origin".into(), crate::memory::build_origin(&hive.db, b, &prev_o, &title));
+        } else if !dm.contains_key("_origin") && prev_o.is_object() {
+            dm.insert("_origin".into(), prev_o);
+        }
+    }
+    let data_json = data_val.to_string();
     if data_json.len() > 256 * 1024 {
         return Err("Object JSON data must be under 256 KB.".into());
     }

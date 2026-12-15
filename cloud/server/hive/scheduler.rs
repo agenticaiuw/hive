@@ -519,6 +519,7 @@ impl Hive {
             let mut p = hive_protocol::rules::personal_audit_plan();
             if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
+            if let Some(d) = b["personal_audit"]["depth"].as_str().filter(|x| !x.trim().is_empty()) { p["depth"] = json!(d.trim().to_ascii_lowercase()); }
             Some(p)
         } else if b["personal_audit"].as_bool() == Some(true) {
             Some(hive_protocol::rules::personal_audit_plan())
@@ -561,7 +562,8 @@ impl Hive {
         let inh = |k: &str| { let v = s(&b[k]); if !v.trim().is_empty() { v } else { parent_row.as_ref().map(|r| s(&r[k])).unwrap_or_default() } };
         let (provider, model, raw_effort) = (inh("provider"), inh("model"), inh("effort"));
         let effort = if raw_effort.trim().is_empty() { String::new() } else if let Ok(eng) = self.resolve_engine(&provider) { super::normalize_effort(&eng, &raw_effort, "") } else { raw_effort };
-        let is_goal = b["goal"].as_bool() == Some(true) || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
+        let pa_deep = pa_plan.as_ref().is_some_and(|p| s(&p["depth"]).eq_ignore_ascii_case("deep"));
+        let is_goal = b["goal"].as_bool() == Some(true) || pa_deep || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
         let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"])});
         let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);

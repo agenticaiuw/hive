@@ -539,8 +539,16 @@ impl Hive {
                 ))
                 .unwrap()))
             }
-            "memory" => return ops::memory(self, a).map(|v| json!(v.to_string())),
-            "objects" => return self.run_objects_tool(a).map(|v| json!(v)),
+            "memory" => {
+                let mut m = a.clone();
+                if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); }
+                return ops::memory(self, &m).map(|v| json!(v.to_string()));
+            }
+            "objects" => {
+                let mut m = a.clone();
+                if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); }
+                return self.run_objects_tool(&m).map(|v| json!(v));
+            }
             "type_password" => {
                 let kind_raw = s(&a["kind"]).trim().to_ascii_lowercase();
                 let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
@@ -821,10 +829,10 @@ pub mod schema {
     use serde_json::{json, Value};
 
     fn memory_tool() -> Value {
-        tool("memory", "Structured facts, contacts, and verified site playbooks with FTS5 search; never store secrets.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook|''"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"ok":{"type":"boolean"}}), &["action"])
+        tool("memory", "Structured facts, contacts, and verified site playbooks with FTS5 search & provenance; never store secrets. Always pass `source` (file/URL/platform) and brief `context` when saving.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|delete"),"tier":s("profile|contact|playbook|''"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"source":s("Where this info came from (e.g. file, URL, repo, calendar)"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"])
     }
     fn objects_tool() -> Value {
-        tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"])
+        tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, provenance, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"])
     }
     fn ui_tool() -> Value {
         let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
