@@ -99,8 +99,13 @@ sealed record ApprovalItem(string Id, int Task, string Tool, string Action, stri
     public bool Rescue => Tool == "human_rescue";
     public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "git_push" or "install_addon" or "rescue"));
 }
-sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "");
-sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false);
+sealed record DataOrigin(int TaskId, string SessionTitle, string Source, string Context, long RecordedAt) {
+    public static readonly DataOrigin Empty = new(0, "", "", "", 0);
+    public bool IsEmpty => TaskId <= 0 && SessionTitle.Length == 0 && Source.Length == 0 && Context.Length == 0;
+    public string Label => SessionTitle.Length > 0 && Source.Length > 0 && SessionTitle != Source ? $"{SessionTitle} · {Source}" : SessionTitle.Length > 0 ? SessionTitle : Source;
+}
+sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "", DataOrigin? Origin = null);
+sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false, string Activity = "");
 sealed record NoteItem(int Id, string Scope, string Status, string Text, int TaskId, long RequestId, long Updated);
 sealed record NoteQueueOp(string Op, int Id, string Text, string Scope, long Updated);
 sealed record ObjectKindCount(string Kind, int Count);
@@ -120,7 +125,7 @@ sealed record RuleItem(int Id, string Text, string Scope, string Code, string Ch
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
 }
 sealed record NodeItem(string Name, string Kind, long Seen);
-sealed record Fact(string Section, string Key, string Value);
+sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null);
 sealed record AppItem(string Slug, string Title, string Description);
 sealed record HarnessItem(string Name, bool Installed, bool Mcp, bool Hooks);
 sealed class LocalThread {
@@ -481,12 +486,13 @@ public sealed partial class MainWindow : Window {
             Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"));
     }
 
+    private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;
     private static ObjectItem ParseObjItem(JsonNode? n) {
         var d = n?["data"] as JsonObject;
         var kind = Str(n, "kind");
         var sum = kind == "transcript" ? "" : (Str(n, "summary") is { Length: > 0 } sv ? sv : FormatObjectSummary(kind, d));
         return new((int)Num(n, "id"), kind, Str(n, "scope"), Str(n, "status"), Str(n, "title"), sum, Flag(n, "has_view"),
-            Str(d, "text"), Num(n, "updated"), Str(d, "why"), Str(d, "action"), Str(n, "action_label"), Str(n, "action_summary"));
+            Str(d, "text"), Num(n, "updated"), Str(d, "why"), Str(d, "action"), Str(n, "action_label"), Str(n, "action_summary"), ParseOrigin(n?["origin"] ?? d?["_origin"]));
     }
 
     private static List<RuleItem> ParseRules(JsonArray rs) {
@@ -574,7 +580,7 @@ public sealed partial class MainWindow : Window {
                             string first(params string[] keys) => keys.Select(k => Str(r, k)).FirstOrDefault(v => v.Length > 0) ?? "";
                             var key = raw.Replace('_', ' '); if (key.Length == 0) key = first("name", "title", "host");
                             var value = first("value", "steps"); if (value.Length == 0) value = string.Join(" · ", new[] { "relation", "email", "phone", "org", "notes" }.Select(k => Str(r, k)).Where(v => v.Length > 0));
-                            _facts.Add(new(name, key, value));
+                            _facts.Add(new(name, key, value, ParseOrigin(r?["origin"])));
                         }
                 }
                 await LoadCredentialsAsync();
@@ -586,7 +592,7 @@ public sealed partial class MainWindow : Window {
             }
             var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.RefsKey}"),
-                "knowledge" => _facts.Select(x => x.Key + x.Value).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}"),
+                "knowledge" => _facts.Select(x => x.Key + x.Value + (x.Origin?.Label ?? "")).Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_learnDepth}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
                 "apps" => _apps.Select(x => x.Slug + x.Title + x.Description), "agents" => new[] { boardSig }, _ => Enumerable.Empty<string>()
             });
@@ -1059,7 +1065,7 @@ public sealed partial class MainWindow : Window {
             foreach (var l in _localThreads.Where(l => match(l.Title))) add(l.Title, () => OpenLocal(l));
             foreach (var t in BoardTasks.Where(t => match(t.Title) || match("#" + t.Id)).OrderByDescending(t => t.Updated)) add($"#{t.Id}  {t.Title}", () => OpenTaskAsync(t.Id));
             if (match("Rules")) add("Rules", () => ShowPageAsync("rules"));
-            if (match("Data")) add("Data", () => ShowPageAsync("knowledge"));
+            if (match("Knowledge Base") || match("Data")) add("Knowledge Base", () => ShowPageAsync("knowledge"));
             if (hits.Children.Count == 0) hits.Children.Add(Lbl("No matches", Muted, 13, m: new(10)));
             scroll.ScrollToTop();
         }
@@ -1096,6 +1102,9 @@ public sealed partial class MainWindow : Window {
             var start = Pill("Start audit", StartAuditAsync, true); start.Margin = new(0, 0, 8, 0);
             AddChildren(acts, start, Pill("Close", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }));
             box.Children.Add(acts); _chatStack.Children.Add(CardBox(box)); return;
+        }
+        if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) == null) {
+            _chatStack.Children.Add(Lbl("Starting agent…", Muted, 14, m: new(14, 24, 14, 14))); return;
         }
         if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } obj) {
             var hero = new StackPanel { Margin = new(16, 14, 16, 14) };

@@ -259,13 +259,13 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </head>
 <body>
 <dialog id="spot" aria-label="Search Hive">
-  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and data" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
+  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
 </dialog>
 <main inert>
   <header class="top">
     <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
-    <nav id="nav"><button class="tab" data-view="chat">Ideas</button><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Data</button><button class="tab" data-view="devices">Devices</button></nav>
+    <nav id="nav"><button class="tab" data-view="chat">Ideas</button><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="devices">Devices</button></nav>
     <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
     <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Activity</button></div>
     <nav class="end" id="actions">
@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, personalAuditCardHtml, vaultSectionHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, DEFAULT_LEARN_STEPS, normalizeMemoryFacts, knowledgePageHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'standard', learnSteps = DEFAULT_LEARN_STEPS.map(x => ({ ...x })), addCredOpen = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -791,11 +791,6 @@ function ruleListHtml() {
     }).join('')
     + '</div>').join('');
 }
-const dataRows = m => ({
-  facts: (m.profile || []).filter(x => x.key !== 'chat.selection').map(x => [x.key.replace(/_/g,' '), x.value]),
-  contacts: (m.contacts || []).map(x => [x.name, [x.relation,x.email,x.phone,x.org,x.notes].filter(Boolean).join(' · ')]),
-  playbooks: (m.playbooks || []).map(x => [x.title || x.host, x.steps])
-});
 function renderExtra(force = false) {
   let html = '';
   if (view === 'rules') {
@@ -808,34 +803,19 @@ function renderExtra(force = false) {
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${rGroups[s].length}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
-    const entries = Object.entries(dataRows(extra)).filter(([,rows]) => rows.length), objs = state.objects || [], kinds = state.object_kinds || [];
-    const name = k => k[0].toUpperCase() + k.slice(1);
-    const pills = [['all','All',entries.reduce((n,[,rows]) => n + rows.length, objs.length + creds.length)], ['vault','Saved Logins',creds.length], ...entries.map(([k,rows]) => [k,name(k),rows.length]), ...kinds.map(k => [`obj:${k.kind}`, k.kind.replace(/[_-]/g,' '), k.count])];
-    if (dataTab !== 'all' && !pills.some(p => p[0] === dataTab)) dataTab = 'all';
-    const nav = `<div class="rules-bar"><div class="rules-pills">${pills.map(([k, lbl, n]) => `<button class="rules-pill${dataTab === k ? ' on' : ''}" onclick="setDataTab(${JSON.stringify(k).replace(/"/g, '&quot;')})">${esc(lbl)}<b>${n}</b></button>`).join('')}</div><button type="button" class="btn primary end" onclick="toggleLearn()">Learn About Me</button></div>` + personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc);
-    const objSection = (kind, list) => !list.length ? '' : `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div><div class="rules-grid">`
-      + list.map(o => {
-        if (kind === 'transcript') {
-          const txt = String(o.data?.text || o.title || '').trim();
-          return `<div class="rule-card" id="obj-${o.id}"><p>${esc(txt)}</p><div class="rule-card-top"><small>${ago(state.now || Date.now(), o.updated)}</small><span class="rule-acts end"><button class="btn" data-copy="${esc(txt)}" onclick="copyText(this,this.dataset.copy)">Copy</button><button class="x" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></span></div></div>`;
-        }
-        const sum = o.summary || '';
-        return `<div class="rule-card" id="obj-${o.id}"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<button class="x end" onclick="delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a></div>` : ''}</div>`;
-      }).join('') + '</div>';
-    const visible = k => dataTab === 'all' || dataTab === k;
-    const body = (visible('vault') ? vaultSectionHtml(creds, addCredOpen, dataTab === 'vault', credQuery, esc) : '')
-      + entries.filter(([k]) => visible(k)).map(([k,rows]) => `<div class="label">${name(k)}</div><div class="card">${rows.map(([key,v],i) => `<div id="${k}-${i}" class="row"><b>${esc(key)}</b><span>${esc(v)}</span></div>`).join('')}</div>`).join('')
-      + kinds.filter(k => visible(`obj:${k.kind}`)).map(k => objSection(k.kind,objs.filter(o => o.kind === k.kind))).join('');
-    html = nav + (body || '<div class="empty"><img src="icon.png" alt=""></div>');
+    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, now: state.now || Date.now(), ago, scopeName, esc });
   }
   const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
 }
-function setDataTab(t) { dataTab = t; viewSig = null; if (extra) renderExtra(true); }
+function setDataTab(t) { dataTab = t; kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
+function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
+function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
 function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(true); }
 function toggleLearnStep(i) { if (learnSteps[i]) { learnSteps[i].enabled = !learnSteps[i].enabled; viewSig = null; renderExtra(true); } }
 function setLearnFocus(v) { learnFocus = v; }
-async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me — Personal Knowledge Audit', node: 'dashboard', personal_audit: { steps: learnSteps, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+function setLearnDepth(d) { learnDepth = d; viewSig = null; renderExtra(true); }
+async function startLearn(btn) { if (btn) btn.disabled = true; try { const s = await api('/api/sessions', { title: 'Learn About Me — Personal Knowledge Audit', node: 'dashboard', personal_audit: { steps: learnSteps, depth: learnDepth, focus: learnFocus.trim() } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(true); }
 function setCredQuery(q) { credQuery = q; viewSig = null; renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; viewSig = null; renderExtra(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
@@ -925,12 +905,11 @@ async function actNudge(id, dismiss) {
   if (busyNudges.has(id)) return;
   const saved = (state.nudges || []).find(x => x.id === id);
   busyNudges.add(id); state.nudges = (state.nudges || []).filter(x => x.id !== id); renderNotesPane();
-  try {
-    const r = await api('/api/life/act', { id, mode: dismiss ? 'dismiss' : 'do', node: 'dashboard' });
-    if (!dismiss) note(r?.summary || 'Applied');
-  } catch (e) { if (saved) state.nudges = [saved, ...(state.nudges || [])]; note(e.message); }
+  try { const r = await api('/api/life/act', { id, mode: dismiss ? 'dismiss' : 'do', node: 'dashboard' }); if (!dismiss) { lastUndo = r?.undo ? { summary: r?.summary || 'Applied', undo: r.undo } : null; note(r?.summary || 'Applied'); renderNotesPane(); } }
+  catch (e) { if (saved) state.nudges = [saved, ...(state.nudges || [])]; note(e.message); }
   finally { busyNudges.delete(id); tick(); }
 }
+async function undoNudge() { if (!lastUndo?.undo) return; const u = lastUndo.undo; lastUndo = null; renderNotesPane(); try { const r = await api('/api/life/undo', { undo: u }); note(r?.summary || 'Undone'); } catch (e) { note(e.message); } tick(); }
 function selectNote(id) {
   const prevId = activeNoteId, prevText = $('#idea-text').value;
   clearTimeout(noteSaveTimer); noteSaveTimer = null;
@@ -980,9 +959,10 @@ function renderNotesPane() {
     : draft.trim() ? `<button type="button" class="btn" onclick="handActiveNote(this)">→ Hand to Agent</button>` : '');
   const nbar = $('#nudge-bar'), nd = (state.nudges || []).find(x => !busyNudges.has(x.id));
   if (nbar) {
-    nbar.hidden = !nd;
+    nbar.hidden = !nd && !lastUndo;
     const sub = nd ? [nd.action_summary, nd.data?.why].filter(Boolean).join(' · ') : '';
     if (nd) nbar.innerHTML = `<span><b>${esc(nd.title)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span><button type="button" class="btn primary" onclick="actNudge(${nd.id},false)">${esc(nd.action_label || 'Apply')}</button><button type="button" class="tab" onclick="actNudge(${nd.id},true)">Skip</button>`;
+    else if (lastUndo) nbar.innerHTML = `<span><b>${esc(lastUndo.summary)}</b></span><button type="button" class="btn" onclick="undoNudge()">Undo</button><button type="button" class="x" onclick="lastUndo=null;renderNotesPane()" aria-label="Dismiss">✕</button>`;
   }
 }
 function renderHome() {
@@ -1061,9 +1041,11 @@ function renderSubRail() {
     const sb = $('#sub-rail-body'); if (sb && !openSub.loading) sb.scrollTop = sb.scrollHeight;
     return;
   }
+  const pt = task(), pM = pt?.agent_model || '', pE = pt?.agent_effort || '', pD = pt?.device || '', isGen = x => /^(|completed|inprogress|in_progress|running|working|done|pending|closed)$/i.test(String(x || '').trim());
   rail.innerHTML = `<div id="sub-rail-head"><span>Subagents</span><span class="count">${subagents.length}</span>${hideBtn}</div><div id="sub-rail-body">${subagents.map((s, i) => {
-    const spec = [s.model, s.effort === 'xhigh' ? 'Extra high' : s.effort].filter(Boolean).join(' · ');
-    return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}</div>${spec || s.device ? `<div class="sub-card-top">${spec ? `<i class="badge">${esc(spec)}</i>` : ''}${s.device ? `<i class="badge">${esc(s.device)}</i>` : ''}</div>` : ''}${s.summary || s.prompt ? `<small>${esc((s.summary || s.prompt).slice(0, 180))}</small>` : ''}<div class="acts"><button type="button" class="btn" onclick="event.stopPropagation();openSubagentHistory(${i})">${s.kind === 'child_task' ? 'Open ›' : 'History ›'}</button></div></div>`;
+    const ds = (s.model && s.model !== pM) || (s.effort && s.effort !== pE) ? [s.model, s.effort === 'xhigh' ? 'Extra high' : s.effort].filter(Boolean).join(' · ') : '', dd = s.device && s.device !== pD ? s.device : '';
+    const live = [s.activity, s.summary, s.prompt].find(x => !isGen(x)) || (s.status === 'done' ? 'Finished — click for history' : 'Working…');
+    return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${ds || dd ? `<div class="sub-card-top">${ds ? `<i class="badge">${esc(ds)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
   }).join('')}</div>`;
 }
 function renderObjectiveDash() {
@@ -1406,7 +1388,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, toggleLearn, toggleLearnStep, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, setRulesScope, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnStep, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
@@ -1428,13 +1410,13 @@ $('#search').onclick = async () => {
   add('View','Activity',() => go('chat',0,'chat'));
   if (screenAvailable) add('View','Screen',() => go('screen'));
   for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
-  const data = (tab,id,label,detail) => add('Data',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
+  const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
   for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();
   const [rules,memory] = await Promise.all([api('/api/rules').catch(() => []),api('/api/memory').catch(() => ({}))]);
   if (find.oninput !== search || !spot.open) return;
   for (const r of rules) add('Rule',`R${r.id} ${r.text}`,() => { rulesScope = null; rulesTab = ruleTab(r); rulesQuery = 'R'+r.id; go('rules'); },[r.scope, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].filter(Boolean).join(' '));
-  for (const [k,rows] of Object.entries(dataRows(memory))) rows.forEach(([key,v],i) => data(k,k+'-'+i,`${key} · ${v}`));
+  for (const f of normalizeMemoryFacts(memory)) data(f.domain, f.id, `${f.key} · ${f.value}`, f.origin?.source || '');
   search();
 };
 spot.onkeydown = e => {
@@ -1444,7 +1426,7 @@ spot.onkeydown = e => {
     e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
   }
 };
-// ⌘K searches; ⌘1–⌘5 jump to Ideas, Agents, Rules, Data, Devices.
+// ⌘K searches; ⌘1–⌘5 jump to Ideas, Agents, Rules, Knowledge Base, Devices.
 addEventListener('keydown', e => {
   const k = e.key.toLowerCase(), tab = document.querySelectorAll('#nav [data-view]')[k - 1];
   if ($('main').inert || !(e.metaKey || e.ctrlKey) || (k !== 'k' && !tab)) return;

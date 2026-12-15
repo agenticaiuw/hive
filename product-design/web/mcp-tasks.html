@@ -23,12 +23,12 @@
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased}
 body{padding:12px 14px 16px;min-height:100vh}
-.hdr{display:flex;align-items:center;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:10px}
+.hdr{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:10px}
 .logo{width:18px;height:18px;flex:none}
-.hdr h1{margin:0;font-size:13.5px;font-weight:600;letter-spacing:-.01em}
-.badge{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(240,180,58,.18);color:var(--honey)}
-.proj{font-size:11px;color:var(--muted);padding:1px 7px;border-radius:999px;background:var(--hover);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sp{flex:1}
+.hdr h1{margin:0;font-size:13.5px;font-weight:600;letter-spacing:-.01em;white-space:nowrap;flex:none}
+.badge{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:rgba(240,180,58,.18);color:var(--honey);white-space:nowrap;flex:none}
+.proj{font-size:11px;color:var(--muted);padding:1px 7px;border-radius:999px;background:var(--hover);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+.sp{flex:1;min-width:4px}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
 button:disabled{opacity:.45;cursor:default}
 .ibtn{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;color:var(--muted)}
@@ -45,16 +45,17 @@ button:disabled{opacity:.45;cursor:default}
 .chk:hover:not(:disabled){border-color:var(--honey)}
 .item.done .chk{background:var(--good);border-color:var(--good);color:#14110f}
 .body{flex:1;min-width:0}
-.top{display:flex;align-items:center;gap:6px}
-.title{font-weight:500;color:var(--fg);word-break:break-word;text-wrap:balance}
+.top{display:flex;align-items:flex-start;gap:6px}
+.title{font-weight:500;color:var(--fg);overflow-wrap:break-word;word-break:normal;line-height:1.4;min-width:0;flex:1}
+.chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:5px}
 .item.done .title{text-decoration:line-through;color:var(--muted)}
 .dot{width:7px;height:7px;border-radius:50%;flex:none;margin-top:5px}
 .dot.working{background:var(--warn);box-shadow:0 0 0 3px rgba(240,180,58,.18)}
 .dot.needs{background:var(--alert)}
 .dot.idle,.dot.open,.dot.queued{background:var(--faint)}
-.meta{font-size:11.5px;color:var(--muted);margin-top:3px;word-break:break-word;text-wrap:balance}
+.meta{font-size:11.5px;color:var(--muted);margin-top:4px;overflow-wrap:break-word;word-break:normal}
 .item.needs .meta{color:var(--alert)}
-.id{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;margin-left:auto;flex:none}
+.id{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{padding:26px 10px;text-align:center;color:var(--muted);font-size:12.5px;text-wrap:balance}
 .toggle{display:flex;align-items:center;gap:6px;margin-top:12px;padding:6px 4px;font-size:12px;font-weight:500;color:var(--muted);width:100%}
 .toggle:hover{color:var(--fg)}
@@ -178,10 +179,10 @@ function rowHtml(t){
   return `<div class="item ${esc(t.status)}">
     <button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
     <div class="body">
-      <div class="top"><span class="title">${esc(t.title)}</span>${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>
+      <div class="top"><span class="title">${esc(t.title)}</span>${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}</div>
       ${det?`<div class="meta">${esc(det)}</div>`:''}
+      <div class="chips">${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>
     </div>
-    ${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}
   </div>`;
 }
 function setPane(p,explicit=false){

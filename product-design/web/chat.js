@@ -45,15 +45,35 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
 
 export const DEFAULT_LEARN_STEPS = [
   { id: 'browser_platforms', title: 'Explore browser & saved platforms', detail: 'Sign into saved websites via the encrypted vault and read open tabs & active services (strictly read-only)', enabled: true },
+  { id: 'people_calendar', title: 'Inspect apps, messages, contacts & calendar', detail: 'Read Mail, Contacts, Calendar, Reminders, and apps like LINE, Messages, Discord & Slack (strictly read-only)', enabled: true },
   { id: 'local_workspace', title: 'Scan local projects, repos & notes', detail: 'Inspect active folders, git history, writing voice, and Hive notes', enabled: true },
-  { id: 'people_calendar', title: 'Map people, calendar & commitments', detail: 'Read Calendar, Reminders, Contacts, and recent threads for schedules & key people', enabled: true },
-  { id: 'knowledge_synthesis', title: 'Synthesize personal knowledge base', detail: 'Save durable facts, contacts, and playbooks into Memory + live Profile Workspace', enabled: true },
+  { id: 'knowledge_synthesis', title: 'Synthesize personal knowledge base', detail: 'Save durable facts, contacts, and playbooks with source origins + live Profile Workspace', enabled: true },
 ];
 
-export function personalAuditCardHtml(open, steps, focus, esc) {
+export const KB_DOMAINS = [
+  { id: 'identity', title: 'Identity & Goals', detail: 'Who you are, roles, affiliations, education & core goals' },
+  { id: 'projects', title: 'Projects & Craft', detail: 'Active repositories, products, engineering tools & builds' },
+  { id: 'preferences', title: 'Preferences & Habits', detail: 'Workflows, models, routines, wellbeing & working style' },
+  { id: 'contacts', title: 'People & Contacts', detail: 'Collaborators, teammates, advisors & organizations' },
+  { id: 'playbooks', title: 'Site Playbooks', detail: 'Verified navigation & workflow recipes across sites' },
+  { id: 'vault', title: 'Saved Logins', detail: 'Encrypted blind-fill website logins (passwords never exposed)' },
+];
+
+export function factDomain(section, key) {
+  if (section === 'contacts') return 'contacts';
+  if (section === 'playbooks') return 'playbooks';
+  const k = String(key || '').toLowerCase();
+  if (/(project|repo|hive|graft|codec|match|codebase|research|stack|tool|hardware|github|app|build|paper|course|work)/.test(k)) return 'projects';
+  if (/(pref|style|model|habit|wellbeing|focus|sleep|note|workflow|ui|voice|meeting|routine|schedule|design|editor|communication)/.test(k)) return 'preferences';
+  return 'identity';
+}
+
+export function personalAuditCardHtml(open, steps, focus, depth, esc) {
   if (!open) return '';
+  const depths = [['quick', 'Quick · ~5m'], ['standard', 'Standard · ~15m'], ['deep', 'Deep · Exhaustive']];
+  const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${(depth || 'standard') === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
   const rows = steps.map((s, i) => `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;font-size:13px;cursor:pointer"><input type="checkbox"${s.enabled ? ' checked' : ''} onchange="toggleLearnStep(${i})"><span><b>${esc(s.title)}</b><small style="display:block;color:var(--muted)">${esc(s.detail)}</small></span></label>`).join('');
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build your knowledge base.</p>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. classes, startups, key contacts…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">Start learning</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">Agents inspect your browser, saved logins, apps (Mail, Contacts, Calendar, LINE, Messages), and local repos (strictly read-only) to build your Knowledge Base.</p><div style="margin:0 0 10px"><small style="display:block;color:var(--faint);margin-bottom:4px">Exploration depth</small><div class="rules-pills">${dBtns}</div></div>${rows}<input id="learn-focus" value="${esc(focus)}" placeholder="Optional focus (e.g. classes, startups, key contacts…)" oninput="setLearnFocus(this.value)" style="width:100%;margin-top:8px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startLearn(this)">Start learning</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -74,4 +94,82 @@ export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
     body = filter + list;
   }
   return `<div class="label">Saved Logins<span class="count">${creds.length}</span><button type="button" class="btn end" onclick="toggleAddCred()">${showAdd ? 'Cancel' : '+ Add login'}</button></div><div class="card">${form}${body}</div>`;
+}
+
+function originFoot(o, esc) {
+  const lbl = [o?.session_title, o?.source].filter((v, i, a) => v && a.indexOf(v) === i).join(' · ');
+  return lbl ? `<div style="margin-top:4px;font-size:11.5px;color:var(--faint)">From: ${esc(lbl)}</div>` : '';
+}
+
+function originDrawerHtml(o, esc) {
+  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) {
+    return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;color:var(--faint)">Origin recorded locally in Hive Knowledge Base.</div>';
+  }
+  const bits = [];
+  if (o.source) bits.push(`<div><small style="color:var(--faint)">Source: </small><span>${esc(o.source)}</span></div>`);
+  if (o.session_title) bits.push(`<div><small style="color:var(--faint)">Session: </small><span>${esc(o.session_title)}</span></div>`);
+  if (o.context) bits.push(`<div><small style="color:var(--faint)">Context: </small><span style="color:var(--muted)">${esc(o.context)}</span></div>`);
+  const jump = o.task_id > 0 ? `<div style="margin-top:6px"><button type="button" class="btn" onclick="event.stopPropagation();openChat(${o.task_id})">Open source session ›</button></div>` : '';
+  return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits.join('')}${jump}</div>`;
+}
+
+export function normalizeMemoryFacts(mem) {
+  const out = [];
+  for (const x of (mem?.profile || [])) {
+    if (!x?.key || x.key === 'chat.selection' || String(x.key).startsWith('ledger:')) continue;
+    out.push({ id: `f:${x.key}`, section: 'facts', domain: factDomain('facts', x.key), key: x.key.replace(/_/g, ' '), value: x.value || '', origin: x.origin || null });
+  }
+  for (const x of (mem?.contacts || [])) {
+    const val = [x.relation, x.email, x.phone, x.org, x.notes].filter(Boolean).join(' · ');
+    out.push({ id: `c:${x.id || x.name}`, section: 'contacts', domain: 'contacts', key: x.name || '', value: val, origin: x.origin || null });
+  }
+  for (const x of (mem?.playbooks || [])) {
+    out.push({ id: `p:${x.id || x.host}`, section: 'playbooks', domain: 'playbooks', key: x.title || x.host || '', value: x.steps || '', origin: x.origin || null });
+  }
+  return out;
+}
+
+export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, now, ago, scopeName, esc }) {
+  const facts = normalizeMemoryFacts(mem);
+  const q = String(query || '').trim().toLowerCase();
+  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><button type="button" class="btn primary end" onclick="toggleLearn()">Learn About Me</button></div>${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc)}`;
+  const factRow = f => {
+    const open = openId === f.id;
+    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span><small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
+  };
+  const objCard = o => {
+    const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;
+    if (o.kind === 'transcript') {
+      const txt = String(o.data?.text || o.title || '').trim();
+      return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><p>${esc(txt)}</p>${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}<div class="rule-card-top"><small>${ago(now, o.updated)}</small><span class="rule-acts end"><button class="btn" data-copy="${esc(txt)}" onclick="event.stopPropagation();copyText(this,this.dataset.copy)">Copy</button><button class="x" onclick="event.stopPropagation();delObj(this,${o.id})" aria-label="Delete">✕</button></span></div></div>`;
+    }
+    const sum = o.summary || '';
+    return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<button class="x end" onclick="event.stopPropagation();delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener" onclick="event.stopPropagation()">Open view</a></div>` : ''}</div>`;
+  };
+  if (q) {
+    const mf = facts.filter(f => `${f.key} ${f.value} ${f.origin?.source || ''} ${f.origin?.session_title || ''}`.toLowerCase().includes(q));
+    const mo = objects.filter(o => `${o.title || ''} ${o.summary || ''} ${o.kind || ''} ${o.data?.text || ''} ${o.origin?.source || ''}`.toLowerCase().includes(q));
+    return topBar
+      + (mf.length ? `<div class="label">Memory matches<span class="count">${mf.length}</span></div><div class="card">${mf.map(factRow).join('')}</div>` : '')
+      + (mo.length ? `<div class="label">Captured data matches<span class="count">${mo.length}</span></div><div class="rules-grid">${mo.map(objCard).join('')}</div>` : '')
+      + (!mf.length && !mo.length ? '<div class="empty">No matching entries in your Knowledge Base.</div>' : '');
+  }
+  if (tab === 'all') {
+    const domCards = KB_DOMAINS.map(d => {
+      const cnt = d.id === 'vault' ? creds.length : facts.filter(f => f.domain === d.id).length;
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab('${d.id}')"><div class="rule-card-top"><b>${esc(d.title)}</b><span class="count end">${cnt}</span></div><p style="margin:4px 0 0;color:var(--muted);font-size:12.5px">${esc(d.detail)}</p></button>`;
+    }).join('');
+    const kindCards = (kinds || []).map(k => `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div><p style="margin:4px 0 0;color:var(--muted);font-size:12.5px">Click to explore &amp; inspect source origins</p></button>`).join('');
+    return topBar
+      + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
+      + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
+  }
+  if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
+  if (tab.startsWith('obj:')) {
+    const kind = tab.slice(4), list = objects.filter(o => o.kind === kind);
+    return topBar + `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div>` + (list.length ? `<div class="rules-grid">${list.map(objCard).join('')}</div>` : '<div class="empty">No entries yet.</div>');
+  }
+  const dom = KB_DOMAINS.find(d => d.id === tab);
+  const rows = facts.filter(f => f.domain === tab || f.section === tab);
+  return topBar + `<div class="label">${esc(dom?.title || tab)}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Learn About Me to populate it.</div>');
 }

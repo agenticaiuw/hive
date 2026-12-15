@@ -650,7 +650,7 @@ mod tests {
         let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":MCP_TASKS_URI}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out"));
+        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\""));
         let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix","quote":"fix"}}}));
         assert!(add_raw["result"]["isError"] == false && add_raw["result"].get("structuredContent").is_none());
         let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));

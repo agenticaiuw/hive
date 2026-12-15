@@ -15,12 +15,13 @@ public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
     private bool _showLearn, _showAddLogin;
-    private string _learnFocus = "", _confirmCred = "", _credQuery = "";
+    private string _learnFocus = "", _learnDepth = "standard", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "";
+    private (string Summary, JsonNode Undo)? _lastUndo;
     private readonly List<(string Id, string Title, string Detail, bool On)> _learnSteps = [
         ("browser_platforms", "Explore browser & saved platforms", "Sign into saved accounts via the vault and read open tabs & active services (strictly read-only)", true),
+        ("people_calendar", "Inspect apps, messages, contacts & calendar", "Read Mail, Contacts, Calendar, Reminders, and apps like LINE, Messages & Discord (strictly read-only)", true),
         ("local_workspace", "Scan local projects, repos & notes", "Inspect active folders, git history, writing voice, and Hive notes", true),
-        ("people_calendar", "Map people, calendar & commitments", "Read calendar, reminders, contacts, and recent threads for schedules & key people", true),
-        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and playbooks into Memory + live Profile Workspace", true),
+        ("knowledge_synthesis", "Synthesize personal knowledge base", "Save durable facts, contacts, and playbooks with source origins + live Profile Workspace", true),
     ];
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
@@ -31,7 +32,7 @@ public sealed partial class MainWindow {
     private async Task StartPersonalAuditAsync() {
         var steps = new JsonArray();
         foreach (var s in _learnSteps) steps.Add(new JsonObject { ["id"] = s.Id, ["title"] = s.Title, ["detail"] = s.Detail, ["enabled"] = s.On });
-        var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["focus"] = _learnFocus.Trim() } };
+        var body = new JsonObject { ["title"] = "Learn About Me — Personal Knowledge Audit", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["steps"] = steps, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
         if (_provider.Length > 0) body["provider"] = _provider;
         if (_effort != "default") body["effort"] = _effort;
         if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
@@ -63,7 +64,7 @@ public sealed partial class MainWindow {
         } else {
             AddDock(_headLeft, Dock.Left, nav("Ideas", IcoBoard, OpenHiveAsync, OnBoard));
             AddDock(_headLeft, Dock.Left, nav("Agents", IcoPerson, () => ShowPageAsync("agents"), _page == "agents", NeedsCount));
-            foreach (var (id, label, glyph) in new[] { ("rules", "Rules", IcoRules), ("knowledge", "Data", IcoBook), ("devices", "Devices", IcoDevices) })
+            foreach (var (id, label, glyph) in new[] { ("rules", "Rules", IcoRules), ("knowledge", "Knowledge Base", IcoBook), ("devices", "Devices", IcoDevices) })
                 AddDock(_headLeft, Dock.Left, nav(label, glyph, () => ShowPageAsync(id), _page == id));
         }
         var search = nav("Ctrl+K", IcoSearch, SearchAsync); search.ToolTip = "Search (Ctrl+K)"; AutomationProperties.SetName(search, "Search");
@@ -196,6 +197,10 @@ public sealed partial class MainWindow {
         if (active != null && active.Status != "handed") AddDock(head, Dock.Right, Quiet("→ Hand to Agent", () => HandNoteAsync(active)));
         else if (active?.Status == "handed") AddDock(head, Dock.Right, Quiet(active.TaskId > 0 ? $"Agent #{active.TaskId} ›" : "Handed ›", () => active.TaskId > 0 ? OpenTaskAsync(active.TaskId) : Task.CompletedTask));
         _ideaHead.Children.Add(head);
+        if (_lastUndo is { } lu && _nudges.Count == 0) {
+            var ubtns = Row(8, 0, 0, 0); AddChildren(ubtns, Pill("Undo", UndoReflectAsync), Quiet("Dismiss", () => { _lastUndo = null; RenderBoard(); return Task.CompletedTask; }));
+            _ideaHead.Children.Add(new Border { Background = Side, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 12, 8), Margin = new(0, 0, 0, 8), Child = DockPair(ubtns, Dock.Right, Lbl(lu.Summary, Fg, 13)) });
+        }
         foreach (var nd in _nudges.Take(3)) {
             var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             copy.Children.Add(Lbl(nd.Title, Fg, 13, true));
@@ -465,8 +470,8 @@ public sealed partial class MainWindow {
     }
     private void UpdateSubagents(int tid, JsonArray arr) {
         if (_selectedChat != tid) return;
-        var next = arr.Select(x => new SubagentItem(Str(x, "id"), Str(x, "kind"), (int)Num(x, "task_id"), Str(x, "name"), Str(x, "status"), Str(x, "prompt"), Str(x, "summary"), Str(x, "device"), Num(x, "updated"), Str(x, "model"), Str(x, "effort"), Flag(x, "has_history"))).ToList();
-        var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Status}:{x.Summary}:{x.Model}:{x.Effort}"));
+        var next = arr.Select(x => new SubagentItem(Str(x, "id"), Str(x, "kind"), (int)Num(x, "task_id"), Str(x, "name"), Str(x, "status"), Str(x, "prompt"), Str(x, "summary"), Str(x, "device"), Num(x, "updated"), Str(x, "model"), Str(x, "effort"), Flag(x, "has_history"), Str(x, "activity"))).ToList();
+        var sig = string.Join("|", next.Select(x => $"{x.Id}:{x.Name}:{x.Status}:{x.Activity}:{x.Summary}:{x.Model}:{x.Effort}"));
         if (sig == _subSig) return;
         _subSig = sig; _subagents.Clear(); _subagents.AddRange(next);
         RenderSubRail();
@@ -510,21 +515,24 @@ public sealed partial class MainWindow {
         }
         var hdr = DockPair(hide, Dock.Right, Section("Subagents", _subagents.Count)); hdr.Margin = new(12, 4, 12, 6);
         AddChildren(_subStack, hdr, Hair());
+        var parent = _tasks.FirstOrDefault(x => x.Id == _selectedChat);
         var list = new StackPanel { Margin = new(12) };
+        static bool IsGen(string s) => s.Trim().ToLowerInvariant() is "" or "completed" or "inprogress" or "in_progress" or "running" or "working" or "done" or "pending" or "closed";
         foreach (var sub in _subagents) {
             var card = new StackPanel { Margin = new(12, 10, 12, 10) };
             var head = Row(0, 0, 0, 4);
             head.Children.Add(Lbl(sub.Name.Length > 0 ? sub.Name : "Subagent", Fg, 13, true, new(0, 0, 6, 0)));
             if (sub.Status.Length > 0) head.Children.Add(StatusChip(sub.Status));
             card.Children.Add(head);
-            var spec = string.Join(" · ", new[] { sub.Model, sub.Effort == "xhigh" ? "Extra high" : sub.Effort, sub.Device }.Where(x => x.Length > 0));
-            if (spec.Length > 0) card.Children.Add(Lbl(spec, Faint, 11.5, m: new(0, 0, 0, 4)));
-            var info = sub.Summary.Length > 0 ? sub.Summary : sub.Prompt;
-            if (info.Length > 0) card.Children.Add(new TextBlock { Text = info, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 48, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 0, 0, 6) });
-            var acts = Row();
-            acts.Children.Add(Pill(sub.Kind == "child_task" ? "Open ›" : "History ›", () => OpenSubagentHistoryAsync(sub)));
-            card.Children.Add(acts);
-            var cbox = CardBox(card); cbox.Margin = new(0, 0, 0, 10); list.Children.Add(cbox);
+            var live = new[] { sub.Activity, sub.Summary, sub.Prompt }.FirstOrDefault(x => !IsGen(x)) ?? (sub.Status == "done" ? "Finished — click for history" : "Working…");
+            card.Children.Add(new TextBlock { Text = live, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 52, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 0, 0, 4) });
+            var diffModel = (sub.Model.Length > 0 && sub.Model != (parent?.AgentModel ?? "")) || (sub.Effort.Length > 0 && sub.Effort != (parent?.AgentEffort ?? ""));
+            var diffDev = sub.Device.Length > 0 && sub.Device != (parent?.Device ?? "");
+            var spec = string.Join(" · ", new[] { diffModel ? sub.Model : "", diffModel ? (sub.Effort == "xhigh" ? "Extra high" : sub.Effort) : "", diffDev ? sub.Device : "" }.Where(x => x.Length > 0));
+            if (spec.Length > 0) card.Children.Add(Lbl(spec, Faint, 11, m: new(0, 2, 0, 0)));
+            var btn = Hand(new Button { Content = card, Background = Card, BorderBrush = Line, BorderThickness = new(1), Padding = new(0), Margin = new(0, 0, 0, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
+            btn.Click += async (_, _) => await OpenSubagentHistoryAsync(sub);
+            list.Children.Add(btn);
         }
         _subStack.Children.Add(list);
     }
@@ -541,8 +549,40 @@ public sealed partial class MainWindow {
         _nudges.RemoveAll(x => x.Id == n.Id); if (OnBoard) RenderBoard();
         var res = await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" });
         if (res == null) { _nudges.Insert(0, n); SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Couldn't apply suggestion."); }
-        else if (!dismiss) SetStatus(Str(res, "summary") is { Length: > 0 } msg ? msg : "Applied");
+        else if (!dismiss) {
+            var msg = Str(res, "summary") is { Length: > 0 } m ? m : "Applied";
+            _lastUndo = res["undo"] is { } u ? (msg, u.DeepClone()) : null;
+            SetStatus(msg);
+        }
         await RefreshStateAsync();
+    }
+    private async Task UndoReflectAsync() {
+        if (_lastUndo is not { } lu) return;
+        _lastUndo = null; if (OnBoard) RenderBoard();
+        var res = await ApiAsync("POST", "/api/life/undo", new JsonObject { ["undo"] = lu.Undo.DeepClone() });
+        SetStatus(res != null && Str(res, "summary") is { Length: > 0 } m ? m : "Undone");
+        await RefreshStateAsync();
+    }
+    private static string FactDomain(Fact f) {
+        if (f.Section == "Contacts") return "contacts";
+        if (f.Section == "Playbooks") return "playbooks";
+        var k = f.Key.ToLowerInvariant();
+        if (Regex.IsMatch(k, "project|repo|hive|graft|codec|match|codebase|research|stack|tool|hardware|github|app|build|paper|course|work")) return "projects";
+        if (Regex.IsMatch(k, "pref|style|model|habit|wellbeing|focus|sleep|note|workflow|ui|voice|meeting|routine|schedule|design|editor|communication")) return "preferences";
+        return "identity";
+    }
+    private FrameworkElement OriginDrawer(DataOrigin? o) {
+        var box = new StackPanel { Margin = new(0, 6, 0, 0) };
+        var inner = new StackPanel { Margin = new(10, 7, 10, 7) };
+        if (o == null || o.IsEmpty) inner.Children.Add(Lbl("Origin recorded locally in Hive Knowledge Base.", Faint, 11.5));
+        else {
+            if (o.Source.Length > 0) inner.Children.Add(new TextBlock { Text = $"Source: {o.Source}", Foreground = Fg, FontSize = 11.5, TextWrapping = TextWrapping.Wrap });
+            if (o.SessionTitle.Length > 0) inner.Children.Add(new TextBlock { Text = $"Session: {o.SessionTitle}", Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });
+            if (o.Context.Length > 0) inner.Children.Add(new TextBlock { Text = $"Context: {o.Context}", Foreground = Faint, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });
+            if (o.TaskId > 0) { var j = Pill("Open source session ›", () => OpenTaskAsync(o.TaskId)); j.Margin = new(0, 6, 0, 0); j.HorizontalAlignment = HorizontalAlignment.Left; inner.Children.Add(j); }
+        }
+        box.Children.Add(new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Child = inner });
+        return box;
     }
 
     private void RenderPage() {
@@ -608,24 +648,31 @@ public sealed partial class MainWindow {
                 _pageStack.Children.Add(CardBox(rows));
             }
         } else if (_page == "knowledge") {
-            var baseSecs = new[] { "Facts", "Contacts", "Playbooks" }.Where(n => _facts.Any(x => x.Section == n)).ToList();
-            var pills = new List<(string Key, string Label)> { ("all", "All"), ("vault", "Saved Logins") };
-            foreach (var n in baseSecs) pills.Add((n.ToLowerInvariant(), n));
-            foreach (var k in _objectKinds) pills.Add(($"obj:{k.Kind}", $"{k.Kind.Replace('_', ' ')} ({k.Count})"));
-            var bar = new DockPanel { Margin = new(0, 10, 0, 0) };
+            var domains = new[] {
+                ("identity", "Identity & Goals", "Who you are, roles, affiliations & core goals"),
+                ("projects", "Projects & Craft", "Active repositories, products & engineering tools"),
+                ("preferences", "Preferences & Habits", "Workflows, models, routines & working style"),
+                ("contacts", "People & Contacts", "Collaborators, teammates, advisors & orgs"),
+                ("playbooks", "Site Playbooks", "Verified navigation & workflow recipes"),
+                ("vault", "Saved Logins", "Encrypted blind-fill logins (passwords never shown)"),
+            };
+            var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
-            var pillWrap = new WrapPanel();
-            foreach (var (k, lbl) in pills) {
-                var on = _dataTab == k;
-                var b = Plain(Lbl(lbl, on ? Fg : Muted, 13, on), () => { _dataTab = k; RenderPage(); return Task.CompletedTask; }, () => on, new(12, 6, 12, 6), 14);
-                b.Margin = new(0, 0, 6, 6); pillWrap.Children.Add(b);
-            }
-            bar.Children.Add(pillWrap);
+            if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
+            var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
+            bar.Children.Add(kbSearch);
             _pageStack.Children.Add(bar);
             if (_showLearn) {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
                 box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
-                box.Children.Add(new TextBlock { Text = "Agents inspect your connected browser, saved logins (strictly read-only), local repos, and calendar to build your knowledge base.", Foreground = Muted, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 10) });
+                box.Children.Add(new TextBlock { Text = "Agents inspect your connected browser, saved logins, apps (Mail, Contacts, Calendar, LINE, Messages), and local repos (strictly read-only) to build your Knowledge Base.", Foreground = Muted, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 8) });
+                var drow = Row(0, 0, 0, 8);
+                foreach (var (did, dlbl) in new[] { ("quick", "Quick · ~5m"), ("standard", "Standard · ~15m"), ("deep", "Deep · Exhaustive") }) {
+                    var on = _learnDepth == did;
+                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { _learnDepth = did; RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
+                    db.Margin = new(0, 0, 6, 0); drow.Children.Add(db);
+                }
+                box.Children.Add(drow);
                 for (var i = 0; i < _learnSteps.Count; i++) {
                     var idx = i; var st = _learnSteps[idx];
                     var cb = new CheckBox { IsChecked = st.On, Foreground = Fg, Margin = new(0, 0, 0, 6), Content = new StackPanel { Children = { Lbl(st.Title, Fg, 13, true), Lbl(st.Detail, Muted, 12) } } };
@@ -642,45 +689,108 @@ public sealed partial class MainWindow {
                 box.Children.Add(acts);
                 _pageStack.Children.Add(CardBox(box));
             }
-            if (_dataTab is "all" or "vault") {
-                var vh = new DockPanel { Margin = new(0, 14, 0, 4) };
-                AddDock(vh, Dock.Right, Pill(_showAddLogin ? "Cancel" : "+ Add login", () => { _showAddLogin = !_showAddLogin; RenderPage(); return Task.CompletedTask; }));
-                vh.Children.Add(Section("Saved Logins", _creds.Count));
-                _pageStack.Children.Add(vh);
-                var vrows = new StackPanel();
-                if (_showAddLogin) {
-                    var form = new StackPanel { Margin = new(14, 10, 14, 10) };
-                    var siteBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Website (e.g. github.com)" };
-                    var userBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Username or email" };
-                    var pwBox = new PasswordBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 8) };
-                    AddChildren(form, Lbl("Website (e.g. github.com)", Muted, 11.5), siteBox, Lbl("Username or email", Muted, 11.5), userBox, Lbl("Password (encrypted; never shown to agents)", Muted, 11.5), pwBox,
-                        Pill("Save login", async () => {
-                            var pw = pwBox.Password; pwBox.Clear();
-                            if (string.IsNullOrWhiteSpace(siteBox.Text) || string.IsNullOrEmpty(pw)) return;
-                            if (await ApiAsync("POST", "/api/credentials", new JsonObject { ["site"] = siteBox.Text.Trim(), ["username"] = userBox.Text.Trim(), ["password"] = pw }) != null) {
-                                _showAddLogin = false; await LoadCredentialsAsync(); SetStatus($"Saved login for {siteBox.Text.Trim()}"); RenderPage();
-                            }
-                        }, primary: true));
-                    vrows.Children.Add(form);
+            var kbBody = new StackPanel();
+            void renderKbBody() {
+                kbBody.Children.Clear();
+                void addFactRows(List<Fact> facts) {
+                    var rows = new StackPanel();
+                    foreach (var f in facts) {
+                        if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                        var fid = $"f:{f.Section}:{f.Key}"; var open = _kbOpenId == fid;
+                        var col = new StackPanel { Margin = new(14, 10, 14, 10) };
+                        var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
+                        col.Children.Add(new DockPanel { Children = { Docked(key, Dock.Left), new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, LineHeight = 21 } } });
+                        if (f.Origin is { IsEmpty: false } o && o.Label.Length > 0) col.Children.Add(Lbl($"From: {o.Label}", Faint, 11.5, m: new(0, 4, 0, 0)));
+                        if (open) col.Children.Add(OriginDrawer(f.Origin));
+                        var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
+                        btn.Click += (_, _) => { _kbOpenId = open ? "" : fid; renderKbBody(); };
+                        rows.Children.Add(btn);
+                    }
+                    kbBody.Children.Add(CardBox(rows));
                 }
-                if (_dataTab != "vault" && !_showAddLogin) {
-                    var sum = _creds.Count == 0 ? "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password." : $"{_creds.Count} saved website logins in your encrypted vault — agents can sign in blindly without seeing passwords.";
-                    vrows.Children.Add(Listing(sum, "", _creds.Count > 0 ? Pill("Manage all ›", () => { _dataTab = "vault"; RenderPage(); return Task.CompletedTask; }) : Row(0, 0, 0, 0), 34));
-                } else {
+                var q = _kbQuery.Trim();
+                if (q.Length > 0) {
+                    var mf = _facts.Where(f => f.Key.Contains(q, StringComparison.OrdinalIgnoreCase) || f.Value.Contains(q, StringComparison.OrdinalIgnoreCase) || (f.Origin?.Source.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)).ToList();
+                    var mo = _objects.Where(o => o.Title.Contains(q, StringComparison.OrdinalIgnoreCase) || o.Summary.Contains(q, StringComparison.OrdinalIgnoreCase) || o.Text.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (mf.Count > 0) { kbBody.Children.Add(Section("Memory matches", mf.Count)); addFactRows(mf); }
+                    if (mo.Count > 0) {
+                        kbBody.Children.Add(Section("Captured data matches", mo.Count));
+                        var orows = new StackPanel();
+                        foreach (var o in mo) {
+                            if (orows.Children.Count > 0) orows.Children.Add(Hair());
+                            var oid = $"o:{o.Id}"; var open = _kbOpenId == oid;
+                            var col = new StackPanel { Margin = new(14, 10, 14, 10) };
+                            col.Children.Add(Lbl(o.Title.Length > 0 ? o.Title : $"#{o.Id}", Fg, 13.5, true));
+                            if (o.Summary.Length > 0) col.Children.Add(Lbl(o.Summary, Muted, 12.5, m: new(0, 2, 0, 0)));
+                            if (open) col.Children.Add(OriginDrawer(o.Origin));
+                            var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
+                            btn.Click += (_, _) => { _kbOpenId = open ? "" : oid; renderKbBody(); };
+                            orows.Children.Add(btn);
+                        }
+                        kbBody.Children.Add(CardBox(orows));
+                    }
+                    if (mf.Count == 0 && mo.Count == 0) kbBody.Children.Add(Lbl("No matching entries in your Knowledge Base.", Faint, 13.5, m: new(4, 16, 0, 0)));
+                } else if (_dataTab == "all") {
+                    kbBody.Children.Add(Section("Personal Knowledge"));
+                    var grid = new WrapPanel { Margin = new(0, 4, 0, 8) };
+                    foreach (var (did, title, detail) in domains) {
+                        var cnt = did == "vault" ? _creds.Count : _facts.Count(f => FactDomain(f) == did);
+                        var inner = new StackPanel { Margin = new(14, 11, 14, 11), Width = 290 };
+                        inner.Children.Add(DockPair(Chip(cnt.ToString(), Muted, HoverBg), Dock.Right, Lbl(title, Fg, 14, true)));
+                        inner.Children.Add(new TextBlock { Text = detail, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) });
+                        var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
+                        b.Click += (_, _) => { _dataTab = did; _kbOpenId = ""; RenderPage(); };
+                        grid.Children.Add(b);
+                    }
+                    kbBody.Children.Add(grid);
+                    if (_objectKinds.Count > 0) {
+                        kbBody.Children.Add(Section("Captured Data"));
+                        var kgrid = new WrapPanel { Margin = new(0, 4, 0, 8) };
+                        foreach (var kc in _objectKinds) {
+                            var inner = new StackPanel { Margin = new(14, 10, 14, 10), Width = 290 };
+                            inner.Children.Add(DockPair(Chip(kc.Count.ToString(), Muted, HoverBg), Dock.Right, Lbl(kc.Kind.Replace('_', ' '), Fg, 13.5, true)));
+                            inner.Children.Add(Lbl("Click to explore & inspect source origins", Faint, 11.5, m: new(0, 4, 0, 0)));
+                            var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
+                            b.Click += (_, _) => { _dataTab = $"obj:{kc.Kind}"; _kbOpenId = ""; RenderPage(); };
+                            kgrid.Children.Add(b);
+                        }
+                        kbBody.Children.Add(kgrid);
+                    }
+                } else if (_dataTab == "vault") {
+                    var vh = new DockPanel { Margin = new(0, 8, 0, 4) };
+                    AddDock(vh, Dock.Right, Pill(_showAddLogin ? "Cancel" : "+ Add login", () => { _showAddLogin = !_showAddLogin; renderKbBody(); return Task.CompletedTask; }));
+                    vh.Children.Add(Section("Saved Logins", _creds.Count));
+                    kbBody.Children.Add(vh);
+                    var vrows = new StackPanel();
+                    if (_showAddLogin) {
+                        var form = new StackPanel { Margin = new(14, 10, 14, 10) };
+                        var siteBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Website (e.g. github.com)" };
+                        var userBox = new TextBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 6), ToolTip = "Username or email" };
+                        var pwBox = new PasswordBox { Background = Bg, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(8, 5, 8, 5), Margin = new(0, 0, 0, 8) };
+                        AddChildren(form, Lbl("Website (e.g. github.com)", Muted, 11.5), siteBox, Lbl("Username or email", Muted, 11.5), userBox, Lbl("Password (encrypted; never shown to agents)", Muted, 11.5), pwBox,
+                            Pill("Save login", async () => {
+                                var pw = pwBox.Password; pwBox.Clear();
+                                if (string.IsNullOrWhiteSpace(siteBox.Text) || string.IsNullOrEmpty(pw)) return;
+                                if (await ApiAsync("POST", "/api/credentials", new JsonObject { ["site"] = siteBox.Text.Trim(), ["username"] = userBox.Text.Trim(), ["password"] = pw }) != null) {
+                                    _showAddLogin = false; await LoadCredentialsAsync(); SetStatus($"Saved login for {siteBox.Text.Trim()}"); renderKbBody();
+                                }
+                            }, primary: true));
+                        vrows.Children.Add(form);
+                    }
                     if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
                     else if (_creds.Count > 0) {
                         var listPanel = new StackPanel();
                         void fillCreds() {
                             listPanel.Children.Clear();
-                            var q = _credQuery.Trim();
-                            var matched = q.Length == 0 ? _creds : _creds.Where(c => c.Site.Contains(q, StringComparison.OrdinalIgnoreCase) || c.User.Contains(q, StringComparison.OrdinalIgnoreCase) || c.Label.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+                            var cq = _credQuery.Trim();
+                            var matched = cq.Length == 0 ? _creds : _creds.Where(c => c.Site.Contains(cq, StringComparison.OrdinalIgnoreCase) || c.User.Contains(cq, StringComparison.OrdinalIgnoreCase) || c.Label.Contains(cq, StringComparison.OrdinalIgnoreCase)).ToList();
                             foreach (var c in matched.Take(80)) {
                                 listPanel.Children.Add(Hair());
                                 if (c.Kind == "card") listPanel.Children.Add(Listing(c.Label, $"{c.Brand} •••• {c.Last4}", Row(0, 0, 0, 0), 34));
                                 else {
                                     var sure = _confirmCred == c.Id;
                                     var del = Remove(sure, "Remove login", async () => {
-                                        if (sure) { _confirmCred = ""; await ApiAsync("DELETE", "/api/credentials", new JsonObject { ["site"] = c.Site, ["username"] = c.User }); await LoadCredentialsAsync(); RenderPage(); }
+                                        if (sure) { _confirmCred = ""; await ApiAsync("DELETE", "/api/credentials", new JsonObject { ["site"] = c.Site, ["username"] = c.User }); await LoadCredentialsAsync(); renderKbBody(); }
                                         else { _confirmCred = c.Id; fillCreds(); }
                                     });
                                     listPanel.Children.Add(Listing(c.Site, c.User.Length > 0 ? c.User : "(no username)", del, 34));
@@ -691,44 +801,42 @@ public sealed partial class MainWindow {
                         fb.TextChanged += (_, _) => { _credQuery = fb.Text; fillCreds(); };
                         vrows.Children.Add(fb); fillCreds(); vrows.Children.Add(listPanel);
                     }
-                }
-                _pageStack.Children.Add(CardBox(vrows));
-            }
-            foreach (var name in new[] { "Facts", "Contacts", "Playbooks" }) {
-                if (_dataTab != "all" && _dataTab != name.ToLowerInvariant()) continue;
-                var facts = _facts.Where(x => x.Section == name).ToList(); if (facts.Count == 0) continue;
-                _pageStack.Children.Add(Section(name));
-                var rows = new StackPanel();
-                foreach (var f in facts) {
-                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
-                    var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
-                    rows.Children.Add(new DockPanel { Margin = new(14, 11, 14, 11), Children = { Docked(key, Dock.Left), new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 21, MaxHeight = 126 } } });
-                }
-                _pageStack.Children.Add(CardBox(rows));
-            }
-            foreach (var kc in _objectKinds) {
-                if (_dataTab != "all" && _dataTab != $"obj:{kc.Kind}") continue;
-                var list = _objects.Where(o => o.Kind == kc.Kind).ToList(); if (list.Count == 0) continue;
-                _pageStack.Children.Add(Section(kc.Kind.Replace('_', ' '), kc.Count));
-                var rows = new StackPanel();
-                foreach (var o in list) {
-                    if (rows.Children.Count > 0) rows.Children.Add(Hair());
-                    var sure = _confirmObj == o.Id;
-                    var acts = Row(0, 0, 0, 0);
-                    var isTranscript = o.Kind == "transcript";
-                    var body = isTranscript && o.Text.Length > 0 ? o.Text : o.Summary;
-                    if (isTranscript && body.Length > 0) {
-                        var copy = Pill("Copy", () => { Clipboard.SetText(body); SetStatus("Copied"); return Task.CompletedTask; });
-                        copy.Margin = new(0, 0, 8, 0); acts.Children.Add(copy);
+                    kbBody.Children.Add(CardBox(vrows));
+                } else if (_dataTab.StartsWith("obj:", StringComparison.Ordinal)) {
+                    var kind = _dataTab[4..];
+                    var list = _objects.Where(o => o.Kind == kind).ToList();
+                    kbBody.Children.Add(Section(kind.Replace('_', ' '), list.Count));
+                    var rows = new StackPanel();
+                    foreach (var o in list) {
+                        if (rows.Children.Count > 0) rows.Children.Add(Hair());
+                        var sure = _confirmObj == o.Id; var oid = $"o:{o.Id}"; var open = _kbOpenId == oid;
+                        var acts = Row(0, 0, 0, 0);
+                        var isTranscript = o.Kind == "transcript";
+                        var body = isTranscript && o.Text.Length > 0 ? o.Text : o.Summary;
+                        if (isTranscript && body.Length > 0) { var copy = Pill("Copy", () => { Clipboard.SetText(body); SetStatus("Copied"); return Task.CompletedTask; }); copy.Margin = new(0, 0, 8, 0); acts.Children.Add(copy); }
+                        if (o.HasView) acts.Children.Add(Pill("Open view", () => { OpenAuthed($"/api/objects/{o.Id}/view"); return Task.CompletedTask; }));
+                        var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; renderKbBody(); } });
+                        del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
+                        var wrap = new StackPanel();
+                        wrap.Children.Add(isTranscript ? Listing(body.Length > 0 ? body : o.Title, o.Updated > 0 ? Ago(_now, o.Updated) : "", acts, 76) : Listing(o.Title.Length > 0 ? o.Title : $"#{o.Id}", o.Summary, acts, 34));
+                        if (o.Origin is { IsEmpty: false } og && og.Label.Length > 0) wrap.Children.Add(Lbl($"From: {og.Label}", Faint, 11.5, m: new(14, 0, 14, 6)));
+                        if (open) { var dr = OriginDrawer(o.Origin); dr.Margin = new(14, 0, 14, 10); wrap.Children.Add(dr); }
+                        var btn = Hand(new Button { Content = wrap, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
+                        btn.Click += (_, _) => { _kbOpenId = open ? "" : oid; renderKbBody(); };
+                        rows.Children.Add(btn);
                     }
-                    if (o.HasView) acts.Children.Add(Pill("Open view", () => { OpenAuthed($"/api/objects/{o.Id}/view"); return Task.CompletedTask; }));
-                    var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; RenderPage(); } });
-                    del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
-                    if (isTranscript) rows.Children.Add(Listing(body.Length > 0 ? body : o.Title, o.Updated > 0 ? Ago(_now, o.Updated) : "", acts, 76));
-                    else rows.Children.Add(Listing(o.Title.Length > 0 ? o.Title : $"#{o.Id}", o.Summary, acts, 34));
+                    kbBody.Children.Add(CardBox(rows));
+                } else {
+                    var dom = domains.FirstOrDefault(d => d.Item1 == _dataTab);
+                    var facts = _facts.Where(f => FactDomain(f) == _dataTab).ToList();
+                    kbBody.Children.Add(Section(dom.Item2 ?? _dataTab, facts.Count));
+                    if (facts.Count == 0) kbBody.Children.Add(Lbl("No entries in this category yet. Click Learn About Me to populate it.", Faint, 13, m: new(4, 12, 0, 0)));
+                    else addFactRows(facts);
                 }
-                _pageStack.Children.Add(CardBox(rows));
             }
+            kbSearch.TextChanged += (_, _) => { _kbQuery = kbSearch.Text; renderKbBody(); };
+            renderKbBody();
+            _pageStack.Children.Add(kbBody);
         } else if (_page == "apps") {
             _pageStack.Children.Add(Section("Installed apps & add-ons"));
             _pageStack.Children.Add(new TextBlock { Text = "Agents automatically discover and install add-ons when a request needs them.", Foreground = Faint, FontSize = 12.5, Margin = new(4, 0, 4, 8) });
@@ -847,7 +955,7 @@ public sealed partial class MainWindow {
                 rows.Children.Add(box);
             }
             _pageStack.Children.Add(CardBox(rows));
-            var share = CardBox(new DockPanel { Height = 52, Margin = new(14, 0, 14, 0), Children = { Docked(Pill("Connect", ConnectAllHarnessesAsync), Dock.Right), Lbl("Share Hive’s rules and Data with local CLIs", Fg, 14) } });
+            var share = CardBox(new DockPanel { Height = 52, Margin = new(14, 0, 14, 0), Children = { Docked(Pill("Connect", ConnectAllHarnessesAsync), Dock.Right), Lbl("Share Hive’s rules and Knowledge Base with local CLIs", Fg, 14) } });
             share.Margin = new(0, 12, 0, 0); _pageStack.Children.Add(share);
         }
     }
