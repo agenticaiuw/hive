@@ -240,14 +240,14 @@ extension IdeStore {
             var a = ["-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", mode == "plan" ? "plan" : "bypassPermissions"]
             if mode != "plan" { a.append("--dangerously-skip-permissions") }
             if !model.isEmpty { a += ["--model", model] }
-            if effort != "default" { a += ["--effort", effort] }
+            if effort != "default", !["-low", "-medium", "-high", "-xhigh", "-max", "-minimal", "-none"].contains(where: { model.hasSuffix($0) }) { a += ["--effort", effort] }
             if let s = sid { a += ["--resume", s] }
             return a
         default:
             var a = ["--output-format", "stream-json", "--mode", mode == "plan" ? "plan" : "auto"]
             if mode != "plan" { a.append("--dangerously-skip-permissions") }
             if !model.isEmpty { a += ["--model", model] }
-            if effort != "default" { a += ["--effort", effort] }
+            if effort != "default", !["-low", "-medium", "-high", "-xhigh", "-max", "-minimal", "-none"].contains(where: { model.hasSuffix($0) }) { a += ["--effort", effort] }
             if let s = sid { a += ["--conversation", s] }
             return a + ["--print", text]
         }
@@ -334,15 +334,18 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
-    func startPersonalAudit(exclude: [String], depth: String, focus: String) {
+    func startPersonalAudit(exclude: [String], depth: String, focus: String, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
+        let p = (chosenProvider?.isEmpty == false ? chosenProvider : nil) ?? provider
+        let m = chosenModel ?? (chosenProvider == nil ? activeModel : "")
+        let e = chosenEffort ?? (chosenProvider == nil ? activeEffort : "")
         var body: [String: Any] = [
             "title": "Learn About Me",
             "node": "mac",
             "personal_audit": ["exclude": exclude, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
         ]
-        if !provider.isEmpty { body["provider"] = provider }
-        if !activeModel.isEmpty { body["model"] = activeModel }
-        if !activeEffort.isEmpty && activeEffort != "default" { body["effort"] = activeEffort }
+        if !p.isEmpty { body["provider"] = p }
+        if !m.isEmpty { body["model"] = m }
+        if !e.isEmpty && e != "default" { body["effort"] = e }
         Task {
             guard let r = await api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
                   let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { return }
@@ -402,22 +405,25 @@ extension IdeStore {
             flash("Removed saved login for \(cred.site)")
         }
     }
-    func updateTaskConfig(provider: String? = nil, model: String? = nil, effort: String? = nil) {
+    func updateTaskConfig(provider: String? = nil, model: String? = nil, effort: String? = nil, resume: Bool = false) {
         guard let tid = selectedChat, tid > 0 else { return }
         var body: [String: Any] = [:]
         if let provider, !provider.isEmpty { body["provider"] = provider }
         if let model { body["model"] = model }
         if let effort { body["effort"] = effort }
+        if resume { body["resume"] = true }
         guard !body.isEmpty else { return }
         Task {
             guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15) as? [String: Any] else { return }
+            let resumed = res["resumed"] as? Bool ?? false
             if let idx = tasks.firstIndex(where: { $0.id == tid }) {
                 if let p = res["provider"] as? String, !p.isEmpty { tasks[idx].provider = p; tasks[idx].agentKind = p }
                 if let m = res["model"] as? String { tasks[idx].agentModel = m }
                 if let e = res["effort"] as? String { tasks[idx].agentEffort = e }
-                if tasks[idx].status == "working" { flash("Updated — applies on next turn") }
+                if resumed { tasks[idx].status = "working"; tasks[idx].why = ""; tasks[idx].need = ""; flash("Switched — resuming now") }
+                else if tasks[idx].status == "working" { flash("Updated — applies on next turn") }
             }
-            refreshState()
+            refreshState(); if resumed { refreshChat() }
         }
     }
     func openSubagentHistory(_ sub: SubagentItem) {

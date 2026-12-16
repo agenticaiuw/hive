@@ -544,7 +544,11 @@ struct Composer: View {
     private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var editingTask: Bool { (s.selectedChat ?? 0) > 0 && s.task != nil }
     private var shownProviderId: String {
-        if let t = s.task { let p = t.provider.isEmpty ? t.agentKind : t.provider; if !p.isEmpty { return p } }
+        if let t = s.task {
+            let p = t.provider.isEmpty ? t.agentKind : t.provider
+            if p == "agy" { return "antigravity" }; if p == "claude-agent" { return "claude" }
+            if !p.isEmpty { return p }
+        }
         return s.provider
     }
     private var shownProviderInfo: ProviderInfo? { s.providers.first { $0.id == shownProviderId } }
@@ -641,7 +645,7 @@ struct Composer: View {
                         .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine)).contentShape(Rectangle())
                     }.buttonStyle(HandPlain())
                 }
-            } else if let t = s.task, t.status == "needs", !t.needsSummary.isEmpty {
+            } else if let t = s.task, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !t.needsSummary.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
                     if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
@@ -654,6 +658,16 @@ struct Composer: View {
                                     .buttonStyle(Pill(primary: opt.recommended)).help(opt.detail.isEmpty ? opt.label : opt.detail)
                             }
                         }.padding(.top, 4)
+                    } else if t.agentRole != "external" {
+                        let alts = s.providers.filter { $0.signedIn && $0.id != shownProviderId }
+                        if !alts.isEmpty {
+                            HStack(spacing: 6) {
+                                ForEach(alts) { alt in
+                                    Button("Switch to \(alt.label) & retry") { s.updateTaskConfig(provider: alt.id, resume: true) }
+                                        .buttonStyle(Pill(primary: alt.isDefault))
+                                }
+                            }.padding(.top, 4)
+                        }
                     }
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
                     .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))

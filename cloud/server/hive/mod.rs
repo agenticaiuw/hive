@@ -83,11 +83,12 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
 ];
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
 pub fn strip_effort_suffix(model: &str) -> &str {
-    ["-xhigh", "-high", "-medium", "-low"]
+    ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none"]
         .into_iter()
         .find_map(|s| model.strip_suffix(s))
         .unwrap_or(model)
 }
+pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model }
 
 const CODEX_EXTRA_MODELS: &[&str] = &["gpt-6.3-astra"];
 const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1", "claude-fable-5-2"];
@@ -187,7 +188,7 @@ pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
+pub(crate) fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
     if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) {
         return None;
     }
@@ -486,6 +487,27 @@ impl Hive {
             "antigravity" => Engine::Antigravity { cmd, env },
             _ => Engine::Codex { cmd, env },
         }
+    }
+    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str, level: &str) -> (String, String) {
+        let (def_m, def_e) = Self::model_for_engine(eng, level);
+        let effort = normalize_effort(eng, raw_effort, def_e);
+        let raw = raw_model.trim();
+        if matches!(eng, Engine::Antigravity { .. }) {
+            let base = if raw.is_empty() { strip_effort_suffix(def_m) } else { strip_effort_suffix(raw) };
+            let resolved = resolve_agy_model(&self.raw_provider_models("antigravity"), base, &effort)
+                .unwrap_or_else(|| if raw.is_empty() { def_m.into() } else { raw.into() });
+            return (resolved, effort);
+        }
+        (if raw.is_empty() { def_m.into() } else { raw.into() }, effort)
+    }
+    pub(crate) fn fallback_provider(&self, exclude: &str) -> Option<&'static str> {
+        if self.is_stub() { return None; }
+        let skip = crate::setup::normalize_engine(exclude).unwrap_or(exclude);
+        let def = crate::setup::engine(&self.state);
+        let mut order = Vec::with_capacity(4);
+        if let Some(d) = crate::setup::normalize_engine(&def) { order.push(d); }
+        for p in ["antigravity", "claude", "codex"] { if !order.contains(&p) { order.push(p); } }
+        order.into_iter().find(|&p| p != skip && crate::setup::find_bin(&self.state, p).is_some() && crate::setup::probe_account(&self.state, p).1)
     }
     pub fn resolve_engine(&self, requested: &str) -> Result<Engine, String> {
         let req = requested.trim();

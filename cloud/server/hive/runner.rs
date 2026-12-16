@@ -516,19 +516,9 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
             let (agy_home, e) = agy_env(state, env, &crate::api::random(12), mcp_url)?;
             let mut c = base_cmd(cmd, &e, cwd);
-            c.args([
-                "--output-format",
-                "json",
-                "--json-schema",
-                &sf.to_string_lossy(),
-                "--disable-slash-commands",
-                "--model",
-                selection.0,
-                "--effort",
-                selection.1,
-                "--print",
-                &short(&format!("{prompt}\n\n{input}"), 110_000),
-            ]);
+            c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands", "--model", selection.0]);
+            if super::agy_needs_effort_flag(selection.0) { c.args(["--effort", selection.1]); }
+            c.args(["--print", &short(&format!("{prompt}\n\n{input}"), 110_000)]);
             if !read_only {
                 c.arg("--dangerously-skip-permissions");
             }
@@ -656,8 +646,7 @@ impl Hive {
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
         let eng = self.resolve_engine(&s(&task["provider"]))?;
-        let ((def_model, def_effort), cwd, token) =
-            (Self::model_for_engine(&eng, &s(&task["level"])), self.cwd(&task), crate::api::random(24));
+        let (cwd, token) = (self.cwd(&task), crate::api::random(24));
         if let Ok(o) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", "HEAD"]).output() {
             if o.status.success() {
                 let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -670,8 +659,7 @@ impl Hive {
                 }
             }
         }
-        let model = { let m = s(&task["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { def_model.to_string() } };
-        let effort = super::normalize_effort(&eng, &s(&task["effort"]), def_effort);
+        let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]), &s(&task["level"]));
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
@@ -759,18 +747,8 @@ impl Hive {
                 let (h, e) = agy_env(&self.state, env, &token, Some(&mcp_url))?;
                 agy_home = h;
                 let mut c = base_cmd(cmd, &e, &cwd);
-                c.args([
-                    "--output-format",
-                    "stream-json",
-                    "--dangerously-skip-permissions",
-                    "--disable-slash-commands",
-                    "--model",
-                    &model,
-                    "--effort",
-                    &effort,
-                    "--json-schema",
-                    &schema_file.to_string_lossy(),
-                ]);
+                c.args(["--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--model", &model, "--json-schema", &schema_file.to_string_lossy()]);
+                if super::agy_needs_effort_flag(&model) { c.args(["--effort", &effort]); }
                 if !fresh {
                     c.args(["--conversation", &thread]);
                 }

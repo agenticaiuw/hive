@@ -577,7 +577,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"log":log}))
         }
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),
-        ("POST", ["api", "tasks", _, "config"]) => update_task_config(hive, id(2), &b),
+        ("POST", ["api", "tasks", _, "config"]) => match hive.update_task_config(id(2), &b) {
+            Ok(v) => Res::json(&v),
+            Err(e) => Res::err(if e == "No such task." { 404 } else { 400 }, &e),
+        },
         ("POST", ["api", "tasks"]) => {
             let req_id = b["request"].as_i64().unwrap_or(0);
             if let Some(items) = b["tasks"].as_array() {
@@ -1301,21 +1304,6 @@ fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         }
     }
     Res::json(&json!({"id":sub_id,"log":rows}))
-}
-
-fn update_task_config(hive: &Hive, tid: i64, b: &Value) -> Res {
-    let _lock = hive.assignments.lock().unwrap();
-    let Some(t) = hive.db.get("select id,agent_id,provider,model,effort,level from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
-    let prov = { let p = s(&b["provider"]); if !p.trim().is_empty() { p.trim().into() } else { s(&t["provider"]) } };
-    let eng = match hive.resolve_engine(&prov) { Ok(e) => e, Err(e) => return Res::err(400, &e) };
-    let (def_m, def_e) = Hive::model_for_engine(&eng, &s(&t["level"]));
-    let model: String = { let m = if !b["model"].is_null() { s(&b["model"]) } else { s(&t["model"]) }; if m.trim().is_empty() { def_m.into() } else { m.trim().into() } };
-    let effort = crate::hive::normalize_effort(&eng, &if !b["effort"].is_null() { s(&b["effort"]) } else { s(&t["effort"]) }, def_e);
-    hive.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(prov, model, effort, now(), tid));
-    let aid = t["agent_id"].as_i64().unwrap_or(0);
-    hive.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(prov, model, effort, now(), aid, tid));
-    hive.bump();
-    Res::json(&json!({"ok":true,"provider":prov,"model":model,"effort":effort}))
 }
 
 fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }

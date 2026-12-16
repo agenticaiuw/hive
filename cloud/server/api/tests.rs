@@ -956,5 +956,19 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(vs2, 200);
     let html2 = vv2["html"].as_str().unwrap();
     assert!(html2.contains("Session Complete") && html2.contains("Custom Chart"));
+    // Multi-day quota reset parsing, Antigravity model/effort resolution without flag conflict, and config switch waking queued tasks.
+    let now_dec15 = 1_797_388_400_000i64; // 2026-12-16T02:33Z
+    let wait_s = crate::hive::Hive::parse_quota_reset_secs("You’ve hit your usage limit. try again at Dec 20th, 2026 12:51 AM.", now_dec15).unwrap();
+    assert!(wait_s > 3 * 86_400 && wait_s <= 7 * 86_400, "multi-day quota reset should not fall back to 30m: got {wait_s}s");
+    let agy_eng = crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "xhigh", "normal");
+    assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-xhigh", "xhigh", false, true));
+    let qtid = hive.add_task(0, &json!({"title":"Quota queued","provider":"codex","model":"gpt-6.3-astra"}));
+    let qaid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Q','worker','gpt-6.3-astra','medium','idle','old-thread-1',?,?,?)", args!(qtid, 1, 1));
+    hive.db.run("update tasks set agent_id=?, status='queued', why='Quota limit', need='Auto-resuming' where id=?", args!(qaid, qtid));
+    let (sw_st, sw_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"model":"gpt-6.2-sol","resume":true}));
+    assert_eq!((sw_st, sw_v["resumed"].as_bool(), sw_v["model"].as_str()), (200, Some(true), Some("gpt-6.2-sol")));
+    let qrow = hive.db.get("select status, why, need from tasks where id=?", args!(qtid)).unwrap();
+    assert_eq!((qrow["status"].as_str(), qrow["why"].is_null(), qrow["need"].is_null()), (Some("working"), true, true));
     std::fs::remove_dir_all(state).ok();
 }

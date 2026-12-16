@@ -16,7 +16,7 @@ public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
     private bool _showLearn, _showAddLogin, _showManager, _managerBusy, _usageLoading;
-    private string _learnFocus = "", _learnDepth = "thorough", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
+    private string _learnFocus = "", _learnDepth = "thorough", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
     private JsonObject? _kbHealth;
     private readonly Dictionary<string, JsonArray> _usageCache = [];
     private async Task ToggleUsageAsync(string kind, int id) {
@@ -123,12 +123,14 @@ public sealed partial class MainWindow {
             foreach (var c in arr) _creds.Add(new(Str(c, "kind"), Str(c, "site"), Str(c, "username"), Str(c, "label"), Str(c, "brand"), Str(c, "last4")));
         }
     }
+    private string ActiveLearnProvider => _learnProvider.Length > 0 ? _learnProvider : (_providers.FirstOrDefault(p => p.IsDefault && p.SignedIn)?.Id ?? _providers.FirstOrDefault(p => p.SignedIn)?.Id ?? _provider);
     private async Task StartPersonalAuditAsync() {
         var excl = new JsonArray();
         foreach (var ex in _learnExclude.OrderBy(x => x, StringComparer.Ordinal)) excl.Add(ex);
         var body = new JsonObject { ["title"] = "Learn About Me", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
-        if (_provider.Length > 0) body["provider"] = _provider;
-        if (_effort != "default") body["effort"] = _effort;
+        var prov = ActiveLearnProvider;
+        if (prov.Length > 0) body["provider"] = prov;
+        if (_learnEffort.Length > 0 && _learnEffort != "default") body["effort"] = _learnEffort;
         if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
             _showLearn = false; _learnFocus = ""; SetStatus("Started Learn About Me audit"); await RefreshStateAsync(); await OpenTaskAsync(tid);
         }
@@ -199,7 +201,7 @@ public sealed partial class MainWindow {
         if (_page != "chat") return;   // a task's state never shows over the other pages
         if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
             foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) _needsStack.Children.Add(NeedsCard(nt));
-        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { Status: "needs" } cur && cur.NeedsSummary.Length > 0) {
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur && (cur.Status == "needs" || (cur.Status == "queued" && cur.Why.Length > 0)) && cur.NeedsSummary.Length > 0) {
             var box = new StackPanel();
             box.Children.Add(new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 });
             if (cur.Clarify is { Count: > 0 } opts) {
@@ -213,6 +215,17 @@ public sealed partial class MainWindow {
                     btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
                 }
                 box.Children.Add(row);
+            } else if (cur.AgentRole != "external") {
+                var curProv = cur.Provider is "agy" ? "antigravity" : cur.Provider is "claude-agent" ? "claude" : cur.Provider;
+                var alts = _providers.Where(p => p.SignedIn && !string.Equals(p.Id, curProv, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (alts.Count > 0) {
+                    var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
+                    foreach (var alt in alts) {
+                        var btn = Pill($"Switch to {alt.Label} & retry", () => UpdateTaskConfigAsync(cur.Id, provider: alt.Id, resume: true), primary: alt.IsDefault);
+                        btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
+                    }
+                    box.Children.Add(row);
+                }
             }
             _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = box });
         }
@@ -570,15 +583,18 @@ public sealed partial class MainWindow {
         var first = text.Split('\n')[0].Trim();
         return first.StartsWith('/') || first.StartsWith('~') ? ($"Updated {Tail(first)}", first) : (first.Length > 130 ? first[..130] : first, "");
     }
-    private async Task UpdateTaskConfigAsync(int tid, string? provider = null, string? model = null, string? effort = null) {
+    private async Task UpdateTaskConfigAsync(int tid, string? provider = null, string? model = null, string? effort = null, bool resume = false) {
         var body = new Dictionary<string, object>();
         if (!string.IsNullOrEmpty(provider)) body["provider"] = provider;
         if (model != null) body["model"] = model;
         if (effort != null) body["effort"] = effort;
+        if (resume) body["resume"] = true;
         if (body.Count == 0) return;
         if (await ApiAsync("POST", $"/api/tasks/{tid}/config", body, 15) is JsonObject r) {
-            SetStatus("Updated — applies on next turn");
+            var resumed = Flag(r, "resumed");
+            SetStatus(resumed ? "Switched — resuming now" : "Updated — applies on next turn");
             await RefreshStateAsync(); UpdateOptions();
+            if (resumed) await RefreshChatAsync();
         }
     }
     private void UpdateSubagents(int tid, JsonArray arr) {
@@ -812,6 +828,19 @@ public sealed partial class MainWindow {
                 focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
                 var focusWrap = Field(focusBox, "Focus or extra exclusions…", 34); focusWrap.Margin = new(0, 0, 0, 6);
                 box.Children.Add(focusWrap);
+                var readyP = _providers.Where(p => p.SignedIn).ToList();
+                var pList = readyP.Count > 0 ? readyP : _providers;
+                if (pList.Count > 0) {
+                    var pRow = new WrapPanel { Margin = new(0, 0, 0, 8) };
+                    pRow.Children.Add(Lbl("AI:", Faint, 12, m: new(0, 4, 8, 0)));
+                    var curP = ActiveLearnProvider;
+                    foreach (var p in pList) {
+                        var on = p.Id == curP;
+                        var pb = Plain(Lbl(p.Label, on ? Fg : Muted, 12, on), () => { _learnProvider = p.Id; RenderPage(); return Task.CompletedTask; }, () => on, new(9, 4, 9, 4), 12);
+                        pb.Margin = new(0, 0, 6, 4); pRow.Children.Add(pb);
+                    }
+                    box.Children.Add(pRow);
+                }
                 box.Children.Add(new TextBlock { Text = "Read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 10) });
                 var acts = Row(0, 0, 0, 0);
                 var goLbl = _learnDepth == "total" ? "Start (~3–6 hr)" : _learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)";

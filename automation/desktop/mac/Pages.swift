@@ -554,6 +554,18 @@ struct KnowledgePage: View {
     @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
     @State private var learnExclude: Set<String> = []
+    @State private var learnProvider = ""
+    @State private var learnModel = ""
+    @State private var learnEffort = "xhigh"
+    private var learnReadyProviders: [ProviderInfo] { let r = s.providers.filter(\.signedIn); return r.isEmpty ? s.providers : r }
+    private var activeLearnProvider: String {
+        if !learnProvider.isEmpty { return learnProvider }
+        return s.providers.first { $0.isDefault && $0.signedIn }?.id ?? learnReadyProviders.first?.id ?? s.provider
+    }
+    private var activeLearnModel: String {
+        if !learnModel.isEmpty { return learnModel }
+        return s.providers.first { $0.id == activeLearnProvider }?.defaultModel ?? s.models[activeLearnProvider]?.first ?? ""
+    }
     private static let learnExclusions: [(id: String, title: String)] = [
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ]
@@ -696,10 +708,31 @@ struct KnowledgePage: View {
                             .font(inter(11.5)).foregroundStyle(Ink.muted)
                         HStack(spacing: 8) {
                             let goLabel = learnDepth == "total" ? "Start (~3–6 hr)" : (learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)")
+                            let pInfo = s.providers.first { $0.id == activeLearnProvider }
+                            let mList = s.models[activeLearnProvider] ?? (activeLearnModel.isEmpty ? [] : [activeLearnModel])
                             Button(goLabel) {
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f)
+                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, provider: activeLearnProvider, model: activeLearnModel, effort: learnEffort)
                             }.buttonStyle(Pill(primary: true))
+                            Menu {
+                                Picker("AI", selection: Binding(get: { activeLearnProvider }, set: { v in learnProvider = v; learnModel = ""; if v != "codex" && learnEffort == "ultra" { learnEffort = "max" } })) {
+                                    ForEach(learnReadyProviders) { Text($0.label).tag($0.id) }
+                                }.pickerStyle(.inline)
+                                Picker("Model", selection: Binding(get: { activeLearnModel }, set: { learnModel = $0 })) {
+                                    ForEach(mList, id: \.self) { Text($0).tag($0) }
+                                }.pickerStyle(.inline)
+                            } label: {
+                                HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 11.5)); Text([pInfo?.label ?? activeLearnProvider.capitalized, activeLearnModel].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12)) }
+                                    .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                            }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
+                            Menu {
+                                Picker("Effort", selection: $learnEffort) {
+                                    ForEach(Composer.effortOptions(for: activeLearnProvider), id: \.self) { Text(Composer.effortLabel($0)).tag($0) }
+                                }.pickerStyle(.inline)
+                            } label: {
+                                HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(learnEffort)).font(inter(12)) }
+                                    .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                            }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
                             Button("Close") { showLearn = false }.buttonStyle(Pill())
                         }
                     }.padding(14)

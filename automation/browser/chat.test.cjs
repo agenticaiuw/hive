@@ -87,8 +87,12 @@ test('Knowledge Base renders 6 operational categories without boilerplate subtit
   assert.ok(mHtml.includes('Port conflict') && mHtml.includes('resolveDecision(7') && mHtml.includes('MemRL (2025)'));
   const aHtml = knowledgeManagerHtml(health, true, 'archived', false, x => x, esc);
   assert.ok(aHtml.includes("restoreArchived('rule',3)"));
-  // Proactive 1-click clarification cards.
-  const { clarifyNeedsHtml } = await load();
+  // Proactive 1-click clarification cards + provider switch & retry + Learn About Me AI picker.
+  const { clarifyNeedsHtml, personalAuditCardHtml } = await load();
   const cHtml = clarifyNeedsHtml({ id: 9, clarify: { options: [{ label: 'Quiet drawer', detail: 'Collapsed', recommended: true }, { label: 'Inline banner', detail: 'Always visible', recommended: false }] } }, 'Choose UI placement', esc);
   assert.ok(cHtml.includes('★ Quiet drawer') && cHtml.includes('answerClarify(9,0)') && cHtml.includes('answerClarify(9,1)'));
+  const rHtml = clarifyNeedsHtml({ id: 11, agent_role: 'worker' }, 'Quota limit reached', esc, [{ id: 'antigravity', label: 'Antigravity', default: true }]);
+  assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));
+  const pHtml = personalAuditCardHtml(true, [], '', 'total', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' });
+  assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high'));
 });

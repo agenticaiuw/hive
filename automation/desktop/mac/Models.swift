@@ -22,7 +22,7 @@ private func hiveTriggerLabel(_ raw: String) -> String {
 }
 struct ClarifyOption: Identifiable, Equatable { var id: Int { index }; let index: Int; let label, detail: String; let recommended: Bool }
 struct TaskItem: Identifiable, Equatable {
-    let id: Int; let title: String; var status: String; let project, need: String; var updated: Int64
+    let id: Int; let title: String; var status: String; let project: String; var need: String; var updated: Int64
     var sessionTitle = ""
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
     var displayTitle: String { sessionTitle.isEmpty ? title : sessionTitle }

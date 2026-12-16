@@ -1,6 +1,25 @@
 // Shared web/mobile/extension attachment composer. Keep drafts until sending succeeds.
 export const MAX_ATTACHMENT = 25 * 1024 * 1024;
 export function sendsOnEnter(e) { return e.key === 'Enter' && !e.shiftKey && !e.isComposing; }
+export function voiceWav(blocks, rate) {
+  if (!blocks.length) throw new Error('No audio captured. Try recording again.');
+  const size = blocks[0].length, step = rate / 16000, count = Math.floor(blocks.length * size / step);
+  const wav = new Uint8Array(44 + count * 2), header = new DataView(wav.buffer);
+  const tag = (offset, text) => wav.set(new TextEncoder().encode(text), offset);
+  tag(0, 'RIFF'); header.setUint32(4, wav.length - 8, true); tag(8, 'WAVEfmt ');
+  header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+  header.setUint32(24, 16000, true); header.setUint32(28, 32000, true);
+  header.setUint16(32, 2, true); header.setUint16(34, 16, true); tag(36, 'data'); header.setUint32(40, count * 2, true);
+  for (let i = 0, j = 0; i < count; i++) {
+    const start = j, end = Math.round((i + 1) * step);
+    let sum = 0;
+    for (; j < end; j++) sum += blocks[Math.floor(j / size)][j % size];
+    header.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, Math.round(sum * 32768 / (end - start)))), true);
+  }
+  let data = '';
+  for (let i = 0; i < wav.length; i += 12288) data += btoa(String.fromCharCode(...wav.subarray(i, i + 12288)));
+  return data;
+}
 export function attachments({ root, picker, list, upload, changed = () => {}, error }) {
   let items = [];
   const render = () => {
@@ -75,15 +94,28 @@ export function factDomain(section, _key, category = '') {
   return KB_CATS.has(cat) ? cat : 'habits_prefs';
 }
 
-export function personalAuditCardHtml(open, excluded, focus, depth, esc) {
+export function personalAuditCardHtml(open, excluded, focus, depth, esc, ai = {}) {
   if (!open) return '';
   const d = ['thorough', 'exhaustive', 'total'].includes(depth) ? depth : 'thorough';
   const excl = new Set(Array.isArray(excluded) ? excluded : []);
   const depths = [['thorough', 'Broad (~20 min)'], ['exhaustive', 'Thorough (~1–2 hr)'], ['total', 'Deep (~3–6 hr)']];
   const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
   const exBtns = LEARN_EXCLUSIONS.map(x => `<button type="button" class="rules-pill${excl.has(x.id) ? ' on' : ''}" onclick="toggleLearnExclude('${x.id}')" style="${excl.has(x.id) ? 'text-decoration:line-through;opacity:.85' : ''}">${esc(x.title)}</button>`).join('');
+  const provs = (ai.providers || []).filter(p => p.signed_in);
+  const pList = provs.length ? provs : (ai.providers || []);
+  const curP = ai.provider || pList.find(p => p.default)?.id || pList[0]?.id || '';
+  const models = (ai.models?.[curP] || []);
+  const curM = ai.model || pList.find(p => p.id === curP)?.default_model || models[0] || '';
+  const curE = ai.effort || 'xhigh';
+  const effOpts = (curP === 'codex' ? ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] : ['low', 'medium', 'high', 'xhigh', 'max'])
+    .map(e => `<option value="${e}"${e === curE ? ' selected' : ''}>${e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1)}</option>`).join('');
+  const aiPick = pList.length
+    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0"><select aria-label="AI provider" onchange="setLearnAi('provider',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${pList.map(p => `<option value="${esc(p.id)}"${p.id === curP ? ' selected' : ''}>${esc(p.label || p.id)}</option>`).join('')}</select>`
+      + (models.length ? `<select aria-label="Model" onchange="setLearnAi('model',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${models.map(m => `<option value="${esc(m)}"${m === curM ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>` : '')
+      + `<select aria-label="Effort" onchange="setLearnAi('effort',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${effOpts}</select></div>`
+    : '';
   const goLbl = d === 'total' ? 'Start (~3–6 hr)' : d === 'exhaustive' ? 'Start (~1–2 hr)' : 'Start (~20 min)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -123,12 +155,18 @@ function originDrawerHtml(o, esc) {
   return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits.join('')}${jump}</div>`;
 }
 
-export function clarifyNeedsHtml(task, summary, esc) {
+export function clarifyNeedsHtml(task, summary, esc, altProviders = []) {
   const opts = task?.clarify?.options;
   const body = `<div>${esc(summary)}</div>`;
-  if (!Array.isArray(opts) || !opts.length) return body;
-  const btns = opts.map((o, i) => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`).join('');
-  return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+  if (Array.isArray(opts) && opts.length) {
+    const btns = opts.map((o, i) => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`).join('');
+    return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+  }
+  if (task?.agent_role !== 'external' && Array.isArray(altProviders) && altProviders.length) {
+    const btns = altProviders.map(p => `<button type="button" class="btn${p.default ? ' primary' : ''}" onclick="switchTaskProvider(${task.id},${JSON.stringify(p.id).replace(/"/g, '&quot;')})">Switch to ${esc(p.label || p.id)} &amp; retry</button>`).join('');
+    return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+  }
+  return body;
 }
 
 export function usageHistoryHtml(events, loading, now, ago, esc) {
@@ -186,10 +224,10 @@ export function normalizeMemoryFacts(mem) {
   return out;
 }
 
-export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
+export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
-  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Learn About Me</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc)}`;
+  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Learn About Me</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc, learnAi)}`;
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
