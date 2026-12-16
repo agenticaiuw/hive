@@ -93,6 +93,6 @@ test('Knowledge Base renders 6 operational categories without boilerplate subtit
   assert.ok(cHtml.includes('★ Quiet drawer') && cHtml.includes('answerClarify(9,0)') && cHtml.includes('answerClarify(9,1)'));
   const rHtml = clarifyNeedsHtml({ id: 11, agent_role: 'worker' }, 'Quota limit reached', esc, [{ id: 'antigravity', label: 'Antigravity', default: true }]);
   assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));
-  const pHtml = personalAuditCardHtml(true, [], '', 'total', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' });
-  assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high'));
+  const pHtml = personalAuditCardHtml(true, [], '', 'total', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] } }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'max' });
+  assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high') && !pHtml.includes('>Max<'));
 });

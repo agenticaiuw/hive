@@ -414,7 +414,10 @@ extension IdeStore {
         if resume { body["resume"] = true }
         guard !body.isEmpty else { return }
         Task {
-            guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15) as? [String: Any] else { return }
+            guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15) as? [String: Any] else {
+                if !lastFailure.isEmpty { flash("Couldn’t update model/effort: \(lastFailure)") }
+                return
+            }
             let resumed = res["resumed"] as? Bool ?? false
             if let idx = tasks.firstIndex(where: { $0.id == tid }) {
                 if let p = res["provider"] as? String, !p.isEmpty { tasks[idx].provider = p; tasks[idx].agentKind = p }

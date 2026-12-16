@@ -970,5 +970,16 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!((sw_st, sw_v["resumed"].as_bool(), sw_v["model"].as_str()), (200, Some(true), Some("gpt-6.2-sol")));
     let qrow = hive.db.get("select status, why, need from tasks where id=?", args!(qtid)).unwrap();
     assert_eq!((qrow["status"].as_str(), qrow["why"].is_null(), qrow["need"].is_null()), (Some("working"), true, true));
+    // Dynamic CLI per-model effort detection + snapping + effort-only config switch auto-resume.
+    assert_eq!(crate::hive::parse_help_efforts("  --effort  Reasoning effort (none|low|medium|high|xhigh|max)\n"), vec!["none", "low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(crate::hive::parse_help_efforts("  --effort <level> Effort\n    (low, medium, high, xhigh, max)\n"), vec!["low", "medium", "high", "xhigh", "max"]);
+    let cm = crate::hive::parse_codex_model_efforts(r#"{"models":[{"slug":"gpt-reserve","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-6.2-sol","supported_reasoning_levels":["low","ultra"]}]}"#);
+    assert_eq!((cm.get("gpt-reserve"), cm.get("gpt-6.2-sol")), (Some(&vec!["low".into(), "high".into()]), Some(&vec!["low".into(), "ultra".into()])));
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["low", "medium", "high", "xhigh"]);
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-carbon"), vec!["low", "medium", "high"]);
+    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max", "normal"), ("gemini-4-neon-xhigh".into(), "xhigh".into()));
+    hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
+    let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));
+    assert_eq!((ef_st, ef_v["resumed"].as_bool(), ef_v["effort"].as_str()), (200, Some(true), Some("medium")));
     std::fs::remove_dir_all(state).ok();
 }

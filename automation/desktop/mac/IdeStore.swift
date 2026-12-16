@@ -85,6 +85,13 @@ final class IdeStore: ObservableObject {
         didSet { if !restoringSelection, model != oldValue { saveSelection() } }
     }
     @Published var models: [String: [String]] = [:]
+    @Published var modelEfforts: [String: [String: [String]]] = [:]
+    func efforts(for prov: String, model: String = "") -> [String] {
+        let base = prov == "antigravity" ? Self.normalizeModel(prov, model) : model
+        if let m = modelEfforts[prov]?[base], !m.isEmpty { return m }
+        if let d = modelEfforts[prov]?["*"], !d.isEmpty { return d }
+        return ["low", "medium", "high"]
+    }
     var currentProvider: ProviderInfo? { providers.first(where: { $0.id == provider }) }
     var defaultModel: String { currentProvider?.defaultModel ?? "" }
     var defaultEffort: String { currentProvider?.defaultEffort ?? "" }
@@ -315,6 +322,7 @@ final class IdeStore: ObservableObject {
             )
         }
         providers = list
+        if let effs = j["efforts"] as? [String: [String: [String]]] { modelEfforts = effs }
         selectInitialProvider()
     }
 

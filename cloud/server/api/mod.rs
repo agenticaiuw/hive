@@ -948,7 +948,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "objects", _]) => ok_or(ops::delete_object(hive, id(2)).map(|()| json!({"ok":true})), 404),
         ("GET", ["api", "feedback"]) => Res::json(&json!(ops::list_objects(hive, "feedback", "", req.q("status"), req.q("q"), 100))),
         ("POST", ["api", "feedback"]) => ok_or(ops::report_feedback(hive, &s(&b["category"]), &s(&b["summary"]), &s(&b["detail"]), &s(&b["component"])), 400),
-        ("GET", ["api", "accounts"]) => Res::json(&crate::setup::accounts_status(&hive.state)),
+        ("GET", ["api", "accounts"]) => {
+            let mut v = crate::setup::accounts_status(&hive.state);
+            v["efforts"] = json!(hive.all_provider_efforts());
+            Res::json(&v)
+        }
         ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
         ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),

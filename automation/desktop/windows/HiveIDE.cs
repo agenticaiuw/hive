@@ -206,6 +206,9 @@ public sealed partial class MainWindow : Window {
     private string _subSig = "";
     private CodebaseAuditPlan? _auditPlan;
     private List<ProviderInfo> _providers = [new("codex", "Codex", true, false, false, "Checking…"), new("claude", "Claude Code", true, false, false, "Checking…"), new("antigravity", "Antigravity", true, false, false, "Checking…")];
+    private readonly Dictionary<string, Dictionary<string, List<string>>> _modelEfforts = [];
+    private List<string> EffortsFor(string prov, string model = "") =>
+        _modelEfforts.TryGetValue(prov, out var m) ? (m.TryGetValue(model, out var l) && l.Count > 0 ? l : m.TryGetValue("*", out var d) && d.Count > 0 ? d : ["low", "medium", "high"]) : ["low", "medium", "high"];
     private List<ChatEntry> _log = [];
 
     private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
@@ -437,6 +440,14 @@ public sealed partial class MainWindow : Window {
                 Str(l, "url"), Str(l, "code"), Str(l, "error"), Flag(l, "needs_code"), Str(l, "state") == "pending");
         }).ToList();
         var changed = !next.SequenceEqual(_providers); _providers = next;
+        if (node["efforts"] is JsonObject eo) {
+            _modelEfforts.Clear();
+            foreach (var (pk, pv) in eo) if (pv is JsonObject po) {
+                var dm = new Dictionary<string, List<string>>();
+                foreach (var (mk, mv) in po) if (mv is JsonArray ma) dm[mk] = ma.Select(x => x?.GetValue<string>() ?? "").Where(x => x.Length > 0).ToList();
+                _modelEfforts[pk] = dm;
+            }
+        }
         if (_providers.FirstOrDefault(x => x.Id == _provider)?.SignedIn != true && (_providers.FirstOrDefault(x => x.IsDefault && x.SignedIn) ?? _providers.FirstOrDefault(x => x.SignedIn)) is { } pick) _provider = pick.Id;
         UpdateOptions();
         if (changed && _page == "accounts") RenderPage();
@@ -1279,11 +1290,9 @@ public sealed partial class MainWindow : Window {
         item("Plan first", _mode == "plan", () => _mode = _mode == "plan" ? "build" : "plan");
         gap();
         s.Children.Add(Lbl("Effort", Faint, 11.5, true, new(10, 4, 10, 3)));
-        var efforts = curProv == "codex"
-            ? new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"), ("ultra", "Ultra") }
-            : new[] { ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max") };
-        foreach (var (id, label) in efforts)
-            item(label, curEff == id, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, effort: id); else _effort = id; });
+        var effList = EffortsFor(curProv, activeTask?.AgentModel ?? "");
+        foreach (var id in effList)
+            item(id == "xhigh" ? "Extra high" : char.ToUpperInvariant(id[0]) + id[1..], curEff == id, () => { if (activeTask != null) _ = UpdateTaskConfigAsync(activeTask.Id, effort: id, resume: activeTask.Status is "needs" or "queued"); else _effort = id; });
         _menu.Child = new Border { Background = Card, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(12), Padding = new(6), Child = s };
         _menu.PlacementTarget = _optionsBtn; _menu.IsOpen = true;
         return Task.CompletedTask;

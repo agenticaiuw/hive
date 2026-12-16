@@ -828,7 +828,7 @@ impl Hive {
                 else { self.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
             }
             let st = s(&t["status"]);
-            let want_resume = b["resume"].as_bool().unwrap_or(prov_changed || stored_m != s(&t["model"]));
+            let want_resume = b["resume"].as_bool().unwrap_or(prov_changed || stored_m != s(&t["model"]) || effort != s(&t["effort"]));
             let mode = if want_resume && !is_external && matches!(st.as_str(), "needs" | "queued" | "idle") {
                 self.db.run("update tasks set why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
                 if aid > 0 { self.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); 1u8 } else { 2u8 }

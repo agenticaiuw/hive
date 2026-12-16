@@ -106,9 +106,10 @@ export function personalAuditCardHtml(open, excluded, focus, depth, esc, ai = {}
   const curP = ai.provider || pList.find(p => p.default)?.id || pList[0]?.id || '';
   const models = (ai.models?.[curP] || []);
   const curM = ai.model || pList.find(p => p.id === curP)?.default_model || models[0] || '';
-  const curE = ai.effort || 'xhigh';
-  const effOpts = (curP === 'codex' ? ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] : ['low', 'medium', 'high', 'xhigh', 'max'])
-    .map(e => `<option value="${e}"${e === curE ? ' selected' : ''}>${e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1)}</option>`).join('');
+  const effList = ai.efforts?.[curP]?.[curM] || ai.efforts?.[curP]?.['*'] || ['low', 'medium', 'high'];
+  const curE = effList.includes(ai.effort) ? ai.effort : (effList.at(-1) || 'high');
+  const effOpts = effList
+    .map(e => `<option value="${esc(e)}"${e === curE ? ' selected' : ''}>${esc(e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1))}</option>`).join('');
   const aiPick = pList.length
     ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0"><select aria-label="AI provider" onchange="setLearnAi('provider',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${pList.map(p => `<option value="${esc(p.id)}"${p.id === curP ? ' selected' : ''}>${esc(p.label || p.id)}</option>`).join('')}</select>`
       + (models.length ? `<select aria-label="Model" onchange="setLearnAi('model',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${models.map(m => `<option value="${esc(m)}"${m === curM ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>` : '')

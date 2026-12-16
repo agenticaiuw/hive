@@ -574,13 +574,10 @@ struct Composer: View {
     }
     static func effortLabel(_ id: String) -> String {
         switch id {
-        case "low": return "Low"
-        case "medium": return "Medium"
-        case "high": return "High"
+        case "": return "Effort"
+        case "default": return "Effort"
         case "xhigh": return "Extra high"
-        case "max": return "Max"
-        case "ultra": return "Ultra"
-        default: return "Effort"
+        default: return id.prefix(1).uppercased() + id.dropFirst()
         }
     }
     static func modelOptionLabel(_ model: String, defaultModel: String) -> String {
@@ -759,17 +756,17 @@ struct Composer: View {
         }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor().help("AI and model")
     }
 
-    static func effortOptions(for provider: String) -> [String] {
-        provider == "codex" ? ["low", "medium", "high", "xhigh", "max", "ultra"] : ["low", "medium", "high", "xhigh", "max"]
-    }
-
     private var effortMenu: some View {
-        Menu {
+        let opts = s.efforts(for: shownProviderId, model: shownModel)
+        return Menu {
             Picker("Effort", selection: Binding(get: { shownEffort.isEmpty ? "default" : shownEffort }, set: { v in
-                if editingTask { s.updateTaskConfig(effort: v) } else { s.effort = (v == s.defaultEffort ? "default" : v) }
+                if editingTask {
+                    let retry = s.task?.status == "needs" || s.task?.status == "queued"
+                    s.updateTaskConfig(effort: v, resume: retry)
+                } else { s.effort = (v == s.defaultEffort ? "default" : v) }
             })) {
                 if shownDefaultEffort.isEmpty { Text("Default").tag("default") }
-                ForEach(Self.effortOptions(for: shownProviderId), id: \.self) { id in
+                ForEach(opts, id: \.self) { id in
                     Text(Self.effortOptionLabel(id, defaultEffort: shownDefaultEffort)).tag(id)
                 }
             }.pickerStyle(.inline)

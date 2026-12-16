@@ -591,11 +591,11 @@ impl Hive {
                     let total = filtered.len();
                     let shown: Vec<Value> = filtered.into_iter().take(80).collect();
                     let extra = if total > shown.len() { format!(" Showing {} of {total}; pass site='<keyword>' to filter.", shown.len()) } else { String::new() };
-                    return Ok(json!({
+                    return Ok(json!(json!({
                         "total": total,
                         "credentials": shown,
                         "note": format!("Secrets are never shown.{extra} Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{{\"tab\":T,\"i\":N,\"enter\":true}}').")
-                    }));
+                    }).to_string()));
                 }
                 let kind = match kind_raw.as_str() {
                     "" | "login" => "login",

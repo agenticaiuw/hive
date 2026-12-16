@@ -807,7 +807,7 @@ function renderExtra(force = false) {
     const pills = summary.length > 1 ? `<div class="rules-pills"><button class="rules-pill${rulesScope === null ? ' on' : ''}" onclick="setRulesScope(null)">All<b>${list.length}</b></button>${summary.map(s => `<button class="rules-pill${rulesScope === s ? ' on' : ''}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))}<b>${rGroups[s].length}</b></button>`).join('')}</div>` : '';
     html = bar + addBox + pills + `<div id="rules-list">${ruleListHtml()}</div>`;
   } else {
-    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, learnAi: { providers: accountList, models: catalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
+    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
   }
   const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
@@ -1244,12 +1244,12 @@ function copyLink(btn, slug) {
   (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url));
 }
 
-let catalog = {}, syncingPickers = false;
+let catalog = {}, effortCatalog = {}, syncingPickers = false;
 const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
-function populateEfforts(p) {
-  const prev = effortSel.value, opts = p === 'codex' ? ['low','medium','high','xhigh','max','ultra'] : ['low','medium','high','xhigh','max'];
+function populateEfforts(p, m = model.value) {
+  const prev = effortSel.value, opts = effortCatalog[p]?.[m] || effortCatalog[p]?.['*'] || ['low', 'medium', 'high'];
   effortSel.replaceChildren(new Option('Effort',''), ...opts.map(v => new Option(v === 'xhigh' ? 'extra high' : v, v)));
-  effortSel.value = opts.includes(prev) ? prev : (prev === 'ultra' ? 'max' : '');
+  effortSel.value = opts.includes(prev) ? prev : '';
 }
 function populateModels(p) {
   model.dataset.provider = p;
@@ -1263,6 +1263,7 @@ function syncTaskPickers(t) {
   if (provider.value !== model.dataset.provider) populateModels(provider.value);
   if (m && ![...model.options].some(o => o.value === m)) model.append(new Option(m, m));
   model.value = m;
+  populateEfforts(provider.value, m);
   effortSel.value = e && e !== 'default' ? e : '';
   syncingPickers = false;
 }
@@ -1276,16 +1277,16 @@ async function saveTaskConfig() {
   } catch (e) { note(e.message); }
 }
 provider.onchange = () => { populateModels(provider.value); saveTaskConfig(); };
-model.onchange = saveTaskConfig; effortSel.onchange = saveTaskConfig;
+model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); }; effortSel.onchange = saveTaskConfig;
 async function accounts(action = '', id) {
   const code = action === 'code' ? prompt('Paste the sign-in code or callback URL') : '';
   if (action === 'code' && !code) return;
   try {
     const info = await api('/api/accounts' + (action ? '/' + action : ''), action ? {provider:id,code} : undefined);
-    accountList = info.accounts || [];
+    accountList = info.accounts || []; effortCatalog = info.efforts || {};
     const selected = action === 'default' ? info.default : provider.value || info.default;
     provider.replaceChildren(...info.accounts.map(a => new Option(a.label,a.id,false,a.id === selected)));
-    if (selected !== model.dataset.provider) provider.onchange();
+    if (selected !== model.dataset.provider) provider.onchange(); else populateEfforts(provider.value, model.value);
     if (view === 'accounts') paint('<div class="label">Accounts</div><div class="rules-grid">' + info.accounts.map(a => {
       const l = a.login, pending = l?.state === 'pending', button = (act,label) => `<button class="btn" onclick="accounts('${act}','${a.id}')">${label}</button>`;
       const signIn = pending ? (l.url?.startsWith('https://') ? `<a class="btn" target="_blank" rel="noopener" href="${esc(l.url)}">Open sign-in</a>` : 'Signing in…') + esc(l.code) + (l.needs_code ? button('code','Enter code') : '') : button('login','Sign in');

@@ -710,12 +710,14 @@ struct KnowledgePage: View {
                             let goLabel = learnDepth == "total" ? "Start (~3–6 hr)" : (learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)")
                             let pInfo = s.providers.first { $0.id == activeLearnProvider }
                             let mList = s.models[activeLearnProvider] ?? (activeLearnModel.isEmpty ? [] : [activeLearnModel])
+                            let effList = s.efforts(for: activeLearnProvider, model: activeLearnModel)
+                            let curEff = effList.contains(learnEffort) ? learnEffort : (effList.last ?? learnEffort)
                             Button(goLabel) {
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, provider: activeLearnProvider, model: activeLearnModel, effort: learnEffort)
+                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
                             }.buttonStyle(Pill(primary: true))
                             Menu {
-                                Picker("AI", selection: Binding(get: { activeLearnProvider }, set: { v in learnProvider = v; learnModel = ""; if v != "codex" && learnEffort == "ultra" { learnEffort = "max" } })) {
+                                Picker("AI", selection: Binding(get: { activeLearnProvider }, set: { v in learnProvider = v; learnModel = "" })) {
                                     ForEach(learnReadyProviders) { Text($0.label).tag($0.id) }
                                 }.pickerStyle(.inline)
                                 Picker("Model", selection: Binding(get: { activeLearnModel }, set: { learnModel = $0 })) {
@@ -726,11 +728,11 @@ struct KnowledgePage: View {
                                     .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                             }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
                             Menu {
-                                Picker("Effort", selection: $learnEffort) {
-                                    ForEach(Composer.effortOptions(for: activeLearnProvider), id: \.self) { Text(Composer.effortLabel($0)).tag($0) }
+                                Picker("Effort", selection: Binding(get: { curEff }, set: { learnEffort = $0 })) {
+                                    ForEach(effList, id: \.self) { Text(Composer.effortLabel($0)).tag($0) }
                                 }.pickerStyle(.inline)
                             } label: {
-                                HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(learnEffort)).font(inter(12)) }
+                                HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(curEff)).font(inter(12)) }
                                     .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                             }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
                             Button("Close") { showLearn = false }.buttonStyle(Pill())
