@@ -241,13 +241,11 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                         };
                         p2p::save_hints(&conf_path("p2p-hints"), pid, &list("direct_addrs"), &list("direct_tls"));
                     }
-                    let mut want = v["version"].as_str().unwrap_or("").to_string();
-                    if !should_update(DEVICES, &want) && last_rel.elapsed() > Duration::from_secs(1800) {
+                    let srv_diff = should_update(DEVICES, v["version"].as_str().unwrap_or(""));
+                    let want = if (srv_diff && last_rel.elapsed() > Duration::from_secs(300)) || last_rel.elapsed() > Duration::from_secs(1800) {
                         last_rel = Instant::now();
-                        if let Some(rel) = latest_release_update() {
-                            want = rel;
-                        }
-                    }
+                        latest_release_update().unwrap_or_default()
+                    } else { String::new() };
                     let again = tried.0 != want || tried.1.elapsed() > Duration::from_secs(600);
                     if should_update(DEVICES, &want) && again && !UPDATING.swap(true, SeqCst) {
                         tried = (want.clone(), Instant::now());
@@ -455,6 +453,22 @@ fn replace(new: &Path, exe: &Path) -> Result<(), String> {
     }
 }
 
+fn atomic_swap_bundle(new: &Path, app: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        extern "C" { fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32; }
+        if let (Ok(a), Ok(b)) = (CString::new(new.as_os_str().as_encoded_bytes()), CString::new(app.as_os_str().as_encoded_bytes())) {
+            if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), 0x0000_0002) } == 0 { return Ok(()); }
+        }
+    }
+    let old = app.with_extension("old");
+    std::fs::remove_dir_all(&old).ok();
+    std::fs::rename(app, &old).and_then(|_| std::fs::rename(new, app)).map_err(|e| e.to_string())?;
+    std::fs::remove_dir_all(&old).ok();
+    Ok(())
+}
+
 fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     let mut bytes = Vec::new();
     release("Hive-Mac.zip")?.into_reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -463,36 +477,37 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("Hive-Mac.zip"), bytes).map_err(|e| e.to_string())?;
     let new = dir.join("Hive.app");
-    let ok = std::process::Command::new("ditto")
-        .args(["-x", "-k"])
-        .arg(dir.join("Hive-Mac.zip"))
-        .arg(&dir)
-        .status()
-        .map_err(|e| e.to_string())?
-        .success();
-    let got = std::process::Command::new(new.join("Contents/MacOS").join(package))
-        .arg("--version")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let ok = std::process::Command::new("ditto").args(["-x", "-k"]).arg(dir.join("Hive-Mac.zip")).arg(&dir).status().map_err(|e| e.to_string())?.success();
+    let got = std::process::Command::new(new.join("Contents/MacOS").join(package)).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if !ok || got.is_empty() || !(got.starts_with(want) || want.starts_with(got.as_str())) {
         std::fs::remove_dir_all(&dir).ok();
         return Err(format!("build is {got:?}, not {want} yet"));
     }
-    let old = app.with_extension("old");
-    std::fs::remove_dir_all(&old).ok();
-    std::fs::rename(app, &old).and_then(|_| std::fs::rename(&new, app)).map_err(|e| e.to_string())?;
-    std::fs::remove_dir_all(&old).ok();
-    std::fs::remove_dir_all(&dir).ok();
-    // Restart bundled local server LaunchAgent too if active, then restart this daemon in place;
-    // HiveIDE's AppUpdateIndicator silently auto-relaunches in the background once idle.
     #[cfg(target_os = "macos")]
-    if let Ok(uid_out) = std::process::Command::new("id").arg("-u").output() {
-        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
-        if !uid.is_empty() {
-            let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/app.hive.server")]).status();
+    if !std::process::Command::new("spctl").args(["-a", "-t", "exec", "-vv"]).arg(&new).status().is_ok_and(|s| s.success()) {
+        std::fs::remove_dir_all(&dir).ok();
+        return Err("refusing unnotarized Hive.app update".into());
+    }
+    atomic_swap_bundle(&new, app)?;
+    #[cfg(target_os = "macos")]
+    {
+        let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+        let _ = std::process::Command::new("/usr/bin/pluginkit").arg("-r").arg(new.join("Contents/PlugIns/Safari.appex")).status();
+        let _ = std::process::Command::new(lsreg).arg("-u").arg(&new).status();
+        std::fs::remove_dir_all(&dir).ok();
+        let _ = std::process::Command::new(lsreg).arg("-f").arg(app).status();
+        let appex = app.join("Contents/PlugIns/Safari.appex");
+        if appex.is_dir() {
+            let _ = std::process::Command::new("/usr/bin/pluginkit").arg("-a").arg(&appex).status();
+            let _ = std::process::Command::new("/usr/bin/pluginkit").args(["-e", "use", "-i", "app.hive.mac.safari"]).status();
+        }
+        if let Ok(uid_out) = std::process::Command::new("id").arg("-u").output() {
+            let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+            if !uid.is_empty() { let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/app.hive.server")]).status(); }
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::remove_dir_all(&dir).ok();
     restart(app.join("Contents/MacOS").join(package))
 }
 
@@ -525,6 +540,14 @@ mod update_tests {
         assert!(!is_installed_app_path(Path::new("/tmp/Hive-backup.app")));
         assert!(!is_installed_app_path(Path::new("/Volumes/Install Hive/Hive.app")));
         assert!(!is_installed_app_path(Path::new("/Users/you/hive/target/Hive.app")));
+        let tmp = std::env::temp_dir().join(format!("hive-swap-{}", std::process::id()));
+        let (a, b) = (tmp.join("old.app"), tmp.join("new.app"));
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(&a).unwrap(); std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("v"), "old").unwrap(); std::fs::write(b.join("v"), "new").unwrap();
+        atomic_swap_bundle(&b, &a).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("v")).unwrap(), "new");
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }
 
