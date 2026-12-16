@@ -334,14 +334,14 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
-    func startPersonalAudit(exclude: [String], depth: String, focus: String, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
+    func startPersonalAudit(exclude: [String], depth: String, focus: String, continuous: Bool = true, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
         let p = (chosenProvider?.isEmpty == false ? chosenProvider : nil) ?? provider
         let m = chosenModel ?? (chosenProvider == nil ? activeModel : "")
         let e = chosenEffort ?? (chosenProvider == nil ? activeEffort : "")
         var body: [String: Any] = [
-            "title": "Learn About Me",
+            "title": "Index My Life",
             "node": "mac",
-            "personal_audit": ["exclude": exclude, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines)],
+            "personal_audit": ["exclude": exclude, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines), "continuous": continuous],
         ]
         if !p.isEmpty { body["provider"] = p }
         if !m.isEmpty { body["model"] = m }
@@ -349,10 +349,13 @@ extension IdeStore {
         Task {
             guard let r = await api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
                   let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { return }
-            flash("Started Learn About Me audit")
+            flash("Started Index My Life")
             open(task: tid)
             refreshState()
         }
+    }
+    func setIndexLifeContinuous(_ enabled: Bool) {
+        Task { _ = await api("POST", "/api/index-life/config", body: ["enabled": enabled]); refreshState() }
     }
     func refreshMacPasswordStatus() {
         let q: [String: Any] = [

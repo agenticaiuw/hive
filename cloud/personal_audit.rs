@@ -1,14 +1,14 @@
-//! "Learn About Me" Personal Discovery Engine:
-//! Decouples investigation depth (1-hop snapshot -> multi-year cross-source triangulation ->
-//! recursive multi-hop, longitudinal, behavioral/cognitive, public-web & adversarial blind-spot waves)
-//! from optional opt-out exclusions, running strictly in the background with anti-Goodharting
-//! topical consolidation (never row-count spam or ad-hoc atlas_* object kinds).
+//! "Index My Life" Operational Discovery Engine:
+//! Builds a deep, structured, just-in-time Knowledge Base so future agents can execute
+//! 1-sentence owner delegations with zero clarifying questions (action defaults + executable
+//! playbooks + lean profile + continuous delta sync), strictly read-only in the background.
 use serde_json::{json, Value};
 
 fn html_esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
 
 pub fn personal_audit_depth_id(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "delta" | "incremental" | "sync" => "delta",
         "total" | "deep" | "4oom" | "10000x" | "extreme" => "total",
         "exhaustive" | "3oom" | "1000x" => "exhaustive",
         _ => "thorough",
@@ -19,6 +19,7 @@ pub fn personal_audit_depth_id(raw: &str) -> &'static str {
 /// Intentionally has NO raw KB row-count target to prevent Goodharting into fragmented micro-rows.
 pub fn personal_audit_depth_targets(depth: &str) -> (usize, usize, usize, usize) {
     match personal_audit_depth_id(depth) {
+        "delta" => (1, 1, 15, 8),
         "total" => (8, 12, 320, 48),
         "exhaustive" => (4, 6, 140, 28),
         _ => (2, 3, 50, 16),
@@ -27,6 +28,7 @@ pub fn personal_audit_depth_targets(depth: &str) -> (usize, usize, usize, usize)
 
 pub fn personal_audit_depth_label(depth: &str) -> &'static str {
     match personal_audit_depth_id(depth) {
+        "delta" => "Delta (~5 min)",
         "total" => "Deep (~3–6 hr)",
         "exhaustive" => "Thorough (~1–2 hr)",
         _ => "Broad (~20 min)",
@@ -35,15 +37,16 @@ pub fn personal_audit_depth_label(depth: &str) -> &'static str {
 
 pub fn personal_audit_depth_summary(depth: &str) -> &'static str {
     match personal_audit_depth_id(depth) {
-        "total" => "Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves.",
-        "exhaustive" => "Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint.",
-        _ => "Active apps, accounts, recent work, and commitments right now.",
+        "delta" => "Incremental background sync of recent changes, recurring defaults, and execution gaps since the last sweep.",
+        "total" => "Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history.",
+        "exhaustive" => "Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts.",
+        _ => "Active apps, accounts, recent work, commitments, and top recurring defaults right now.",
     }
 }
 
 pub fn personal_audit_plan_for(depth: &str) -> Value {
     json!({
-        "title": "Learn About Me",
+        "title": "Index My Life",
         "depth": personal_audit_depth_id(depth),
         "exclude": []
     })
@@ -86,17 +89,17 @@ pub fn eval_personal_audit_depth_gap(depth: &str, waves_done: usize, actions: us
     let label = personal_audit_depth_label(d);
     let excl = if excluded.is_empty() { "none".to_string() } else { format!("DO NOT TOUCH: {}", excluded.join(", ")) };
     let wave_mission = match (d, next) {
-        ("total", 2) => "Wave 2 — Uncurated Cognitive Artifacts & Long-Tail Signals (background-only): inspect open background browser tabs & bookmarks, voice transcripts, screenshots & Downloads detritus, drafts/notes, shell/search histories, and media/reading trails without opening foreground apps.",
-        ("total", 3) => "Wave 3 — Recursive 2nd-Hop Entity & Public Ecosystem Expansion: for key people, collaborators, family, institutions, communities, projects, cities, and themes uncovered so far, cross-reference across allowed local/cloud/background-browser sources AND (unless excluded) open-web search.",
-        ("total", 4) => "Wave 4 — Longitudinal Evolution & Behavioral/Cognitive Synthesis: trace how ambitions, craft, taste, writing voice, and circle evolved year-by-year; infer circadian/energy rhythms from timestamps; contrast revealed preferences against stated goals; synthesize communication fingerprint, recurring bottlenecks, and unfinished threads.",
-        ("total", w) if w % 2 == 1 => "Adversarial Blind-Spot Critic & Consolidation Wave: spawn a Critic subagent to (a) identify what a lifelong close friend or co-founder would know that our Knowledge Base still misses, (b) invent creative background signal angles we haven't checked yet, AND (c) CONSOLIDATE fragmented entries into clean canonical topical keys.",
-        ("total", _) => "Recursive 3rd-Hop Cross-Verification & Synthesis: verify high-impact insights from independent sources and consolidate into durable topical profile keys + canonical dossiers (`person_profile`, `life_timeline`, `relationships`, `behavioral_model`).",
-        ("exhaustive", 2) => "Wave 2 — Multi-Year Archives & Uncurated Artifacts (background-only): push years back across allowed local/cloud/background-browser archives, bookmarks, drafts, transcripts, and public web footprint.",
-        ("exhaustive", _) => "Cross-Source Triangulation, Blind-Spot & Consolidation Wave: follow up newly uncovered entities, resolve contradictions, and consolidate findings into clean topical profile keys.",
-        _ => "Verification & Consolidation Wave (background-only): check installed apps, synced drives, vault logins (`type_password(kind=\"list\")`), active commitments, and consolidate into clean durable profile keys.",
+        ("total", 2) => "Wave 2 — Granular Raw-Record & Uncurated Signal Mining (background-only): mine line-item receipts, order/booking/subscription histories, recurring settings, bookmarks, drafts, transcripts, screenshots/Downloads, shell/search/media trails to extract concrete `action_default` objects with exact items, modifiers, and frequency ranks.",
+        ("total", 3) => "Wave 3 — Recursive 2nd-Hop Entities, Per-Contact Norms & Platform Workflows: for every frequent merchant/service, person, collaborator, family member, organization, route, or tool uncovered so far, extract exact per-contact channel/language/tone norms, recurring parameters, and executable `save_playbook` workflows across local, background-browser, and (unless excluded) open-web sources.",
+        ("total", 4) => "Wave 4 — Revealed Preferences, Context Triggers & Longitudinal Patterns: rank recurring defaults by frequency and recency; map context-conditional triggers (time of day, weekday/weekend, location, solo vs. group); contrast revealed vs. stated preferences; capture circadian rhythms, bottlenecks, and unfinished threads.",
+        ("total", w) if w % 2 == 1 => "Adversarial Blind-Spot & 1-Sentence Delegation Critic Wave: spawn a Critic subagent to generate realistic 1-sentence owner commands across EVERY domain uncovered so far, attempt to resolve 100% of execution parameters strictly from Knowledge Base (`memory` + `action_default` + `playbook`s) with ZERO clarifying questions, dispatch deep raw-record mining for every missing/vague parameter, AND consolidate fragmented prose (NEVER delete granular `action_default` records).",
+        ("total", _) => "Recursive 3rd-Hop Cross-Verification & Executable Playbook Wave: cross-verify high-frequency `action_default` entries from independent sources, write/refresh executable `save_playbook` workflows up to one-way-door confirmation, and consolidate canonical dossiers (`person_profile`, `life_timeline`, `relationships`, `behavioral_model`).",
+        ("exhaustive", 2) => "Wave 2 — Multi-Year Archives & Granular Default Mining (background-only): mine multi-year allowed receipts, histories, bookmarks, drafts, transcripts, and public web footprint into concrete `action_default` records and executable playbooks.",
+        ("exhaustive", _) => "1-Sentence Delegation Critic, Triangulation & Consolidation Wave: test 1-sentence commands across uncovered domains, mine missing execution parameters, resolve contradictions, and consolidate prose without collapsing `action_default` records.",
+        _ => "Verification & Action-Default Wave (background-only): check installed apps, synced drives, vault logins (`type_password(kind=\"list\")`), top recurring choices (`action_default`), active commitments, and consolidate durable profile keys.",
     };
     Some((next, min_waves, format!(
-        "Learn About Me depth gate ({label} — Wave {next} of min {min_waves}): progress is {actions}/{min_actions} investigation actions — push deeper (100% background-only: NEVER open foreground apps, steal focus, or call `osascript`).\nExclusions: {excl}.\n{wave_mission}\nCONSOLIDATE IN PLACE: update durable topical profile keys (NEVER create wave-numbered keys or save one-off trivia; NEVER invent ad-hoc `atlas_*` object kinds — use only `person_profile`/`life_timeline`/`relationships`/`behavioral_model`) and refresh the Personal Atlas Workspace (`ui(action=\"task_view\")`)."
+        "Index My Life depth gate ({label} — Wave {next} of min {min_waves}): progress is {actions}/{min_actions} investigation actions — push deeper (100% background-only: NEVER open foreground apps, steal focus, or call `osascript`).\nExclusions: {excl}.\n{wave_mission}\nCONSOLIDATE IN PLACE: keep prose `save_profile` keys crisp (no wave-numbered spam), store scalable concrete recurring defaults as `objects(kind=\"action_default\")` + executable `save_playbook` workflows (NEVER invent ad-hoc `atlas_*` object kinds — use only `action_default`/`person_profile`/`life_timeline`/`relationships`/`behavioral_model`), and refresh the Life Index Workspace (`ui(action=\"task_view\")`)."
     )))
 }
 
@@ -106,6 +109,7 @@ pub fn personal_audit_prompt(plan: &Value) -> String {
     let (min_waves, _, min_actions, _) = personal_audit_depth_targets(depth);
     let label = personal_audit_depth_label(depth);
     let focus = plan["focus"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|f| format!("\nOwner focus / extra constraints: {f}\n")).unwrap_or_default();
+    let since_note = plan["since_ms"].as_i64().filter(|&x| x > 0).map(|ms| format!("\nIncremental window: focus strictly on new/changed activity since epoch {ms}ms plus any gap named above — do NOT re-crawl unchanged multi-year archives.\n")).unwrap_or_default();
     let opt_out = if excluded.is_empty() {
         String::new()
     } else {
@@ -113,21 +117,24 @@ pub fn personal_audit_prompt(plan: &Value) -> String {
     };
     let pub_web_ok = !excluded.iter().any(|x| x == "public_web");
     let lenses: Vec<&str> = match depth {
+        "delta" => vec![
+            "- [delta_scan] Incremental Background Delta Sync: inspect ONLY recent changes since the last sweep (new receipts/orders/bookings, recent calendar/messages/browser/app/project activity, vault changes, and any specific execution gap flagged by the Ambient Manager). Upsert changed `action_default` objects, contacts, profile keys, and executable playbooks in place.",
+        ],
         "total" => vec![
-            "- [wave1_footprint] Open-Ended Device, App & Account Discovery (Background-Only): inventory installed apps (`mac_input(action=\"list_apps\")`), saved vault logins (`type_password(kind=\"list\")`), background browser tabs (`browser_devices`/`browser_tabs`/`browser_open` with `tab=0`), Calendar/Reminders (`mac_apple`), and local files/SQLite/cloud drives (`mac_shell`). Do NOT assume any fixed app list, profession, or life template.",
-            "- [wave2_artifacts] Uncurated Cognitive Artifacts & Long-Tail Signals: look BEYOND obvious emails and top-level folders to the uncurated mirror of how their mind works — background browser history & hoarded bookmarks, voice memos & transcripts, screenshots & Downloads detritus, unfinished drafts & raw Hive notes (never alter raw notes), shell/command & search histories, reading/music/video/podcast trails, media libraries (unless excluded), and financial/receipt trails (unless excluded).",
-            "- [wave3_graph] Recursive Multi-Hop Entity & Public Ecosystem Expansion: every key person, collaborator, family member, mentor, organization, school, city, trip, project, paper, or recurring theme uncovered in Waves 1–2 spawns targeted 2nd- and 3rd-hop specialist subagents across all allowed background sources — plus open-web search of public writing, talks, repos, communities, and collaborators (unless `public_web` is excluded).",
-            "- [wave4_behavioral] Longitudinal Evolution, Revealed Preferences & Cognitive Fingerprint: build what even the owner may never have articulated — how ambitions, craft, taste, writing voice, and circle evolved year-by-year; empirical circadian/energy rhythms from commit/message/note timestamps; revealed vs. stated preferences (where attention, hours, and resources actually flow vs. stated priorities); exact communication/critique style, pet peeves, what energizes vs. stalls them, recurring bottlenecks, and unfinished threads.",
-            "- [wave5_critic] Adversarial Blind-Spot Critic & Synthesis Pass (Mandatory Recurring Loop): after every major wave, spawn a dedicated Critic subagent to ask: \"Ignore every preset category. What would a lifelong close friend, co-founder, or chief of staff know about this person that our Knowledge Base still misses? What contradictions exist across sources? What creative background signal trails haven't we checked yet?\" Dispatch follow-ups AND consolidate fragmented facts into crisp canonical profile keys.",
+            "- [wave1_footprint] Open-Ended Device, App & Account Discovery (Background-Only): inventory installed apps (`mac_input(action=\"list_apps\")`), saved vault logins (`type_password(kind=\"list\")`), background browser tabs (`browser_devices`/`browser_tabs`/`browser_open` with `tab=0`), Calendar/Reminders (`mac_apple`), and local files/SQLite/cloud drives (`mac_shell`). Do NOT assume any fixed app list, merchant, profession, or life template.",
+            "- [wave2_artifacts] Granular Raw-Record & Uncurated Cognitive Artifacts Mining: go FAR beyond biography to concrete operational history — line-item order/purchase/booking/subscription histories, recurring service configurations, background browser history & hoarded bookmarks, voice transcripts, screenshots & Downloads, unfinished drafts & raw Hive notes (never alter raw notes), shell/command & search histories, media/reading trails, and allowed financial/receipt/photo trails. Extract concrete frequency-ranked recurring defaults into `objects(kind=\"action_default\")`.",
+            "- [wave3_graph] Recursive Multi-Hop Entities, Contact Norms & Executable Playbooks: every recurring vendor/platform, person, collaborator, family member, organization, route, community, project, or routine uncovered in Waves 1–2 spawns targeted 2nd- and 3rd-hop specialist subagents across all allowed background sources — plus open-web search of public profiles/repos/communities (unless `public_web` is excluded). Capture exact per-contact channel/tone/language norms and verified executable `save_playbook` workflows (not just read-only audit steps).",
+            "- [wave4_behavioral] Revealed Preferences, Context Triggers & Longitudinal Patterns: rank recurring defaults by frequency and recency; map context-conditional triggers (time, weekday/weekend, location, mood/occasion); infer circadian/energy rhythms from timestamps; contrast revealed vs. stated preferences; synthesize communication/critique style, recurring bottlenecks, and unfinished threads.",
+            "- [wave5_critic] Adversarial Blind-Spot & 1-Sentence Delegation Critic (Mandatory Recurring Loop): after every major wave, spawn a dedicated Critic subagent to generate realistic 1-sentence owner commands across EVERY life domain uncovered so far (commerce/reorders, travel/transit, messaging people, scheduling/routines, media/taste, finance/admin, coding/tooling — whatever exists for this person). Attempt to resolve 100% of execution parameters strictly from Knowledge Base (`memory` + `action_default` + `playbook`s) with ZERO clarifying questions. For every missing or vague parameter, dispatch targeted raw-record mining waves AND consolidate fragmented prose without deleting granular `action_default` entries.",
         ],
         "exhaustive" => vec![
             "- [wave1_footprint] Open-Ended Background Discovery: inventory installed apps (`mac_input(action=\"list_apps\")`), saved vault logins (`type_password(kind=\"list\")`), background browser tabs, `mac_apple`, and local/cloud drives without assuming fixed brands or professions.",
-            "- [wave2_artifacts] Multi-Year Archives & Uncurated Artifacts: inspect multi-year allowed files/databases/background-browser history, bookmarks, drafts, transcripts, screenshots, Downloads, and public web footprint (unless excluded).",
-            "- [wave3_triangulation] Cross-Source Triangulation, Blind-Spot Critic & Consolidation: cross-reference entities across independent sources, reconstruct timeline/relationships/revealed habits, hunt blind spots, and consolidate into clean durable profile keys.",
+            "- [wave2_artifacts] Multi-Year Archives & Granular Default Mining: mine multi-year allowed receipts, order/booking/tool histories, bookmarks, drafts, transcripts, screenshots, Downloads, and public web footprint (unless excluded) into structured `action_default` objects and executable playbooks.",
+            "- [wave3_triangulation] 1-Sentence Delegation Critic, Triangulation & Consolidation: simulate realistic 1-sentence owner commands across uncovered domains, mine missing execution parameters, resolve contradictions, and consolidate prose without collapsing `action_default` entries.",
         ],
         _ => vec![
             "- [wave1_footprint] Active Background Footprint: inventory installed apps (`mac_input(action=\"list_apps\")`), saved vault logins (`type_password(kind=\"list\")`), background browser tabs, `mac_apple`, and current local projects/drives without assuming fixed brands.",
-            "- [wave2_synthesis] Operational Profile & Consolidation: verify active commitments, key collaborators, working style, and environment, consolidating into clean durable topical keys.",
+            "- [wave2_synthesis] Top Action Defaults & Operational Profile: extract the owner's highest-frequency recurring defaults (`objects(kind=\"action_default\")`), active commitments, key contacts, executable playbooks, and clean durable profile keys.",
         ],
     };
     let pub_note = if pub_web_ok {
@@ -141,7 +148,7 @@ pub fn personal_audit_prompt(plan: &Value) -> String {
         "- **ZERO SCREEN TAKEOVER:** NEVER open or activate foreground GUI apps, NEVER steal window focus, NEVER call `mac_input(action=\"open\"|\"click\"|\"type\"|\"key\")`, NEVER call `mac_take_over`, and NEVER run `osascript -e 'tell application ...'` (which pops up macOS Automation dialogs). Use ONLY silent background channels: background `browser_*` tabs (`tab=0`), `mac_apple`, read-only `mac_shell` file/SQLite reads, and open-web search. If a macOS TCC folder is unreadable, skip it quietly and note that Full Disk Access unlocks it."
     };
     format!(
-        "Learn About Me — Personal Discovery ({label})\nAlgorithm: {} (≥{min_waves} waves · target ≥{min_actions} investigation actions — judged on depth & insight quality, NEVER raw row count)\n{pub_note}{focus}{opt_out}\nInvestigation Architecture (spawn parallel specialist subagents at the same model & effort — NEVER limit yourself to a preset checklist or fixed brand list; actively invent new creative background angles from what you uncover):\n{}\n\nStrict Consolidation & High-Signal Memory Rules (MANDATORY):\n- NEVER spam micro-rows, wave-numbered keys (`*_wave1_*`, `requests_dec26_*`), or one-off ephemeral trivia (e.g., a single meeting agenda or single syntax question). ALWAYS synthesize and upsert clean, durable topical keys in `memory(action=\"save_profile\", key=..., category=\"operating_style\"|\"commitments\"|\"environment\"|\"people_orgs\"|\"biography\"|\"habits_prefs\", source=..., context=...)` (aim for ~30–80 rich, updated topical entries — NOT hundreds of fragments!).\n- Save people via `save_contact` and verified workflows via `save_playbook`.\n- NEVER invent ad-hoc object kinds (like `atlas_uw`, `atlas_roots`, `atlas_files`, `atlas_people`, `atlas_media`). Store structured dossiers ONLY under canonical kinds: `person_profile`, `life_timeline`, `relationships`, `behavioral_model`.\n- Continuously update the Personal Atlas Workspace (`ui(action=\"task_view\")`) organized around the real patterns, timeline, relationships, behavioral insights, and blind spots discovered for this person — with source links.\n\nStrict Safety & Privacy Rules (NON-NEGOTIABLE):\n{screen_rule}\n- STRICTLY READ-ONLY across every app, website, device, library, and account (never send, post, edit, delete, buy, transfer, or change settings).\n- Honor every exclusion above unconditionally. NEVER merge, alter, or delete raw Ideas/Notes.\n- **STRICT REDACTION:** NEVER print, log, or store passwords, tokens, SSNs, bank account numbers, routing numbers, or card numbers.",
+        "Index My Life — Operational Discovery ({label})\nNorth Star: Enable future agents to execute realistic 1-sentence owner delegations across ANY domain with ZERO clarifying questions — NOT merely write a biography.\nAlgorithm: {} (≥{min_waves} waves · target ≥{min_actions} investigation actions — judged on zero-clarification execution readiness & insight depth, NEVER raw row count)\n{pub_note}{since_note}{focus}{opt_out}\nInvestigation Architecture (spawn parallel specialist subagents at the same model & effort — NEVER limit yourself to a preset checklist or fixed brand list; actively invent new creative background angles from what you uncover):\n{}\n\nStructured Knowledge Architecture (MANDATORY — separates lean always-on context from scalable JIT execution defaults):\n- **Layer 1 — Lean Profile (`memory(action=\"save_profile\")`):** high-level durable identity, operating style, constraints, commitments, environment, and relationships (`category=\"operating_style\"|\"commitments\"|\"environment\"|\"people_orgs\"|\"biography\"|\"habits_prefs\"`, with `source` & `context`). Keep crisp and consolidated (NO wave-numbered spam).\n- **Layer 2 — Scalable Action Defaults (`objects(action=\"put\", kind=\"action_default\", scope=<domain>, title=..., source=..., data=...)`):** NO artificial row cap — indexed in SQLite FTS5 and loaded ONLY just-in-time on matching prompts across Hive & external harnesses! Store EVERY concrete recurring choice with structured fields: `{{\"domain\":...,\"entity\":...,\"platform\":...,\"frequency_rank\":1,\"items_or_params\":...,\"modifiers\":...,\"triggers\":[...],\"account_hint\":...,\"last_observed\":...,\"evidence_count\":N}}` (exact items/customizations, seats/routes, reorder specs, per-contact channel/tone norms, routine parameters — whatever domains exist for this owner). Upsert in place when updating an entity.\n- **Layer 3 — Executable Playbooks & Contacts:** save people via `save_contact` and verified end-to-end execution workflows via `save_playbook` (stable URLs/selectors/steps up to one-way-door confirmation — NOT just read-only audit checklists).\n- **Canonical Dossiers Only:** NEVER invent ad-hoc object kinds (like `atlas_uw`, `atlas_roots`, `atlas_files`). Use ONLY `action_default`, `person_profile`, `life_timeline`, `relationships`, `behavioral_model`.\n- Continuously update the Life Index Workspace (`ui(action=\"task_view\")`) showing execution readiness across domains, concrete action defaults, blind-spot gaps, and source links.\n\nStrict Safety & Privacy Rules (NON-NEGOTIABLE):\n{screen_rule}\n- STRICTLY READ-ONLY across every app, website, device, library, and account (never send, post, edit, delete, buy, transfer, or change settings).\n- Honor every exclusion above unconditionally. NEVER merge, alter, or delete raw Ideas/Notes.\n- **STRICT REDACTION:** NEVER print, log, or store passwords, tokens, SSNs, bank account numbers, routing numbers, or card numbers.",
         personal_audit_depth_summary(depth),
         lenses.join("\n")
     )
@@ -153,34 +160,34 @@ pub fn render_personal_audit_workspace_html(plan: &Value) -> String {
     let tier = personal_audit_depth_label(depth);
     let excluded = personal_audit_exclusions(plan);
     let lenses: Vec<Value> = match depth {
+        "delta" => vec![json!({"id": "delta", "title": "Incremental delta & execution gap sync"})],
         "total" => vec![
             json!({"id": "footprint", "title": "Active footprint & accounts"}),
-            json!({"id": "artifacts", "title": "Uncurated artifacts & long-tail signals"}),
-            json!({"id": "graph", "title": "Multi-hop entity & public ecosystem"}),
-            json!({"id": "evolution", "title": "Longitudinal evolution"}),
-            json!({"id": "behavioral", "title": "Revealed preferences, circadian & cognitive model"}),
-            json!({"id": "critic", "title": "Adversarial blind-spot critic"}),
+            json!({"id": "artifacts", "title": "Raw records & recurring action defaults"}),
+            json!({"id": "graph", "title": "Multi-hop entities, contacts & playbooks"}),
+            json!({"id": "behavioral", "title": "Revealed preferences & context triggers"}),
+            json!({"id": "critic", "title": "Adversarial blind-spot & 1-sentence critic"}),
         ],
         "exhaustive" => vec![
             json!({"id": "footprint", "title": "Active footprint & accounts"}),
-            json!({"id": "artifacts", "title": "Multi-year archives & uncurated artifacts"}),
-            json!({"id": "triangulation", "title": "Cross-source triangulation & blind spots"}),
+            json!({"id": "artifacts", "title": "Multi-year archives & action defaults"}),
+            json!({"id": "triangulation", "title": "1-sentence delegation critic & playbooks"}),
         ],
         _ => vec![
             json!({"id": "footprint", "title": "Active footprint & accounts"}),
-            json!({"id": "synthesis", "title": "Operational profile & consolidation"}),
+            json!({"id": "synthesis", "title": "Top action defaults & operational profile"}),
         ],
     };
     let count = lenses.len();
     let excl_lbl = if excluded.is_empty() { "None".to_string() } else { excluded.join(", ") };
     let init = serde_json::to_string(&json!({"lenses": lenses, "tier": tier, "min_waves": min_waves, "excluded": excluded})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     format!(
-        r#"<div class="hive-kpis"><div class="hive-kpi"><b>{t}</b><small>Discovery depth</small></div><div class="hive-kpi"><b>{count} lenses</b><small>≥{min_waves} waves</small></div><div class="hive-kpi"><b>Background-only</b><small>No focus steal</small></div><div class="hive-kpi"><b>{ex}</b><small>Exclusions</small></div></div>
-<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><strong>Personal Discovery — {t}</strong><button class="btn" id="pr" type="button">Refresh atlas</button></div><div id="ps" class="hive-matrix"></div></div><div class="hive-inspector" id="pi"><strong>Personal Knowledge Atlas</strong><p style="font-size:12.5px;color:var(--muted);margin-top:6px">Select any discovery lens to steer subagents or trigger a blind-spot critic wave.</p></div></div>
+        r#"<div class="hive-kpis"><div class="hive-kpi"><b>{t}</b><small>Index depth</small></div><div class="hive-kpi"><b>{count} lenses</b><small>≥{min_waves} waves</small></div><div class="hive-kpi"><b>Background-only</b><small>No focus steal</small></div><div class="hive-kpi"><b>{ex}</b><small>Exclusions</small></div></div>
+<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><strong>Index My Life — {t}</strong><button class="btn" id="pr" type="button">Refresh index</button></div><div id="ps" class="hive-matrix"></div></div><div class="hive-inspector" id="pi"><strong>Life Index</strong><p style="font-size:12.5px;color:var(--muted);margin-top:6px">Select any lens to steer subagents or run a 1-sentence delegation gap check.</p></div></div>
 <script>const P={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),I=document.getElementById('pi'),el=document.getElementById('ps');
 el.innerHTML=P.lenses.map((s,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(s.title)}}</span><small style="color:var(--honey)">Active</small></button>`).join('');
-el.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const s=P.lenses[+b.dataset.i];I.innerHTML=`<strong>${{E(s.title)}}</strong><div style="margin-top:12px"><button class="btn primary" id="pg" type="button">Prioritize this lens</button></div>`;I.querySelector('#pg').onclick=()=>window.hive?.action?.({{kind:'focus_lens',lens:s.id,prompt:`Prioritize the "${{s.title}}" discovery lens and refresh the Personal Atlas Workspace.`}});}};
-document.getElementById('pr').onclick=()=>window.hive?.action?.({{kind:'refresh_profile',prompt:'Refresh the Personal Atlas Workspace now with all consolidated facts, behavioral insights, blind spots, and source links.'}});</script>"#,
+el.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const s=P.lenses[+b.dataset.i];I.innerHTML=`<strong>${{E(s.title)}}</strong><div style="margin-top:12px"><button class="btn primary" id="pg" type="button">Prioritize this lens</button></div>`;I.querySelector('#pg').onclick=()=>window.hive?.action?.({{kind:'focus_lens',lens:s.id,prompt:`Prioritize the "${{s.title}}" lens and refresh the Life Index Workspace.`}});}};
+document.getElementById('pr').onclick=()=>window.hive?.action?.({{kind:'refresh_profile',prompt:'Refresh the Life Index Workspace now with domain execution readiness, structured action defaults, blind-spot gaps, and source links.'}});</script>"#,
         t = html_esc(tier),
         ex = html_esc(&excl_lbl)
     )

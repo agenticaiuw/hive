@@ -12,34 +12,13 @@ use std::time::Duration;
 
 fn auto_update_clis(state: &Path) {
     let stamp = state.join("cli-update.stamp");
-    let recent = stamp
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|e| e < Duration::from_secs(12 * 3600));
-    if recent {
-        return;
-    }
+    if stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(12 * 3600)) { return; }
     let _ = std::fs::write(&stamp, now().to_string());
     let mut args = vec!["install", "-g", "@anthropic-ai/claude-code@latest", "@openai/codex@latest"];
-    if Path::new("/root/.local/lib/node_modules").is_dir() {
-        args.splice(1..1, ["--prefix", "/root/.local"]);
-    }
-    let _ = Command::new("npm")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    for (bin, arg) in [("claude", "update"), ("agy", "update")] {
-        let _ = Command::new(bin)
-            .arg(arg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    if Path::new("/root/.local/lib/node_modules").is_dir() { args.splice(1..1, ["--prefix", "/root/.local"]); }
+    let run = |bin: &str, a: &[&str]| { let _ = Command::new(bin).args(a).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); };
+    run("npm", &args);
+    for (bin, arg) in [("claude", "update"), ("agy", "update")] { run(bin, &[arg]); }
     crate::setup::update_managed_clis(state);
 }
 
@@ -73,11 +52,12 @@ impl Hive {
                 loop {
                     std::thread::sleep(Duration::from_secs(30));
                     if me.is_stub() { continue; }
-                    let pending = me.db.get("select count(*) as n from objects where kind='hive_event' and status='open'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+                    let pending = me.db.get("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                     if pending >= 3 || (pending > 0 && last_run.elapsed() >= Duration::from_secs(90)) || last_run.elapsed() >= Duration::from_secs(6 * 3600) {
                         let _ = crate::db::manager::run_manager_cycle(&me);
                         last_run = std::time::Instant::now();
                     }
+                    let _ = me.maybe_run_continuous_index();
                 }
             });
         }
@@ -568,6 +548,7 @@ impl Hive {
             if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
             if b["personal_audit"]["allow_screen"].as_bool() == Some(true) { p["allow_screen"] = json!(true); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
+            if let Some(ms) = b["personal_audit"]["since_ms"].as_i64().filter(|&x| x > 0) { p["since_ms"] = json!(ms); }
             p["depth"] = json!(depth);
             Some(p)
         } else if b["personal_audit"].as_bool() == Some(true) {
@@ -623,7 +604,18 @@ impl Hive {
         let delay_msg = (delay_mins > 0).then(|| format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)"));
         let tid = self.add_task(rid, &json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": if delay_mins > 0 { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()}));
         if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
-        else if let Some(ref pa) = pa_plan { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa); }
+        else if let Some(ref pa) = pa_plan {
+            let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa);
+            let mut patch = json!({"last_run_at": now()});
+            if pa_depth != "delta" {
+                patch["enabled"] = json!(b["personal_audit"]["continuous"].as_bool().unwrap_or(true));
+                patch["exclude"] = json!(pa_exclude);
+                if !provider.is_empty() { patch["provider"] = json!(provider); }
+                if !model.is_empty() { patch["model"] = json!(model); }
+                if !effort.is_empty() { patch["effort"] = json!(effort); }
+            }
+            let _ = crate::db::manager::save_index_life_config(self, &patch);
+        }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(msg) = delay_msg {
             self.log(0, tid, 0, "hive", &msg);
@@ -641,6 +633,31 @@ impl Hive {
         let me = self.clone();
         std::thread::spawn(move || me.start_agent(tid));
         Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "delay_minutes": 0}))
+    }
+
+    /// Loop 2 of the always-on engine: quietly launch a rate-limited incremental `Index My Life`
+    /// delta sweep when continuous sync is enabled, a device is online, no index session is running,
+    /// and either the interval elapsed or the Ambient Manager flagged an `index_gap` (min 4h cooldown).
+    pub fn maybe_run_continuous_index(self: &Arc<Self>) -> Option<i64> {
+        let cfg = crate::db::manager::index_life_config(self);
+        if cfg["enabled"] != true { return None; }
+        let busy = self.db.get("select 1 from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' limit 1", &[]).is_some();
+        if busy { return None; }
+        let ts = now();
+        if self.db.get("select 1 from nodes where kind in ('browser','mac','windows','phone') and seen>=? limit 1", args!(ts - 600_000)).is_none() { return None; }
+        let last = cfg["last_run_at"].as_i64().unwrap_or(0);
+        let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(4, 168) * 3_600_000;
+        let elapsed = ts.saturating_sub(last);
+        let gaps = self.db.all("select id, scope, json_extract(data_json,'$.summary') as summary from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' order by id desc limit 5", &[]);
+        if elapsed < interval_ms && (gaps.is_empty() || elapsed < 4 * 3_600_000) { return None; }
+        let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
+        let started = self.start_direct_session(&json!({
+            "title": "Index My Life (Delta Sync)", "node": "continuous",
+            "provider": s(&cfg["provider"]), "model": s(&cfg["model"]), "effort": s(&cfg["effort"]),
+            "personal_audit": {"depth": "delta", "since_ms": last, "exclude": cfg["exclude"], "focus": focus}
+        })).ok()?;
+        for g in &gaps { self.db.run("update objects set status='done', updated=? where id=?", args!(ts, g["id"].clone())); }
+        started["id"].as_i64()
     }
 
     fn agent_for_session(&self, name: &str, task: i64) -> i64 {

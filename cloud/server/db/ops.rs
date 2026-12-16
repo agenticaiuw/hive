@@ -1098,6 +1098,7 @@ fn object_summary(kind: &str, d: &Value) -> String {
         let last = d["events"].as_array().and_then(|a| a.last()).and_then(|x| x["event"].as_str()).map(hu).unwrap_or_default();
         return if last.is_empty() { format!("{n} activity events") } else { format!("{n} activity events · Latest: {last}") };
     }
+    if kind == "action_default" { return crate::memory::action_default_summary(d); }
     if kind == "intent_audit" {
         if let Some(m) = d["counts"].as_object().filter(|m| !m.is_empty()) {
             return m.iter().filter_map(|(k, v)| v.as_i64().map(|n| format!("{n} {}", hu(k)))).collect::<Vec<_>>().join(" · ");
@@ -1204,7 +1205,7 @@ pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &
 
 pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
     hive.db.all(
-        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow','clarification_trajectory') group by kind order by updated desc limit 50",
+        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow','clarification_trajectory','index_life_config') group by kind order by updated desc limit 50",
         &[],
     )
 }

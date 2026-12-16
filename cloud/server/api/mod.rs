@@ -794,6 +794,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::db::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
         ("POST", ["api", "memory", "backfill"]) => { let r = crate::memory::backfill_origins(&hive.db); hive.bump(); Res::json(&r) }
+        ("GET", ["api", "index-life", "config"]) => Res::json(&crate::db::manager::index_life_config(hive)),
+        ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
         ("POST", ["api", "life", "sync"]) => {
             let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
             if kind == "calendar_sync" {

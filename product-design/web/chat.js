@@ -69,9 +69,9 @@ export const LEARN_EXCLUSIONS = [
   { id: 'public_web', title: 'Public web' },
 ];
 export const LEARN_DEPTH_SUMMARY = {
-  thorough: 'Active apps, accounts, recent work, and commitments right now.',
-  exhaustive: 'Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint.',
-  total: 'Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves.',
+  thorough: 'Active apps, accounts, recent work, commitments, and top recurring defaults right now.',
+  exhaustive: 'Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts.',
+  total: 'Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history.',
 };
 
 export const KB_DOMAINS = [
@@ -115,8 +115,9 @@ export function personalAuditCardHtml(open, excluded, focus, depth, esc, ai = {}
       + (models.length ? `<select aria-label="Model" onchange="setLearnAi('model',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${models.map(m => `<option value="${esc(m)}"${m === curM ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>` : '')
       + `<select aria-label="Effort" onchange="setLearnAi('effort',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${effOpts}</select></div>`
     : '';
+  const syncOn = ai.continuous !== false;
   const goLbl = d === 'total' ? 'Start (~3–6 hr)' : d === 'exhaustive' ? 'Start (~1–2 hr)' : 'Start (~20 min)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Learn About Me</b><button type="button" class="x end" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -228,7 +229,7 @@ export function normalizeMemoryFacts(mem) {
 export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
-  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Learn About Me</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc, learnAi)}`;
+  const topBar = `<div class="rules-bar">${tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('all')">← Knowledge Base</button>` : ''}<label class="rules-find" style="flex:1;max-width:340px"><input id="kb-find" type="search" value="${esc(query || '')}" placeholder="Search Knowledge Base…" aria-label="Search Knowledge Base" oninput="setKbQuery(this.value)"></label><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
@@ -263,7 +264,7 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, open
     const kindCards = (kinds || []).map(k => {
       const first = objects.find(o => o.kind === k.kind);
       const prev = first ? String(first.kind === 'transcript' ? (first.data?.text || '') : (first.title || first.summary || '')).trim().slice(0, 90) : '';
-      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">${esc(prev)}</p>` : ''}</button>`;
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind === 'action_default' ? 'Action Defaults' : k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">${esc(prev)}</p>` : ''}</button>`;
     }).join('');
     return topBar
       + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
@@ -276,5 +277,5 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, open
   }
   const dom = KB_DOMAINS.find(d => d.id === tab);
   const rows = facts.filter(f => f.domain === tab || f.section === tab);
-  return topBar + `<div class="label">${esc(dom?.title || tab)}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Learn About Me to populate it.</div>');
+  return topBar + `<div class="label">${esc(dom?.title || tab)}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
 }

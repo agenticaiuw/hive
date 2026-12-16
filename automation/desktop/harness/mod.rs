@@ -745,9 +745,9 @@ pub mod hook {
     fn recall_memory(hive: Hive, seen: &mut SeenCache, session: &str, prompt: &str) -> String {
         let q: String = prompt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|w| w.len() >= 2).take(10).collect::<Vec<_>>().join(" ");
         if q.len() < 3 { return String::new(); }
-        let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=3", urlencode(&q)), None) else { return String::new() };
+        let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=4", urlencode(&q)), None) else { return String::new() };
         let (mut lines, mut used, mut mids) = (Vec::new(), 0usize, Vec::new());
-        for m in res["results"].as_array().into_iter().flatten().take(3) {
+        for m in res["results"].as_array().into_iter().flatten().take(4) {
             let tier = m["tier"].as_str().unwrap_or("");
             if tier == "playbook" && m["stale"].as_bool() == Some(true) { continue; }
             let mid = m["id"].as_i64().unwrap_or(0);
@@ -774,9 +774,9 @@ pub mod hook {
                 }
             };
             if !session.is_empty() && seen.mark_once(&format!("mem:{session}:{tag}")) { continue; }
-            let capped = if used == 0 && line.chars().count() > 400 { line.chars().take(399).collect::<String>() + "…" } else { line };
+            let capped = if used == 0 && line.chars().count() > 560 { line.chars().take(559).collect::<String>() + "…" } else { line };
             let clen = capped.chars().count();
-            if used + clen + usize::from(!lines.is_empty()) > 400 { break; }
+            if used + clen + usize::from(!lines.is_empty()) > 560 { break; }
             used += clen + usize::from(!lines.is_empty());
             if mid > 0 { mids.push(mid); }
             lines.push(capped);

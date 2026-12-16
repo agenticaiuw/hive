@@ -192,7 +192,7 @@ impl Hive {
         if ss_count > 0 {
             t += &format!("\nAnchored session constraints (`session_state`):\n{ss_text}");
         }
-        let p_mem = crate::memory::search(&self.db, &format!("{} {} {}", s(&req["text"]), s(&ctx["project"]), s(&ctx["folder"])), "", 3);
+        let p_mem = crate::memory::search(&self.db, &format!("{} {} {}", s(&req["text"]), s(&ctx["project"]), s(&ctx["folder"])), "", 5);
         if !p_mem.is_empty() {
             t += "\nRelevant memory:\n";
             for m in &p_mem {

@@ -845,7 +845,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let fp = Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --force origin main"}));
     assert!(fp.as_ref().is_some_and(|(a, _)| *a == "destructive_shell"), "got: {fp:?}");
 
-    // "Learn About Me" personal audit auto-attaches paired browser/desktop/phone nodes and publishes an immediate Workspace.
+    // "Index My Life" auto-attaches paired browser/desktop/phone nodes, publishes an immediate Workspace, and configures continuous delta sync.
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
     }
@@ -853,11 +853,23 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let parow = hive.db.get("select nodes, quote, effort, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
     let panodes = s(&parow["nodes"]);
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("Deep (~3–6 hr)") && !s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("NEVER limit yourself to a preset checklist") && s(&parow["quote"]).contains("Adversarial Blind-Spot Critic") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
-    assert!(s(&parow["view_html"]).contains("Deep (~3–6 hr)") && s(&parow["view_html"]).contains("Adversarial blind-spot critic") && parow["view_rev"].as_i64() == Some(1));
-    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Learn About Me depths must run in /goal mode");
+    assert!(s(&parow["quote"]).contains("Index My Life") && s(&parow["quote"]).contains("Deep (~3–6 hr)") && !s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("NEVER limit yourself to a preset checklist") && s(&parow["quote"]).contains("action_default") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["view_html"]).contains("Deep (~3–6 hr)") && s(&parow["view_html"]).contains("1-sentence critic") && parow["view_rev"].as_i64() == Some(1));
+    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Index My Life depths must run in /goal mode");
     let pa_broad = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
     assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad depth must also run in /goal mode");
+    // Continuous Loop 2: blocked while an Index My Life session is active, and runs a delta sweep once idle + gap/interval due.
+    assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
+    hive.db.run("update tasks set status='done' where id in (?,?)", args!(pa["id"].clone(), pa_broad["id"].clone()));
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 3_600_000})).unwrap();
+    assert!(hive.maybe_run_continuous_index().is_none(), "must wait for 24h interval when no gap");
+    crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
+    let delta_tid = hive.maybe_run_continuous_index().expect("gap event past 4h cooldown must spawn delta sync");
+    assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Delta (~5 min)"));
+    hive.db.run("update tasks set status='done' where id=?", args!(delta_tid));
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();
+    hive.db.run("update nodes set seen=0", &[]);
+    assert!(hive.maybe_run_continuous_index().is_none(), "must not spawn delta sync when all devices are offline");
     // Normal direct sessions also inherit connected device kinds (browser/mac/phone) by default so agents can open & use apps out of the box.
     let ds = hive.start_direct_session(&json!({"prompt": "Check LINE and Safari"})).unwrap();
     let dsnodes = s(&hive.db.get("select nodes from tasks where id=?", args!(ds["id"].clone())).unwrap()["nodes"]);

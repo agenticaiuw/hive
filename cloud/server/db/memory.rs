@@ -629,27 +629,60 @@ pub fn format_playbooks_hint(rows: &[Value]) -> String {
     short(out.trim_end(), 1000)
 }
 
+pub fn action_default_summary(d: &Value) -> String {
+    let val = |k: &str| match &d[k] {
+        Value::String(t) => t.trim().to_string(),
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::trim)).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "),
+        Value::Object(m) if !m.is_empty() => short(&d[k].to_string(), 140),
+        _ => String::new(),
+    };
+    let mut parts: Vec<String> = ["entity", "platform", "items_or_params", "items", "modifiers", "summary"]
+        .into_iter().map(val).filter(|x| !x.is_empty()).collect();
+    if let Some(n) = d["evidence_count"].as_i64().filter(|&n| n > 0) { parts.push(format!("{n}×")); }
+    if parts.is_empty() { short(&d.to_string(), 200) } else { short(&parts.join(" · "), 220) }
+}
+
 pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
     let (limit, tier, fq) = (limit.clamp(1, 25), tier.trim().to_ascii_lowercase(), fts_query(query, false));
     if fq.is_empty() {
         return vec![];
     }
     let scan = (limit * 3).min(100);
-    let hits = if tier.is_empty() {
-        db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? order by score limit ?", args!(fq, scan))
+    let mut scored: Vec<(f64, Value)> = if tier == "action_default" {
+        Vec::new()
     } else {
-        db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? and tier=? order by score limit ?", args!(fq, tier, scan))
+        let hits = if tier.is_empty() {
+            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? order by score limit ?", args!(fq.clone(), scan))
+        } else {
+            db.all("select tier, ref_id, key_or_host, body, bm25(memory_fts) as score from memory_fts where memory_fts match ? and tier=? order by score limit ?", args!(fq.clone(), tier.clone(), scan))
+        };
+        hits.into_iter().filter_map(|h| {
+            let (rid, bm25) = (s(&h["ref_id"]), h["score"].as_f64().unwrap_or(0.0));
+            let row = match s(&h["tier"]).as_str() {
+                "profile" => db.get("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(rid)).map(|r| { let mut p = profile_json(&r); p["tier"] = json!("profile"); p }),
+                "contact" => db.get("select * from memory where id=? and tier='contact' and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0))).map(|r| { let mut c = contact_json(&r); c["tier"] = json!("contact"); c }),
+                "playbook" => db.get("select * from memory where id=? and tier='playbook' and fails < ? and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0), STALE_FAILS)).map(|r| { let mut p = playbook_json(&r); p["tier"] = json!("playbook"); p }),
+                _ => None,
+            }?;
+            Some((bm25 - row["utility"].as_f64().unwrap_or(0.2) * 1.2 - row["retrievability"].as_f64().unwrap_or(0.5) * 0.4, row))
+        }).collect()
     };
-    let mut scored: Vec<(f64, Value)> = hits.into_iter().filter_map(|h| {
-        let (rid, bm25) = (s(&h["ref_id"]), h["score"].as_f64().unwrap_or(0.0));
-        let row = match s(&h["tier"]).as_str() {
-            "profile" => db.get("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(rid)).map(|r| { let mut p = profile_json(&r); p["tier"] = json!("profile"); p }),
-            "contact" => db.get("select * from memory where id=? and tier='contact' and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0))).map(|r| { let mut c = contact_json(&r); c["tier"] = json!("contact"); c }),
-            "playbook" => db.get("select * from memory where id=? and tier='playbook' and fails < ? and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0), STALE_FAILS)).map(|r| { let mut p = playbook_json(&r); p["tier"] = json!("playbook"); p }),
-            _ => None,
-        }?;
-        Some((bm25 - row["utility"].as_f64().unwrap_or(0.2) * 1.2 - row["retrievability"].as_f64().unwrap_or(0.5) * 0.4, row))
-    }).collect();
+    if tier.is_empty() || tier == "action_default" {
+        let ofq = fts_query(query, true);
+        if !ofq.is_empty() {
+            for o in db.all("select o.id, o.scope, o.title, o.data_json, o.updated, bm25(objects_fts) as score from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and o.kind='action_default' and o.status not in ('deleted','archived') order by score, o.updated desc limit ?2", args!(ofq, scan)) {
+                let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or_else(|_| json!({}));
+                let (sc, title, sum) = (s(&o["scope"]), s(&o["title"]), action_default_summary(&data));
+                let tag = if sc.is_empty() { "general" } else { sc.as_str() };
+                let ev_boost = (data["evidence_count"].as_i64().unwrap_or(1).clamp(1, 20) as f64) * 0.05 + 0.35;
+                scored.push((o["score"].as_f64().unwrap_or(0.0) - ev_boost, json!({
+                    "tier": "action_default", "object_id": o["id"], "scope": sc, "title": title, "value": sum,
+                    "text": format!("[default:{tag}] {title}: {sum}"), "data": data, "updated": o["updated"],
+                    "origin": data.get("_origin").cloned().unwrap_or(Value::Null)
+                })));
+            }
+        }
+    }
     scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.into_iter().take(limit as usize).map(|(_, v)| v).collect()
 }

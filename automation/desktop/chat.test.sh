@@ -223,5 +223,5 @@ struct ChatTests {
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must use single-window Window scene, never WindowGroup" >&2; exit 1; }
-grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Learn About Me must use time estimates without 100x/10,000x or boilerplate KB subtitles" >&2; exit 1; }
+grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Index My Life must use time estimates without 100x/10,000x or boilerplate KB subtitles" >&2; exit 1; }
 "$testdir/chat-tests"

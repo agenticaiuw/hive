@@ -42,6 +42,7 @@ pub(super) fn format_memory_hit(m: &Value) -> String {
         "profile" => format!("- {mid}[{}] {}: {}\n", { let c = s(&m["category"]); if c.is_empty() { "profile".into() } else { c } }, s(&m["key"]), short(&s(&m["value"]), 200)),
         "contact" => format!("- {mid}[contact] {} ({}, {}): {}\n", s(&m["name"]), s(&m["relation"]), s(&m["email"]), short(&s(&m["notes"]), 160)),
         "playbook" => format!("- {mid}[playbook] {} ({}): {}\n", s(&m["host"]), s(&m["title"]), short(&s(&m["steps"]), 200)),
+        "action_default" => format!("- [default:{}] {}: {}\n", { let sc = s(&m["scope"]); if sc.is_empty() { "general".into() } else { sc } }, s(&m["title"]), short(&s(&m["value"]), 220)),
         _ => String::new(),
     }
 }
@@ -143,7 +144,7 @@ impl Hive {
         if !rules.is_empty() {
             t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
-        let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
+        let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 5);
         let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
         if !mem_hits.is_empty() {
             crate::memory::record_exposures(&self.db, &mids);

@@ -1404,7 +1404,10 @@ mod tests {
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
         let pa = personal_audit_plan_for("total");
         let pap = personal_audit_prompt(&pa);
-        assert!(pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("ZERO SCREEN TAKEOVER") && pap.contains("NEVER invent ad-hoc object kinds") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Deep (~3–6 hr)") && pap.contains("Adversarial Blind-Spot Critic") && pap.contains("Uncurated Cognitive Artifacts") && pap.contains("STRICT REDACTION") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Background-only"));
+        assert!(pap.contains("Index My Life") && pap.contains("action_default") && pap.contains("1-Sentence Delegation") && pap.contains("save_playbook") && pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("ZERO SCREEN TAKEOVER") && pap.contains("NEVER invent ad-hoc object kinds") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Deep (~3–6 hr)") && pap.contains("Adversarial Blind-Spot") && pap.contains("STRICT REDACTION") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Index My Life"));
+        let pa_delta = json!({"depth": "delta", "since_ms": 1700000000000i64, "focus": "dining: missing usual order"});
+        let pap_delta = personal_audit_prompt(&pa_delta);
+        assert!(pap_delta.contains("Delta (~5 min)") && pap_delta.contains("1700000000000ms") && pap_delta.contains("dining: missing usual order") && eval_personal_audit_depth_gap("delta", 0, 20, &[]).is_none());
         assert_eq!(extract_memory_citations("Used [M14] and [m3] ([M14])"), vec![14, 3]);
         assert!(is_negative_guardrail("Never force-push main") && is_negative_guardrail("Do not use paid API keys") && !is_negative_guardrail("Prefer Safari as main browser"));
         let pa_excl = json!({"depth": "total", "exclude": ["photos", "public_web"]});
@@ -1416,6 +1419,7 @@ mod tests {
         assert_eq!(personal_audit_depth_id("quick"), "thorough");
         assert_eq!(personal_audit_depth_id("standard"), "thorough");
         assert_eq!(personal_audit_depth_id("deep"), "total");
+        assert_eq!(personal_audit_depth_id("incremental"), "delta");
         assert!(eval_personal_audit_depth_gap("total", 0, 20, &["photos".into()]).is_some());
         assert!(eval_personal_audit_depth_gap("total", 7, 350, &[]).is_none());
         assert!(eval_personal_audit_depth_gap("thorough", 1, 60, &[]).is_none());

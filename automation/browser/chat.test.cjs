@@ -41,15 +41,15 @@ test('file selection, drop, paste and removal share an upload queue that survive
   } finally { global.document = priorDocument; global.FileReader = priorReader; }
 });
 
-test('Learn About Me decouples algorithmic depth from opt-out exclusions with zero boilerplate subtitles', async () => {
+test('Index My Life decouples algorithmic depth from opt-out exclusions with continuous sync and zero boilerplate subtitles', async () => {
   const { LEARN_EXCLUSIONS, LEARN_DEPTH_SUMMARY, personalAuditCardHtml } = await load();
   const esc = s => String(s || '');
   assert.equal(LEARN_EXCLUSIONS.length, 4);
   const htmlBroad = personalAuditCardHtml(true, [], '', 'thorough', esc);
-  assert.ok(htmlBroad.includes('Broad (~20 min)') && htmlBroad.includes('Thorough (~1–2 hr)') && htmlBroad.includes('Deep (~3–6 hr)'));
+  assert.ok(htmlBroad.includes('Index My Life') && htmlBroad.includes('Continuous sync: On') && htmlBroad.includes('Broad (~20 min)') && htmlBroad.includes('Thorough (~1–2 hr)') && htmlBroad.includes('Deep (~3–6 hr)'));
   assert.ok(htmlBroad.includes(LEARN_DEPTH_SUMMARY.thorough) && !htmlBroad.includes('100×') && !htmlBroad.includes('Sensitive'));
-  const htmlDeep = personalAuditCardHtml(true, ['finances'], '', 'total', esc);
-  assert.ok(htmlDeep.includes(LEARN_DEPTH_SUMMARY.total) && htmlDeep.includes('blind-spot') && htmlDeep.includes('Exclude:') && htmlDeep.includes('Start (~3–6 hr)'));
+  const htmlDeep = personalAuditCardHtml(true, ['finances'], '', 'total', esc, { continuous: false });
+  assert.ok(htmlDeep.includes(LEARN_DEPTH_SUMMARY.total) && htmlDeep.includes('1-sentence delegation') && htmlDeep.includes('Continuous sync: Off') && htmlDeep.includes('Exclude:') && htmlDeep.includes('Start (~3–6 hr)'));
   assert.ok(htmlDeep.includes('Focus or extra exclusions…'));
 });
 

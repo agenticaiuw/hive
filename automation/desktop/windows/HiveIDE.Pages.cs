@@ -113,9 +113,9 @@ public sealed partial class MainWindow {
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ];
     private string LearnDepthSummary => _learnDepth switch {
-        "total" => "Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves.",
-        "exhaustive" => "Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint.",
-        _ => "Active apps, accounts, recent work, and commitments right now.",
+        "total" => "Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history.",
+        "exhaustive" => "Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts.",
+        _ => "Active apps, accounts, recent work, commitments, and top recurring defaults right now.",
     };
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
@@ -127,12 +127,13 @@ public sealed partial class MainWindow {
     private async Task StartPersonalAuditAsync() {
         var excl = new JsonArray();
         foreach (var ex in _learnExclude.OrderBy(x => x, StringComparer.Ordinal)) excl.Add(ex);
-        var body = new JsonObject { ["title"] = "Learn About Me", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim() } };
+        var syncOn = _kbHealth?["index_life"]?["enabled"]?.GetValue<bool>() ?? true;
+        var body = new JsonObject { ["title"] = "Index My Life", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim(), ["continuous"] = syncOn } };
         var prov = ActiveLearnProvider;
         if (prov.Length > 0) body["provider"] = prov;
         if (_learnEffort.Length > 0 && _learnEffort != "default") body["effort"] = _learnEffort;
         if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
-            _showLearn = false; _learnFocus = ""; SetStatus("Started Learn About Me audit"); await RefreshStateAsync(); await OpenTaskAsync(tid);
+            _showLearn = false; _learnFocus = ""; SetStatus("Started Index My Life"); await RefreshStateAsync(); await OpenTaskAsync(tid);
         }
     }
     private static Border StatusChip(string status) => status switch {
@@ -797,7 +798,7 @@ public sealed partial class MainWindow {
                 ("vault", "Saved Logins"),
             };
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
-            AddDock(bar, Dock.Right, Pill("Learn About Me", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
+            AddDock(bar, Dock.Right, Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
             var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
             if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
             var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
@@ -806,7 +807,12 @@ public sealed partial class MainWindow {
             if (_showManager) _pageStack.Children.Add(ManagerPanel());
             if (_showLearn) {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
-                box.Children.Add(DockPair(Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }), Dock.Right, Lbl("Learn About Me", Fg, 15, true)));
+                var syncOn = _kbHealth?["index_life"]?["enabled"]?.GetValue<bool>() ?? true;
+                var hdrRight = Row(0, 0, 0, 0);
+                var syncBtn = Plain(Lbl(syncOn ? "Continuous sync: On" : "Continuous sync: Off", syncOn ? Good : Muted, 11.5, syncOn), async () => { await ApiAsync("POST", "/api/index-life/config", new JsonObject { ["enabled"] = !syncOn }); await RefreshStateAsync(); }, () => syncOn, new(9, 4, 9, 4), 12);
+                syncBtn.Margin = new(0, 0, 8, 0);
+                AddChildren(hdrRight, syncBtn, Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
+                box.Children.Add(DockPair(hdrRight, Dock.Right, Lbl("Index My Life", Fg, 15, true)));
                 var drow = Row(0, 6, 0, 8);
                 foreach (var (did, dlbl) in new[] { ("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)") }) {
                     var on = _learnDepth == did;
@@ -917,7 +923,7 @@ public sealed partial class MainWindow {
                         var kgrid = new WrapPanel { Margin = new(0, 4, 0, 8) };
                         foreach (var kc in _objectKinds) {
                             var inner = new StackPanel { Margin = new(14, 10, 14, 10), Width = 290 };
-                            inner.Children.Add(DockPair(Chip(kc.Count.ToString(), Muted, HoverBg), Dock.Right, Lbl(kc.Kind.Replace('_', ' '), Fg, 13.5, true)));
+                            inner.Children.Add(DockPair(Chip(kc.Count.ToString(), Muted, HoverBg), Dock.Right, Lbl(kc.Kind == "action_default" ? "Action Defaults" : kc.Kind.Replace('_', ' '), Fg, 13.5, true)));
                             var first = _objects.FirstOrDefault(o => o.Kind == kc.Kind);
                             var prev = first == null ? "" : (first.Kind == "transcript" ? first.Text : (first.Title.Length > 0 ? first.Title : first.Summary)).Trim();
                             if (prev.Length > 0) inner.Children.Add(new TextBlock { Text = prev.Length > 90 ? prev[..90] + "…" : prev, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) });
@@ -1001,7 +1007,7 @@ public sealed partial class MainWindow {
                     var dom = domains.FirstOrDefault(d => d.Item1 == _dataTab);
                     var facts = _facts.Where(f => FactDomain(f) == _dataTab).ToList();
                     kbBody.Children.Add(Section(dom.Item2 ?? _dataTab, facts.Count));
-                    if (facts.Count == 0) kbBody.Children.Add(Lbl("No entries in this category yet. Click Learn About Me to populate it.", Faint, 13, m: new(4, 12, 0, 0)));
+                    if (facts.Count == 0) kbBody.Children.Add(Lbl("No entries in this category yet. Click Index My Life to populate it.", Faint, 13, m: new(4, 12, 0, 0)));
                     else addFactRows(facts);
                 }
             }

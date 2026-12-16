@@ -571,9 +571,9 @@ struct KnowledgePage: View {
     ]
     private var learnDepthSummary: String {
         switch learnDepth {
-        case "total": return "Recursive multi-hop discovery across your full history, behavioral & cognitive patterns, public ecosystem, and adversarial blind-spot waves."
-        case "exhaustive": return "Multi-year cross-source triangulation across devices, accounts, uncurated artifacts, and public footprint."
-        default: return "Active apps, accounts, recent work, and commitments right now."
+        case "total": return "Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history."
+        case "exhaustive": return "Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts."
+        default: return "Active apps, accounts, recent work, commitments, and top recurring defaults right now."
         }
     }
     @State private var showAddLogin = false
@@ -667,16 +667,23 @@ struct KnowledgePage: View {
                 let decCount = s.knowledgeHealth?.decisions.count ?? 0
                 Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 Button { showLearn.toggle() } label: {
-                    HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Learn About Me") }
-                }.buttonStyle(Pill(primary: true)).help("Launch agents to learn about you across your browser, projects, and calendar")
+                    HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Index My Life") }
+                }.buttonStyle(Pill(primary: true)).help("Index your recurring defaults, playbooks, and habits so agents can act from 1-sentence commands")
             }.padding(.bottom, 8)
             if showManager { KnowledgeManagerPanel(s: s) }
             if showLearn {
+                let syncOn = s.knowledgeHealth?.indexLifeEnabled ?? true
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Learn About Me").font(inter(15, .semibold))
+                            Text("Index My Life").font(inter(15, .semibold))
                             Spacer()
+                            Button { s.setIndexLifeContinuous(!syncOn) } label: {
+                                HStack(spacing: 5) {
+                                    Circle().fill(syncOn ? Ink.good : Ink.faint).frame(width: 6, height: 6)
+                                    Text(syncOn ? "Continuous sync: On" : "Continuous sync: Off").font(inter(11.5, .medium)).foregroundStyle(syncOn ? Ink.text : Ink.muted)
+                                }.padding(.horizontal, 9).frame(height: 24).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(syncOn ? Ink.good.opacity(0.45) : Ink.line))
+                            }.buttonStyle(HandPlain()).handCursor()
                             Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
                         HStack(spacing: 6) {
@@ -714,7 +721,7 @@ struct KnowledgePage: View {
                             let curEff = effList.contains(learnEffort) ? learnEffort : (effList.last ?? learnEffort)
                             Button(goLabel) {
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
+                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, continuous: syncOn, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
                             }.buttonStyle(Pill(primary: true))
                             Menu {
                                 Picker("AI", selection: Binding(get: { activeLearnProvider }, set: { v in learnProvider = v; learnModel = "" })) {
@@ -768,7 +775,7 @@ struct KnowledgePage: View {
                         ForEach(s.objectKinds) { kc in
                             let first = s.objects.first { $0.kind == kc.kind }
                             let prev = first.map { $0.kind == "transcript" ? String($0.text.prefix(90)) : ($0.title.isEmpty ? $0.summary : $0.title) } ?? ""
-                            categoryCard(id: "obj:\(kc.kind)", icon: kc.kind == "transcript" ? "waveform" : "doc.text", title: kc.kind.replacingOccurrences(of: "_", with: " ").capitalized, count: kc.count, preview: prev)
+                            categoryCard(id: "obj:\(kc.kind)", icon: kc.kind == "transcript" ? "waveform" : (kc.kind == "action_default" ? "bolt.fill" : "doc.text"), title: kc.kind == "action_default" ? "Action Defaults" : kc.kind.replacingOccurrences(of: "_", with: " ").capitalized, count: kc.count, preview: prev)
                         }
                     }
                 }

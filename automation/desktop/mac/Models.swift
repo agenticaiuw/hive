@@ -314,6 +314,7 @@ struct ArchivedItem: Identifiable, Equatable { var id: String { "\(kind):\(itemI
 struct ResearchBackingItem: Identifiable, Equatable { var id: String { area }; let area, summary: String; let sources: [String] }
 struct KnowledgeHealth: Equatable {
     let activeRules, archivedRules, activeMemories, archivedMemories: Int
+    let indexLifeEnabled: Bool
     let decisions: [ManagerDecision]; let archived: [ArchivedItem]; let research: [ResearchBackingItem]
     static func parse(_ d: [String: Any]) -> KnowledgeHealth {
         let rr = d["rules"] as? [String: Any] ?? [:], mm = d["memories"] as? [String: Any] ?? [:], arch = d["archived"] as? [String: Any] ?? [:]
@@ -327,7 +328,8 @@ struct KnowledgeHealth: Equatable {
         for m in (arch["memories"] as? [[String: Any]] ?? []).prefix(15) { let id = num(m, "id"); if id > 0 { items.append(ArchivedItem(kind: "memory", itemId: id, title: "\((m["key"] as? String ?? "").replacingOccurrences(of: "_", with: " ")): \(m["value"] as? String ?? "")")) } }
         for o in (arch["objects"] as? [[String: Any]] ?? []).prefix(10) { let id = num(o, "id"); if id > 0 { items.append(ArchivedItem(kind: "object", itemId: id, title: "\(o["kind"] as? String ?? "item"): \(o["title"] as? String ?? "#\(id)")")) } }
         let res = (d["research_backing"] as? [[String: Any]] ?? []).map { ResearchBackingItem(area: $0["area"] as? String ?? "", summary: $0["summary"] as? String ?? "", sources: $0["sources"] as? [String] ?? []) }
-        return KnowledgeHealth(activeRules: num(rr, "active"), archivedRules: num(rr, "archived"), activeMemories: num(mm, "active"), archivedMemories: num(mm, "archived"), decisions: decs, archived: items, research: res)
+        let ilOn = (d["index_life"] as? [String: Any])?["enabled"] as? Bool ?? false
+        return KnowledgeHealth(activeRules: num(rr, "active"), archivedRules: num(rr, "archived"), activeMemories: num(mm, "active"), archivedMemories: num(mm, "archived"), indexLifeEnabled: ilOn, decisions: decs, archived: items, research: res)
     }
 }
 struct SavedCredential: Identifiable, Equatable {
