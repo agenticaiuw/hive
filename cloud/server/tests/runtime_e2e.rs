@@ -106,11 +106,11 @@ fn real_subprocess_fail_closed_read_only_tier2_verifier_rejects_then_approves() 
     std::fs::create_dir_all(&repo).unwrap();
     let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
     git(&["init", "-q"]);
-    std::fs::write(repo.join("db.rs"), "pub fn v1() {}\n").unwrap();
-    git(&["add", "db.rs"]);
+    std::fs::write(repo.join("auth.rs"), "pub fn v1() {}\n").unwrap();
+    git(&["add", "auth.rs"]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
-    // Sensitive Tier-2 modification to db.rs
-    std::fs::write(repo.join("db.rs"), "pub fn v2() {}\n").unwrap();
+    // Sensitive Tier-2 modification to auth.rs
+    std::fs::write(repo.join("auth.rs"), "pub fn v2() {}\n").unwrap();
 
     // Real executable fake Claude CLI that enforces `--tools ""` (read-only) and rejects attempt 1, approves attempt 2.
     let counter = dir.join("count");
