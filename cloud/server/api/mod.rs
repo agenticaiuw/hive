@@ -1360,7 +1360,16 @@ paint();}})();</script>"#,
 }
 
 fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
-    let (tid, aid, status, custom) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]), s(&r["view_html"]));
+    let (tid, aid, status) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]));
+    let mut custom = s(&r["view_html"]);
+    if aid > 0 {
+        let cur_upd = r["updated"].as_i64().unwrap_or(0);
+        if let Some(fresher) = hive.db.get("select id, view_html, updated from tasks where agent_id=? and length(trim(coalesce(view_html,'')))>0 and status!='dropped' order by updated desc, id desc limit 1", args!(aid)) {
+            if custom.trim().is_empty() || fresher["updated"].as_i64().unwrap_or(0) > cur_upd {
+                custom = s(&fresher["view_html"]);
+            }
+        }
+    }
     if status == "needs" {
         let (why, need) = (s(&r["why"]), s(&r["need"]));
         if ops::is_needs_error(&status, &why, &need) { return custom; }

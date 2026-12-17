@@ -478,6 +478,7 @@ pub mod hook {
 
     fn fnv1a(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
     fn session_id(e: &Value) -> &str { ["session_id", "sessionId", "conversation_id", "conversationId"].iter().find_map(|k| e[*k].as_str()).unwrap_or("") }
+    fn root_session_id(e: &Value) -> &str { ["rootConversationId", "root_conversation_id"].iter().find_map(|k| e[*k].as_str()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| session_id(e)) }
     fn is_agy(e: &Value, cli: &str) -> bool {
         cli.eq_ignore_ascii_case("antigravity") || ["hookEventName", "lastUserInput", "workspacePaths", "conversationId", "invocationNum", "continuationActive"].iter().any(|k| e.get(*k).is_some())
     }
@@ -823,7 +824,7 @@ pub mod hook {
             let temp_test = seen_file.is_none() && (folder.contains("/T/hive-") || folder.contains("/tmp/hive-"));
             if !temp_test {
                 if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")).or_else(super::sessions_file) {
-                    super::remember_session_at(&sf, harness, &folder, session);
+                    if root_session_id(e) == session { super::remember_session_at(&sf, harness, &folder, session); }
                 }
             }
         }
@@ -850,8 +851,8 @@ pub mod hook {
             if let Some(allow_prepay) = task_tracking_call(e, &tname) {
                 hook_state::mark_task_recorded(&state_path, session, allow_prepay);
             }
-            if is_ws_publish(e, &tname) { hook_state::set_flag(&state_path, session, "ws_nudged"); }
-            if is_edit { hook_state::set_flag(&state_path, session, "edited"); }
+            if is_ws_publish(e, &tname) { hook_state::set_flag_val(&state_path, session, "ws_dirty", false); hook_state::set_flag(&state_path, session, "ws_nudged"); }
+            if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); }
             if is_edit && !target.is_empty() && is_protected_path(&target) {
                 return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
@@ -901,14 +902,16 @@ pub mod hook {
                 }
             }
             let is_commit = shell_cmd(e).and_then(|c| git_commit_target(c, &folder)).is_some();
-            if (is_done_end(e, &tname) || is_commit) && hook_state::has_flag(&state_path, session, "edited") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
+            if (is_done_end(e, &tname) || is_commit) && hook_state::has_flag(&state_path, session, "ws_dirty") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
                 if let Ok(tasks) = hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None) {
                     let arr = tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    if !arr.is_empty() && !arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) {
-                        let tid = arr[0]["id"].as_i64().unwrap_or(0);
+                    let arg_tid = tool_roots(e).iter().find_map(|r| r["task"].as_i64().or_else(|| r["Arguments"]["task"].as_i64())).unwrap_or(0);
+                    let tid = if arg_tid > 0 { arg_tid } else { arr.first().and_then(|t| t["id"].as_i64()).unwrap_or(0) };
+                    if tid > 0 {
                         hook_state::set_flag(&state_path, session, "ws_nudged");
-                        let cli = if cfg!(target_os = "macos") { format!(" (or if `ui` isn't loaded yet, write HTML to a file and run `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or run `hive view {tid} <file.html>`)") };
-                        return Some(deny_pretool(agy, format!("Hive Workspace required: publish a project-native interactive HTML Workspace (never a static text/table dump) via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` (`ui(action=\"kit_guide\")` for primitives){cli}, then retry.")));
+                        let verb = if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) { "Hive Workspace is stale (you edited files since the last update): refresh" } else { "Hive Workspace required: publish" };
+                        let cli = if cfg!(target_os = "macos") { format!(" (or `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or `hive view {tid} <file.html>`)") };
+                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` (`ui(action=\"kit_guide\")` for primitives){cli}, then retry.")));
                     }
                 }
             }
@@ -1481,6 +1484,9 @@ pub mod hook {
             let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
             assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace required"));
             assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            let sh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":78,"has_view":1}]) } else { json!([]) });
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none());
+            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
             let needs_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"},{"id":2,"status":"needs","title":"Confirm"}]) } else { json!([]) });
             assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).is_none());
             let qa_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"}]) } else { json!([]) });

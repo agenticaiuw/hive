@@ -346,16 +346,22 @@ impl Hive {
                 self.log(agent, task, 0, "cite", &format!("warn: Tier-2 diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
             }
         }
-        if !is_external && !self.is_stub() && s(&task_row["view_html"]).trim().is_empty() {
+        let view_missing = s(&task_row["view_html"]).trim().is_empty();
+        let edited_work = !diff_files.is_empty() || edited;
+        if !is_external && !self.is_stub() && (view_missing || edited_work) {
             let tool_calls = self.db.get("select count(*) as n from calls where agent_id=?", args!(agent)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-            if !diff_files.is_empty() || edited || tool_calls >= 2 {
+            if edited_work || (view_missing && tool_calls >= 2) {
                 let mut m = self.evidence.lock().unwrap();
                 let ev = m.entry(agent).or_default();
-                if !ev.workspace_nudged {
+                if !ev.workspace_updated && !ev.workspace_nudged {
                     ev.workspace_nudged = true;
                     return Err((
-                        "missing workspace",
-                        "Publish a project-native interactive visual Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` (call `ui(action=\"kit_guide\")` for Hive's offline visual primitives — never a static text/table dump), then end again.".into(),
+                        if view_missing { "missing workspace" } else { "stale workspace" },
+                        if view_missing {
+                            "Publish a project-native interactive visual Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` (call `ui(action=\"kit_guide\")` for Hive's offline visual primitives — never a static text/table dump), then end again.".into()
+                        } else {
+                            "Your Workspace HTML is stale — you edited code/work this turn without updating it. Refresh the live interactive HTML Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` so the owner sees your latest changes, then end again.".into()
+                        },
                     ));
                 }
             }

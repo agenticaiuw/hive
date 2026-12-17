@@ -27,6 +27,7 @@ pub(super) struct TurnEvidence {
     pub(super) last_gate_tag: String,
     pub(super) verifier_done: bool,
     pub(super) workspace_nudged: bool,
+    pub(super) workspace_updated: bool,
     pub(super) base_head: Option<String>,
 }
 

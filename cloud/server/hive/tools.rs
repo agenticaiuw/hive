@@ -543,7 +543,11 @@ impl Hive {
             }
             "ui" => {
                 let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
-                return self.run_ui_tool(a, target_tid).map(|m| json!(m));
+                let out = self.run_ui_tool(a, target_tid)?;
+                if matches!(s(&a["action"]).trim(), "task_view" | "use_interface") {
+                    self.evidence.lock().unwrap().entry(agent).or_default().workspace_updated = true;
+                }
+                return Ok(json!(out));
             }
             "request_help" => {
                 let node_or_target = if s(&a["kind"]).trim() == "rescue" {

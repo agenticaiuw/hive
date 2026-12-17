@@ -3,7 +3,7 @@ use hive_protocol::{mcp::{CallResult, Resource}, n, s, tool, tool_with_meta};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-const MCP_TASKS_URI: &str = "ui://hive/tasks.html";
+const MCP_TASKS_URI_LEGACY: &str = "ui://hive/tasks.html";
 const MCP_TASKS_HTML: &str = include_str!("../../../product-design/web/mcp-tasks.html");
 const HIVE_KIT_HTML: &str = include_str!("../../../product-design/web/hive-kit.html");
 const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../product-design/icon.png");
@@ -17,6 +17,11 @@ fn ui_rev() -> &'static str {
         for b in MCP_TASKS_HTML.bytes().chain(HIVE_KIT_HTML.bytes()) { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
         format!("{h:012x}")
     }).as_str()
+}
+
+fn mcp_tasks_uri() -> &'static str {
+    static URI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URI.get_or_init(|| format!("ui://hive/tasks-{}.html", ui_rev())).as_str()
 }
 
 fn mcp_tasks_html() -> &'static str {
@@ -45,7 +50,7 @@ pub fn rules(rows: &Value) -> String {
 }
 
 fn tools() -> Vec<Value> {
-    let tasks_ui = json!({"ui":{"resourceUri":MCP_TASKS_URI},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Tasks"}]}});
+    let tasks_ui = json!({"ui":{"resourceUri":mcp_tasks_uri()},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Tasks"}]}});
     let app_only = json!({ "ui": { "visibility": ["app"] } });
     vec![
         tool("device", "Control the owner's live connected devices & apps directly from this session — browser tabs/pages (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), desktop apps & Calendar/Reminders (mac_input/windows_input action='list_apps'|'open'|'read'|'press'|'set_value'|'click'|'scroll'|'type'|'key' with any app discovered via list_apps, mac_screenshot, mac_apple, mac_shell, mac_take_over), phone (phone_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_input, mac_screenshot, mac_apple, phone_open_app"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
@@ -131,7 +136,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         let rows = if !eff_sess.is_empty() {
             hive("GET", &format!("/api/tasks?session={}", urlencode(eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
         } else { Vec::new() };
-        json!({"session": eff_sess, "project": project, "folder": folder, "ui_rev": ui_rev(), "tasks": rows})
+        json!({"session": eff_sess, "project": project, "folder": folder, "ui_rev": ui_rev(), "sessions": [], "tasks": rows})
     };
     match name {
         "device" => match text("action").trim() {
@@ -596,13 +601,10 @@ pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> 
         let client = m["params"]["clientInfo"]["name"].as_str().or(m["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str());
         if client.is_some() || m["method"] == "tools/call" { *me = Some(Session::new(client.unwrap_or(""), folder.into())); }
     }
-    let resources = [Resource {
-        uri: MCP_TASKS_URI,
-        name: "Hive Tasks",
-        mime: "text/html;profile=mcp-app",
-        text: mcp_tasks_html(),
-        meta: json!({"ui":{"prefersBorder":false}}),
-    }];
+    let resources = [
+        Resource { uri: mcp_tasks_uri(), name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) },
+        Resource { uri: MCP_TASKS_URI_LEGACY, name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) },
+    ];
     hive_protocol::mcp::answer_with_apps(m, INSTRUCTIONS, tools, &resources, |name, a| match run(name, a, me.as_ref().expect("named"), hive) {
         Ok((text, images, structured)) => CallResult { ok: true, text, images, structured },
         Err(text) => CallResult { ok: false, text, images: vec![], structured: None },
@@ -783,7 +785,7 @@ mod tests {
         assert_eq!(tlist.len(), 13);
         assert!(tlist.iter().all(|t| t["icons"].as_array().is_some_and(|ic| !ic.is_empty())), "every MCP tool must carry Hive icons");
         let status_meta = &tlist.iter().find(|t| t["name"] == "task_status").unwrap()["_meta"];
-        assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
+        assert_eq!(status_meta["ui"]["resourceUri"], mcp_tasks_uri());
         let eps = status_meta["com.google.antigravity/ui"]["entrypoints"].as_array().unwrap();
         assert_eq!(eps.len(), 1, "only one per-conversation aux_pane entrypoint should exist: {eps:?}");
         assert_eq!(eps[0]["type"], "aux_pane");
@@ -795,9 +797,9 @@ mod tests {
         assert_eq!(ui_open["result"]["structuredContent"]["defaultPane"], "ws");
         assert_eq!(Session::new("antigravity", "/work/my app".into()).name, Session::new("antigravity", "/work/my app".into()).name);
         let rlist = send(json!({"id":20,"method":"resources/list"}));
-        assert_eq!(rlist["result"]["resources"][0]["uri"], MCP_TASKS_URI);
+        assert_eq!(rlist["result"]["resources"][0]["uri"], mcp_tasks_uri());
         assert!(rlist["result"]["resources"][0]["icons"].as_array().is_some_and(|ic| !ic.is_empty()));
-        let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":MCP_TASKS_URI}}));
+        let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":mcp_tasks_uri()}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\"") && !rhtml.contains("sess-pick") && rhtml.contains(ui_rev()));
@@ -916,8 +918,7 @@ mod tests {
         };
         let (_, _, panel) = run("tasks_panel_action", &json!({"action": "list"}), &me, &hive).unwrap();
         let p = panel.unwrap();
-        assert_eq!(p["session"], json!("sess-empty"));
-        assert_eq!(p["ui_rev"], json!(ui_rev()));
+        assert_eq!((&p["session"], &p["ui_rev"], &p["sessions"]), (&json!("sess-empty"), &json!(ui_rev()), &json!([])));
         assert_eq!(p["tasks"].as_array().unwrap().len(), 0, "empty known session must never hijack another agent's tasks");
         // task_status(task=N) without explicit session binds panel strictly to task N's own session, never another project's session.
         let hive_task = |_: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
