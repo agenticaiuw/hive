@@ -34,61 +34,15 @@ private struct UsageHistoryDrawer: View {
 
 private struct KnowledgeManagerPanel: View {
     @ObservedObject var s: IdeStore
-    @State private var showResearch = false; @State private var showArchived = false
     var body: some View {
         let h = s.knowledgeHealth
         Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("Ambient Manager").font(inter(14, .semibold))
-                    if let h { Text("\(h.activeRules) rules · \(h.activeMemories) memories · \(h.archivedRules + h.archivedMemories) archived").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                    Spacer()
-                    Button(s.runningConsolidation ? "Running…" : "Run consolidation") { s.runConsolidation() }.buttonStyle(Pill(primary: true)).disabled(s.runningConsolidation)
-                }
-                if let h, !h.decisions.isEmpty {
-                    ForEach(h.decisions) { d in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Text(d.title).font(inter(13, .semibold)).foregroundStyle(Ink.text)
-                                if !d.scope.isEmpty { Tag(text: IdeStore.scopeName(d.scope), color: Ink.muted, fill: Ink.hover).fixedSize() }
-                                if d.urgent { Tag(text: "urgent", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                            }
-                            if !d.summary.isEmpty { Text(d.summary).font(inter(12.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true) }
-                            if !d.recommendation.isEmpty { Text("Suggested: \(d.recommendation)").font(inter(11.5)).foregroundStyle(Ink.honey) }
-                            HStack(spacing: 6) {
-                                Button("Keep newer") { s.resolveDecision(d.id, choice: "keep_newer") }.buttonStyle(Pill(primary: true))
-                                Button("Keep older") { s.resolveDecision(d.id, choice: "keep_older") }.buttonStyle(Pill())
-                                Button("Keep both") { s.resolveDecision(d.id, choice: "keep_both") }.buttonStyle(Pill())
-                            }
-                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                    }
-                }
-                HStack(spacing: 8) {
-                    if let h, !h.archived.isEmpty { Button(showArchived ? "Hide archived (\(h.archived.count))" : "Archived & Undo (\(h.archived.count))") { showArchived.toggle() }.buttonStyle(Pill()) }
-                    if let h, !h.research.isEmpty { Button(showResearch ? "Hide research backing" : "Research backing (\(h.research.count))") { showResearch.toggle() }.buttonStyle(Pill()) }
-                }
-                if showArchived, let h, !h.archived.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(h.archived.prefix(15)) { a in
-                            HStack(spacing: 8) {
-                                Tag(text: a.kind, color: Ink.faint, fill: Ink.hover).fixedSize()
-                                Text(a.title).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                Button("Restore") { s.restoreArchived(a.kind, id: a.itemId) }.buttonStyle(Pill()).fixedSize()
-                            }
-                        }
-                    }.padding(9).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                }
-                if showResearch, let h, !h.research.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(h.research) { r in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(r.area).font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
-                                Text(r.summary).font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                                if !r.sources.isEmpty { Text(r.sources.joined(separator: " · ")).font(mono(10.5)).foregroundStyle(Ink.faint) }
-                            }
-                        }
-                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                }
+            HStack(spacing: 8) {
+                Text("Ambient Manager").font(inter(14, .semibold))
+                if let h { Text("\(h.activeRules) rules · \(h.activeMemories) memories · \(h.archivedRules + h.archivedMemories) archived").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                Spacer()
+                Button(s.runningConsolidation ? "Running…" : "Run consolidation") { s.runConsolidation() }.buttonStyle(Pill(primary: true)).disabled(s.runningConsolidation)
+                Button("Knowledge Base ›") { s.show(.knowledge) }.buttonStyle(Pill())
             }.padding(14)
         }.padding(.bottom, 10)
     }
@@ -460,7 +414,34 @@ struct AgentsPage: View {
                     SectionLabel(text: "Active Now")
                     ForEach(working) { agentRow($0.focus) }
                 }
-                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty {
+                if !s.alwaysOnAgents.isEmpty {
+                    SectionLabel(text: "System Services · Always-On")
+                    Card {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(s.alwaysOnAgents.enumerated()), id: \.element.id) { idx, a in
+                                if idx > 0 { Hair() }
+                                HStack(spacing: 10) {
+                                    Image(systemName: a.id == "consolidation_manager" ? "arrow.triangle.2.circlepath" : "sparkles").font(.system(size: 13)).foregroundStyle(Ink.muted).frame(width: 20)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(a.name).font(inter(13, .medium)).foregroundStyle(Ink.text)
+                                            Tag(text: a.status, color: (a.status == "running" || a.status == "active") ? Ink.good : Ink.muted, fill: (a.status == "running" || a.status == "active") ? Ink.goodBg : Ink.hover).fixedSize()
+                                        }
+                                        let meta = [a.lastRunAt > 0 ? "Last run \(IdeStore.ago(s.now, a.lastRunAt))" : "Standing by", a.pendingEvents > 0 ? "\(a.pendingEvents) queued" : "", a.intervalHours > 0 ? "every \(a.intervalHours)h" : "", a.summary].filter { !$0.isEmpty }.joined(separator: " · ")
+                                        Text(meta).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 6)
+                                    if a.id == "consolidation_manager" {
+                                        Button(s.runningConsolidation ? "Running…" : "Run now") { s.runConsolidation() }.buttonStyle(Pill()).disabled(s.runningConsolidation).fixedSize()
+                                    } else {
+                                        Button("Activity ›") { s.show(.knowledge) }.buttonStyle(Pill()).fixedSize()
+                                    }
+                                }.padding(.horizontal, 12).padding(.vertical, 9)
+                            }
+                        }
+                    }
+                }
+                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && s.alwaysOnAgents.isEmpty {
                     Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
                 digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" })
@@ -499,7 +480,7 @@ struct AgentsPage: View {
                         Spacer(minLength: 6)
                         Tag(text: t.harness).fixedSize()
                         if !t.device.isEmpty { Tag(text: t.device).fixedSize() }
-                        if !t.project.isEmpty { Tag(text: t.project).fixedSize() }
+                        if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project).fixedSize() }
                         Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                     }
                     if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
@@ -534,7 +515,7 @@ struct AgentsPage: View {
                 HStack(spacing: 6) {
                     Tag(text: t.harness).fixedSize()
                     if !t.device.isEmpty { Tag(text: t.device, color: Ink.text, fill: Ink.hover).fixedSize() }
-                    if !t.project.isEmpty { Tag(text: t.project) }
+                    if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project) }
                 }
             }
             .multilineTextAlignment(.leading).padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)

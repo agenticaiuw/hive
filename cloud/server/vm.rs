@@ -880,6 +880,11 @@ pub mod setup {
     }
 
     fn probe_account_sync(state: &Path, id: &str) -> (bool, bool, String) {
+        static PROBE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _seq = PROBE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache().lock().unwrap().get(&(state.to_path_buf(), id.into())).cloned() {
+            if e.ok && e.at.elapsed() < PROBE_TTL { return (e.installed, e.ok, e.detail); }
+        }
         let res = if let Some(bin) = find_bin(state, id) {
             let (ok, det) = match id {
                 "codex" => { let s = codex_signed_in(state); (s, if s { "Signed in on server".into() } else { "Not signed in".into() }) }
@@ -891,12 +896,16 @@ pub mod setup {
                     } else { (false, "Not signed in".into()) }
                 }
                 "antigravity" => {
-                    let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
-                    let s = o.as_ref().is_some_and(|o| {
-                        let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase();
-                        o.status.success() && !t.contains("please sign in") && !t.contains("authentication required")
-                    });
-                    (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
+                    let mut ok = false;
+                    for attempt in 0..2 {
+                        let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
+                        let t = o.as_ref().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase()).unwrap_or_default();
+                        let auth_err = t.contains("please sign in") || t.contains("authentication required") || t.contains("not signed in") || t.contains("unauthenticated");
+                        if o.as_ref().is_some_and(|o| o.status.success()) && !auth_err { ok = true; break; }
+                        if auth_err || attempt == 1 { break; }
+                        std::thread::sleep(Duration::from_millis(1200));
+                    }
+                    (ok, if ok { "Signed in on server".into() } else { "Not signed in".into() })
                 }
                 _ => (false, "Unknown provider".into()),
             };
@@ -910,7 +919,8 @@ pub mod setup {
 
     pub fn probe_account(state: &Path, id: &str) -> (bool, bool, String) {
         if let Some(e) = cache().lock().unwrap().get(&(state.to_path_buf(), id.into())).cloned() {
-            if e.at.elapsed() < PROBE_TTL { return (e.installed, e.ok, e.detail); }
+            let ttl = if e.ok { PROBE_TTL } else { Duration::from_secs(3) };
+            if e.at.elapsed() < ttl { return (e.installed, e.ok, e.detail); }
         }
         probe_account_sync(state, id)
     }

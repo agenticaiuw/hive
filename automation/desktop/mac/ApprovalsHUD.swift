@@ -131,14 +131,18 @@ final class ApprovalHUD {
 final class MacControlIndicator {
     static let shared = MacControlIndicator()
     nonisolated static let revokePath = NSHomeDirectory() + "/.hive/control-revoke"
+    nonisolated static let activePath = NSHomeDirectory() + "/.hive/control-active"
     private var observer: NSObjectProtocol?
     private var panel: NSPanel?
     private var expiry: Timer?
     private var dismissal: Timer?
     private var dialogueTimer: Timer?
+    private var syncTimer: Timer?
     private var globalKeyMon: Any?
     private var localKeyMon: Any?
     private var isActive = false
+    private var isQuiet = false
+    private var currentDeadline: TimeInterval = 0
     private var lastStatusText = "You can use your Mac again"
 
     nonisolated static func isTakeBackShortcut(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
@@ -151,18 +155,39 @@ final class MacControlIndicator {
         try? "\(nowMs)\n".write(to: url, atomically: true, encoding: .utf8)
     }
 
-    nonisolated static func transition(wasActive: Bool, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
+    nonisolated static func parseSignal(_ raw: String?) -> (deadline: TimeInterval?, quiet: Bool) {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return (nil, false) }
+        let parts = s.split(separator: "|", maxSplits: 1)
+        return (TimeInterval(parts[0]), parts.count > 1 && parts[1] == "quiet")
+    }
+
+    nonisolated static func transition(wasActive: Bool, wasQuiet: Bool = false, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
         let active = deadline.map { $0 > now } ?? false
-        return (active, active || wasActive)
+        return (active, active || (wasActive && !wasQuiet))
     }
 
     func start() {
         observer = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("app.hive.mac.control"), object: nil, queue: .main
         ) { notification in
-            let deadline = (notification.object as? String).flatMap(TimeInterval.init)
-            Task { @MainActor in self.update(deadline) }
+            let sig = Self.parseSignal(notification.object as? String)
+            Task { @MainActor in self.update(sig.deadline, quiet: sig.quiet) }
         }
+        syncFromDisk()
+        syncTimer?.invalidate()
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            Task { @MainActor in MacControlIndicator.shared.syncFromDisk() }
+        }
+    }
+
+    private func syncFromDisk() {
+        let sig = Self.parseSignal(try? String(contentsOfFile: Self.activePath, encoding: .utf8))
+        let now = Date().timeIntervalSince1970
+        if let d = sig.deadline, d > now {
+            if !isActive || abs(d - currentDeadline) > 1.5 || isQuiet != sig.quiet { update(d, quiet: sig.quiet) }
+            else { panel?.orderFrontRegardless() }
+        } else if isActive { update(nil, quiet: isQuiet) }
     }
 
     func refreshDialogue() {
@@ -172,9 +197,11 @@ final class MacControlIndicator {
 
     func takeBackControl() {
         Self.writeRevokeMarker()
+        try? FileManager.default.removeItem(atPath: Self.activePath)
         guard isActive else { panel?.orderOut(nil); return }
+        isQuiet = false
         lastStatusText = "You took back control"
-        update(nil, statusText: "You took back control")
+        update(nil, quiet: false, statusText: "You took back control")
     }
 
     private func stopMonitors() {
@@ -211,8 +238,9 @@ final class MacControlIndicator {
         let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel = window
-        window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.hidesOnDeactivate = false; window.canHide = false
         window.isOpaque = false; window.backgroundColor = .clear
         window.hasShadow = true; window.ignoresMouseEvents = !active
         window.setContentSize(NSSize(width: width, height: height))
@@ -256,28 +284,30 @@ final class MacControlIndicator {
                     .frame(width: width, height: height).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
             )
         }
-        if let screen = NSScreen.main {
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main ?? NSScreen.screens.first {
             let frame = screen.visibleFrame
             window.setFrameOrigin(NSPoint(x: frame.midX - width / 2, y: frame.maxY - height - 16))
         }
         window.orderFrontRegardless()
     }
 
-    private func update(_ deadline: TimeInterval?, statusText: String = "You can use your Mac again") {
+    private func update(_ deadline: TimeInterval?, quiet: Bool = false, statusText: String = "You can use your Mac again") {
         expiry?.invalidate(); dismissal?.invalidate()
-        let t = Self.transition(wasActive: isActive, deadline: deadline, now: Date().timeIntervalSince1970)
+        let t = Self.transition(wasActive: isActive, wasQuiet: isQuiet, deadline: deadline, now: Date().timeIntervalSince1970)
         isActive = t.active
         if t.active {
+            isQuiet = quiet; currentDeadline = deadline ?? 0
             lastStatusText = "You can use your Mac again"
             startMonitors()
         } else {
+            isQuiet = false; currentDeadline = 0
             stopMonitors()
             guard t.showToast else { panel?.orderOut(nil); return }
         }
         render(active: t.active, statusText: statusText)
         if let deadline, t.active {
             expiry = Timer.scheduledTimer(withTimeInterval: max(0.1, deadline - Date().timeIntervalSince1970), repeats: false) { _ in
-                Task { @MainActor in self.update(nil) }
+                Task { @MainActor in self.update(nil, quiet: self.isQuiet) }
             }
         } else {
             dismissal = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { _ in

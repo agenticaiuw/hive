@@ -165,7 +165,11 @@ pub mod http {
 
     pub fn parse(stream: &mut impl Read, max_body: usize) -> Option<Req> {
         let (mut r, mut line) = (BufReader::new(stream), String::new());
-        r.read_line(&mut line).ok()?;
+        if r.read_line(&mut line).ok()? == 0 { return None; }
+        parse_from_line(line, &mut r, max_body)
+    }
+
+    fn parse_from_line(line: String, r: &mut impl BufRead, max_body: usize) -> Option<Req> {
         let mut parts = line.split_whitespace();
         let (method, target, mut headers) =
             (parts.next()?.to_string(), parts.next()?.to_string(), HashMap::<String, String>::new());
@@ -196,7 +200,7 @@ pub mod http {
         Some(Req { method, path: decode(path), query, headers, body, peer: String::new() })
     }
 
-    fn write(stream: &mut impl Write, res: &Res) -> std::io::Result<()> {
+    fn write(stream: &mut impl Write, res: &Res, keep_alive: bool) -> std::io::Result<()> {
         let reason = match res.status {
             200 => "OK",
             202 => "Accepted",
@@ -213,10 +217,17 @@ pub mod http {
             500 => "Internal Server Error",
             _ => "Status",
         };
+        let has_cc = res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         let mut head = if res.status == 101 {
             "HTTP/1.1 101 Switching Protocols\r\n".into()
         } else {
-            format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n", res.status, res.ctype, res.body.len())
+            format!(
+                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n{}{}",
+                res.status, res.ctype, res.body.len(),
+                if keep_alive { "keep-alive" } else { "close" },
+                if keep_alive { "Keep-Alive: timeout=30, max=200\r\n" } else { "" },
+                if has_cc { "" } else { "Cache-Control: no-store\r\n" }
+            )
         };
         for (k, v) in &res.headers {
             head.push_str(&format!("{k}: {v}\r\n"));
@@ -225,6 +236,33 @@ pub mod http {
         stream.write_all(head.as_bytes())?;
         stream.write_all(&res.body)?;
         stream.flush()
+    }
+
+    fn serve_conn(stream: TcpStream, peer: String, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) {
+        let _ = stream.set_nodelay(true);
+        let mut reader = BufReader::new(stream);
+        for _ in 0..200 {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Some(mut req) = parse_from_line(line, &mut reader, 512 << 20) else {
+                let _ = write(reader.get_mut(), &Res::err(400, "bad request"), false);
+                break;
+            };
+            let wants_close = req.headers.get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+            req.peer = peer.clone();
+            let mut res = handler(req);
+            let keep = !wants_close && res.upgrade.is_none() && res.status != 101;
+            if write(reader.get_mut(), &res, keep).is_err() { break; }
+            if let Some(up) = res.upgrade.take() {
+                up(reader.into_inner());
+                break;
+            }
+            if !keep { break; }
+            let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
+        }
     }
 
     pub fn serve(addr: &str, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) -> std::io::Result<()> {
@@ -237,19 +275,8 @@ pub mod http {
             let handler = handler.clone();
             stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
             std::thread::spawn(move || {
-                let mut stream = stream;
-                let mut res = match parse(&mut stream, 512 << 20) {
-                    Some(mut req) => {
-                        req.peer = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-                        handler(req)
-                    }
-                    None => Res::err(400, "bad request"),
-                };
-                if write(&mut stream, &res).is_ok() {
-                    if let Some(up) = res.upgrade.take() {
-                        up(stream);
-                    }
-                }
+                let peer = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+                serve_conn(stream, peer, handler);
             });
         }
     }
@@ -291,18 +318,7 @@ pub mod http {
                     return;
                 }
                 let peer = format!("iroh:{remote_id}");
-                let mut res = match parse(&mut stream, 512 << 20) {
-                    Some(mut req) => {
-                        req.peer = peer;
-                        handler(req)
-                    }
-                    None => Res::err(400, "bad request"),
-                };
-                if write(&mut stream, &res).is_ok() {
-                    if let Some(up) = res.upgrade.take() {
-                        up(stream);
-                    }
-                }
+                serve_conn(stream, peer, handler);
             });
         }
     }

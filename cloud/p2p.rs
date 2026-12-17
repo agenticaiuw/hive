@@ -620,7 +620,7 @@ mod runtime {
     }
 
     #[derive(Default)]
-    struct ProxyState { conn: Option<Connection>, prefer_tls: bool, iroh_cooldown_until: Option<Instant>, good_tls: Option<SocketAddr> }
+    struct ProxyState { conn: Option<Connection>, prefer_tls: bool, iroh_cooldown_until: Option<Instant>, tls_cooldown_until: Option<Instant>, good_tls: Option<SocketAddr> }
 
     async fn open_iroh_stream(ep: &Endpoint, remote: &EndpointAddr, st: &StdMutex<ProxyState>, connect_timeout: Option<Duration>) -> Result<(SendStream, RecvStream), String> {
         for attempt in 0..2 {
@@ -666,7 +666,7 @@ mod runtime {
             let _ = tcp.set_nodelay(true);
             TlsConnector::from(cfg).connect(sni, tcp).await.map_err(|e| e.to_string())
         };
-        tokio::time::timeout(Duration::from_secs(3), step).await.map_err(|_| format!("{addr}: timed out"))?.map(|t| (addr, t))
+        tokio::time::timeout(Duration::from_millis(1500), step).await.map_err(|_| format!("{addr}: timed out"))?.map(|t| (addr, t))
     }
 
     async fn connect_direct_tls(cfg: &Arc<ClientConfig>, addrs: &[SocketAddr], st: &StdMutex<ProxyState>) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
@@ -781,40 +781,19 @@ mod runtime {
                                 tokio::spawn(async move {
                                     let prefix = if peer.ip().is_loopback() { inspect_pair_prefix(&mut local).await } else { Vec::new() };
                                     let has_tls = !tls_addrs.is_empty() && tls_cfg.is_some();
-                                    let (prefer_tls, has_live_quic) = {
-                                        let g = pstate.lock().unwrap();
-                                        (g.prefer_tls, g.conn.as_ref().is_some_and(|c| c.close_reason().is_none()))
-                                    };
-                                    // Sticky Ed25519-pinned direct TLS-443: stays active without arbitrary 60s expiry until TLS actually fails.
-                                    if has_tls && prefer_tls {
-                                        if let Ok(tls) = connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
-                                            pump_duplex(local, &prefix, tls).await;
-                                            return;
-                                        }
-                                        let mut g = pstate.lock().unwrap();
-                                        g.prefer_tls = false; g.iroh_cooldown_until = None;
-                                    }
-                                    // Happy Eyeballs (RFC 8305): race direct TLS-443 and Iroh QUIC in parallel so blocked UDP never serializes or stalls requests.
-                                    if has_tls && !has_live_quic {
-                                        let cfg = tls_cfg.as_ref().unwrap();
-                                        let iroh_f = open_iroh_stream(&ep, &target, &pstate, Some(Duration::from_secs(3)));
-                                        let tls_f = connect_direct_tls(cfg, &tls_addrs, &pstate);
-                                        tokio::pin!(iroh_f);
-                                        tokio::pin!(tls_f);
-                                        tokio::select! {
-                                            r = &mut tls_f => match r {
-                                                Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
-                                                Err(te) => match iroh_f.await {
-                                                    Ok((s, rv)) => { pump(local, &prefix, s, rv).await; return; }
-                                                    Err(ie) => { eprintln!("hive-p2p: {ie}; {te}"); return; }
-                                                }
-                                            },
-                                            r = &mut iroh_f => match r {
-                                                Ok((s, rv)) => { pump(local, &prefix, s, rv).await; return; }
-                                                Err(ie) => match tls_f.await {
-                                                    Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
-                                                    Err(te) => { eprintln!("hive-p2p: {ie}; {te}"); return; }
-                                                }
+                                    let tls_cooled = pstate.lock().unwrap().tls_cooldown_until.is_some_and(|t| Instant::now() < t);
+                                    // Always prefer direct Ed25519-pinned TLS-443 first when direct IP hints exist so clients never get trapped on a slow public Iroh relay.
+                                    if has_tls && !tls_cooled {
+                                        match connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
+                                            Ok(tls) => {
+                                                { let mut g = pstate.lock().unwrap(); g.prefer_tls = true; g.tls_cooldown_until = None; }
+                                                pump_duplex(local, &prefix, tls).await;
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                let mut g = pstate.lock().unwrap();
+                                                g.prefer_tls = false;
+                                                g.tls_cooldown_until = Some(Instant::now() + Duration::from_secs(30));
                                             }
                                         }
                                     }
@@ -822,9 +801,13 @@ mod runtime {
                                     match open_iroh_stream(&ep, &target, &pstate, timeout).await {
                                         Ok((send, recv)) => pump(local, &prefix, send, recv).await,
                                         Err(iroh_err) => {
-                                            if let (Some(ref cfg), false) = (&tls_cfg, tls_addrs.is_empty()) {
-                                                match connect_direct_tls(cfg, &tls_addrs, &pstate).await {
-                                                    Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
+                                            if has_tls {
+                                                match connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
+                                                    Ok(tls) => {
+                                                        { let mut g = pstate.lock().unwrap(); g.prefer_tls = true; g.tls_cooldown_until = None; }
+                                                        pump_duplex(local, &prefix, tls).await;
+                                                        return;
+                                                    }
                                                     Err(tls_err) => { eprintln!("hive-p2p: {iroh_err}; {tls_err}"); return; }
                                                 }
                                             }

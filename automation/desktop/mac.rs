@@ -119,6 +119,9 @@ fn now_ms() -> u64 {
 fn revoke_file() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-revoke")
 }
+fn control_active_file() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-active")
+}
 fn revoked_since(granted_at_ms: u64) -> bool {
     std::fs::read_to_string(revoke_file())
         .ok()
@@ -153,16 +156,26 @@ pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     ax::set_value_ui(index, text)
 }
 fn control_indicator(until: Option<std::time::Duration>) {
+    control_indicator_mode(until, false);
+}
+fn control_indicator_mode(until: Option<std::time::Duration>, quiet: bool) {
     let name = NSString::from_str("app.hive.mac.control");
     let deadline = until
         .map(|d| {
-            (std::time::SystemTime::now() + d)
+            let secs = (std::time::SystemTime::now() + d)
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs_f64()
-                .to_string()
+                .as_secs_f64();
+            format!("{secs:.3}|{}", if quiet { "quiet" } else { "full" })
         })
         .unwrap_or_default();
+    let path = control_active_file();
+    if deadline.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(&path, &deadline);
+    }
     let object = NSString::from_str(&deadline);
     unsafe {
         CFNotificationCenterPostNotification(
@@ -173,6 +186,23 @@ fn control_indicator(until: Option<std::time::Duration>) {
             true,
         );
     }
+}
+static LAST_BANNER_PULSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn pulse_native_banner(t: Target) -> Result<(), String> {
+    let ts = now_ms();
+    if matches!(t, Target::App(_)) && revoked_since(ts.saturating_sub(15_000)) {
+        return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
+    }
+    let prev = LAST_BANNER_PULSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ts.saturating_sub(prev) < 1_000 && control_active_file().exists() { return Ok(()); }
+    LAST_BANNER_PULSE_MS.store(ts, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = *HANDED.lock().unwrap() {
+        let rem = h.end.saturating_duration_since(Instant::now());
+        if !rem.is_zero() { control_indicator_mode(Some(rem), false); }
+    } else if matches!(t, Target::App(_)) {
+        control_indicator_mode(Some(std::time::Duration::from_secs(6)), true);
+    }
+    Ok(())
 }
 static PROMPT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
@@ -401,6 +431,7 @@ fn post(t: Target, make: impl FnOnce(Ref) -> Ref) -> Result<(), String> {
     if matches!(t, Target::Mac) {
         check_handed()?;
     }
+    pulse_native_banner(t)?;
     static PRIVATE: OnceLock<usize> = OnceLock::new();
     unsafe {
         let e = make(match t {
@@ -1283,6 +1314,8 @@ mod control_tests {
         let now_inst = Instant::now();
         *HANDED.lock().unwrap() =
             Some(Handover { end: now_inst + std::time::Duration::from_secs(60), granted_at_ms: granted, last_activity: now_inst });
+        control_indicator(Some(std::time::Duration::from_secs(60)));
+        assert!(control_active_file().exists() && std::fs::read_to_string(control_active_file()).unwrap_or_default().ends_with("|full"));
         assert!(handed());
         // Idle > IDLE_HAND_BACK_SECS must auto-expire even when end is still minutes away.
         assert!(Handover { end: now_inst + std::time::Duration::from_secs(600), granted_at_ms: granted, last_activity: now_inst }.expired(now_inst + std::time::Duration::from_secs(IDLE_HAND_BACK_SECS + 1)));
@@ -1290,7 +1323,7 @@ mod control_tests {
         let err = check_handed().unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("The owner took back Mac control"));
-        assert!(!handed());
+        assert!(!handed() && !control_active_file().exists());
     }
 
     #[test]

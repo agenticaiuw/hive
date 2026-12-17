@@ -186,7 +186,9 @@ struct TopBar: View {
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
                 tabButton("Ideas", on: s.onHome) { s.openHive() }
-                tabButton("Agents", on: s.page == .agents, count: s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count) { s.show(.agents) }
+                let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
+                let activeCnt = needsCnt + s.sessions.filter { $0.focus.status == "working" }.count
+                tabButton("Agents", on: s.page == .agents, count: activeCnt, urgent: needsCnt > 0) { s.show(.agents) }
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
                 tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
                 tabButton("Devices", on: s.page == .devices) { s.show(.devices) }

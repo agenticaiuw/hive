@@ -307,17 +307,25 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     }
     let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     let m = req.method.as_str();
+    let cached_asset = |ctype: &str, bytes: &[u8], cc: &str| -> Res {
+        let h = bytes.iter().fold(0xcbf29ce484222325u64, |a, &b| (a ^ b as u64).wrapping_mul(0x100000001b3));
+        let etag = format!("\"s-{h:016x}\"");
+        if req.headers.get("if-none-match").is_some_and(|v| v.trim() == etag) {
+            return Res::new(304, ctype, "").header("ETag", &etag).header("Cache-Control", cc);
+        }
+        Res::new(200, ctype, bytes).header("ETag", &etag).header("Cache-Control", cc)
+    };
     match (m, parts.as_slice()) {
-        ("GET", [""]) => return Res::new(200, "text/html; charset=utf-8", DASHBOARD),
+        ("GET", [""]) => return cached_asset("text/html; charset=utf-8", DASHBOARD.as_bytes(), "no-cache"),
         ("GET", ["inter.woff2"]) => {
-            return Res::new(200, "font/woff2", include_bytes!("../../../product-design/inter.woff2").as_slice())
+            return cached_asset("font/woff2", include_bytes!("../../../product-design/inter.woff2").as_slice(), "public, max-age=604800")
                 .header("Access-Control-Allow-Origin", "*")
         }
         ("GET", ["chat.js"]) => {
-            return Res::new(200, "text/javascript", include_str!("../../../product-design/web/chat.js"))
+            return cached_asset("text/javascript", include_str!("../../../product-design/web/chat.js").as_bytes(), "no-cache")
         }
-        ("GET", ["icon.png"] | ["favicon.ico"]) => return Res::new(200, "image/png", ICON),
-        ("GET", ["manifest.json"]) => return Res::new(200, "application/manifest+json", MANIFEST),
+        ("GET", ["icon.png"] | ["favicon.ico"]) => return cached_asset("image/png", ICON, "public, max-age=86400"),
+        ("GET", ["manifest.json"]) => return cached_asset("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
         ("OPTIONS", _) => {
             let mut r = Res::new(204, "text/plain", "");
             if let Some(o) = req.headers.get("origin").filter(|o| {

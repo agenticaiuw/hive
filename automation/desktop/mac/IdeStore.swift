@@ -10,6 +10,7 @@ final class IdeStore: ObservableObject {
     @Published var searching = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
+    @Published var alwaysOnAgents: [AlwaysOnAgent] = []
     @Published var nodes: [NodeItem] = []
     @Published var now: Int64 = 0
     @Published var planning = false
@@ -458,6 +459,10 @@ final class IdeStore: ObservableObject {
                 if let ns = v["nodes"] as? [[String: Any]] {
                     let next = ns.map { NodeItem(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", kind: $0["kind"] as? String ?? "", seen: ($0["seen"] as? NSNumber)?.int64Value ?? 0) }
                     if next != nodes { nodes = next }
+                }
+                if let ao = v["always_on_agents"] as? [[String: Any]] {
+                    let next = ao.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty }
+                    if next != alwaysOnAgents { alwaysOnAgents = next }
                 }
                 let nextPlanning = (v["planning"] as? Bool) ?? false
                 if nextPlanning != planning { planning = nextPlanning }

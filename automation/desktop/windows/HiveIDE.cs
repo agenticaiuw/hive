@@ -127,6 +127,7 @@ sealed record RuleItem(int Id, string Text, string Scope, string Code, string Ch
     public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
 }
 sealed record NodeItem(string Name, string Kind, long Seen);
+sealed record AlwaysOnItem(string Id, string Name, string Status, long LastRunAt, int PendingEvents, int IntervalHours);
 sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null, string Category = "", int Exposures = 0, int Acks = 0, int MemId = 0);
 sealed record AppItem(string Slug, string Title, string Description);
 sealed record HarnessItem(string Name, bool Installed, bool Mcp, bool Hooks);
@@ -189,6 +190,7 @@ public sealed partial class MainWindow : Window {
     private readonly List<TaskItem> _tasks = [];
     private readonly List<RuleItem> _rules = [];
     private readonly List<NodeItem> _nodes = [];
+    private readonly List<AlwaysOnItem> _alwaysOn = [];
     private readonly List<Fact> _facts = [];
     private readonly List<ObjectItem> _objects = [];
     private readonly List<NoteItem> _notes = [];
@@ -257,6 +259,7 @@ public sealed partial class MainWindow : Window {
     }
     private string ApprovalKey(ApprovalItem a) => BoardTasks.FirstOrDefault(t => t.Id == a.Task)?.SessionKey ?? "approval:" + a.Id;
     private int NeedsCount => BoardTasks.Where(t => t.Status == "needs").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
+    private int ActiveAgentsCount => BoardTasks.Where(t => t.Status is "needs" or "working").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
     private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.DisplayTitle ?? $"Objective #{id}")
             : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : _direct ? "New agent" : "Hive";
 
@@ -565,6 +568,8 @@ public sealed partial class MainWindow : Window {
                 }
                 _nodes.Clear();
                 if (obj["nodes"] is JsonArray ns) foreach (var n in ns) _nodes.Add(new(Str(n, "name"), Str(n, "kind"), Num(n, "seen")));
+                _alwaysOn.Clear();
+                if (obj["always_on_agents"] is JsonArray ao) foreach (var a in ao) if (Str(a, "id").Length > 0) _alwaysOn.Add(new(Str(a, "id"), Str(a, "name"), Str(a, "status"), Num(a, "last_run_at"), (int)Num(a, "pending_events"), (int)Num(a, "interval_hours")));
                 _objects.Clear();
                 if (obj["objects"] is JsonArray objs) foreach (var n in objs) _objects.Add(ParseObjItem(n));
                 _objectKinds.Clear();

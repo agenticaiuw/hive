@@ -145,11 +145,11 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
 }
 
 // A top-bar tab; `count` is one quiet grey number (never an alert color) for what is waiting on you.
-func tabButton(_ title: String, on: Bool, count: Int = 0, tap: @escaping () -> Void) -> some View {
+func tabButton(_ title: String, on: Bool, count: Int = 0, urgent: Bool = false, tap: @escaping () -> Void) -> some View {
     Button(action: tap) {
         HStack(spacing: 5) {
             Text(title).font(inter(13, on ? .semibold : .regular)).foregroundStyle(on ? Ink.text : Ink.muted)
-            if count > 0 { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
+            if count > 0 { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(urgent ? Ink.honey : Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(urgent ? Ink.honeyBg : Ink.hover, in: Capsule()) }
         }.padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
     }.buttonStyle(HandPlain())
 }

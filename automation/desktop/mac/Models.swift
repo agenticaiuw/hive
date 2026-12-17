@@ -317,6 +317,18 @@ struct UsageEvent: Identifiable, Equatable {
     }
 }
 struct ManagerDecision: Identifiable, Equatable { let id: Int; let title, scope, summary, recommendation: String; let urgent: Bool }
+struct AlwaysOnAgent: Identifiable, Equatable {
+    let id, name, status, summary: String; let lastRunAt: Int64; let pendingEvents, intervalHours: Int
+    init(_ r: [String: Any]) {
+        id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "idle"
+        lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
+        intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 0
+        if let m = r["last_summary"] as? [String: Any] {
+            let cm = (m["contacts_merged"] as? NSNumber)?.intValue ?? 0, ou = (m["orgs_unified"] as? NSNumber)?.intValue ?? 0, pr = (m["pruned"] as? NSNumber)?.intValue ?? 0
+            summary = [cm > 0 ? "\(cm) dupes merged" : "", ou > 0 ? "\(ou) orgs unified" : "", pr > 0 ? "\(pr) pruned" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        } else { summary = "" }
+    }
+}
 struct ArchivedItem: Identifiable, Equatable { var id: String { "\(kind):\(itemId)" }; let kind: String; let itemId: Int; let title: String }
 struct ResearchBackingItem: Identifiable, Equatable { var id: String { area }; let area, summary: String; let sources: [String] }
 struct KnowledgeHealth: Equatable {
