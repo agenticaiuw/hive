@@ -852,6 +852,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --dry-run origin main"})), None);
     let fp = Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --force origin main"}));
     assert!(fp.as_ref().is_some_and(|(a, _)| *a == "destructive_shell"), "got: {fp:?}");
+    let em = Hive::classify_one_way_door("mac_shell", &json!({"command": "curl -X POST https://api.resend.com/emails -d '{}'"}));
+    assert!(em.as_ref().is_some_and(|(a, _)| *a == "outbound_message"), "got: {em:?}");
+    assert!(ops::ASK_FIRST.contains(&"outbound_message"));
+    assert!(Hive::classify_one_way_door("send_email", &json!({"to":"a@b.com"})).is_some_and(|(a, _)| a == "outbound_message"));
+    assert_eq!(Hive::classify_one_way_door("type_password", &json!({"kind":"login","site":"apple.com","tool":"mac_input"})), None);
 
     // "Index My Life" auto-attaches paired browser/desktop/phone nodes, publishes an immediate Workspace, and configures continuous delta sync.
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {

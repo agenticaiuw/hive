@@ -548,12 +548,27 @@ fn press(t: Target, code: u16, flags: u64) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn key(combo: &str) -> Result<(), String> {
-    let (t, (code, flags)) = (target()?, chord(combo)?);
+#[path = "mac_auth.rs"]
+mod auth;
+#[path = "mac_apple.rs"]
+pub mod apple;
+pub use auth::{authenticate, type_password};
+
+fn target_for(app: &str) -> Result<Target, String> {
+    if !app.trim().is_empty() && !handed() {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err("macOS isn't letting Hive control this Mac yet: enable Hive in System Settings > Privacy & Security > Accessibility.".into());
+        }
+        return Ok(Target::App(find_app_target(app)?.0));
+    }
+    target()
+}
+pub fn key(combo: &str, app: &str) -> Result<(), String> {
+    let (t, (code, flags)) = (target_for(app)?, chord(combo)?);
     press(t, code, flags)
 }
-pub fn type_text(text: &str) -> Result<(), String> {
-    type_into(target()?, text)
+pub fn type_text(text: &str, app: &str) -> Result<(), String> {
+    type_into(target_for(app)?, text)
 }
 fn type_into(t: Target, text: &str) -> Result<(), String> {
     for c in text.chars() {
@@ -569,37 +584,6 @@ fn type_into(t: Target, text: &str) -> Result<(), String> {
         pause(4);
     }
     Ok(())
-}
-pub fn authenticate() -> Result<(), String> {
-    let t = target()?;
-    let mut secret = read_device_credential("mac")?;
-    let res = std::str::from_utf8(&secret).map_err(|_| "Saved Mac credential isn't UTF-8.".to_string()).and_then(|s| {
-        if s.is_empty() {
-            Err("Saved Mac credential is empty.".into())
-        } else {
-            type_into(t, s)
-        }
-    });
-    for b in &mut secret {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    res
-}
-fn read_device_credential(acc_name: &str) -> Result<Vec<u8>, String> {
-    let saved = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "local.personal-agent.authentication", "-a", acc_name, "-w"])
-        .output()
-        .map_err(|e| format!("Saved credential unavailable: {e}"))?;
-    if !saved.status.success() {
-        return Err("Saved credential unavailable in macOS Keychain.".into());
-    }
-    let mut b = saved.stdout;
-    if b.last() == Some(&b'\n') {
-        b.pop();
-    }
-    Ok(b)
 }
 unsafe fn unicode_event(e: Ref, units: &[u16]) -> Ref {
     if !e.is_null() {
@@ -1229,86 +1213,79 @@ mod ax {
             elem.role, elem.label
         ))
     }
-}
-
-pub mod apple {
-    use serde_json::{json, Value};
-    use std::process::Command;
-
-    const ACTIONS: &[&str] = &[
-        "list_reminders",
-        "create_reminder",
-        "complete_reminder",
-        "delete_reminder",
-        "list_events",
-        "create_event",
-        "delete_event",
-    ];
-
-    fn s(v: &Value) -> &str {
-        v.as_str().unwrap_or("").trim()
-    }
-
-    fn validate(a: &Value) -> Result<String, String> {
-        let act = s(&a["action"]).to_ascii_lowercase();
-        if !ACTIONS.contains(&act.as_str()) {
-            return Err(format!("Unknown mac_apple action '{act}'."));
-        }
-        match act.as_str() {
-            "create_reminder" if s(&a["title"]).is_empty() => Err("create_reminder requires title.".into()),
-            "complete_reminder" if s(&a["external_id"]).is_empty() && s(&a["title"]).is_empty() => {
-                Err("complete_reminder requires external_id or title.".into())
+    pub struct PasswordField { el: CfRef, pub pid: i32, pub label: String, pub settable: bool, pub before_len: Option<usize> }
+    fn value_len(el: CFTypeRef) -> Option<usize> {
+        if let Some(v) = copy_attr(el, "AXNumberOfCharacters") {
+            let mut iv = 0i64;
+            if unsafe { CFGetTypeID(v.ptr()) == CFNumberGetTypeID() && CFNumberGetValue(v.ptr(), 4, (&mut iv as *mut i64).cast()) } {
+                return Some(iv.max(0) as usize);
             }
-            "delete_reminder" | "delete_event" if s(&a["external_id"]).is_empty() => {
-                Err(format!("{act} requires external_id."))
-            }
-            "create_event" if s(&a["title"]).is_empty() || s(&a["start"]).is_empty() || s(&a["end"]).is_empty() => {
-                Err("create_event requires title and ISO-8601 start/end.".into())
-            }
-            _ => Ok(act),
         }
+        let (r, sr) = (attr_str(el, "AXRole"), attr_str(el, "AXSubrole"));
+        if ui::is_sensitive_role(&r, &sr) { return None; }
+        copy_attr(el, "AXValue").and_then(|v| unsafe { (CFGetTypeID(v.ptr()) == CFStringGetTypeID()).then(|| CFStringGetLength(v.ptr()).max(0) as usize) })
     }
-
-    pub fn run(a: &Value) -> Result<Value, String> {
-        let action = validate(a)?;
-        let helper = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("HiveIDE")))
-            .filter(|p| p.is_file())
-            .ok_or("HiveIDE helper binary not found next to hive.")?;
-        let out = Command::new(helper)
-            .args(["apple", &a.to_string()])
-            .output()
-            .map_err(|e| format!("Failed to invoke EventKit: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() { "EventKit call failed.".into() } else { err });
-        }
-        let parsed: Value =
-            serde_json::from_str(&stdout).map_err(|e| format!("EventKit parse error ({e}): {stdout}"))?;
-        if let Some(err) = parsed["error"].as_str().filter(|e| !e.is_empty()) {
-            return Err(err.into());
-        }
-        let mut res = json!({ "text": serde_json::to_string(&parsed).unwrap_or(stdout) });
-        if let Some(ext) = parsed["external_id"].as_str().filter(|s| !s.is_empty()) {
-            res["external_id"] = json!(ext);
-            res["apple_kind"] = json!(if action.contains("event") { "event" } else { "reminder" });
-        }
-        Ok(res)
+    fn field_from_el(el: CfRef) -> PasswordField {
+        let mut pid = 0i32;
+        unsafe { AXUIElementGetPid(el.ptr(), &mut pid) };
+        let role = attr_str(el.ptr(), "AXRole");
+        let label = ["AXTitle", "AXDescription", "AXPlaceholderValue"].iter().map(|a| attr_str(el.ptr(), a)).find(|s| !s.is_empty()).unwrap_or_else(|| normalize_role(&role));
+        let settable = is_text_role(&role) && is_settable(el.ptr(), "AXValue");
+        PasswordField { before_len: value_len(el.ptr()), el, pid, label, settable }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn validates_apple_actions() {
-            assert!(validate(&json!({"action":"bogus"})).is_err());
-            assert!(validate(&json!({"action":"create_reminder"})).is_err());
-            assert!(validate(&json!({"action":"create_reminder","title":"Buy milk"})).is_ok());
-            assert!(validate(&json!({"action":"complete_reminder","external_id":"abc"})).is_ok());
-            assert!(validate(&json!({"action":"create_event","title":"Sync","start":"2026-11-27T10:00:00Z","end":"2026-11-27T11:00:00Z"})).is_ok());
+    fn find_in_pid(pid: i32) -> Option<PasswordField> {
+        let app_el = CfRef::own(unsafe { AXUIElementCreateApplication(pid) })?;
+        unsafe { AXUIElementSetMessagingTimeout(app_el.ptr(), 0.8) };
+        if let Some(f) = copy_attr(app_el.ptr(), "AXFocusedUIElement").map(field_from_el) {
+            if f.settable || f.label.to_ascii_lowercase().contains("password") { return Some(f); }
         }
+        collect_from_app(&app_el).into_iter().find(|c| {
+            let (r, sr) = (attr_str(c.el.ptr(), "AXRole"), attr_str(c.el.ptr(), "AXSubrole"));
+            ui::is_sensitive_role(&r, &sr) || (is_text_role(&r) && c.elem.label.to_ascii_lowercase().contains("password"))
+        }).map(|c| field_from_el(c.el))
+    }
+    pub fn find_password_field(app: &str, index: Option<usize>) -> Option<PasswordField> {
+        if !unsafe { AXIsProcessTrusted() } { return None; }
+        if let Some(i) = index { return cached(i).ok().map(|(el, _, _, _)| field_from_el(el)); }
+        if !app.trim().is_empty() {
+            if let Ok((t, _)) = os::find_app_target(app) { if let Some(f) = find_in_pid(t.pid) { return Some(f); } }
+        }
+        if let Some(f) = CfRef::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|s| copy_attr(s.ptr(), "AXFocusedUIElement")).map(field_from_el) {
+            return Some(f);
+        }
+        super::auth::auth_agent_pids().into_iter().find_map(find_in_pid)
+    }
+    pub fn set_password_value(pf: &PasswordField, secret: &str) -> Result<Option<usize>, String> {
+        unsafe { AXUIElementSetMessagingTimeout(pf.el.ptr(), 1.5) };
+        if let Some(k) = cf_str("AXFocused") { unsafe { AXUIElementSetAttributeValue(pf.el.ptr(), k.ptr(), kCFBooleanTrue) }; }
+        let (Some(k), Some(v)) = (cf_str("AXValue"), cf_str(secret)) else { return Err("AXValue unavailable.".into()); };
+        if unsafe { AXUIElementSetAttributeValue(pf.el.ptr(), k.ptr(), v.ptr()) } != 0 { return Err("AXValue rejected password.".into()); }
+        crate::common::pause(50);
+        Ok(value_len(pf.el.ptr()))
+    }
+    pub fn confirm_field(pf: &PasswordField) -> bool { cf_str("AXConfirm").is_some_and(|k| unsafe { AXUIElementPerformAction(pf.el.ptr(), k.ptr()) == 0 }) }
+    pub fn measure_field(pf: &PasswordField) -> Option<usize> { value_len(pf.el.ptr()) }
+    pub fn is_use_password_label(label: &str) -> bool {
+        let l = label.trim().trim_end_matches(['.', '…']).trim().to_ascii_lowercase();
+        l == "use password" || l == "enter password"
+    }
+    pub fn click_use_password_button() -> bool {
+        if !unsafe { AXIsProcessTrusted() } { return false; }
+        let mut apps: Vec<CfRef> = CfRef::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|s| copy_attr(s.ptr(), "AXFocusedApplication")).into_iter().collect();
+        for pid in super::auth::auth_agent_pids() {
+            if let Some(a) = CfRef::own(unsafe { AXUIElementCreateApplication(pid) }) { apps.push(a); }
+        }
+        for app_el in apps {
+            unsafe { AXUIElementSetMessagingTimeout(app_el.ptr(), 0.8) };
+            for c in collect_from_app(&app_el) {
+                if c.elem.role == "button" && c.elem.enabled && is_use_password_label(&c.elem.label) {
+                    if cf_str("AXPress").is_some_and(|k| unsafe { AXUIElementPerformAction(c.el.ptr(), k.ptr()) == 0 }) { return true; }
+                    let (cx, cy) = c.elem.center();
+                    if os::click_screen_fallback(None, cx, cy).is_ok() { return true; }
+                }
+            }
+        }
+        false
     }
 }
 

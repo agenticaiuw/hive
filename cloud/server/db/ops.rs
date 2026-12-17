@@ -244,7 +244,7 @@ pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
     }
 }
 
-pub const ASK_FIRST: &[&str] = &["payment_card", "destructive_shell", "git_push", "install_addon", "one_way_door"];
+pub const ASK_FIRST: &[&str] = &["payment_card", "destructive_shell", "git_push", "install_addon", "outbound_message", "one_way_door"];
 
 pub fn is_always_allowed(hive: &Hive, tool: &str, action: &str) -> bool {
     if ASK_FIRST.contains(&action) { return false; }

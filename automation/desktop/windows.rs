@@ -201,7 +201,7 @@ pub fn scroll(x: f64, y: f64, dx: i64, dy: i64) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn type_text(text: &str) -> Result<(), String> {
+pub fn type_text(text: &str, _app: &str) -> Result<(), String> {
     for c in text.chars() {
         if c == '\n' {
             tap(0x0D, &[])?;
@@ -214,6 +214,12 @@ pub fn type_text(text: &str) -> Result<(), String> {
         pause(8);
     }
     Ok(())
+}
+pub fn type_password(secret: &str, app: &str, index: Option<usize>, enter: bool) -> Result<String, String> {
+    if secret.is_empty() { return Err("Saved credential is empty.".into()); }
+    if let Some(i) = index { set_value_ui(i, secret)?; } else { type_text(secret, app)?; }
+    if enter { key("enter", app)?; }
+    Ok(if enter { "Entered password and pressed Enter.".into() } else { "Typed password.".into() })
 }
 
 fn modifier(n: &str) -> Option<u16> {
@@ -262,7 +268,7 @@ fn tap(vk: u16, mods: &[u16]) -> Result<(), String> {
     seq.extend(mods.iter().rev().map(|&m| keyboard(m, 0, flags(m) | KUP)));
     send(&seq)
 }
-pub fn key(combo: &str) -> Result<(), String> {
+pub fn key(combo: &str, _app: &str) -> Result<(), String> {
     let parts: Vec<String> = combo.replace(' ', "").split('+').filter(|p| !p.is_empty()).map(String::from).collect();
     let (mut mods, mut vk) = (Vec::new(), None);
     for (i, p) in parts.iter().enumerate() {
@@ -463,7 +469,7 @@ pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     let (cx, cy) = elem.center();
     click(cx, cy, false, 1)?;
     pause(60);
-    type_text(text)?;
+    type_text(text, "")?;
     Ok(format!("Focused and typed into [{index}] {} {:?}.", elem.role, elem.label))
 }
 

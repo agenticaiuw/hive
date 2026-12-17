@@ -445,6 +445,10 @@ impl Hive {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
             if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
+                if why.starts_with("outbound email/message") && effects.is_empty() {
+                    let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
+                    return Some(("outbound_message", format!("{where_lbl}: {why}.")));
+                }
                 effects.push(format!("{why}."));
             }
             let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
@@ -455,6 +459,9 @@ impl Hive {
                 let dest = if target.is_empty() { String::new() } else { format!(" ({target})") };
                 return Some(("git_push", format!("{where_lbl}: Push Git commits to remote{dest}. Remote branches, CI, and collaborators will see them.")));
             }
+        }
+        if matches!(name, "send_email" | "reply_or_forward_email" | "schedule_email" | "phone_send_sms") || name.ends_with("_send_message") {
+            return Some(("outbound_message", format!("Send outbound email/message via {name}. Never send messages as the owner without explicit approval.")));
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
             return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
@@ -658,17 +665,22 @@ impl Hive {
                         )
                     }
                 };
-                let mut args =
-                    serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({}));
+                let mut args = if a["args"].is_object() {
+                    a["args"].clone()
+                } else {
+                    serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({}))
+                };
                 for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] {
                     args[k] = json!(v);
                 }
                 let r = self.tool_inner_opts(target, &args, agent, task, check_node)?;
                 return Ok(if r["error"].is_null() {
-                    json!(format!(
+                    let base = format!(
                         "Typed saved {kind} for {} with {tool}.",
                         if site.is_empty() { "default" } else { &site }
-                    ))
+                    );
+                    let detail = s(&r["text"]);
+                    json!(if detail.is_empty() || detail == "Typed password." { base } else { format!("{base} {detail}") })
                 } else {
                     r
                 });
@@ -758,7 +770,14 @@ impl Hive {
         }
         let mut args = if matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password") {
             let mut safe = json!({ "kind": s(&a["kind"]), "site": s(&a["site"]), "username": s(&a["username"]), "field": s(&a["field"]) });
-            if name == "browser_type_password" { safe["tab"] = a["tab"].clone(); safe["i"] = a["i"].clone(); if a["enter"].is_boolean() { safe["enter"] = a["enter"].clone(); } }
+            if a["enter"].is_boolean() { safe["enter"] = a["enter"].clone(); }
+            if name == "browser_type_password" {
+                safe["tab"] = a["tab"].clone();
+                safe["i"] = a["i"].clone();
+            } else {
+                if a["index"].is_u64() { safe["index"] = a["index"].clone(); } else if a["i"].is_u64() { safe["index"] = a["i"].clone(); }
+                if !s(&a["app"]).is_empty() { safe["app"] = json!(s(&a["app"])); }
+            }
             safe
         } else { a.clone() };
         if let Some(p) = a["vm_path"].as_str() {
@@ -919,7 +938,7 @@ pub mod schema {
             ui_tool(),
         ];
         if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
-            t.push(tool("type_password", "List saved login sites/usernames (kind='list', never reveals secrets), blind-type a vault login (kind='login'), or blind-type a confirmed card (kind='card', confirmed=true).", json!({"kind":s("list|login|card"),"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON e.g. {\"tab\":1,\"i\":4,\"enter\":true}"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &[]));
+            t.push(tool("type_password", "List saved login sites/usernames (kind='list', never reveals secrets), blind-type a vault login (kind='login'), or blind-type a confirmed card (kind='card', confirmed=true).", json!({"kind":s("list|login|card"),"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON e.g. {\"tab\":1,\"i\":4,\"enter\":true} or desktop {\"app\":\"App Store\",\"index\":7,\"enter\":true}"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &[]));
         }
         if has("browser") {
             t.push(tool("browser_devices", "List browser devices.", json!({}), &[]));

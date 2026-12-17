@@ -400,7 +400,7 @@ mod common {
         let mut input = tool(
             &format!("{k}_input"),
             &format!("Inspect & drive apps/UI on {on}: {acts}. `open` and `read(app=...)` auto-launch apps in the background without stealing focus (keys e.g. {}).", os::KEYS),
-            json!({"action":s(acts),"app":s("App name discovered via list_apps"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
+            json!({"action":s(acts),"app":s("App name discovered via list_apps"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys"),"enter":{"type":"boolean"}}),
             &["action"],
         );
         input["lock"] = json!("input");
@@ -473,18 +473,19 @@ mod common {
                 done("Scrolled.")
             }
             "type" => {
-                os::type_text(st("text"))?;
+                os::type_text(st("text"), st("app"))?;
                 done("Typed.")
             }
             "type_password" => {
                 if let Some(e) = a["credential_error"].as_str() {
                     return Err(e.into());
                 }
-                os::type_text(a["password"].as_str().ok_or("No saved password delivered.")?)?;
-                done("Typed password.")
+                let pw = a["password"].as_str().ok_or("No saved password delivered.")?;
+                let idx = a["index"].as_u64().or_else(|| a["i"].as_u64()).map(|v| v as usize);
+                done(&os::type_password(pw, st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
             }
             "key" => {
-                os::key(st("keys"))?;
+                os::key(st("keys"), st("app"))?;
                 done("Pressed.")
             }
             #[cfg(target_os = "macos")]
@@ -498,8 +499,8 @@ mod common {
             }
             #[cfg(target_os = "macos")]
             "authenticate" => {
-                os::authenticate()?;
-                done("Typed saved Mac password.")
+                let idx = a["index"].as_u64().map(|v| v as usize);
+                done(&os::authenticate(st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
             }
             "shell" => {
                 #[cfg(target_os = "macos")]

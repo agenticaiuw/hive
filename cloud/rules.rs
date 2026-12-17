@@ -393,8 +393,21 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
     let osa_send = norm.contains("osascript")
         && (norm.contains("messages") || norm.contains("mail"))
         && (has_word(&norm, "send") || norm.contains("make new outgoing message"));
-    if osa_send || has_word(&norm, "sendmail") || has_word(&norm, "msmtp") || has_word(&norm, "mailx") {
-        return Some("outbound email/message send (requires owner confirmation and must clearly attribute the agent, never impersonate the owner)");
+    let api_send = is_http_call
+        && [
+            "smtp://",
+            "smtps://",
+            "api.resend.com/emails",
+            "api.sendgrid.com/v3/mail/send",
+            "api.postmarkapp.com/email",
+            "gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            "slack.com/api/chat.postmessage",
+            "discord.com/api/webhooks/",
+        ]
+        .iter()
+        .any(|h| norm.contains(h));
+    if osa_send || api_send || has_word(&norm, "sendmail") || has_word(&norm, "msmtp") || has_word(&norm, "mailx") {
+        return Some("outbound email/message send (requires explicit owner approval; never send any email or message as the owner without approval)");
     }
     None
 }
