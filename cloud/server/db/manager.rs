@@ -71,7 +71,7 @@ pub fn open_decisions(hive: &Hive, scope_filter: &str) -> Vec<Value> {
 pub fn archived_items(hive: &Hive) -> Value {
     json!({
         "rules": hive.db.all("select id, text, scope, archived_at, superseded_by from rules where active=0 and coalesce(archived_at,0)>0 order by archived_at desc limit 30", &[]),
-        "memories": hive.db.all("select id, tier, key, title, value, coalesce(category,'') as category, archived_at, superseded_by from memory where coalesce(archived_at,0)>0 order by archived_at desc limit 40", &[]),
+        "memories": hive.db.all("select id, tier, key, title, value, coalesce(json_extract(meta,'$.category'),'') as category, archived_at, superseded_by from memory where coalesce(archived_at,0)>0 order by archived_at desc limit 40", &[]),
         "objects": hive.db.all("select id, kind, title, updated from objects where status='archived' order by updated desc limit 30", &[]),
     })
 }

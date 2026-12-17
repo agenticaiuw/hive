@@ -406,12 +406,12 @@ import WebKit
 public struct AskHiveIntent: AppIntent {
     public static var title: LocalizedStringResource = "Ask Hive"
     public static var openAppWhenRun: Bool = false
-    @Parameter(title: "Request") public var request: String
+    @Parameter(title: "Request", requestValueDialog: "What should Hive do?") public var request: String
     public init() {}
     public func perform() async throws -> some IntentResult & ProvidesDialog { .result(dialog: IntentDialog(stringLiteral: await Link.shared.sendVoiceRequest(request))) }
 }
 public struct HiveShortcuts: AppShortcutsProvider {
-    public static var appShortcuts: [AppShortcut] { AppShortcut(intent: AskHiveIntent(), phrases: ["Ask \(.applicationName)", "Ask \(.applicationName) to \(\.$request)"], shortTitle: "Ask Hive", systemImageName: "sparkles") }
+    public static var appShortcuts: [AppShortcut] { AppShortcut(intent: AskHiveIntent(), phrases: ["Ask \(.applicationName)", "Tell \(.applicationName)"], shortTitle: "Ask Hive", systemImageName: "sparkles") }
 }
 final class WakeWordListener: NSObject, @unchecked Sendable {
     static let shared = WakeWordListener(), prefKey = "HiveWakeWordEnabled"
