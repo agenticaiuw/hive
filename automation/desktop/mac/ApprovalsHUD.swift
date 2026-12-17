@@ -142,6 +142,7 @@ final class MacControlIndicator {
     private var localKeyMon: Any?
     private var isActive = false
     private var isQuiet = false
+    private var activeLabel = ""
     private var currentDeadline: TimeInterval = 0
     private var lastStatusText = "You can use your Mac again"
 
@@ -155,11 +156,13 @@ final class MacControlIndicator {
         try? "\(nowMs)\n".write(to: url, atomically: true, encoding: .utf8)
     }
 
-    nonisolated static func parseSignal(_ raw: String?) -> (deadline: TimeInterval?, quiet: Bool) {
+    nonisolated static func parseSignal(_ raw: String?) -> (deadline: TimeInterval?, quiet: Bool, label: String) {
         let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return (nil, false) }
-        let parts = s.split(separator: "|", maxSplits: 1)
-        return (TimeInterval(parts[0]), parts.count > 1 && parts[1] == "quiet")
+        guard !s.isEmpty else { return (nil, false, "") }
+        let parts = s.split(separator: "|", maxSplits: 2)
+        let mode = parts.count > 1 ? String(parts[1]) : ""
+        let label = parts.count > 2 ? String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return (TimeInterval(parts[0]), mode == "quiet" || mode == "app", label)
     }
 
     nonisolated static func transition(wasActive: Bool, wasQuiet: Bool = false, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
@@ -172,7 +175,7 @@ final class MacControlIndicator {
             forName: Notification.Name("app.hive.mac.control"), object: nil, queue: .main
         ) { notification in
             let sig = Self.parseSignal(notification.object as? String)
-            Task { @MainActor in self.update(sig.deadline, quiet: sig.quiet) }
+            Task { @MainActor in self.update(sig.deadline, quiet: sig.quiet, label: sig.label) }
         }
         syncFromDisk()
         syncTimer?.invalidate()
@@ -185,7 +188,7 @@ final class MacControlIndicator {
         let sig = Self.parseSignal(try? String(contentsOfFile: Self.activePath, encoding: .utf8))
         let now = Date().timeIntervalSince1970
         if let d = sig.deadline, d > now {
-            if !isActive || abs(d - currentDeadline) > 1.5 || isQuiet != sig.quiet { update(d, quiet: sig.quiet) }
+            if !isActive || abs(d - currentDeadline) > 1.5 || isQuiet != sig.quiet || activeLabel != sig.label { update(d, quiet: sig.quiet, label: sig.label) }
             else { panel?.orderFrontRegardless() }
         } else if isActive { update(nil, quiet: isQuiet) }
     }
@@ -245,13 +248,14 @@ final class MacControlIndicator {
         window.hasShadow = true; window.ignoresMouseEvents = !active
         window.setContentSize(NSSize(width: width, height: height))
         if active {
-            let line = IdeStore.shared.activeControlDialogue
+            let heading = isQuiet ? "Hive is interacting with \(activeLabel.isEmpty ? "an app" : activeLabel)" : "Hive is using mouse & keyboard"
+            let line = isQuiet ? "Background app control (not taking over your cursor)" : (activeLabel.isEmpty ? "Controlling Mac…" : activeLabel)
             window.contentView = NSHostingView(rootView:
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
                         Image(systemName: "cursorarrow").foregroundStyle(Ink.honey)
-                        Text("Hive is using mouse & keyboard")
-                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                        Text(heading)
+                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1)
                         Spacer(minLength: 6)
                         Button { [weak self] in
                             self?.takeBackControl()
@@ -265,7 +269,7 @@ final class MacControlIndicator {
                             .background(Color.red.opacity(0.88), in: Capsule())
                         }.buttonStyle(HandPlain())
                     }
-                    Text(line.isEmpty ? "Working…" : line)
+                    Text(line)
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.85))
                         .lineLimit(2)
@@ -291,16 +295,16 @@ final class MacControlIndicator {
         window.orderFrontRegardless()
     }
 
-    private func update(_ deadline: TimeInterval?, quiet: Bool = false, statusText: String = "You can use your Mac again") {
+    private func update(_ deadline: TimeInterval?, quiet: Bool = false, label: String = "", statusText: String = "You can use your Mac again") {
         expiry?.invalidate(); dismissal?.invalidate()
         let t = Self.transition(wasActive: isActive, wasQuiet: isQuiet, deadline: deadline, now: Date().timeIntervalSince1970)
         isActive = t.active
         if t.active {
-            isQuiet = quiet; currentDeadline = deadline ?? 0
+            isQuiet = quiet; activeLabel = label; currentDeadline = deadline ?? 0
             lastStatusText = "You can use your Mac again"
             startMonitors()
         } else {
-            isQuiet = false; currentDeadline = 0
+            isQuiet = false; activeLabel = ""; currentDeadline = 0
             stopMonitors()
             guard t.showToast else { panel?.orderOut(nil); return }
         }

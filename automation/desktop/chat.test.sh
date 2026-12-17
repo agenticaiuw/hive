@@ -237,8 +237,18 @@ struct ChatTests {
         precondition(!tRelease.active && tRelease.showToast, "Real active->inactive release must show 'You can use your Mac again' once")
         let tQuietRelease = MacControlIndicator.transition(wasActive: true, wasQuiet: true, deadline: nil, now: 1000)
         precondition(!tQuietRelease.active && !tQuietRelease.showToast, "Quiet app-targeted native input expiry must hide banner cleanly without spamming release toast")
-        let sigFull = MacControlIndicator.parseSignal("1900000000.5|full"), sigQuiet = MacControlIndicator.parseSignal("1900000000.5|quiet")
-        precondition(sigFull.deadline == 1900000000.5 && !sigFull.quiet && sigQuiet.deadline == 1900000000.5 && sigQuiet.quiet, "Control signal must parse full and quiet native-input deadlines")
+        let sigFull = MacControlIndicator.parseSignal("1900000000.5|full|Focus Fortress — Install pkg"), sigApp = MacControlIndicator.parseSignal("1900000000.5|app|System Settings")
+        precondition(sigFull.deadline == 1900000000.5 && !sigFull.quiet && sigFull.label == "Focus Fortress — Install pkg", "Control signal must preserve exact takeover task label")
+        precondition(sigApp.deadline == 1900000000.5 && sigApp.quiet && sigApp.label == "System Settings", "App-targeted control signal must parse quiet app mode and app name")
+        let stripped = IdeStore.entries([
+            ["id": 201, "who": "agent", "text": "Short answer first: done.\n{\"done\":false,\"need\":\"Pick A\",\"outcome\":\"ok\",\"reply\":\"Short answer first: done.\"}"],
+            ["id": 202, "who": "agent", "text": "Short answer first: done."]
+        ], inTask: true)
+        precondition(stripped.count == 1 && stripped[0].text == "Short answer first: done.", "Trailing end_turn JSON must be stripped and duplicate reply collapsed")
+        let doneTask = TaskItem(id: 901, title: "Finished build", status: "done", project: "", need: "", updated: 5000)
+        precondition(!first.isDoneReviewed(doneTask), "Newly completed session must surface in Ready to Review before opening")
+        first.markReviewed(doneTask)
+        precondition(first.isDoneReviewed(doneTask), "Opening or dismissing a finished session must mark it reviewed")
         let deskBeh = AppDelegate.desktopCollectionBehavior(from: [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace])
         precondition(deskBeh.contains(.managed) && deskBeh.contains(.fullScreenPrimary) && !deskBeh.contains(.fullScreenAuxiliary) && !deskBeh.contains(.canJoinAllSpaces) && !deskBeh.contains(.moveToActiveSpace), "Main Hive window must stay on normal Desktop Spaces, never floating over fullscreen apps")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")

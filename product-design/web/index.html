@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, voiceWav, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, scheduleModalHtml, auditPlanHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, reviewedDoneStore, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, scheduleModalHtml, auditPlanHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -347,7 +347,7 @@ const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
-const task = () => byId.get(chat), openChat = id => go('chat', id);
+const revDone = reviewedDoneStore(), task = () => byId.get(chat), openChat = id => { revDone.mark(byId.get(id)); return go('chat', id); }, dismissReviewed = id => { revDone.mark(byId.get(id)); renderHome(); };
 const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\[working\]\s*/i, '');
 function indexTasks() {
   for (const t of state.tasks) {
@@ -508,9 +508,12 @@ function blocks() {
   const out = [], calls = new Map();
   for (const r of rows) {
     if (HIDDEN.has(r.who) || !String(r.text || '').trim()) continue;
-    if (['progress','agent','needs you','done'].includes(r.who) && r.text.trim().startsWith('{') && !clean(r.text)) continue;
-    if (!STEPS.has(r.who)) { out.push(r); continue; }
-    const { key, label, detail } = stepInfo(r);
+    const tx = r.who === 'agent' ? stripTrailingEndTurn(r.text) : r.text;
+    if (!String(tx || '').trim() || (['progress','agent','needs you','done'].includes(r.who) && tx.trim().startsWith('{') && !clean(tx))) continue;
+    const row = r.who === 'agent' ? { ...r, text: tx } : r;
+    if (row.who === 'agent' && out.at(-1)?.who === 'agent' && out.at(-1)?.text === row.text) continue;
+    if (!STEPS.has(row.who)) { out.push(row); continue; }
+    const { key, label, detail } = stepInfo(row);
     if (label.startsWith('{') && !clean(label)) continue;
     if (key && calls.has(key)) { const s = calls.get(key); s.label = label; s.detail = detail; continue; }
     const step = { label, detail }; if (key) calls.set(key, step);
@@ -1008,10 +1011,13 @@ function renderHome() {
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
   const nNeeds = aps.length + needs.length;
-  const summary = [paused.length && `${paused.length} paused`, done.length && `${done.length} finished`].filter(Boolean).join(' · ');
+  revDone.seed(done, now);
+  const readyDone = done.filter(([t]) => !revDone.isReviewed(t)), archDone = done.filter(([t]) => revDone.isReviewed(t));
+  const summary = [paused.length && `${paused.length} paused`, archDone.length && `${archDone.length} finished`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
-    + (done.length ? `<div class="label">Finished</div><div class="card">${done.map(digestRow).join('')}</div>` : '') + '</details>';
+    + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(digestRow).join('')}</div>` : '') + '</details>';
+  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))} <i class="pill done">Done</i></strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button><button class="btn" onclick="dismissReviewed(${t.id})">✓</button></div>`;
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
     const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
@@ -1020,8 +1026,9 @@ function renderHome() {
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="toggleSchedule()">Schedule / Post</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
+    + (readyDone.length ? `<div class="label">Ready to Review</div><div class="card">${readyDone.map(revRow).join('')}</div>` : '')
     + (ao ? `<div class="label">System Services · Always-On</div><div class="card">${ao}</div>` : '')
-    + (nNeeds || active.length || ao ? '' : '<p class="empty-note">No active agents</p>') + digest + scheduleModalHtml(schedOpen, schedDraft, esc));
+    + (nNeeds || active.length || readyDone.length || ao ? '' : '<p class="empty-note">No active agents</p>') + digest + scheduleModalHtml(schedOpen, schedDraft, esc));
 }
 // Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
 async function handNote(btn, id) {

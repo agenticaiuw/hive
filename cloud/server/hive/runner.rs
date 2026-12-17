@@ -809,11 +809,13 @@ impl Hive {
                     }
                     Ev::Usage(sid, u) => self.db.save_usage(&sid, agent, &u),
                     Ev::Text(t) => {
-                        if ended(&t).is_some() {
-                            self.last.lock().unwrap().insert(agent, t);
-                        } else if !t.trim().is_empty() {
+                        let (clean, end_json) = crate::hive::split_trailing_end_turn(&t);
+                        if let Some(j) = end_json {
+                            self.last.lock().unwrap().insert(agent, j);
+                        }
+                        if !clean.is_empty() {
                             let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(tid)).map(|r| s(&r["text"])).unwrap_or_default();
-                            if prev.trim() != t.trim() { self.log(agent, tid, 0, "agent", &t); }
+                            if prev.trim() != clean { self.log(agent, tid, 0, "agent", clean); }
                         }
                     }
                     Ev::Command { text, failed } => {

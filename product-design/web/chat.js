@@ -1,5 +1,32 @@
 // Shared web/mobile/extension attachment composer. Keep drafts until sending succeeds.
 export const MAX_ATTACHMENT = 25 * 1024 * 1024;
+export function stripTrailingEndTurn(raw) {
+  const s = String(raw || '').trim();
+  if (!s.endsWith('}')) return s;
+  for (let i = s.lastIndexOf('{'); i >= 0; i = s.lastIndexOf('{', i - 1)) {
+    const tail = s.slice(i);
+    if (!tail.includes('"done"')) continue;
+    try { const v = JSON.parse(tail); if (v && typeof v.done === 'boolean') return s.slice(0, i).trim(); } catch {}
+  }
+  return s;
+}
+export function reviewedDoneStore() {
+  const key = 'hive_reviewed_done';
+  let map = {}; try { map = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch {}
+  let seeded = Object.keys(map).length > 0;
+  const save = () => { try { localStorage.setItem(key, JSON.stringify(map)); } catch {} };
+  return {
+    seed(doneList, nowMs) {
+      if (seeded || !doneList.length) return;
+      seeded = true;
+      const cut = (nowMs || Date.now()) - 7200000;
+      for (const [t] of doneList) if ((t.updated || 0) < cut) map[t.id] = Math.max(t.updated || 1, 1);
+      save();
+    },
+    isReviewed: t => t.status !== 'done' || (map[t.id] || 0) >= (t.updated || 0),
+    mark(t) { if (!t) return; map[t.id] = Math.max(map[t.id] || 0, t.updated || 1); seeded = true; save(); },
+  };
+}
 export function sendsOnEnter(e) { return e.key === 'Enter' && !e.shiftKey && !e.isComposing; }
 export function voiceWav(blocks, rate) {
   if (!blocks.length) throw new Error('No audio captured. Try recording again.');

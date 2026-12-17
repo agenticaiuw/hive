@@ -98,21 +98,40 @@ fn record_manager_status(hive: &Hive, status: &str, summary: Option<&Value>) {
         None => ops::put_object(hive, &pay),
     };
 }
+fn format_pass_summary(sum: &Value) -> String {
+    if !sum.is_object() { return String::new(); }
+    let h = &sum["hygiene"];
+    let mut p: Vec<String> = [
+        (h["contacts_merged"].as_i64(), "contact merged", "contacts merged"), (h["orgs_unified"].as_i64(), "org unified", "orgs unified"),
+        (h["memories_deduped"].as_i64(), "duplicate merged", "duplicates merged"), (h["rules"]["deduped"].as_i64(), "rule deduped", "rules deduped"),
+        (sum["synthesized_memories"].as_i64(), "memory synthesized", "memories synthesized"), (sum["archived_memories"].as_i64(), "stale archived", "stale archived"),
+        (sum["upserted_defaults"].as_i64(), "default updated", "defaults updated"), (sum["opportunities_proposed"].as_i64(), "opportunity", "opportunities"),
+        (sum["decisions_created"].as_i64(), "decision queued", "decisions queued"), (sum["index_gaps"].as_i64(), "index gap", "index gaps"),
+    ].into_iter().filter_map(|(n, sg, pl)| n.filter(|&x| x > 0).map(|x| format!("{x} {}", if x == 1 { sg } else { pl }))).collect();
+    if sum["brief_compiled"] == true { p.push("brief refreshed".into()); }
+    if let (Some(bt), Some(rt)) = (h["brief_tokens"].as_i64(), h["raw_kb_tokens"].as_i64()) { if bt > 0 && rt > 0 { p.push(format!("brief {bt}/{rt} tok")); } }
+    if p.is_empty() { let tot = h["backfill"]["total_memory"].as_i64().unwrap_or(0); if tot > 0 { format!("All clean · {tot} memories checked") } else { "All clean".into() } } else { p.join(" · ") }
+}
+
 pub fn always_on_agents(hive: &Hive) -> Value {
     let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     let ms = hive.db.get("select data_json from objects where kind='manager_status' and status!='deleted' order by id desc limit 1", &[])
         .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
     let il = index_life_config(hive);
     let pending = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'");
-    let gaps = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap'");
-    let active_idx = hive.db.get("select t.id, coalesce(t.progress,'') as p from tasks t join requests r on r.id=t.request_id where t.status in ('open','working') and (coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='') order by t.updated desc limit 1", &[]);
+    let gap_rows = hive.db.all("select id, scope, updated, coalesce(json_extract(data_json,'$.summary'),title) as summary from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap' order by id desc limit 10", &[]);
+    let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or lower(t.title) like '%index my life%' or lower(t.title) like '%learn about me%' order by t.updated desc, t.id desc limit 8", &[]);
+    let active_idx = recent_runs.iter().find(|r| matches!(s(&r["status"]).as_str(), "open" | "working"));
     let cm_run = s(&ms["status"]) == "running";
-    let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(ref r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["p"]), 90)) }
+    let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["summary"]), 90)) }
         else if il["enabled"] == true { ("watching", "Live · Watching", 0, String::new()) }
         else { ("paused", "Paused", 0, String::new()) };
+    let history: Vec<Value> = ms["history"].as_array().into_iter().flatten().map(|h| {
+        json!({"at": h["at"], "summary_text": format_pass_summary(&h["summary"]), "llm_error": s(&h["summary"]["llm_error"])})
+    }).collect();
     json!([
-        {"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run { "consolidating" } else { "watching" },"status_label":if cm_run { "Consolidating…" } else { "Live · Watching" },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"last_summary":ms["last_summary"],"history":ms["history"].as_array().cloned().unwrap_or_default()},
-        {"id":"continuous_indexer","name":"Index My Life (Continuous)","status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gaps}
+        {"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run { "consolidating" } else { "watching" },"status_label":if cm_run { "Consolidating…" } else { "Live · Watching" },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"summary":format_pass_summary(&ms["last_summary"]),"last_summary":ms["last_summary"],"history":history},
+        {"id":"continuous_indexer","name":"Index My Life (Continuous)","enabled":il["enabled"],"status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gap_rows.len(),"gaps":gap_rows,"recent_runs":recent_runs}
     ])
 }
 
@@ -298,7 +317,7 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
     let clarifs = hive.db.all("select id, title, substr(data_json,1,220) as preview from objects where kind='clarification_trajectory' order by id desc limit 8", &[]);
     let done_tasks = hive.db.all("select id, project, title, substr(coalesce(outcome,''),1,160) as outcome from tasks where status='done' order by updated desc limit 8", &[]);
     let active_tasks = hive.db.all("select id, project, title from tasks where status in ('working','open','idle') order by updated desc limit 12", &[]);
-    let schema = json!({"type":"object","additionalProperties":false,"required":["synthesize_memories","archive_memory","consolidate_objects","retire_dup_rules","decisions","advisories","upsert_action_defaults","index_gaps"],"properties":{
+    let schema = json!({"type":"object","additionalProperties":false,"required":["synthesize_memories","archive_memory","consolidate_objects","retire_dup_rules","decisions","advisories","upsert_action_defaults","index_gaps","propose_opportunities","compiled_personal_brief"],"properties":{
         "synthesize_memories":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","category","value","source_ids","reason","confidence"],"properties":{"key":{"type":"string"},"category":{"type":"string"},"value":{"type":"string"},"source_ids":{"type":"array","items":{"type":"integer"}},"reason":{"type":"string"},"confidence":{"type":"number"}}}},
         "archive_memory":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","superseded_by","reason","confidence"],"properties":{"id":{"type":"integer"},"superseded_by":{"type":"integer"},"reason":{"type":"string"},"confidence":{"type":"number"}}}},
         "consolidate_objects":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target_kind","title","summary","source_ids","reason","confidence"],"properties":{"target_kind":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"source_ids":{"type":"array","items":{"type":"integer"}},"reason":{"type":"string"},"confidence":{"type":"number"}}}},
@@ -313,10 +332,13 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
     let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented micro-rows into ONE durable snake_case key with a concise topic category; (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: read `hive_notes` (owner's raw Ideas/Notes — NEVER modify them), `calendar_sync` (Apple Calendar free slots & overdue Reminders), `goals`, and `signals` to propose concrete Apple Calendar time blocks (`action_kind:'calendar'`, draft `{start,end,calendar,notes}`), Apple Reminders (`action_kind:'reminder'`, draft `{due,list,notes}`), and outreach/scheduled posts (`action_kind:'email'|'post'|'outreach'`); (10) compiled_personal_brief: optionally synthesize a crisp, passively-framed, deduplicated personal Session Brief (~1500-3000 tokens, citing `[M<id>]`, prioritizing high-ack facts, active goals, key people, and actionable usuals) or return \"\" to keep the deterministic compiler.";
     let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "hive_notes": hive_notes, "calendar_sync": cal_sync, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
-    let mut out = json!({"ok": true, "hygiene": hygiene, "synthesized_memories": 0, "archived_memories": 0, "consolidated_objects": 0, "retired_rules": 0, "decisions_created": 0, "advisories_sent": 0, "upserted_defaults": 0, "index_gaps": 0});
-    if let Ok((plan, _)) = runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
-        let applied = apply_manager_plan(hive, &plan);
-        for k in ["synthesized_memories", "archived_memories", "consolidated_objects", "retired_rules", "decisions_created", "advisories_sent", "upserted_defaults", "index_gaps"] { out[k] = applied[k].clone(); }
+    let mut out = json!({"ok": true, "hygiene": hygiene, "synthesized_memories": 0, "archived_memories": 0, "consolidated_objects": 0, "retired_rules": 0, "decisions_created": 0, "advisories_sent": 0, "upserted_defaults": 0, "index_gaps": 0, "opportunities_proposed": 0, "brief_compiled": false});
+    match runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
+        Ok((plan, _)) => {
+            let applied = apply_manager_plan(hive, &plan);
+            for k in ["synthesized_memories", "archived_memories", "consolidated_objects", "retired_rules", "decisions_created", "advisories_sent", "upserted_defaults", "index_gaps", "opportunities_proposed", "brief_compiled"] { out[k] = applied[k].clone(); }
+        }
+        Err(e) => { out["llm_error"] = json!(short(&e, 180)); }
     }
     hive.db.run("update objects set status='done', updated=? where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", args!(now()));
     record_manager_status(hive, "idle", Some(&out));

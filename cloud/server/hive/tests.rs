@@ -477,6 +477,10 @@ fn unified_stream_and_planner_parsers_handle_codex_and_claude() {
     );
     let (ap, au) = runner::parse_agy_plan(r#"{"conversation_id":"c1","status":"SUCCESS","structured_output":{"reply":"ok"},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}"#).unwrap();
     assert_eq!((ap, au.unwrap()["totalTokens"].as_i64()), (json!({"reply":"ok"}), Some(50)));
+    let (clean, ej) = crate::hive::split_trailing_end_turn("Short answer: ready.\n{\"done\":false,\"need\":\"Pick A\",\"outcome\":\"\",\"reply\":\"Short answer: ready.\"}");
+    assert_eq!(clean, "Short answer: ready.");
+    assert!(ej.is_some_and(|j| j.contains("\"done\":false")));
+    assert_eq!(crate::hive::split_trailing_end_turn("Normal prose with {code: 1} inside"), ("Normal prose with {code: 1} inside", None));
 }
 
 #[test]

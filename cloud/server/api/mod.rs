@@ -592,7 +592,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let subagents = task_subagents(hive, task.as_ref(), &log, &nodes);
             let tail = req.q("tail").parse::<usize>().ok().unwrap_or(if after == 0 && req.q("all") != "1" { 250 } else { usize::MAX });
             if log.len() > tail { log.drain(..log.len() - tail); }
-            for row in &mut log { hive_protocol::compact_log_row(row); }
+            for row in &mut log { if s(&row["who"]) == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } } hive_protocol::compact_log_row(row); }
             Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"log":log}))
         }
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),

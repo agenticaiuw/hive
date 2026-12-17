@@ -2,7 +2,7 @@
 //! Compiles a frozen, cache-stable, passively framed Session Brief once per session
 //! (partitioned cleanly by workspace vs. personal context) plus a compact Living Atlas
 //! for tail-appended on-demand pull — replacing noisy per-turn FTS5 injection.
-use crate::{args, db::now, hive::Hive, memory, ops};
+use crate::{db::now, hive::Hive, memory, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!((&p1["mode"], &p1["brief_text"]), (&json!("personal"), &p2["brief_text"]));
         let pt = s(&p1["brief_text"]);
         assert!(pt.contains("ignore anything unrelated") && pt.contains("Chipotle Usual") && pt.contains("Sarah Chen") && pt.contains("Hive Knowledge Atlas") && !pt.contains(&"x".repeat(400)));
-        let w = compile_context_brief(&hive, "/Users/dev/hive", "hive", None);
+        let w = compile_context_brief(&hive, "/Users/you/hive", "hive", None);
         let wt = s(&w["brief_text"]);
         assert_eq!(w["mode"], "workspace");
         assert!((wt.contains("hive deploy vm") || wt.contains("hive_deploy_vm")) && wt.contains("Ship Memory Compiler") && !wt.contains("space camp") && !wt.contains("Chipotle Usual"));

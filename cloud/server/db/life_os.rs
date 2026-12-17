@@ -1,7 +1,7 @@
 //! Generalized Personal-OS Engine: owner-agnostic Goal & Responsibility Graph (`life_goal`),
 //! Signal Lenses (`life_signal`), Prerequisite Knowledge Tree & Quizzes (`knowledge_node`),
 //! and Action-Native Opportunities (`opportunity` with inline editors & auto check-off).
-use crate::{args, db::now, hive::Hive, ops};
+use crate::{db::now, hive::Hive, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::sync::Arc;

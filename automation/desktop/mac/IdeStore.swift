@@ -30,6 +30,8 @@ final class IdeStore: ObservableObject {
     @Published var reflectNote = ""
     @Published var reflectUndo: [String: Any]? = nil
     @Published var busyNudgeIds: Set<Int> = []
+    @Published var reviewedDone: [Int: Int64] = [:]
+    private var seededReviewedDone = false
     @Published var lifeViewRev: Int64 = 0
     var lifeViewTab = "goals"
     var kbViewTab = "overview"
@@ -237,6 +239,10 @@ final class IdeStore: ObservableObject {
                 me.refreshProviders()
             }
         }
+        if let saved = defaults.dictionary(forKey: "hive.reviewedDone") as? [String: NSNumber] {
+            reviewedDone = Dictionary(uniqueKeysWithValues: saved.compactMap { k, v in Int(k).map { ($0, v.int64Value) } })
+            seededReviewedDone = !reviewedDone.isEmpty
+        }
         refreshState(); refreshChat()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
@@ -421,6 +427,7 @@ final class IdeStore: ObservableObject {
                         )
                     }
                     if next != tasks { tasks = next }
+                    seedOrSyncReviewedDone(next)
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let rows = v["approvals"] as? [[String: Any]] {
@@ -629,6 +636,37 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    nonisolated static func stripTrailingEndTurn(_ text: String) -> String {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.hasSuffix("}") else { return s }
+        var idx = s.endIndex
+        while let open = s[..<idx].lastIndex(of: "{") {
+            let tail = String(s[open...])
+            if tail.contains("\"done\""), let d = tail.data(using: .utf8),
+               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], o["done"] is Bool {
+                return String(s[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            idx = open
+        }
+        return s
+    }
+    func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || (reviewedDone[t.id] ?? 0) >= t.updated }
+    func markReviewed(_ t: TaskItem) {
+        let target = max(reviewedDone[t.id] ?? 0, max(t.updated, 1))
+        guard reviewedDone[t.id] != target else { return }
+        reviewedDone[t.id] = target; seededReviewedDone = true
+        defaults.set(Dictionary(uniqueKeysWithValues: reviewedDone.map { (String($0.key), NSNumber(value: $0.value)) }), forKey: "hive.reviewedDone")
+    }
+    private func seedOrSyncReviewedDone(_ list: [TaskItem]) {
+        if !seededReviewedDone && !list.isEmpty {
+            seededReviewedDone = true
+            let cut = (now > 0 ? now : Int64(Date().timeIntervalSince1970 * 1000)) - 7_200_000
+            for t in list where t.status == "done" && t.updated < cut { reviewedDone[t.id] = max(t.updated, 1) }
+            defaults.set(Dictionary(uniqueKeysWithValues: reviewedDone.map { (String($0.key), NSNumber(value: $0.value)) }), forKey: "hive.reviewedDone")
+        }
+        if let sid = selectedChat, let cur = list.first(where: { $0.id == sid && $0.status == "done" }) { markReviewed(cur) }
+    }
+
     nonisolated static func summary(_ text: String) -> String {
         if text.range(of: "\\{\\s*\"", options: .regularExpression) != nil { return "" }
         return text.hasPrefix("[working] ") ? String(text.dropFirst(10)) : text
@@ -657,12 +695,6 @@ final class IdeStore: ObservableObject {
         }
         let chosen = line.isEmpty ? compact(progress) : line
         return chosen.count > 160 ? String(chosen.prefix(159)) + "…" : chosen
-    }
-
-    var activeControlDialogue: String {
-        guard let t = tasks.first(where: { $0.status == "working" }) else { return "" }
-        let line = Self.liveActivity(who: t.lastLogWho, text: t.lastLog, progress: t.progress)
-        return line.isEmpty ? t.title : line
     }
 
     var activeChatStatus: String {
@@ -700,9 +732,11 @@ final class IdeStore: ObservableObject {
         var out: [ChatEntry] = [], calls: [String: Int] = [:]
         for row in rows {
             let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
-            let text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            if who == "agent" { text = stripTrailingEndTurn(text) }
             if hidden.contains(who) || text.isEmpty { continue }
             if ["progress", "agent", "done", "needs you"].contains(who) && text.hasPrefix("{") && summary(text).isEmpty { continue }
+            if who == "agent", let prev = out.last, prev.who == "agent", prev.text == text { continue }
             // These worker summaries repeat the detailed done/needs message in the task chat.
             // Older summaries may also contain the entire task brief as their title.
             if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }

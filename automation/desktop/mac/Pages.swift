@@ -494,6 +494,8 @@ struct AgentsPage: View {
     @State private var showSchedule = false
     var body: some View {
         let sessions = s.sessions, needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
+        let allDone = sessions.filter { $0.focus.status == "done" }
+        let readyToReview = allDone.filter { !s.isDoneReviewed($0.focus) }, archivedDone = allDone.filter { s.isDoneReviewed($0.focus) }
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
@@ -508,6 +510,10 @@ struct AgentsPage: View {
                 if !working.isEmpty {
                     SectionLabel(text: "Active Now")
                     ForEach(working) { agentRow($0.focus) }
+                }
+                if !readyToReview.isEmpty {
+                    SectionLabel(text: "Ready to Review")
+                    ForEach(readyToReview) { reviewRow($0.focus) }
                 }
                 if !s.alwaysOnAgents.isEmpty {
                     SectionLabel(text: "System Services · Always-On")
@@ -534,10 +540,10 @@ struct AgentsPage: View {
                         }
                     }
                 }
-                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && s.alwaysOnAgents.isEmpty {
+                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && readyToReview.isEmpty && s.alwaysOnAgents.isEmpty {
                     Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
-                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: sessions.filter { $0.focus.status == "done" })
+                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: archivedDone)
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
@@ -582,6 +588,20 @@ struct AgentsPage: View {
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             if paused { Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)") }
         }.padding(.horizontal, 10)
+    }
+
+    private func reviewRow(_ t: TaskItem) -> some View {
+        let preview = [t.outcome, t.progress, t.quote].first { !$0.isEmpty } ?? ""
+        return HStack(spacing: 8) {
+            Button { s.open(task: t.id) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) { Circle().fill(Ink.good).frame(width: 7, height: 7); Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Spacer(minLength: 4); Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint) }
+                    if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
+                    HStack(spacing: 6) { Tag(text: "Done", color: Ink.good, fill: Ink.goodBg).fixedSize(); Tag(text: t.harness).fixedSize(); if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project) } }
+                }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
+            Button { s.markReviewed(t) } label: { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Mark reviewed")
+        }.padding(.horizontal, 12).padding(.vertical, 10).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.good.opacity(0.32)))
     }
 
     // One live agent: harness, project and a single line of what it is doing; one that needs you says both why and what it needs.

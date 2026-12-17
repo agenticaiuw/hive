@@ -159,18 +159,30 @@ pub fn press_ui(index: usize) -> Result<String, String> {
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     ax::set_value_ui(index, text)
 }
-fn control_indicator(until: Option<std::time::Duration>) {
-    control_indicator_mode(until, false);
+static CONTROL_LABEL: Mutex<String> = Mutex::new(String::new());
+fn app_name_for_pid(pid: i32) -> String {
+    if pid <= 0 { return String::new(); }
+    unsafe {
+        let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if app.is_null() { return String::new(); }
+        let n: *mut NSString = objc2::msg_send![app, localizedName];
+        if n.is_null() { String::new() } else { (*n).to_string() }
+    }
 }
-fn control_indicator_mode(until: Option<std::time::Duration>, quiet: bool) {
+fn control_indicator(until: Option<std::time::Duration>) {
+    let lbl = CONTROL_LABEL.lock().unwrap().clone();
+    control_indicator_mode(until, "full", &lbl);
+}
+fn control_indicator_mode(until: Option<std::time::Duration>, mode: &str, label: &str) {
     let name = NSString::from_str("app.hive.mac.control");
+    let clean_lbl: String = label.replace(['|', '\n', '\r'], " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
     let deadline = until
         .map(|d| {
             let secs = (std::time::SystemTime::now() + d)
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64();
-            format!("{secs:.3}|{}", if quiet { "quiet" } else { "full" })
+            if clean_lbl.is_empty() { format!("{secs:.3}|{mode}") } else { format!("{secs:.3}|{mode}|{clean_lbl}") }
         })
         .unwrap_or_default();
     let path = control_active_file();
@@ -207,9 +219,11 @@ fn pulse_native_banner(t: Target) -> Result<(), String> {
     LAST_BANNER_PULSE_MS.store(ts, std::sync::atomic::Ordering::Relaxed);
     if let Some(h) = *HANDED.lock().unwrap() {
         let rem = h.end.saturating_duration_since(Instant::now());
-        if !rem.is_zero() { control_indicator_mode(Some(rem), false); }
-    } else if matches!(t, Target::App(_)) {
-        control_indicator_mode(Some(std::time::Duration::from_secs(6)), true);
+        if !rem.is_zero() { let lbl = CONTROL_LABEL.lock().unwrap().clone(); control_indicator_mode(Some(rem), "full", &lbl); }
+    } else if let Target::App(app) = t {
+        let nm = app_name_for_pid(app.pid);
+        let lbl = if nm.trim().is_empty() { "an app".into() } else { nm.trim().to_string() };
+        control_indicator_mode(Some(std::time::Duration::from_secs(4)), "app", &lbl);
     }
     Ok(())
 }
@@ -352,7 +366,8 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
     if reason.is_empty() || reason.chars().count() > 160 {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
-    let (ok, gave_up) = if developer_mode() { (true, false) } else {
+    // Whole-screen physical mouse & keyboard takeover ALWAYS asks the owner first (even in Developer Mode).
+    let (ok, gave_up) = {
         let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
         let child = Command::new("/usr/bin/osascript")
             .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\" giving up after 45", "-e", "end run", &prompt])
@@ -374,6 +389,8 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
             "The owner didn't hand the Mac over.".into()
         });
     }
+    let t_title = a["task"]["title"].as_str().unwrap_or("").trim();
+    *CONTROL_LABEL.lock().unwrap() = if t_title.is_empty() { reason.clone() } else { format!("{} — {reason}", hive_protocol::short(t_title, 48)) };
     let duration = std::time::Duration::from_secs(minutes * 60);
     let now_inst = Instant::now();
     let _ = std::fs::remove_file(revoke_file());
@@ -1323,8 +1340,10 @@ mod control_tests {
         let now_inst = Instant::now();
         *HANDED.lock().unwrap() =
             Some(Handover { end: now_inst + std::time::Duration::from_secs(60), granted_at_ms: granted, last_activity: now_inst });
+        *CONTROL_LABEL.lock().unwrap() = "Test Task — Click Install".into();
         control_indicator(Some(std::time::Duration::from_secs(60)));
-        assert!(control_active_file().exists() && std::fs::read_to_string(control_active_file()).unwrap_or_default().ends_with("|full"));
+        let raw_sig = std::fs::read_to_string(control_active_file()).unwrap_or_default();
+        assert!(control_active_file().exists() && raw_sig.contains("|full|Test Task — Click Install"));
         assert!(handed());
         // Idle > IDLE_HAND_BACK_SECS must auto-expire even when end is still minutes away.
         assert!(Handover { end: now_inst + std::time::Duration::from_secs(600), granted_at_ms: granted, last_activity: now_inst }.expired(now_inst + std::time::Duration::from_secs(IDLE_HAND_BACK_SECS + 1)));

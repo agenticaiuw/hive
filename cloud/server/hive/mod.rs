@@ -310,7 +310,21 @@ pub(super) fn end_schema() -> Value {
 }
 
 pub(super) fn ended(text: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(text).ok().filter(|v| v["done"].is_boolean())
+    serde_json::from_str::<Value>(text.trim()).ok().filter(|v| v["done"].is_boolean())
+}
+
+pub(crate) fn split_trailing_end_turn(text: &str) -> (&str, Option<String>) {
+    let trimmed = text.trim();
+    if ended(trimmed).is_some() { return ("", Some(trimmed.into())); }
+    if !trimmed.ends_with('}') { return (trimmed, None); }
+    for (idx, _) in trimmed.rmatch_indices('{') {
+        let tail = &trimmed[idx..];
+        if !tail.contains("\"done\"") { continue; }
+        if ended(tail).is_some() {
+            return (trimmed[..idx].trim_end(), Some(tail.into()));
+        }
+    }
+    (trimmed, None)
 }
 
 impl Hive {
