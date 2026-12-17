@@ -94,11 +94,13 @@ struct RulesPage: View {
     @State private var query = ""
     @State private var expandedRefs: Set<Int> = []
     @State private var sortBy = "default"
+    @State private var showComposer = false
     @State private var inspectedRule: RuleItem? = nil
     private static let sortModes: [(id: String, label: String)] = [
         ("default", "Default"), ("shown", "Most shown"), ("acked", "Most acked"),
         ("noise", "0-ack noise"), ("unused", "Unused"), ("failed", "Failed"), ("newest", "Newest")
     ]
+    private var sortLabel: String { Self.sortModes.first { $0.id == sortBy }?.label ?? "Default" }
 
     init(s: IdeStore) {
         self.s = s; _query = State(initialValue: s.searchResult)
@@ -169,14 +171,24 @@ struct RulesPage: View {
     }
 
     private func tabBtn(_ title: String, _ count: Int, _ idx: Int) -> some View {
-        Button { tab = idx; selectedScope = nil; confirm = nil } label: {
-            HStack(spacing: 6) {
-                Text(title).font(inter(13, tab == idx ? .semibold : .medium))
-                if count > 0 { Text("\(count)").font(inter(11.5)).foregroundStyle(tab == idx ? Ink.onHoney : Ink.faint).padding(.horizontal, 6).padding(.vertical, 1).background(tab == idx ? Ink.honey : Ink.hover, in: Capsule()) }
+        Button { tab = idx; selectedScope = nil; confirm = nil; if idx != 0 { showComposer = false } } label: {
+            HStack(spacing: 5) {
+                Text(title).font(inter(12.5, tab == idx ? .semibold : .medium)).foregroundStyle(tab == idx ? Ink.honey : Ink.muted)
+                if count > 0 { Text("\(count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
             }
-            .foregroundStyle(tab == idx ? Ink.text : Ink.muted)
-            .padding(.horizontal, 12).frame(height: 30)
-            .background(tab == idx ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(tab == idx ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+        }.buttonStyle(HandPlain())
+    }
+    private func scopeTab(_ title: String, _ count: Int, _ active: Bool, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            VStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    Text(title).font(inter(12, active ? .semibold : .medium)).foregroundStyle(active ? Ink.honey : Ink.faint)
+                    Text("\(count)").font(inter(11)).foregroundStyle(active ? Ink.honey.opacity(0.8) : Ink.faint.opacity(0.65))
+                }.frame(height: 30)
+                Rectangle().fill(active ? Ink.honey : Color.clear).frame(height: 2)
+            }.contentShape(Rectangle())
         }.buttonStyle(HandPlain())
     }
 
@@ -270,37 +282,43 @@ struct RulesPage: View {
     var body: some View {
         PageColumn(maxWidth: 1120) {
             HStack(spacing: 8) {
-                tabBtn("Agent rules", agentRules.count, 0)
-                tabBtn("Meta-extension", siteTweaks.count, 1)
+                HStack(spacing: 2) { tabBtn("Rules", agentRules.count, 0); tabBtn("Meta", siteTweaks.count, 1) }
+                    .padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                 Spacer(minLength: 8)
-                FilterField(prompt: "Filter rules…", text: $query)
-            }.padding(.bottom, 12)
-            if tab == 0 {
+                FilterField(prompt: "Filter…", text: $query).frame(width: 190)
+                Menu {
+                    Picker("Sort", selection: $sortBy) { ForEach(Self.sortModes, id: \.id) { Text($0.label).tag($0.id) } }.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 4) { Text("Sort: \(sortLabel)").font(inter(12, .medium)); Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)) }
+                        .foregroundStyle(sortBy == "default" ? Ink.muted : Ink.honey).padding(.horizontal, 9).frame(height: 28)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
+                if tab == 0 {
+                    Button(showComposer ? "Cancel" : "+ New") { showComposer.toggle() }.buttonStyle(Pill(primary: !showComposer))
+                }
+            }.padding(.bottom, showComposer ? 10 : 4)
+            if tab == 0 && showComposer {
                 HStack(spacing: 8) {
-                    Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? "") }
-                    Field(prompt: "Check command (optional)", text: $s.ruleCheck) { s.addRule(scope: effectiveScope ?? "") }.frame(width: 230)
-                    Button("Add") { s.addRule(scope: effectiveScope ?? "") }.buttonStyle(Pill(primary: true))
-                }.padding(.bottom, 10)
+                    Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? ""); showComposer = false }
+                    Field(prompt: "Check command (optional)", text: $s.ruleCheck) { s.addRule(scope: effectiveScope ?? ""); showComposer = false }.frame(width: 220)
+                    Button("Add") { s.addRule(scope: effectiveScope ?? ""); showComposer = false }.buttonStyle(Pill(primary: true))
+                }.padding(10).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line)).padding(.bottom, 8)
             }
             if scopeSummary.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        filterPill("All", count: activeRules.count, active: effectiveScope == nil) { selectedScope = nil; confirm = nil }
-                        ForEach(scopeSummary, id: \.scope) { item in
-                            filterPill(IdeStore.scopeName(item.scope), count: item.count, active: effectiveScope == item.scope) {
-                                selectedScope = effectiveScope == item.scope ? nil : item.scope; confirm = nil
+                VStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 16) {
+                            scopeTab("All", activeRules.count, effectiveScope == nil) { selectedScope = nil; confirm = nil }
+                            ForEach(scopeSummary, id: \.scope) { item in
+                                scopeTab(IdeStore.scopeName(item.scope), item.count, effectiveScope == item.scope) {
+                                    selectedScope = effectiveScope == item.scope ? nil : item.scope; confirm = nil
+                                }
                             }
                         }
-                    }.padding(.vertical, 2)
-                }.padding(.bottom, 6)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Self.sortModes, id: \.id) { m in
-                        filterPill(m.label, count: 0, active: sortBy == m.id) { sortBy = m.id }
                     }
-                }.padding(.vertical, 2)
-            }.padding(.bottom, 6)
+                    Hair()
+                }.padding(.bottom, 10)
+            }
             if groups.isEmpty {
                 Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet."))
                     .font(inter(13.5)).foregroundStyle(Ink.faint).padding(.top, 18)
@@ -436,10 +454,11 @@ struct HomeView: View {
                     .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
                     Hair()
                 } else if let opp = topOpportunity {
+                    let sub = (opp.dataDict["why_now"] as? String) ?? (opp.dataDict["rationale"] as? String) ?? ""
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(opp.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                            if !opp.summary.isEmpty { Text(opp.summary).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
+                            if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
                         }
                         Spacer(minLength: 6)
                         Button("Apply / Schedule") { s.actOnOpportunity(opp, mode: "execute") }.buttonStyle(Pill(primary: true))

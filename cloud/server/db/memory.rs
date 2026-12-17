@@ -763,20 +763,24 @@ pub fn search_jit(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
     let fq = qtoks.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
     let n_mem = db.get("select count(*) as n from memory where coalesce(archived_at,0)=0", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     let n_obj = db.get("select count(*) as n from objects where kind in ('action_default','life_goal','knowledge_node','opportunity') and status not in ('deleted','archived','done','dismissed')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-    let n_docs = (n_mem + n_obj).max(20) as f64;
+    let real_docs = (n_mem + n_obj) as f64;
+    let n_docs = real_docs.max(20.0);
     let idf_df1 = (1.0 + (n_docs - 0.5).max(0.5) / 1.5).ln();
     let idf_rare = (1.0 + (n_docs - 1.5).max(0.5) / 2.5).ln();
     let mut idf_map = std::collections::HashMap::with_capacity(qtoks.len());
+    let mut df_map = std::collections::HashMap::with_capacity(qtoks.len());
     for t in &qtoks {
         let m_q = format!("\"{}\"", t.replace('"', ""));
         let df_m = db.get("select count(*) as n from memory_fts where memory_fts match ?", args!(m_q.clone())).and_then(|r| r["n"].as_i64()).unwrap_or(0);
         let df_o = db.get("select count(*) as n from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ? and o.kind in ('action_default','life_goal','knowledge_node','opportunity') and o.status not in ('deleted','archived','done','dismissed')", args!(m_q)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
         let df = ((df_m + df_o) as f64).min(n_docs);
+        df_map.insert(t.as_str(), df);
         idf_map.insert(t.as_str(), (1.0 + (n_docs - df + 0.5).max(0.5) / (df + 0.5)).ln());
     }
-    let mut q_idfs: Vec<f64> = qtoks.iter().map(|t| idf_map[t.as_str()].min(idf_df1)).collect();
-    q_idfs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    let cm: f64 = q_idfs.iter().take(6).sum::<f64>().max(1.0);
+    // Corpus-level Zipf filter: drop high-DF glue tokens automatically (zero hardcoded stopword list).
+    let active_toks: Vec<&String> = qtoks.iter().filter(|t| real_docs < 25.0 || df_map[t.as_str()] / real_docs <= 0.12).collect();
+    if active_toks.is_empty() { return vec![]; }
+    let cm: f64 = active_toks.iter().map(|t| idf_map[t.as_str()].min(idf_df1)).sum::<f64>().max(1.0);
     let q_low = query.to_ascii_lowercase();
     struct Cand { tier: String, key_txt: String, body_txt: String, email: String, phone: String, pinned: bool, util: f64, reb: f64, row: Value }
     let mut cands: Vec<Cand> = Vec::new();
@@ -831,15 +835,16 @@ pub fn search_jit(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
         let btoks = tok_set(&c.body_txt, 2, 160);
         let dl = (ktoks.len() + btoks.len()).max(1) as f64;
         let norm_dl = 1.0 - 0.75 + 0.75 * (dl / avgdl);
-        let (mut bm25f, mut m_cnt, mut k_hits, mut max_k_idf, mut max_b_idf) = (0.0f64, 0usize, 0usize, 0.0f64, 0.0f64);
-        for qt in &qtoks {
-            let fk = if ktoks.iter().any(|k| k == qt) { 1.0 } else { 0.0 };
-            let fb = if btoks.iter().any(|b| b == qt) { 1.0 } else { 0.0 };
+        let (mut bm25f, mut m_cnt, mut k_hits, mut max_k_idf, mut max_b_idf, mut has_rare) = (0.0f64, 0usize, 0usize, 0.0f64, 0.0f64, false);
+        for qt in &active_toks {
+            let fk = if ktoks.iter().any(|k| k == *qt) { 1.0 } else { 0.0 };
+            let fb = if btoks.iter().any(|b| b == *qt) { 1.0 } else { 0.0 };
             if fk == 0.0 && fb == 0.0 { continue; }
             let tf = 3.0 * fk + 1.0 * fb;
             let t_idf = idf_map[qt.as_str()];
             bm25f += t_idf * (tf * 2.2) / (tf + 1.2 * norm_dl);
             m_cnt += 1;
+            if real_docs < 25.0 || df_map[qt.as_str()] <= 4.0 || df_map[qt.as_str()] / real_docs <= 0.05 { has_rare = true; }
             if fk > 0.0 { k_hits += 1; if t_idf > max_k_idf { max_k_idf = t_idf; } }
             if fb > 0.0 && t_idf > max_b_idf { max_b_idf = t_idf; }
         }
@@ -849,9 +854,9 @@ pub fn search_jit(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
         let passed = if c.tier == "contact" {
             let exact_handle = (!c.email.is_empty() && q_low.contains(&c.email)) || (c.phone.len() >= 7 && q_low.contains(&c.phone));
             let entity_ok = exact_handle || (ktoks.len() >= 2 && k_hits == ktoks.len()) || (k_hits >= 1 && m_cnt >= 2);
-            (rel >= 0.50 && entity_ok) || exact_handle
+            (rel >= 0.50 && entity_ok && has_rare) || exact_handle
         } else {
-            let support_ok = m_cnt >= 2 || (k_hits >= 1 && cov_k >= 0.35 && max_k_idf >= idf_rare) || (m_cnt == 1 && (1.0 / dl) >= 0.25 && max_b_idf >= idf_rare);
+            let support_ok = has_rare && (m_cnt >= 2 || (k_hits >= 1 && cov_k >= 0.35 && max_k_idf >= idf_rare) || (m_cnt == 1 && (1.0 / dl) >= 0.25 && max_b_idf >= idf_rare));
             rel >= 0.45 && support_ok
         };
         if !passed { continue; }
@@ -1142,6 +1147,11 @@ mod tests {
         update_entry(&db, sid, &json!({"hidden": true})).unwrap();
         assert!(search_jit(&db, "Draft email to Sarah Chen about the grant budget", "", 3).is_empty());
         assert!(!search(&db, "Sarah Chen", "contact", 5).iter().any(|x| x["name"] == "Sarah Chen"));
+        // Long prompts sharing common corpus glue words must never leak unrelated biographies.
+        for i in 0..30 { exec(&db, &json!({"action":"save_profile","key":format!("note_{i}"),"value":format!("This project also built tool {i} with custom rules into page layout")})).unwrap(); }
+        exec(&db, &json!({"action":"save_profile","key":"music_bio","value":"Played drums and guitar in concert and also built a custom piano pitch tool with this page","category":"biography"})).unwrap();
+        assert!(search_jit(&db, "Why is this global rule built into this page and also cluttered with so many elements", "", 3).is_empty(), "long prompt glue words leaked biography");
+        assert!(search_jit(&db, "What drums and guitar concert experience do I have", "", 3).iter().any(|x| x["key"] == "music_bio"));
     }
 
     proptest::proptest! {
