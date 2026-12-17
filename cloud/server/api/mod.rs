@@ -468,7 +468,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let planning_folders = hive.planning_folders();
             let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
-                coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
+                coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
@@ -491,10 +491,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                         group by case when agent_id>0 then 'a'||agent_id else 't'||id end order by max(updated) desc, max(id) desc limit 40))
                 order by t.id desc"#, &[]);
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]);
-            let mut stitles = std::collections::HashMap::<i64, String>::new();
             for task in &mut tasks {
-                let (aid, proj) = (task["agent_id"].as_i64().unwrap_or(0), s(&task["project"]));
-                let st = if aid > 0 { stitles.entry(aid).or_insert_with(|| resolve_session_title(hive, aid, &s(&task["session_title"]), &proj)).clone() } else { hive_protocol::derive_session_title(&s(&task["session_title"]), &proj) };
+                let st = hive_protocol::derive_session_title(&s(&task["session_title"]), &s(&task["project"]));
                 if !st.is_empty() { task["session_title"] = json!(st); }
                 for key in ["progress", "last_log", "need", "outcome"] {
                     if let Some(text) = task[key].as_str() {
@@ -562,9 +560,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
-            let mut task = hive.db.get("select t.*, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
+            let mut task = hive.db.get("select t.*, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
             let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
-            if let Some(ref mut t) = task { let st = resolve_session_title(hive, aid, &s(&t["title"]), &s(&t["project"])); if !st.is_empty() { t["session_title"] = json!(st); } }
+            if let Some(ref mut t) = task { let st = hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"])); if !st.is_empty() { t["session_title"] = json!(st); } }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let after = id_q(&req, "after");
             let mut log = if req.q("session") == "1" {
@@ -1243,12 +1241,6 @@ fn claude_subagents_in(home: &std::path::Path, sid: &str, device: &str, working:
         }
     }
     out
-}
-
-fn resolve_session_title(hive: &Hive, aid: i64, fallback: &str, project: &str) -> String {
-    let rows = if aid > 0 { hive.db.all("select title from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id asc limit 20", args!(aid)) } else { vec![] };
-    let pick = rows.iter().map(|r| s(&r["title"])).find(|t| !hive_protocol::is_noisy_question_title(t)).or_else(|| rows.first().map(|r| s(&r["title"])));
-    hive_protocol::derive_session_title(pick.as_deref().unwrap_or(fallback), project)
 }
 
 fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Value]) -> Vec<Value> {
