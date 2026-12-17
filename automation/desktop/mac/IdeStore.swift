@@ -29,6 +29,8 @@ final class IdeStore: ObservableObject {
     @Published var reflectNote = ""
     @Published var reflectUndo: [String: Any]? = nil
     @Published var busyNudgeIds: Set<Int> = []
+    @Published var lifeViewRev: Int64 = 0
+    var lifeViewTab = "goals"
     @Published var idea = ""
     @Published var selectedNoteId: Int? = nil
     var noteSaveTask: Task<Void, Never>? = nil

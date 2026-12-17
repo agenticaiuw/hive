@@ -578,6 +578,7 @@ struct KnowledgePage: View {
         }
     }
     @State private var showAddLogin = false
+    @State private var lifeLoading = false
     @State private var credQuery = ""
     @State private var loginSite = ""
     @State private var loginUser = ""
@@ -666,7 +667,7 @@ struct KnowledgePage: View {
                     if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
                 }.padding(.horizontal, 10).frame(height: 30).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
                 let decCount = s.knowledgeHealth?.decisions.count ?? 0
-                Button("Life OS") { s.openLifeOS() }.buttonStyle(Pill()).help("Open interactive Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
+                Button("Life OS") { category = category == "life_os" ? nil : "life_os"; if category == "life_os" { s.lifeViewRev += 1 } }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 Button { showLearn.toggle() } label: {
                     HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Index My Life") }
@@ -781,6 +782,11 @@ struct KnowledgePage: View {
                         }
                     }
                 }
+            } else if category == "life_os" {
+                ZStack {
+                    TaskDashboard(id: 0, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 620)
+                    if lifeLoading { Spinner() }
+                }.background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
             } else if category == "vault" {
                 HStack {
                     SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)

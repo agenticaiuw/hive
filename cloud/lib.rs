@@ -199,6 +199,38 @@ pub fn short(t: &str, n: usize) -> String {
     }
 }
 
+pub fn is_noisy_question_title(raw: &str) -> bool {
+    let l = raw.trim().to_ascii_lowercase();
+    l.is_empty() || l.contains("??") || (l.ends_with('?') && ["it's ", "its ", "why ", "how come ", "what ", "is it ", "is this ", "are ", "did you ", "have you ", "hello", "wait", "also", "oh ", "ok ", "okay ", "still "].iter().any(|p| l.starts_with(p)))
+}
+
+pub fn derive_session_title(raw: &str, project: &str) -> String {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut s = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    while let Some((cmd, tail)) = s.strip_prefix('/').and_then(|r| r.split_once(' ')) {
+        if cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { s = tail.trim().into(); } else { break }
+    }
+    let pre = ["also,", "also ", "oh so ", "oh, ", "hey ", "hi ", "please ", "can you ", "could you ", "would you ", "i need a way to ", "i need to ", "i need ", "i want to ", "i want ", "help me ", "we need to ", "let's ", "lets ", "make sure to ", "make sure "];
+    while let Some(p) = { let low = s.to_ascii_lowercase(); pre.iter().copied().find(|p| low.starts_with(p)) } {
+        let next = s[p.len()..].trim_start(); if next.is_empty() { break; } s = next.into();
+    }
+    if let Some(p) = s.find('(') { if p >= 6 && (!s[p..].contains(')') || s.chars().count() > 44) { s = s[..p].trim().into(); } }
+    s = s.trim_end_matches(['?', '!', '.', ',', ':', ';', '…', ' ']).trim().into();
+    if s.chars().count() > 52 {
+        let mut cut: String = s.chars().take(52).collect();
+        if let Some(sp) = cut.rfind(' ') { if sp >= 18 { cut.truncate(sp); } }
+        let mut ws: Vec<&str> = cut.split_whitespace().collect();
+        while ws.len() > 3 && matches!(ws.last().map(|w| w.to_ascii_lowercase()).as_deref(), Some("and" | "or" | "with" | "to" | "for" | "of" | "in" | "on" | "the" | "a" | "my" | "is")) { ws.pop(); }
+        s = ws.join(" ");
+    }
+    if s.is_empty() || (is_noisy_question_title(line) && !project.trim().is_empty()) {
+        let p = project.split(['_', '-']).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); c.next().map(|h| format!("{}{}", h.to_ascii_uppercase(), c.as_str())).unwrap_or_default() }).collect::<Vec<_>>().join(" ");
+        if !p.is_empty() { return p; }
+    }
+    let mut c = s.chars();
+    match c.next() { Some(h) if h.is_ascii_lowercase() => format!("{}{}", h.to_ascii_uppercase(), c.as_str()), _ => s }
+}
+
 pub fn stable_id(kind: &str) -> String {
     let p = conf_path(&format!("node-id-{kind}")).with_extension("txt");
     if let Ok(ex) = std::fs::read_to_string(&p) {

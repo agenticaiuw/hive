@@ -944,4 +944,25 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let away_apr = ops::create_approval(&hive, (ext_tid, ext_aid), ("mac_take_over", "take_over"), ("Need mouse again", "5m", "ph-away"), ("", ""));
     hive.external_idle(ext_aid);
     assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["id"] != away_apr["id"]), "agent going idle/moving on must expire pending mac_take_over approval");
+    assert!(hive_protocol::is_noisy_question_title("it's still here and 8080 is not available???"));
+    assert_eq!(hive_protocol::derive_session_title("it's still here and 8080 is not available???", "omni_codec"), "Omni Codec");
+    assert_eq!(hive_protocol::derive_session_title("/goal Solve P vs NP (formalized and kernel-verified in Lean 4 on this VM...", "pnp"), "Solve P vs NP");
+    assert_eq!(hive_protocol::derive_session_title("i need a way to help me focus on computers and with my electronic device...", ""), "Focus on computers and with my electronic device");
+    assert_eq!(hive_protocol::derive_session_title("Index My Life", ""), "Index My Life");
+    assert!(super::tools::schema::worker(&[]).iter().any(|t| t["name"] == "spawn_subagent"));
+    let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','index','{\"folder\":\"/tmp\",\"project\":\"life\"}','direct','')", &[]);
+    let p_tid = hive.add_task(p_req, &json!({"title":"Index My Life","quote":"index","project":"life","nodes":["vm","mac"],"provider":"antigravity","model":"gemini-4-neon","effort":"xhigh","status":"working"}));
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Index','working',1,1)", args!(p_tid));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(p_aid, p_tid));
+    let sp: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Receipt & Spend Miner","prompt":"Inspect receipts"}), p_aid, p_tid).unwrap())).unwrap();
+    let c_tid = sp["task_id"].as_i64().unwrap();
+    let crow = hive.db.get("select t.project,t.model,t.effort,r.context from tasks t join requests r on r.id=t.request_id where t.id=?", args!(c_tid)).unwrap();
+    assert_eq!((s(&crow["project"]), s(&crow["model"]), s(&crow["effort"])), ("life".into(), "gemini-4-neon".into(), "xhigh".into()));
+    assert!(s(&crow["context"]).contains(&format!("\"parent_task_id\":{p_tid}")));
+    let gc: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Grandchild","prompt":"Dive deeper"}), p_aid, c_tid).unwrap())).unwrap();
+    assert!(hive.tool_inner("spawn_subagent", &json!({"title":"Too Deep","prompt":"Depth 3"}), p_aid, gc["task_id"].as_i64().unwrap()).is_err());
+    let c_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Miner','working',1,1)", args!(c_tid));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(c_aid, c_tid));
+    assert!(hive.finish(c_aid, c_tid, &json!({"done":true,"outcome":"Indexed 42 recurring defaults"})));
+    assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(p_tid)).iter().any(|r| s(&r["text"]).contains("Indexed 42 recurring defaults")));
 }

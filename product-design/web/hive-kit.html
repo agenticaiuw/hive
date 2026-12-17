@@ -67,7 +67,7 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
 // Hive SDK: the one door between this page and its agent. Controls call hive.action(...); ⌖ lets anyone point at a part and say what should change.
 (() => {
   const about = /*hive*/{}, native = window.webkit?.messageHandlers?.hive, framed = parent !== window;
-  const home = about.task ? `/api/tasks/${about.task}` : `/api/apps/${about.app}`;
+  const home = about.home || (about.task ? `/api/tasks/${about.task}` : `/api/apps/${about.app}`);
   // Out through whoever hosts the page: Hive's Mac app, the dashboard around this frame, or (opened on its own) this view's own two endpoints.
   const send = (type, body) => native ? native.postMessage({ type, body }) : framed ? parent.postMessage({ type: 'hive:' + type, body }, '*')
     : type === 'openNative' && /^https?:/.test(body.target) ? open(body.target, '_blank', 'noopener')

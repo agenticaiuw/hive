@@ -838,7 +838,7 @@ let learnAi = { provider: '', model: '', effort: 'xhigh' }, accountList = [];
 function setLearnAi(k, v) { learnAi[k] = v; if (k === 'provider') learnAi.model = ''; viewSig = null; renderExtra(true); }
 async function switchTaskProvider(tid, prov) { try { const r = await api(`/api/tasks/${tid}/config`, { provider: prov, resume: true }); note(r.resumed ? 'Switched — resuming now' : 'Updated'); await tick(); } catch (e) { note(e.message); } }
 async function toggleIndexContinuous(on) { try { const cfg = await api('/api/index-life/config', { enabled: !!on }); kbHealth = { ...(kbHealth || {}), index_life: cfg }; viewSig = null; renderExtra(true); } catch (e) { alert(e.message); } }
-async function openLifeOS() { try { const r = await api('/api/life/workspace', {}); await tick(); if (r.task_id) go('chat', r.task_id); } catch (e) { alert(e.message); } }
+function openLifeOS() { setDataTab(dataTab === 'life_os' ? 'all' : 'life_os'); }
 async function startLearn(btn) { if (btn) btn.disabled = true; try { const p = learnAi.provider || accountList.find(a => a.default && a.signed_in)?.id || provider.value || ''; const s = await api('/api/sessions', { title: 'Index My Life', node: 'dashboard', provider: p, model: learnAi.model || '', effort: learnAi.effort || '', personal_audit: { exclude: learnExclude, depth: learnDepth, focus: learnFocus.trim(), continuous: kbHealth?.index_life?.enabled ?? true } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(true); }
 function setCredQuery(q) { credQuery = q; viewSig = null; renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
@@ -1142,8 +1142,15 @@ function loadDash() {
 // The view's frame is sandboxed and cannot reach Hive itself: what the person does in it comes here and goes on to its task's agent.
 addEventListener('message', e => {
   const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
-  if (e.source !== $('#dash').contentWindow || !chat || !['action', 'state', 'openNative'].includes(type)) return;
+  if (!['action', 'state', 'openNative'].includes(type)) return;
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
+  const lf = $('#life-frame');
+  if (lf && e.source === lf.contentWindow) {
+    if (type !== 'action') return;
+    api('/api/life/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else { lf.src = `/api/life/view?tab=${encodeURIComponent(body?.state?.tab || '')}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
+    return;
+  }
+  if (e.source !== $('#dash').contentWindow || !chat) return;
   api(`/api/tasks/${chat}/${type === 'state' ? 'state' : 'action'}`, body || {}).catch(err => note(err.message));
 });
 function setPane(p) { gen++; panes[chat] = p; viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); refresh(true); }

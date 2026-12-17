@@ -123,7 +123,8 @@ struct TaskDashboard: NSViewRepresentable {
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
             Task {
-                let result = await IdeStore.shared.apiData("GET", "/api/tasks/\(id)/view")
+                let path = id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"
+                let result = await IdeStore.shared.apiData("GET", path)
                 guard key == shown else { return }
                 guard let data = result else { loading.wrappedValue = false; return }
                 guard data != html else { return }

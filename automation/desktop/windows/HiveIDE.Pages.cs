@@ -810,7 +810,7 @@ public sealed partial class MainWindow {
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
             var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
-            var lob = Pill("Life OS", async () => { if (await ApiAsync("POST", "/api/life/workspace", new JsonObject(), 15) is JsonObject r && (int)Num(r, "task_id") is var tid and > 0) { await RefreshStateAsync(); await OpenTaskAsync(tid); } }); lob.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, lob);
+            var lob = Pill("Life OS", () => { _dataTab = _dataTab == "life_os" ? "all" : "life_os"; RenderPage(); return Task.CompletedTask; }, primary: _dataTab == "life_os"); lob.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, lob);
             if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
             var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
             bar.Children.Add(kbSearch);
@@ -943,6 +943,18 @@ public sealed partial class MainWindow {
                             kgrid.Children.Add(b);
                         }
                         kbBody.Children.Add(kgrid);
+                    }
+                } else if (_dataTab == "life_os") {
+                    var loHead = new DockPanel { Margin = new(0, 8, 0, 8) };
+                    AddDock(loHead, Dock.Right, Pill("Open interactive Life OS", () => { OpenAuthed("/api/life/view"); return Task.CompletedTask; }, primary: true));
+                    loHead.Children.Add(Section("Life OS")); kbBody.Children.Add(loHead);
+                    foreach (var (lk, lbl) in new[] { ("life_goal", "Goals"), ("life_signal", "Signal Lenses"), ("knowledge_node", "Knowledge Tree"), ("opportunity", "Action Queue") }) {
+                        var items = _objects.Where(o => o.Kind == lk).Take(12).ToList();
+                        kbBody.Children.Add(Section(lbl, items.Count));
+                        if (items.Count == 0) { kbBody.Children.Add(Lbl("Run Index My Life to populate this section.", Faint, 12.5, m: new(4, 2, 0, 8))); continue; }
+                        var lrows = new StackPanel();
+                        foreach (var o in items) { if (lrows.Children.Count > 0) lrows.Children.Add(Hair()); var col = new StackPanel { Margin = new(14, 9, 14, 9) }; col.Children.Add(Lbl(o.Title.Length > 0 ? o.Title : $"#{o.Id}", Fg, 13.5, true)); if (o.Summary.Length > 0) col.Children.Add(Lbl(o.Summary, Muted, 12, m: new(0, 2, 0, 0))); lrows.Children.Add(col); }
+                        kbBody.Children.Add(CardBox(lrows));
                     }
                 } else if (_dataTab == "vault") {
                     var vh = new DockPanel { Margin = new(0, 8, 0, 4) };

@@ -357,9 +357,6 @@ extension IdeStore {
     func setIndexLifeContinuous(_ enabled: Bool) {
         Task { _ = await api("POST", "/api/index-life/config", body: ["enabled": enabled]); refreshState() }
     }
-    func openLifeOS() {
-        Task { if let d = await api("POST", "/api/life/workspace", body: [:]) as? [String: Any], let tid = (d["task_id"] as? NSNumber)?.intValue, tid > 0 { open(task: tid); refreshState() } }
-    }
     func refreshMacPasswordStatus() {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -542,6 +539,16 @@ extension IdeStore {
             if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
+        }
+        if task == 0 {
+            if let st = body["state"] as? [String: Any], let t = st["tab"] as? String, !t.isEmpty { lifeViewTab = t }
+            else if type == "state", let t = body["tab"] as? String, !t.isEmpty { lifeViewTab = t; return }
+            Task {
+                if let r = await api("POST", "/api/life/action", body: body) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
+                    open(task: tid); refreshState()
+                } else { lifeViewRev += 1; refreshState() }
+            }
+            return
         }
         Task { _ = await api("POST", "/api/tasks/\(task)/\(type == "state" ? "state" : "action")", body: body) }
     }

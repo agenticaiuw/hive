@@ -82,7 +82,6 @@ button:disabled{opacity:.45;cursor:default}
 .ws-confirm button{padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--line)}
 .ws-confirm button.go{background:var(--honey);color:#14110f;border-color:transparent}
 .err{margin-top:8px;font-size:11.5px;color:var(--alert)}
-.upd{margin-bottom:8px;padding:6px 9px;border-radius:9px;background:rgba(240,180,58,.12);border:1px solid rgba(240,180,58,.35);color:var(--honey);font-size:11.5px}
 </style>
 </head>
 <body>
@@ -99,7 +98,6 @@ button:disabled{opacity:.45;cursor:default}
   <button id="open-app" class="ibtn" title="Open in Hive app" aria-label="Open in Hive app">↗</button>
   <button id="ref" class="ibtn" title="Refresh" aria-label="Refresh">↻</button>
 </div>
-<div id="upd" class="upd" hidden>Hive MCP updated — close &amp; reopen this tab to load the new panel UI.</div>
 <div id="tasks-pane">
   <form id="add" class="add">
     <input id="inp" type="text" placeholder="Add a task for this agent…" autocomplete="off">
@@ -116,7 +114,7 @@ button:disabled{opacity:.45;cursor:default}
 <div id="err" class="err" hidden></div>
 <script>
 const $=id=>document.getElementById(id),UI_REV='/*HIVE_UI_REV*/';
-let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,listBusy=0,pane='tasks',userPickedPane=false,gotToolCtx=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},viewReqKey='',viewLoadedKey='',tasksSig='',wsUnsaved=null,wsTimer=0,openClarifyId=0;
+let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,listBusy=0,pane='tasks',userPickedPane=false,gotToolCtx=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},viewReqKey='',viewLoadedKey='',tasksSig='',wsUnsaved=null,wsTimer=0,openClarifyId=0,upgrading=false,pollTimer=0;
 /*HIVE_KIT_VIZ*/
 const flushWsState=()=>{clearTimeout(wsTimer);if(wsUnsaved&&activeView.task){const p=wsUnsaved;wsUnsaved=null;callPanel({action:'view_state',task:activeView.task,payload:p},true);}};
 async function sendWsAction(p){
@@ -232,9 +230,19 @@ async function ensureView(viewTask){
   finally{if(viewReqKey===key)viewReqKey='';}
 }
 function bareSess(s){const v=String(s||'').trim();const i=v.indexOf(':');return i>=0?v.slice(i+1):v;}
+async function hotUpgrade(){
+  if(upgrading)return; upgrading=true;
+  try{
+    const r=await rpc('tools/call',{name:'tasks_panel_action',arguments:{action:'ui_html',session:state.session||'',folder:state.folder||''}}),html=r?.structuredContent?.html||'';
+    if(!html.includes('UI_REV=')){upgrading=false;return;}
+    clearInterval(pollTimer); ro.disconnect(); window.removeEventListener('message',onMsg); document.removeEventListener('visibilitychange',onVis); window.removeEventListener('focus',onFocus);
+    window.__HIVE_BOOT={session:state.session,folder:state.folder,pane,userPickedPane,showDone,hostCaps};
+    document.open(); document.write(html); document.close();
+  }catch(_){upgrading=false;}
+}
 function render(next,authoritative=false){
   if(next&&typeof next==='object'){
-    if(next.ui_rev&&UI_REV&&next.ui_rev!==UI_REV)$('upd').hidden=false;
+    if(next.ui_rev&&UI_REV&&next.ui_rev!==UI_REV){hotUpgrade();return;}
     const ns=bareSess(next.session);
     if(!authoritative&&state.session&&ns&&ns!==state.session)return;
     if(ns){
@@ -307,7 +315,7 @@ function notifySize(){
     if(h!==lastH||w!==lastW){lastH=h;lastW=w;post({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{width:w,height:h}});}
   });
 }
-window.addEventListener('message',ev=>{
+const onMsg=ev=>{
   const m=ev.data; if(!m||m.jsonrpc!=='2.0')return;
   if(m.id!==undefined&&(m.result!==undefined||m.error!==undefined)){
     const p=pending.get(m.id);if(!p)return;pending.delete(m.id);
@@ -327,7 +335,8 @@ window.addEventListener('message',ev=>{
     gotToolCtx=true;
     render(m.params.structuredContent,true);return;
   }
-});
+};
+window.addEventListener('message',onMsg);
 $('open').onclick=ev=>{
   const co=ev.target.closest('button[data-copt]');
   if(co){const [tid,idx]=co.dataset.copt.split(':').map(Number);const t=state.tasks.find(x=>x.id===tid),o=t?.clarify?.options?.[idx];if(o){callPanel({action:'clarify',task:tid,payload:{option_index:idx,choice:o.label,detail:o.detail||''}});if(hostCaps.message)rpc('ui/message',{role:'user',content:[{type:'text',text:`Clarification for "${t.title}": ${o.label}${o.detail?` — ${o.detail}`:''}. Proceed now.`}]}).catch(()=>{});}return;}
@@ -361,18 +370,14 @@ $('add').onsubmit=ev=>{
   $('inp').value='';
   callPanel({action:'add',title});
 };
-new ResizeObserver(notifySize).observe(document.body);
+const ro=new ResizeObserver(notifySize); ro.observe(document.body);
+const onVis=()=>{if(!document.hidden)callPanel({action:'list'},true);},onFocus=()=>callPanel({action:'list'},true);
 (async()=>{
   try{
-    const init=await rpc('ui/initialize',{appInfo:{name:'Hive Tasks',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});
-    hostCaps=(init&&init.hostCapabilities)||{};
-    applyContext(init&&init.hostContext);
-    post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}});
-    render();
-    setTimeout(()=>{if(!gotToolCtx)callPanel({action:'list'});},150);
-    setInterval(()=>{if(!document.hidden)callPanel({action:'list'},true);},3000);
-    document.addEventListener('visibilitychange',()=>{if(!document.hidden)callPanel({action:'list'},true);});
-    window.addEventListener('focus',()=>callPanel({action:'list'},true));
+    const boot=window.__HIVE_BOOT; delete window.__HIVE_BOOT;
+    if(boot){ Object.assign(state,{session:boot.session||'',folder:boot.folder||''}); showDone=!!boot.showDone; userPickedPane=!!boot.userPickedPane; hostCaps=boot.hostCaps||{}; if(boot.pane)setPane(boot.pane,false); render(); callPanel({action:'list'}); }
+    else{ const init=await rpc('ui/initialize',{appInfo:{name:'Hive Tasks',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'}); hostCaps=(init&&init.hostCapabilities)||{}; applyContext(init&&init.hostContext); post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}}); render(); setTimeout(()=>{if(!gotToolCtx)callPanel({action:'list'});},150); }
+    pollTimer=setInterval(()=>{if(!document.hidden)callPanel({action:'list'},true);},3000); document.addEventListener('visibilitychange',onVis); window.addEventListener('focus',onFocus);
   }catch(e){setErr('Connect failed: '+(e&&e.message||e));}
 })();
 </script>

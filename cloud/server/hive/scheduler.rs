@@ -572,7 +572,7 @@ impl Hive {
         let parent_ctx = parent_row.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).unwrap_or(Value::Null);
         let folder = crate::db::canonical_folder(&{ let f = s(&b["folder"]); if !f.trim().is_empty() { f } else { s(&parent_ctx["folder"]) } });
         let proj = ops::resolve_project(self, &folder, &{ let p = s(&b["project"]); if !p.trim().is_empty() { p } else { parent_row.as_ref().map(|r| s(&r["project"])).unwrap_or_default() } });
-        let title = { let t = s(&b["title"]); if t.trim().is_empty() { short(prompt.lines().next().unwrap_or(&prompt).trim(), 72) } else { t.trim().into() } };
+        let title = { let t = s(&b["title"]); if t.trim().is_empty() { hive_protocol::derive_session_title(&prompt, &proj) } else { t.trim().into() } };
         let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else if let Some(ref pr) = parent_row { list(&pr["nodes"]) } else { vec!["vm".into()] };
         if nodes.is_empty() { nodes.push("vm".into()); }
         if !b["nodes"].is_array() || pa_plan.is_some() {
@@ -839,6 +839,10 @@ impl Hive {
             let raw_e = if !b["effort"].is_null() { s(&b["effort"]) } else { s(&t["effort"]) };
             let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e, &s(&t["level"]));
             let stored_m = if matches!(eng, super::Engine::Antigravity { .. }) { super::strip_effort_suffix(&resolved_m).to_string() } else { resolved_m };
+            let new_title = s(&b["title"]);
+            if !new_title.trim().is_empty() {
+                self.db.run("update tasks set title=?, updated=? where id=?", args!(short(new_title.trim(), 96), now(), tid));
+            }
             self.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(canon_prov, stored_m, effort, now(), tid));
             if aid > 0 && !is_external {
                 if prov_changed { self.db.run("update agents set kind=?, model=?, effort=?, thread=NULL, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
@@ -967,6 +971,9 @@ impl Hive {
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
             crate::db::life_os::complete_linked_opportunity(self, task, &out);
             self.trigger_dependents(task, &title, &out);
+            if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
+                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(&out, 400)), "handoff");
+            }
             if !self.local.is_empty() && req_id > 0 {
                 let total = self
                     .db
@@ -1030,12 +1037,6 @@ impl Hive {
         let kind = s(&action["kind"]);
         if kind == "clarify" || !s(&action["choice"]).trim().is_empty() {
             let mut res = ops::answer_clarification(self, task_id, action)?;
-            res["state"] = state;
-            return Ok(res);
-        }
-        if kind == "life_quiz" || kind == "life_act" {
-            let mut res = if kind == "life_quiz" { crate::db::life_os::record_quiz_attempt(self, action)? } else { crate::db::life_os::execute_opportunity(self, action)? };
-            let _ = ops::set_task_view(self, task_id, &crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(self)), &state);
             res["state"] = state;
             return Ok(res);
         }

@@ -230,7 +230,7 @@ pub fn extract_source_hint(text: &str) -> String {
 pub fn task_origin_info(db: &Db, task_id: i64) -> Option<(String, String, String)> {
     if task_id <= 0 { return None; }
     let r = db.get("select t.title, t.quote, t.project, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id))?;
-    let st = { let x = s(&r["session_title"]); if x.trim().is_empty() { s(&r["title"]) } else { x } };
+    let st = hive_protocol::derive_session_title(&{ let x = s(&r["session_title"]); if x.trim().is_empty() { s(&r["title"]) } else { x } }, &s(&r["project"]));
     let base = { let q = s(&r["quote"]); if !q.trim().is_empty() && q.trim() != "Imported session" { q } else { s(&r["title"]) } };
     let ctx = short(base.lines().next().unwrap_or(&base).trim(), 200);
     let src = { let p = s(&r["project"]); if !p.is_empty() { format!("Project: {p}") } else { s(&r["agent_name"]) } };
