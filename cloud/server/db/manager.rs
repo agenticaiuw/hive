@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const PROTECTED_OBJECT_KINDS: &[&str] = &[
     "note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event",
-    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "manager_status", "compiled_brief", "hive_config",
+    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "life_planner_prefs", "manager_status", "compiled_brief", "hive_config",
 ];
 
 pub fn index_life_config(hive: &Hive) -> Value {
