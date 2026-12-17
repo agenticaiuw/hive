@@ -67,6 +67,7 @@ impl Hive {
                     }
                     let _ = me.dispatch_due_scheduled();
                     let _ = me.maybe_run_continuous_index();
+                    let _ = crate::db::life_os::maybe_run_planner(&me);
                 }
             });
         }

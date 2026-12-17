@@ -26,7 +26,14 @@ func runAppleEventKit(_ raw: String) {
     isoF.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     func emit(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { print(String(decoding: d, as: UTF8.self)) } }
     func s(_ k: String) -> String { (req[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
-    func dt(_ k: String) -> Date? { let t = s(k); return t.isEmpty ? nil : (isoF.date(from: t) ?? iso.date(from: t) ?? iso.date(from: t + "T09:00:00Z")) }
+    func dt(_ k: String) -> Date? {
+        var t = s(k); guard !t.isEmpty else { return nil }
+        if t.count >= 16, let i10 = t.index(t.startIndex, offsetBy: 10, limitedBy: t.endIndex), t[i10] == "T" {
+            let i16 = t.index(t.startIndex, offsetBy: 16)
+            if i16 == t.endIndex || ["Z", "z", "+", "-"].contains(t[i16]) { t.insert(contentsOf: ":00", at: i16) }
+        }
+        return isoF.date(from: t) ?? iso.date(from: t) ?? iso.date(from: t + "T09:00:00Z")
+    }
     func cal(_ e: EKEntityType, _ k: String) -> EKCalendar? { let w = s(k).lowercased(); return w.isEmpty ? nil : store.calendars(for: e).first { $0.title.lowercased() == w } }
     func fetchRem(_ cs: [EKCalendar]?) -> [EKReminder] {
         let sem = DispatchSemaphore(value: 0); var out: [EKReminder] = []
@@ -78,7 +85,8 @@ func runAppleEventKit(_ raw: String) {
             let evs = store.events(matching: store.predicateForEvents(withStart: st, end: en, calendars: cal(.event, "calendar").map { [$0] })).prefix(lim).map { e -> [String: Any] in
                 ["external_id": e.calendarItemExternalIdentifier ?? e.eventIdentifier ?? "", "title": e.title ?? "", "calendar": e.calendar.title, "start": iso.string(from: e.startDate), "end": iso.string(from: e.endDate), "all_day": e.isAllDay, "location": e.location ?? "", "notes": String((e.notes ?? "").prefix(300))]
             }
-            emit(["ok": true, "count": evs.count, "events": Array(evs)])
+            let localIso = ISO8601DateFormatter(); localIso.timeZone = .current
+            emit(["ok": true, "count": evs.count, "tz": TimeZone.current.identifier, "tz_offset_secs": TimeZone.current.secondsFromGMT(), "weekday": Calendar.current.component(.weekday, from: Date()), "local_now": localIso.string(from: Date()), "events": Array(evs)])
         case "create_event":
             guard !s("title").isEmpty, let st = dt("start"), let en = dt("end"), let c = hiveEventCalendar(in: store, preferred: s("calendar")) else { emit(["error": "Missing title/start/end/calendar."]); return }
             let e = EKEvent(eventStore: store); e.title = s("title"); e.startDate = st; e.endDate = en; e.isAllDay = (req["all_day"] as? Bool) ?? false; e.calendar = c

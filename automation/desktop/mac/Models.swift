@@ -395,6 +395,53 @@ struct VoiceSettings {
         return nil
     }
 }
+struct LifePlanItem: Identifiable, Equatable {
+    let id, kind, title, start, end, due, list, category, rationale, status, externalId: String
+    init(_ r: [String: Any]) {
+        let s = { (k: String) -> String in r[k] as? String ?? "" }
+        id = s("id"); kind = s("kind"); title = s("title"); start = s("start"); end = s("end")
+        due = s("due"); list = s("list"); category = s("category"); rationale = s("rationale")
+        status = s("status"); externalId = s("external_id")
+    }
+    var timeLabel: String {
+        if kind == "calendar" {
+            let fmt = ISO8601DateFormatter()
+            if let st = fmt.date(from: start), let en = fmt.date(from: end) {
+                let d = DateFormatter(); d.dateFormat = "EEE h:mm a"
+                let t = DateFormatter(); t.dateFormat = "h:mm a"
+                return "\(d.string(from: st)) – \(t.string(from: en))"
+            }
+            return [start, end].filter { !$0.isEmpty }.joined(separator: " – ")
+        }
+        guard !due.isEmpty else { return list.isEmpty ? "Reminder" : list }
+        let fmt = ISO8601DateFormatter()
+        if let dd = fmt.date(from: due) { let d = DateFormatter(); d.dateFormat = "EEE MMM d, h:mm a"; return "Due \(d.string(from: dd))" }
+        return due
+    }
+}
+struct LifePlannerState: Equatable {
+    let mode, lastError, planStatus, horizon, summary: String
+    let intervalHours: Int
+    let lastRunAt, generatedAt, appliedAt: Int64
+    let running: Bool
+    let items: [LifePlanItem]
+    init(_ r: [String: Any] = [:]) {
+        mode = r["mode"] as? String ?? "propose"
+        intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 12
+        lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0
+        lastError = r["last_error"] as? String ?? ""
+        running = r["running"] as? Bool ?? false
+        let p = r["plan"] as? [String: Any] ?? [:]
+        planStatus = p["status"] as? String ?? ""
+        horizon = p["horizon"] as? String ?? "day"
+        summary = p["summary"] as? String ?? ""
+        generatedAt = (p["generated_at"] as? NSNumber)?.int64Value ?? 0
+        appliedAt = (p["applied_at"] as? NSNumber)?.int64Value ?? 0
+        items = (p["items"] as? [[String: Any]] ?? []).map(LifePlanItem.init)
+    }
+    var pendingItems: [LifePlanItem] { items.filter { $0.status == "pending" } }
+    var appliedItems: [LifePlanItem] { items.filter { $0.status == "applied" && !$0.externalId.isEmpty } }
+}
 struct QuickTask: Identifiable { let id: Int; let title, status: String }
 extension IdeStore {
     // Local threads use negative IDs. Server polls never replace their history or resume token.

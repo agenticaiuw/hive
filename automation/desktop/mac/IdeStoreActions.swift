@@ -1001,6 +1001,50 @@ extension IdeStore {
             refreshState()
         }
     }
+    func setLifePlannerMode(_ mode: String) {
+        Task {
+            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_config", "mode": mode]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
+            flash("Life Planner: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
+            refreshState()
+        }
+    }
+    func runLifePlanner(_ horizon: String = "") {
+        Task {
+            var body: [String: Any] = ["kind": "planner_run"]
+            if !horizon.isEmpty { body["horizon"] = horizon }
+            if let r = await api("POST", "/api/life/action", body: body) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
+            flash(horizon == "week" ? "Planning your week…" : "Planning your Calendar & Reminders…")
+            refreshState()
+        }
+    }
+    func applyLifePlan(_ ids: [String]? = nil) {
+        Task {
+            var body: [String: Any] = ["kind": "planner_apply"]
+            if let ids { body["item_ids"] = ids }
+            if let r = await api("POST", "/api/life/action", body: body, timeout: 60) as? [String: Any] {
+                if let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
+                let cal = (r["applied_calendar"] as? NSNumber)?.intValue ?? 0, rem = (r["applied_reminders"] as? NSNumber)?.intValue ?? 0
+                flash("Added \(cal) calendar block\(cal == 1 ? "" : "s") & \(rem) reminder\(rem == 1 ? "" : "s").")
+            }
+            refreshState()
+        }
+    }
+    func undoLifePlan() {
+        Task {
+            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_undo"], timeout: 60) as? [String: Any] {
+                if let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
+                let n = (r["deleted"] as? NSNumber)?.intValue ?? 0
+                flash("Undid \(n) synced item\(n == 1 ? "" : "s") from Calendar & Reminders.")
+            }
+            refreshState()
+        }
+    }
+    func dismissLifePlan(_ itemId: String = "") {
+        Task {
+            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_dismiss", "item_id": itemId]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
+            refreshState()
+        }
+    }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).
     func newAgent() { openSession(nil, direct: true) }
     func transferWorkspaceToVm() {

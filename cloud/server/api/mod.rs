@@ -523,7 +523,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "locks": hive.locks(), "now": now(),
-                "always_on_agents": crate::db::manager::always_on_agents(hive),
+                "always_on_agents": crate::db::manager::always_on_agents(hive), "life_planner": crate::db::life_os::planner_state(hive),
                 "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
                 "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),

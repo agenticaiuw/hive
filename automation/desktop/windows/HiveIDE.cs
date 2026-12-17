@@ -109,8 +109,6 @@ sealed record DataOrigin(int TaskId, string SessionTitle, string Source, string 
 }
 sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "", DataOrigin? Origin = null);
 sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false, string Activity = "");
-sealed record NoteItem(int Id, string Scope, string Status, string Text, int TaskId, long RequestId, long Updated);
-sealed record NoteQueueOp(string Op, int Id, string Text, string Scope, long Updated);
 sealed record ObjectKindCount(string Kind, int Count);
 sealed record RuleCodeRef(string Path, int Line, string Kind) {
     public string Label => Kind == "tag" && Line > 0 ? $"{Path}:{Line}" : Path;
@@ -174,9 +172,7 @@ public sealed partial class MainWindow : Window {
     private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0));
     private readonly StackPanel _chatStack = new() { MaxWidth = 760, Margin = new(28, 18, 28, 12) },
         _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0),
-        _composerHost = new() { MaxWidth = 760, Margin = new(28, 0, 28, 20) }, _banners = new() { MaxWidth = 760, Margin = new(28, 0, 28, 0) }, _ideaHead = new(), _ideaList = new(), _home = new(), _subStack = new();
-    private readonly TextBox _ideaIn = Edit(15, true);
-    private readonly Border _ideaBox = new() { Background = Card, CornerRadius = new(16), Padding = new(16, 14, 16, 14), Margin = new(0, 0, 0, 10), Cursor = Cursors.IBeam };
+        _composerHost = new() { MaxWidth = 760, Margin = new(28, 0, 28, 20) }, _banners = new() { MaxWidth = 760, Margin = new(28, 0, 28, 0) }, _subStack = new();
     private readonly DockPanel _headLeft = new(), _pageHost = new();
     private readonly TextBox _composer = Edit(14.5, true), _ruleIn = Edit(14), _checkIn = Edit(12.5), _termIn = Edit(12.5);
     private readonly TextBox _termOut = ReadBox(Muted, 130);
@@ -194,8 +190,6 @@ public sealed partial class MainWindow : Window {
     private readonly List<AlwaysOnItem> _alwaysOn = [];
     private readonly List<Fact> _facts = [];
     private readonly List<ObjectItem> _objects = [];
-    private readonly List<NoteItem> _notes = [];
-    private readonly List<ObjectItem> _nudges = [];
     private readonly List<ObjectKindCount> _objectKinds = [];
     private readonly List<AppItem> _apps = [];
     private readonly List<ApprovalItem> _approvals = [];
@@ -217,9 +211,8 @@ public sealed partial class MainWindow : Window {
 
     private string _page = "agents", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "", _voiceRunOn = "auto", _voiceModel = "";
-    private int? _selectedChat, _rawTarget, _selectedNoteId;
-    private bool _suppressNoteSave, _creatingNote, _flushingNotes, _loadingAuditPlan, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving, _devMode;
-    private readonly DispatcherTimer _noteSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(550) };
+    private int? _selectedChat, _rawTarget;
+    private bool _loadingAuditPlan, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving, _devMode;
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
     private bool _pollingState, _pollingChat, _quitting, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen, _subRailOpen = true;
@@ -234,7 +227,7 @@ public sealed partial class MainWindow : Window {
         SourceInitialized += (_, _) => DarkTitle(this);
         Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); TrySilentIdleRelaunch(); } };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
-        LoadNotesCache(); BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon(); StartIdleUpdateWatcher();
+        BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon(); StartIdleUpdateWatcher();
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _noteTimer.Tick += (_, _) => SetStatus("");
         _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
@@ -314,13 +307,6 @@ public sealed partial class MainWindow : Window {
         box.MouseLeftButtonDown += (_, _) => _composer.Focus();
         AddChildren(_composerHost, _needsStack, box);
         AddDock(center, Dock.Bottom, _composerHost);
-
-        // Notes: plain multi-line note editor; Enter adds a newline and auto-saves quietly (no formatting).
-        _ideaIn.MinHeight = 320; _ideaIn.VerticalAlignment = VerticalAlignment.Stretch;
-        _noteSaveTimer.Tick += async (_, _) => { _noteSaveTimer.Stop(); await PersistActiveNoteAsync(_selectedNoteId, _ideaIn.Text, true); };
-        _ideaIn.TextChanged += (_, _) => { if (!_suppressNoteSave) { _noteSaveTimer.Stop(); _noteSaveTimer.Start(); } };
-        _ideaBox.Child = _ideaIn; _ideaBox.MouseLeftButtonDown += (_, _) => _ideaIn.Focus();
-        AddChildren(_home, _ideaHead, _ideaBox, _ideaList);
 
         _checkIn.FontFamily = Mono;
         foreach (var input in new[] { _ruleIn, _checkIn }) input.KeyDown += async (_, a) => { if (a.Key == Key.Enter) await AddRuleAsync(); };
@@ -542,7 +528,6 @@ public sealed partial class MainWindow : Window {
     private async Task RefreshStateAsync() {
         if (_pollingState) return; _pollingState = true;
         try {
-            await FlushOfflineNotesAsync();
             var state = await ApiAsync("GET", "/api/state?view=dashboard");
             _stateMisses = state is JsonObject ? 0 : _stateMisses + 1;   // offline only after two misses in a row, so one slow poll never flashes the banner
             _online = _stateMisses < 2; _serverError = _online ? "" : _lastFailure;
@@ -563,18 +548,6 @@ public sealed partial class MainWindow : Window {
                 _tasks.Clear();
                 if (obj["tasks"] is JsonArray ts) foreach (var n in ts) _tasks.Add(ParseTask(n, usageMap, prevTok));
                 if (obj["rules"] is JsonArray srs && _page != "rules") { _rules.Clear(); _rules.AddRange(ParseRules(srs)); }
-                var srvNotes = new List<NoteItem>();
-                if (obj["notes"] is JsonArray nts) foreach (var n in nts) {
-                    var d = n?["data"]; var text = Str(d, "text");
-                    srvNotes.Add(new((int)Num(n, "id"), Str(n, "scope"), Str(n, "status"), text.Length > 0 ? text : Str(n, "title"), (int)Num(d, "task_id"), Num(d, "request_id"), Num(n, "updated")));
-                }
-                _notes.Clear(); _notes.AddRange(MergeOfflineNotes(srvNotes)); SaveNotesCache();
-                foreach (var note in _notes.ToList())   // a handed note links to the agent its request became, once that agent exists
-                    if (note is { Status: "handed", TaskId: 0, RequestId: > 0 } && _tasks.FirstOrDefault(t => t.RequestId == note.RequestId) is { } ht
-                        && await ApiAsync("PATCH", $"/api/objects/{note.Id}", new { data = new { text = note.Text, request_id = note.RequestId, task_id = ht.Id } }) != null)
-                        _notes[_notes.IndexOf(note)] = note with { TaskId = ht.Id };
-                _nudges.Clear();
-                if (obj["nudges"] is JsonArray nds) foreach (var n in nds) _nudges.Add(ParseObjItem(n));
                 _approvals.Clear();
                 if (obj["approvals"] is JsonArray apr) foreach (var n in apr) if (Str(n, "status") == "pending") {
                     bool? canAlways = n?["can_always_allow"] is JsonValue cv ? (cv.TryGetValue<bool>(out var cb) ? cb : Val(cv) != 0) : null;
@@ -591,6 +564,7 @@ public sealed partial class MainWindow : Window {
                 _apps.Clear();
                 if (obj["apps"] is JsonArray aps) foreach (var n in aps) _apps.Add(new(Str(n, "slug"), Str(n, "title"), Str(n, "description")));
                 _planning = Flag(obj, "planning"); _devMode = Flag(obj, "developer_mode");
+                _lifePlanner = obj["life_planner"] as JsonObject; _lifePlannerJson = _lifePlanner?.ToJsonString() ?? "";
                 _now = Num(obj, "now");
             }
             if (_now <= 0) _now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -619,12 +593,12 @@ public sealed partial class MainWindow : Window {
                 }
                 await LoadCredentialsAsync();
             }
-            var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}|{string.Join("|", _notes)}|{string.Join("|", _nudges)}";
+            var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}|{_lifePlannerJson}";
             if (boardSig != _boardSig) {
                 _boardSig = boardSig; RenderHeader(); RenderNeeds();
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
-            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|{_lifePlannerJson}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
                 "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
@@ -1121,8 +1095,8 @@ public sealed partial class MainWindow : Window {
     }
 
     private void RenderChat(bool toEnd = true) {
-        _chatStack.MaxWidth = OnBoard ? double.PositiveInfinity : _dashboard ? 840 : 760;
-        if (OnBoard) { RenderBoard(); return; }
+        _chatStack.MaxWidth = _dashboard ? 840 : 760;
+        if (OnBoard) { _ = ShowPageAsync("agents"); return; }
         _chatStack.Children.Clear();
         if (InFolder && _auditPlan is { } ap) {
             var box = new StackPanel { Margin = new(16, 14, 16, 14) };

@@ -71,6 +71,7 @@ final class IdeStore: ObservableObject {
     ]
     @Published var authCodes: [String: String] = [:]
     @Published var input = ""
+    @Published var lifePlanner = LifePlannerState()
     var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
@@ -459,6 +460,10 @@ final class IdeStore: ObservableObject {
                 if let rows = v["nudges"] as? [[String: Any]] {
                     let next = rows.map(ObjectItem.init).filter { !busyNudgeIds.contains($0.id) }
                     if next != nudges { nudges = next }
+                }
+                if let lp = v["life_planner"] as? [String: Any] {
+                    let next = LifePlannerState(lp)
+                    if next != lifePlanner { lifePlanner = next }
                 }
                 if let rows = v["apps"] as? [[String: Any]] {
                     let next = rows.map(AppItem.init)

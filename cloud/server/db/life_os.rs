@@ -1,10 +1,12 @@
 //! Generalized Personal-OS Engine: owner-agnostic Goal & Responsibility Graph (`life_goal`),
 //! Signal Lenses (`life_signal`), Prerequisite Knowledge Tree & Quizzes (`knowledge_node`),
 //! and Action-Native Opportunities (`opportunity` with inline editors & auto check-off).
-use crate::{db::now, hive::Hive, ops};
+use crate::{db::now, hive::{runner, Hive}, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+static PLANNER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn list_kind(hive: &Hive, kind: &str, limit: i64) -> Vec<Value> {
     hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where kind=? and status not in ('deleted','archived') order by updated desc, id desc limit ?", args!(kind, limit))
@@ -120,20 +122,242 @@ document.querySelectorAll('.lo-tab').forEach(b=>b.onclick=()=>{{tab=b.dataset.t;
 }
 
 pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
+    let ids = || body["item_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
     let mut res = match s(&body["kind"]).trim() {
         "life_quiz" => record_quiz_attempt(hive, body)?,
         "life_act" => execute_opportunity(hive, body)?,
-        k @ ("scout_life" | "generate_probes" | "plan_week") => {
+        "planner_config" => { let cfg = save_planner_config(hive, body)?; hive.bump(); json!({"ok": true, "config": cfg}) }
+        "planner_run" | "plan_week" => {
+            let hz = if s(&body["kind"]).trim() == "plan_week" { "week".to_string() } else { s(&body["horizon"]).trim().to_ascii_lowercase() };
+            if !PLANNER_RUNNING.load(Ordering::SeqCst) { let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, true, &hz); }); }
+            json!({"ok": true, "running": true})
+        }
+        "planner_apply" => apply_life_plan(hive, ids().as_deref())?,
+        "planner_undo" => undo_life_plan(hive, ids().as_deref())?,
+        "planner_dismiss" => { dismiss_life_plan(hive, &s(&body["item_id"]))?; json!({"ok": true}) }
+        k @ ("scout_life" | "generate_probes") => {
             let prompt = s(&body["prompt"]);
             if prompt.trim().is_empty() { return Err("Missing action prompt.".into()); }
-            let title = match k { "plan_week" => "Weekly Life & Calendar Planner", "scout_life" => "Life OS Opportunity Scout", _ => "Knowledge Tree Probes" };
+            let title = if k == "scout_life" { "Life OS Opportunity Scout" } else { "Knowledge Tree Probes" };
             let started = hive.start_direct_session(&json!({"title": title, "prompt": prompt, "node": "life_os"}))?;
             json!({"ok": true, "task_id": started["id"]})
         }
         other => return Err(format!("Unknown Life OS action '{other}'.")),
     };
     res["snapshot"] = snapshot(hive);
+    res["life_planner"] = planner_state(hive);
     Ok(res)
+}
+
+pub fn planner_config(hive: &Hive) -> Value {
+    let cur = hive.db.get("select data_json from objects where kind='life_planner_config' and status!='deleted' order by id desc limit 1", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    let mode = match s(&cur["mode"]).trim().to_ascii_lowercase().as_str() { "off" => "off", "auto" => "auto", _ => "propose" };
+    json!({"mode": mode, "weekly_day": cur["weekly_day"].as_i64().unwrap_or(1).clamp(1, 7), "interval_hours": cur["interval_hours"].as_i64().unwrap_or(12).clamp(2, 168), "last_run_at": cur["last_run_at"].as_i64().unwrap_or(0), "last_error": s(&cur["last_error"])})
+}
+
+pub fn save_planner_config(hive: &Hive, patch: &Value) -> Result<Value, String> {
+    let mut cfg = planner_config(hive);
+    let m = s(&patch["mode"]).trim().to_ascii_lowercase();
+    if matches!(m.as_str(), "off" | "propose" | "auto") { cfg["mode"] = json!(m); }
+    if let Some(d) = patch["weekly_day"].as_i64() { cfg["weekly_day"] = json!(d.clamp(1, 7)); }
+    if let Some(h) = patch["interval_hours"].as_i64() { cfg["interval_hours"] = json!(h.clamp(2, 168)); }
+    if let Some(t) = patch["last_run_at"].as_i64() { cfg["last_run_at"] = json!(t.max(0)); }
+    if let Some(e) = patch["last_error"].as_str() { cfg["last_error"] = json!(short(e, 240)); }
+    let pay = json!({"kind":"life_planner_config","scope":"","status":"open","title":"Life Planner","data":cfg});
+    match hive.db.get("select id from objects where kind='life_planner_config' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64()) {
+        Some(id) => ops::update_object(hive, id, &pay)?,
+        None => ops::put_object(hive, &pay)?,
+    };
+    Ok(cfg)
+}
+
+pub fn planner_state(hive: &Hive) -> Value {
+    let cfg = planner_config(hive);
+    let plan = hive.db.get("select id, status, updated, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).map(|r| {
+        let mut d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+        d["id"] = r["id"].clone(); d["status"] = r["status"].clone(); d["updated"] = r["updated"].clone();
+        d
+    });
+    json!({"mode": cfg["mode"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "plan": plan})
+}
+
+pub fn normalize_iso(raw: &str, tz_off: &str) -> String {
+    let mut t = raw.trim().replace(' ', "T");
+    if t.is_empty() { return t; }
+    if t.len() == 10 { t.push_str("T09:00:00"); }
+    if t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') && t.as_bytes().get(13) == Some(&b':')
+        && matches!(t.as_bytes().get(16), None | Some(b'Z' | b'z' | b'+' | b'-')) { t.insert_str(16, ":00"); }
+    let tail = t.get(11..).unwrap_or("");
+    if !tail.ends_with('Z') && !tail.ends_with('z') && !tail.contains('+') && !tail.contains('-') { t.push_str(if tz_off.is_empty() { "Z" } else { tz_off }); }
+    t
+}
+
+fn online_mac_node(hive: &Hive) -> Option<Value> {
+    hive.db.get("select * from nodes where kind='mac' and seen>=? order by seen desc limit 1", args!(now() - 90_000))
+}
+
+fn save_plan_object(hive: &Hive, status: &str, data: &Value) -> Result<i64, String> {
+    let pay = json!({"kind":"life_plan","scope":"apple","status":status,"title":"Life Plan","data":data});
+    let v = match hive.db.get("select id from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64()) {
+        Some(id) => ops::update_object(hive, id, &pay)?,
+        None => ops::put_object(hive, &pay)?,
+    };
+    Ok(v["id"].as_i64().unwrap_or(0))
+}
+
+pub fn maybe_run_planner(hive: &Arc<Hive>) -> bool {
+    let cfg = planner_config(hive);
+    if s(&cfg["mode"]) == "off" || PLANNER_RUNNING.load(Ordering::SeqCst) || hive.is_stub() || online_mac_node(hive).is_none() { return false; }
+    let goals = hive.db.get("select count(*) as n from objects where kind='life_goal' and status not in ('deleted','archived')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let mems = hive.db.get("select count(*) as n from memory where tier='profile' and coalesce(archived_at,0)=0", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    if goals == 0 && mems < 5 { return false; }
+    let (ts, last) = (now(), cfg["last_run_at"].as_i64().unwrap_or(0));
+    let due_ms = cfg["interval_hours"].as_i64().unwrap_or(12).max(2) * 3_600_000;
+    let idx_done = hive.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and lower(title) like 'index my life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
+    if last > 0 && ts.saturating_sub(last) < due_ms && !(idx_done > last && ts.saturating_sub(last) >= 4 * 3_600_000) { return false; }
+    let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, false, ""); });
+    true
+}
+
+pub fn run_planner_cycle(hive: &Arc<Hive>, force: bool, horizon_override: &str) -> Value {
+    if PLANNER_RUNNING.swap(true, Ordering::SeqCst) { return json!({"ok": false, "error": "Life Planner is already running."}); }
+    struct Guard<'a>(&'a Hive);
+    impl Drop for Guard<'_> { fn drop(&mut self) { PLANNER_RUNNING.store(false, Ordering::SeqCst); self.0.bump(); } }
+    let _g = Guard(hive); hive.bump();
+    let cfg = planner_config(hive);
+    if !force && s(&cfg["mode"]) == "off" { return json!({"ok": false, "skipped": "off"}); }
+    let Ok(eng) = hive.resolve_engine("") else { let _ = save_planner_config(hive, &json!({"last_error":"No AI provider signed in."})); return json!({"ok":false}); };
+    let Ok(sel) = crate::hive::chat_selection_with_models(&eng, &json!({"effort":"low"}), &hive.raw_provider_models(Hive::engine_id(&eng))) else { return json!({"ok":false}); };
+    let (mut events_v, mut reminders_v, mut tz, mut tz_off, mut local_now, mut weekday) = (json!([]), json!([]), "UTC".to_string(), "Z".to_string(), String::new(), 0i64);
+    if let Some(mac) = online_mac_node(hive) {
+        if let Ok(p) = hive.call_node(&mac, "mac_apple", &json!({"action":"list_events","limit":60}), 0, 25).and_then(|r| serde_json::from_str::<Value>(&s(&r["text"])).map_err(|e| e.to_string())) {
+            if p["events"].is_array() { events_v = p["events"].clone(); }
+            if !s(&p["tz"]).is_empty() { tz = s(&p["tz"]); }
+            if let Some(off) = p["tz_offset_secs"].as_i64() { let a = off.unsigned_abs(); tz_off = format!("{}{:02}:{:02}", if off < 0 { '-' } else { '+' }, a / 3600, (a % 3600) / 60); }
+            if !s(&p["local_now"]).is_empty() { local_now = s(&p["local_now"]); }
+            weekday = p["weekday"].as_i64().unwrap_or(0);
+        }
+        if let Ok(p) = hive.call_node(&mac, "mac_apple", &json!({"action":"list_reminders","limit":80}), 0, 25).and_then(|r| serde_json::from_str::<Value>(&s(&r["text"])).map_err(|e| e.to_string())) {
+            if p["reminders"].is_array() { reminders_v = p["reminders"].clone(); }
+        }
+    }
+    let prev = planner_state(hive)["plan"].clone();
+    let mut skip_titles: Vec<String> = prev["dismissed_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    for it in prev["items"].as_array().into_iter().flatten() {
+        if matches!(s(&it["status"]).as_str(), "applied" | "dismissed") && !s(&it["title"]).is_empty() && !skip_titles.contains(&s(&it["title"])) { skip_titles.push(s(&it["title"])); }
+    }
+    skip_titles.truncate(40);
+    let snap = snapshot(hive);
+    let mems = hive.db.all("select coalesce(json_extract(meta,'$.category'),'general') as category, key, substr(value,1,180) as value from memory where tier='profile' and coalesce(archived_at,0)=0 order by coalesce(acks,0) desc, updated desc limit 50", &[]);
+    let mut uniq_opps: Vec<Value> = Vec::new();
+    for o in snap["opportunities"].as_array().into_iter().flatten().filter(|o| !matches!(s(&o["status"]).as_str(), "done" | "dismissed")) {
+        if uniq_opps.iter().any(|u| title_overlap(&s(&u["title"]), &s(&o["title"])) >= 0.65) { continue; }
+        uniq_opps.push(json!({"title": o["title"], "scope": o["scope"], "action_kind": o["data"]["action_kind"], "why_now": o["data"]["why_now"], "rationale": o["data"]["rationale"]}));
+        if uniq_opps.len() >= 18 { break; }
+    }
+    let schema = json!({"type":"object","additionalProperties":false,"required":["summary","blocks","reminders"],"properties":{
+        "summary":{"type":"string"},
+        "blocks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","start","end","category","rationale","notes"],"properties":{"title":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"category":{"type":"string"},"rationale":{"type":"string"},"notes":{"type":"string"}}}},
+        "reminders":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","due","list","priority","rationale","notes"],"properties":{"title":{"type":"string"},"due":{"type":"string"},"list":{"type":"string"},"priority":{"type":"integer"},"rationale":{"type":"string"},"notes":{"type":"string"}}}}
+    }});
+    let is_week = horizon_override == "week" || (horizon_override != "day" && weekday > 0 && weekday == cfg["weekly_day"].as_i64().unwrap_or(1));
+    let horizon = if is_week { "week" } else { "day" };
+    let prompt = if is_week {
+        "You are Hive's Weekly Life Planner (Sunday / 7-day cadence). Turn the owner's indexed goals, routines, bills, obligations, notes, and signals into a balanced 7-day blueprint of Apple Calendar time blocks and Apple Reminders. Rules: (1) NEVER overlap existing_events (leave >=15m buffers) and respect sleep/quiet hours; (2) Emit ISO-8601 timestamps WITH seconds and exact local tz_offset (e.g. 2026-12-18T08:30:00-06:00), strictly AFTER local_now across the upcoming 7 days; (3) Balance urgent deadlines/bills/overdue follow-ups WITH recurring personal health/fitness habits (gym, swimming, cardio, sleep from goals/memories) AND focused deep-work sprints — leave breathing room (6-12 blocks across the week, max 3/day); (4) Phrase each block title as cue + concrete first action, never vague labels; (5) Only propose reminders NOT already in existing_reminders or skip_titles (3-8 highest-impact missing tasks/bills/follow-ups; priority 1=high 5=med 9=low); (6) Keep summary to 1 crisp sentence."
+    } else {
+        "You are Hive's Daily Life Planner. Turn the owner's indexed goals, routines, bills, obligations, notes, and signals into a concrete, realistic plan for the next 2-3 days using Apple Calendar time blocks and Apple Reminders. Rules: (1) NEVER overlap existing_events (leave >=15m buffers) and respect sleep/quiet hours; (2) Emit ISO-8601 timestamps WITH seconds and exact local tz_offset (e.g. 2026-12-18T08:30:00-06:00), strictly AFTER local_now; (3) Balance urgent deadlines/bills/overdue follow-ups WITH personal health/fitness habits (gym, swimming, sleep, etc. from goals/memories) AND deep work on active goals — leave breathing room (3-6 blocks total, max 3/day); (4) Phrase each block title as cue + concrete first action, never vague labels; (5) Only propose reminders NOT already in existing_reminders or skip_titles (2-7 highest-impact missing tasks/bills/follow-ups; priority 1=high 5=med 9=low); (6) Keep summary to 1 crisp sentence."
+    };
+    let input = json!({"now_ms": now(), "local_now": local_now, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "existing_events": events_v, "existing_reminders": reminders_v, "skip_titles": skip_titles, "goals": snap["goals"], "signals": snap["signals"], "opportunities": uniq_opps, "action_defaults": list_kind(hive, "action_default", 20), "notes": list_kind(hive, "note", 12), "memories": mems}).to_string();
+    match runner::plan(&eng, hive.repo.as_deref().unwrap_or(&hive.state), &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
+        Ok((plan, _)) => {
+            let mut items = Vec::new();
+            for (i, b) in plan["blocks"].as_array().into_iter().flatten().take(if is_week { 12 } else { 8 }).enumerate() {
+                let (title, start, end) = (s(&b["title"]).trim().to_string(), normalize_iso(&s(&b["start"]), &tz_off), normalize_iso(&s(&b["end"]), &tz_off));
+                if !title.is_empty() && !start.is_empty() && !end.is_empty() {
+                    items.push(json!({"id": format!("cal-{}", i + 1), "kind": "calendar", "title": short(&title, 100), "start": start, "end": end, "calendar": "Hive", "category": s(&b["category"]), "rationale": short(&s(&b["rationale"]), 160), "notes": short(&s(&b["notes"]), 320), "status": "pending", "external_id": ""}));
+                }
+            }
+            for (i, r) in plan["reminders"].as_array().into_iter().flatten().take(8).enumerate() {
+                let title = s(&r["title"]).trim().to_string();
+                if title.is_empty() { continue; }
+                let due = { let d = s(&r["due"]); if d.trim().is_empty() { String::new() } else { normalize_iso(&d, &tz_off) } };
+                items.push(json!({"id": format!("rem-{}", i + 1), "kind": "reminder", "title": short(&title, 100), "due": due, "list": s(&r["list"]).trim(), "priority": r["priority"].as_i64().unwrap_or(5).clamp(0, 9), "rationale": short(&s(&r["rationale"]), 160), "notes": short(&s(&r["notes"]), 320), "status": "pending", "external_id": ""}));
+            }
+            let ts = now();
+            let _ = save_plan_object(hive, "proposed", &json!({"horizon": horizon, "summary": short(&s(&plan["summary"]), 240), "tz": tz, "generated_at": ts, "applied_at": 0, "items": items, "dismissed_titles": skip_titles}));
+            let _ = save_planner_config(hive, &json!({"last_run_at": ts, "last_error": ""}));
+            if s(&cfg["mode"]) == "auto" && !items.is_empty() { let _ = apply_life_plan(hive, None); }
+            json!({"ok": true, "count": items.len()})
+        }
+        Err(e) => { let _ = save_planner_config(hive, &json!({"last_error": e})); json!({"ok": false, "error": e}) }
+    }
+}
+
+pub fn apply_life_plan(hive: &Arc<Hive>, selected_ids: Option<&[String]>) -> Result<Value, String> {
+    let mac = online_mac_node(hive).ok_or("Connect your Mac so Hive can write to Apple Calendar & Reminders.")?;
+    let row = hive.db.get("select id, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).ok_or("No active Life Plan to apply.")?;
+    let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
+    let (mut applied_cal, mut applied_rem, mut failed) = (0usize, 0usize, 0usize);
+    for it in data["items"].as_array_mut().into_iter().flatten() {
+        if s(&it["status"]) != "pending" { continue; }
+        if selected_ids.is_some_and(|w| !w.iter().any(|x| x == &s(&it["id"]))) { it["status"] = json!("skipped"); continue; }
+        let req = if s(&it["kind"]) == "calendar" {
+            json!({"action":"create_event","title":s(&it["title"]),"calendar":if s(&it["calendar"]).is_empty() { "Hive".into() } else { s(&it["calendar"]) },"start":s(&it["start"]),"end":s(&it["end"]),"notes":s(&it["notes"])})
+        } else {
+            json!({"action":"create_reminder","title":s(&it["title"]),"list":s(&it["list"]),"due":s(&it["due"]),"priority":it["priority"].as_i64().unwrap_or(5),"notes":s(&it["notes"])})
+        };
+        match hive.call_node(&mac, "mac_apple", &req, 0, 25) {
+            Ok(r) if r["error"].is_null() => { it["status"] = json!("applied"); it["external_id"] = json!(s(&r["external_id"])); if s(&it["kind"]) == "calendar" { applied_cal += 1; } else { applied_rem += 1; } }
+            Ok(r) => { it["error"] = json!(short(&s(&r["error"]), 160)); failed += 1; }
+            Err(e) => { it["error"] = json!(short(&e, 160)); failed += 1; }
+        }
+    }
+    data["applied_at"] = json!(now());
+    let _ = save_plan_object(hive, if applied_cal + applied_rem > 0 { "applied" } else { "proposed" }, &data)?;
+    hive.bump();
+    Ok(json!({"ok": true, "applied_calendar": applied_cal, "applied_reminders": applied_rem, "failed": failed}))
+}
+
+pub fn undo_life_plan(hive: &Arc<Hive>, item_ids: Option<&[String]>) -> Result<Value, String> {
+    let mac = online_mac_node(hive).ok_or("Connect your Mac to undo synced Calendar & Reminders items.")?;
+    let row = hive.db.get("select id, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).ok_or("No Life Plan to undo.")?;
+    let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
+    let mut deleted = 0usize;
+    for it in data["items"].as_array_mut().into_iter().flatten() {
+        let ext = s(&it["external_id"]);
+        if s(&it["status"]) != "applied" || ext.is_empty() || item_ids.is_some_and(|w| !w.iter().any(|x| x == &s(&it["id"]))) { continue; }
+        let act = if s(&it["kind"]) == "calendar" { "delete_event" } else { "delete_reminder" };
+        if hive.call_node(&mac, "mac_apple", &json!({"action": act, "external_id": ext}), 0, 25).is_ok() { it["status"] = json!("undone"); it["external_id"] = json!(""); deleted += 1; }
+    }
+    let left = data["items"].as_array().is_some_and(|a| a.iter().any(|x| s(&x["status"]) == "applied"));
+    let _ = save_plan_object(hive, if left { "applied" } else { "dismissed" }, &data)?;
+    hive.bump();
+    Ok(json!({"ok": true, "deleted": deleted}))
+}
+
+pub fn dismiss_life_plan(hive: &Hive, item_id: &str) -> Result<(), String> {
+    let Some(row) = hive.db.get("select data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]) else { return Ok(()); };
+    let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
+    let mut dis: Vec<String> = data["dismissed_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    let w = item_id.trim();
+    for it in data["items"].as_array_mut().into_iter().flatten() {
+        if s(&it["status"]) == "pending" && (w.is_empty() || s(&it["id"]) == w) {
+            it["status"] = json!("dismissed");
+            if !s(&it["title"]).is_empty() && !dis.contains(&s(&it["title"])) { dis.push(s(&it["title"])); }
+        }
+    }
+    dis.truncate(40); data["dismissed_titles"] = json!(dis);
+    let pending = data["items"].as_array().is_some_and(|a| a.iter().any(|x| s(&x["status"]) == "pending"));
+    let _ = save_plan_object(hive, if pending { "proposed" } else { "dismissed" }, &data)?;
+    hive.bump();
+    Ok(())
+}
+
+pub fn title_overlap(a: &str, b: &str) -> f64 {
+    let words = |t: &str| -> std::collections::HashSet<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(|w| w.to_ascii_lowercase()).collect() };
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wb.is_empty() { 0.0 } else { wa.intersection(&wb).count() as f64 / (wa.len().min(wb.len()) as f64) }
 }
 
 #[cfg(test)]
@@ -164,5 +388,14 @@ mod tests {
         assert!(html.contains("Multi-Horizon Goal Graph") && html.contains("Prerequisite Mastery Tree") && html.contains("Action Queue") && html.contains("life_quiz") && html.contains("life_act") && !html.contains("#fff"));
         let hits = crate::memory::search(&hive.db, "Linear Algebra systems paper", "", 6);
         assert!(hits.iter().any(|h| h["tier"] == "life_goal" && h["object_id"] == g["id"]));
+        assert_eq!(planner_config(&hive)["mode"], json!("propose"));
+        let c1 = handle_action(&hive, &json!({"kind": "planner_config", "mode": "auto", "interval_hours": 8})).unwrap();
+        assert_eq!((&c1["config"]["mode"], &c1["life_planner"]["interval_hours"]), (&json!("auto"), &json!(8)));
+        assert_eq!(normalize_iso("2026-12-18T08:30", "-06:00"), "2026-12-18T08:30:00-06:00");
+        save_plan_object(&hive, "proposed", &json!({"summary":"Gym + bill","generated_at":now(),"applied_at":0,"items":[{"id":"cal-1","kind":"calendar","title":"Gym","start":"2026-12-18T08:00:00-06:00","end":"2026-12-18T09:00:00-06:00","status":"pending","external_id":""}],"dismissed_titles":[]})).unwrap();
+        assert_eq!(planner_state(&hive)["plan"]["status"], json!("proposed"));
+        dismiss_life_plan(&hive, "cal-1").unwrap();
+        assert_eq!(planner_state(&hive)["plan"]["status"], json!("dismissed"));
+        assert!(title_overlap("Clear Urgent Legal, Insurance & Billing Alerts (UWCU, PA MDJ)", "Clear P99 Legal, Insurance & Billing Alerts (UWCU, PA MDJ)") >= 0.70);
     }
 }

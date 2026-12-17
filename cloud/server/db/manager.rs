@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const PROTECTED_OBJECT_KINDS: &[&str] = &[
     "note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event",
-    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "manager_status", "compiled_brief", "hive_config",
+    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "manager_status", "compiled_brief", "hive_config",
 ];
 
 pub fn index_life_config(hive: &Hive) -> Value {
@@ -176,9 +176,19 @@ pub fn run_hygiene(hive: &Hive) -> Value {
             mem_deduped += 1;
         } else { seen.insert(val, (id, acks)); }
     }
+    let mut opp_deduped = 0usize;
+    let opps = hive.db.all("select id, title from objects where kind='opportunity' and status='open' order by updated desc, id desc limit 120", &[]);
+    let mut kept_opps: Vec<String> = Vec::new();
+    for o in opps {
+        let (oid, title) = (o["id"].as_i64().unwrap_or(0), s(&o["title"]));
+        if kept_opps.iter().any(|k| crate::db::life_os::title_overlap(k, &title) >= 0.70) {
+            hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid));
+            opp_deduped += 1;
+        } else { kept_opps.push(title); }
+    }
     let b = crate::db::brief::compile_context_brief(hive, "", "", None);
-    if mem_deduped + contacts_merged + orgs_unified > 0 { hive.bump(); }
-    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
+    if mem_deduped + contacts_merged + orgs_unified + opp_deduped > 0 { hive.bump(); }
+    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "opportunities_deduped": opp_deduped, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
 }
 
 fn upsert_decision(hive: &Hive, d: &Value) -> bool {

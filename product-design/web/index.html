@@ -607,7 +607,10 @@ function renderDevices() {
   const devs = state.nodes.length ? '<div class="label">Connected devices</div><div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '';
   const log = build?.changes.length ? `<div class="label">${build.head}</div><div class="card"><ul class="changes">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>` : '';
   const harnesses = `<div class="label">Coding harnesses</div><div class="card"><div class="row"><span>${SOURCES.map(([,name]) => name).join(' · ')}<small>Connect installed agents on your Mac with <code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
-  const html = pair + voice + harnesses + ext + srv + log + devs;
+  const lp = state.life_planner || {}, lpMode = lp.mode || 'propose', lpApplied = (lp.plan?.items || []).filter(i => i.status === 'applied' && i.external_id);
+  const lpSub = lp.last_error ? `<small style="color:var(--alert)">${esc(lp.last_error)}</small>` : `<small>Weekly plan on Sundays · daily check-ins into Apple Calendar (Hive) &amp; Reminders${lp.last_run_at > 0 ? ` · Last plan ${ago(now, lp.last_run_at)}` : ''}</small>`;
+  const planner = `<div class="label">Life Planner</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/></svg><span>Day &amp; Week Planner <i class="pill${lpMode !== 'off' ? ' done' : ''}">${lp.running ? 'Planning…' : lpMode === 'auto' ? 'Auto-sync' : lpMode === 'off' ? 'Off' : 'Propose'}</i>${lpSub}</span><div class="voice-ctl"><button type="button" class="rules-pill${lpMode === 'off' ? ' on' : ''}" onclick="setPlannerMode('off')">Off</button><button type="button" class="rules-pill${lpMode === 'propose' ? ' on' : ''}" onclick="setPlannerMode('propose')">Propose</button><button type="button" class="rules-pill${lpMode === 'auto' ? ' on' : ''}" onclick="setPlannerMode('auto')">Auto-sync</button><button type="button" class="btn" ${lp.running ? 'disabled' : ''} onclick="runPlanner('day')">${lp.running ? 'Planning…' : 'Plan day'}</button><button type="button" class="btn${lpMode !== 'off' ? ' primary' : ''}" ${lp.running ? 'disabled' : ''} onclick="runPlanner('week')">Plan week</button>${lpApplied.length ? '<button type="button" class="btn" onclick="undoPlan()">Undo</button>' : ''}</div></div></div>`;
+  const html = pair + voice + planner + harnesses + ext + srv + log + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
 }
 async function loadVoiceStatus() {
@@ -805,6 +808,14 @@ function setRulesQuery(q) { rulesQuery = q; $('#rules-list').innerHTML = ruleLis
 async function pauseTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/pause`, {}); note('Paused'); await tick(); } catch (e) { note(e.message); } }
 async function resumeTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/resume`, {}); note('Resumed'); await tick(); } catch (e) { note(e.message); } }
 async function actOpportunity(id, mode) { try { const r = await api('/api/life/action', { kind: 'life_act', id, mode }); note(mode === 'dismiss' ? 'Skipped' : 'Scheduled / applied'); await tick(); if (r?.task_id) go('chat', r.task_id); } catch (e) { note(e.message); } }
+const planDrop = new Set(); let planHidAt = 0;
+async function setPlannerMode(mode) { try { await api('/api/life/action', { kind: 'planner_config', mode }); note(`Life Planner: ${mode}`); await tick(); } catch (e) { note(e.message); } }
+async function runPlanner(horizon = '') { try { await api('/api/life/action', { kind: 'planner_run', horizon }); note(horizon === 'week' ? 'Planning your week…' : 'Planning Calendar & Reminders…'); await tick(); } catch (e) { note(e.message); } }
+function togglePlanItem(id) { planDrop.has(id) ? planDrop.delete(id) : planDrop.add(id); viewSig = null; if (view === 'agents') renderHome(); }
+async function applyPlan() { const items = (state.life_planner?.plan?.items || []).filter(i => i.status === 'pending' && !planDrop.has(i.id)).map(i => i.id); if (!items.length) return; try { const r = await api('/api/life/action', { kind: 'planner_apply', item_ids: items }); planDrop.clear(); note(`Added ${r.applied_calendar || 0} blocks & ${r.applied_reminders || 0} reminders`); await tick(); } catch (e) { note(e.message); } }
+async function undoPlan() { try { const r = await api('/api/life/action', { kind: 'planner_undo' }); note(`Undid ${r.deleted || 0} synced items`); await tick(); } catch (e) { note(e.message); } }
+async function dismissPlan() { try { await api('/api/life/action', { kind: 'planner_dismiss' }); planDrop.clear(); await tick(); } catch (e) { note(e.message); } }
+function hidePlanReceipt(at) { planHidAt = at; viewSig = null; if (view === 'agents') renderHome(); }
 // Repaint the open view only when it changed and nobody is typing in it; the box that had focus keeps it.
 function paint(html) {
   const el = document.activeElement, inside = $('#view').contains(el) && el.id;
@@ -843,7 +854,18 @@ function renderHome() {
     const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
     return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
   }).join('');
-  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>'
+  const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
+  const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
+  const fmtWhen = it => { if (it.kind === 'calendar' && it.start) { const d = new Date(it.start), e = new Date(it.end); return isNaN(d) ? it.start : `${d.toLocaleDateString([], { weekday: 'short' })} ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${isNaN(e) ? '' : '–' + e.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`; } return it.due ? `Due ${new Date(it.due).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}` : (it.list || 'Reminder'); };
+  let planCard = '';
+  if (lp.mode !== 'off' && (lp.running || lpPend.length || lpShowApp)) {
+    const picked = lpPend.filter(i => !planDrop.has(i.id));
+    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Reading your Calendar, Reminders, and Knowledge Base…</span></div>'
+      : lpPend.length ? `${lp.plan?.summary ? `<div class="row"><small>${esc(lp.plan.summary)}</small></div>` : ''}${lpPend.map(it => `<label class="row" style="cursor:pointer;gap:10px"><input type="checkbox" ${planDrop.has(it.id) ? '' : 'checked'} onchange="togglePlanItem('${esc(it.id)}')"><span><strong><i class="pill">${it.kind === 'calendar' ? 'Calendar' : 'Reminder'}</i> ${esc(it.title)}</strong><small>${esc([fmtWhen(it), it.rationale].filter(Boolean).join(' · '))}</small></span></label>`).join('')}<div class="row"><button class="btn primary" ${picked.length ? '' : 'disabled'} onclick="applyPlan()">Add ${picked.length} to Calendar &amp; Reminders</button><button class="btn" onclick="dismissPlan()">Dismiss</button><span style="flex:1"></span>${lp.mode !== 'auto' ? '<button class="btn" onclick="setPlannerMode(\'auto\')">Auto-sync</button>' : ''}</div>`
+      : `<div class="row"><span>Synced ${lpApp.filter(i => i.kind === 'calendar').length} blocks (Hive calendar) &amp; ${lpApp.filter(i => i.kind !== 'calendar').length} reminders.</span><button class="btn" onclick="undoPlan()">Undo</button><button class="btn" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">×</button></div>`;
+    planCard = `<div class="label">${lp.plan?.horizon === 'week' ? 'Weekly Life Plan' : 'Life Plan'} <button class="btn" style="height:22px;padding:0 8px;margin-left:auto" onclick="go('devices')">Settings ›</button></div><div class="card">${body}</div>`;
+  }
+  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>' + planCard
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
     + (readyDone.length ? `<div class="label">Ready to Review</div><div class="card">${readyDone.map(revRow).join('')}</div>` : '')
@@ -1224,7 +1246,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { pauseTask, resumeTask, actOpportunity, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { pauseTask, resumeTask, actOpportunity, setPlannerMode, runPlanner, togglePlanItem, applyPlan, undoPlan, dismissPlan, hidePlanReceipt, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

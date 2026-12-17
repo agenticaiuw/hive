@@ -65,7 +65,7 @@ public sealed partial class MainWindow {
         box.Children.Add(DockPair(acts, Dock.Right, hdr));
         var cardBox = CardBox(box); cardBox.Margin = new(0, 4, 0, 10); return cardBox;
     }
-    private (string Summary, JsonNode Undo)? _lastUndo;
+    private JsonObject? _lifePlanner; private string _lifePlannerJson = "";
     private readonly HashSet<string> _learnExclude = [];
     private static readonly (string Id, string Title)[] LearnExclusions = [
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
@@ -271,174 +271,6 @@ public sealed partial class MainWindow {
     }
 
     private Button Quiet(string text, Func<Task> tap) { var b = Plain(Lbl(text, Muted, 12), tap, pad: new(7, 3, 7, 3)); b.HorizontalAlignment = HorizontalAlignment.Left; return b; }
-    private Button DelNote(NoteItem n) => Remove(false, "Remove note", () => DeleteNoteAsync(n));
-
-    // Notes: plain auto-saving notes list and editor with offline cache + 1-tap Reflect nudges.
-    private void RenderBoard() {
-        if (_home.Parent == null) { _chatStack.Children.Clear(); _chatStack.Children.Add(_home); }
-        _ideaHead.Children.Clear(); _ideaList.Children.Clear();
-        var open = _notes.Where(n => n.Status is "open" or "handed").OrderByDescending(n => n.Updated).ThenByDescending(n => n.Id).ToList();
-        if (_selectedNoteId == null && !_creatingNote && string.IsNullOrEmpty(_ideaIn.Text) && open.Count > 0) SelectNote(open[0].Id);
-        var head = new DockPanel { Margin = new(2, 6, 0, 8) };
-        AddDock(head, Dock.Right, Quiet("+ New Note", NewNote));
-        if (_notes.Count > 0) { var rf = Quiet("Reflect", ReflectNotesAsync); rf.ToolTip = "Suggest 1-tap actions from your notes & rhythm"; AddDock(head, Dock.Right, rf); }
-        var active = open.FirstOrDefault(n => n.Id == _selectedNoteId);
-        if (active != null && active.Status != "handed") AddDock(head, Dock.Right, Quiet("→ Hand to Agent", () => HandNoteAsync(active)));
-        else if (active?.Status == "handed") AddDock(head, Dock.Right, Quiet(active.TaskId > 0 ? $"Agent #{active.TaskId} ›" : "Handed ›", () => active.TaskId > 0 ? OpenTaskAsync(active.TaskId) : Task.CompletedTask));
-        _ideaHead.Children.Add(head);
-        if (_lastUndo is { } lu && _nudges.Count == 0) {
-            var ubtns = Row(8, 0, 0, 0); AddChildren(ubtns, Pill("Undo", UndoReflectAsync), Quiet("Dismiss", () => { _lastUndo = null; RenderBoard(); return Task.CompletedTask; }));
-            _ideaHead.Children.Add(new Border { Background = Side, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 12, 8), Margin = new(0, 0, 0, 8), Child = DockPair(ubtns, Dock.Right, Lbl(lu.Summary, Fg, 13)) });
-        }
-        foreach (var nd in _nudges.Take(3)) {
-            var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            copy.Children.Add(Lbl(nd.Title, Fg, 13, true));
-            var sub = string.Join(" · ", new[] { nd.ActionSummary, nd.Why }.Where(x => x.Length > 0));
-            if (sub.Length > 0) copy.Children.Add(Lbl(sub, Faint, 11.5, m: new(0, 2, 0, 0)));
-            var btns = Row(10, 0, 0, 0); btns.VerticalAlignment = VerticalAlignment.Center;
-            var skip = Quiet("Skip", () => ActNudgeAsync(nd, true)); skip.Margin = new(6, 0, 0, 0); skip.VerticalAlignment = VerticalAlignment.Center;
-            var actLbl = nd.ActionLabel.Length > 0 ? nd.ActionLabel : "Apply";
-            AddChildren(btns, Pill(actLbl, () => ActNudgeAsync(nd, false), true), skip);
-            _ideaHead.Children.Add(new Border { Background = Side, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(12), Padding = new(12, 8, 12, 8), Margin = new(0, 0, 0, 8), Child = DockPair(btns, Dock.Right, copy) });
-        }
-        foreach (var n in open) {
-            var on = n.Id == _selectedNoteId;
-            var first = n.Text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "Untitled";
-            var b = Plain(DockPair(Lbl(Ago(_now, n.Updated), Faint, 11.5, m: new(8, 0, 0, 0)), Dock.Right, Lbl(first, Fg, 13.5)), () => { SelectNote(n.Id); return Task.CompletedTask; }, pad: new(10, 7, 10, 7));
-            var row = new Border { CornerRadius = new(8), Background = on ? Sel : Brushes.Transparent, Child = DockPair(DelNote(n), Dock.Right, b) };
-            _ideaList.Children.Add(row);
-        }
-    }
-    private void SelectNote(int id) {
-        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
-        _noteSaveTimer.Stop(); _suppressNoteSave = true; _creatingNote = false;
-        _selectedNoteId = id; _ideaIn.Text = _notes.FirstOrDefault(n => n.Id == id)?.Text ?? "";
-        _suppressNoteSave = false; RenderBoard();
-        if (prevId != id) _ = PersistActiveNoteAsync(prevId, prevText, false);
-    }
-    private Task NewNote() {
-        var prevId = _selectedNoteId; var prevText = _ideaIn.Text;
-        _noteSaveTimer.Stop(); _suppressNoteSave = true; _creatingNote = true;
-        _selectedNoteId = null; _ideaIn.Text = ""; _suppressNoteSave = false;
-        RenderBoard(); _ideaIn.Focus();
-        return PersistActiveNoteAsync(prevId, prevText, false);
-    }
-    private static string NoteTitle(string text) {
-        var t = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "";
-        return t.Length > 120 ? t[..120] : t;
-    }
-    private static object NoteData(NoteItem? ex, string text) =>
-        ex != null && (ex.RequestId > 0 || ex.TaskId > 0) ? new { text, request_id = ex.RequestId, task_id = ex.TaskId } : new { text };
-    private async Task PersistActiveNoteAsync(int? id, string text, bool selectIfCreated) {
-        var title = NoteTitle(text); var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (id is { } nid) {
-            var ex = _notes.FirstOrDefault(n => n.Id == nid);
-            if (ex?.Text == text) return;
-            var data = NoteData(ex, text);
-            if (nid > 0 && await ApiAsync("PATCH", $"/api/objects/{nid}", new { title, data }) != null) { await RefreshStateAsync(); return; }
-            var scope = ex?.Scope ?? "";
-            var updated = ex != null ? ex with { Text = text, Updated = nowMs } : new NoteItem(nid, scope, "open", text, 0, 0, nowMs);
-            if (_notes.FindIndex(n => n.Id == nid) is >= 0 and var idx) _notes[idx] = updated; else _notes.Insert(0, updated);
-            SaveNotesCache(); UpsertNoteQueue(new(nid < 0 ? "create" : "patch", nid, text, scope, nowMs));
-            if (OnBoard) RenderBoard();
-        } else if (!string.IsNullOrWhiteSpace(text)) {
-            var scope = _selectedProject.Length > 0 ? "project:" + _selectedProject : "";
-            var created = await ApiAsync("POST", "/api/objects", new { kind = "note", scope, status = "open", title, data = new { text } });
-            var cid = (int)Num(created, "id");
-            if (cid > 0) {
-                _creatingNote = false; if (selectIfCreated && _selectedNoteId == null) _selectedNoteId = cid;
-                await RefreshStateAsync(); return;
-            }
-            var lid = Math.Min(-1, (_notes.Count > 0 ? _notes.Min(x => x.Id) : 0) - 1);
-            _notes.Insert(0, new(lid, scope, "open", text, 0, 0, nowMs));
-            _creatingNote = false; if (selectIfCreated && _selectedNoteId == null) _selectedNoteId = lid;
-            SaveNotesCache(); UpsertNoteQueue(new("create", lid, text, scope, nowMs));
-            if (OnBoard) RenderBoard();
-        }
-    }
-    private async Task DeleteNoteAsync(NoteItem n) {
-        if (_selectedNoteId == n.Id) {
-            _noteSaveTimer.Stop(); _suppressNoteSave = true;
-            var next = _notes.FirstOrDefault(x => x.Id != n.Id && x.Status is "open" or "handed");
-            _selectedNoteId = next?.Id; _creatingNote = next == null; _ideaIn.Text = next?.Text ?? "";
-            _suppressNoteSave = false;
-        }
-        _notes.RemoveAll(x => x.Id == n.Id); SaveNotesCache(); if (OnBoard) RenderBoard();
-        if (n.Id < 0) { RemoveNoteQueue(n.Id); return; }
-        if (await ApiAsync("DELETE", $"/api/objects/{n.Id}") != null) await RefreshStateAsync();
-        else UpsertNoteQueue(new("delete", n.Id, "", n.Scope, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-    }
-    private static string NotesCachePath => Path.Combine(HomeDir, ".config", "hive", "notes-cache.json");
-    private static string NotesQueuePath => Path.Combine(HomeDir, ".config", "hive", "notes-queue.json");
-    private static void WriteAtomic(string path, string text) {
-        try {
-            var dir = Path.GetDirectoryName(path)!; Directory.CreateDirectory(dir);
-            var tmp = path + ".tmp"; File.WriteAllText(tmp, text); File.Move(tmp, path, true);
-        } catch { }
-    }
-    private void LoadNotesCache() {
-        try {
-            if (_notes.Count > 0 || !File.Exists(NotesCachePath)) return;
-            if (JsonNode.Parse(File.ReadAllText(NotesCachePath)) is not JsonArray arr) return;
-            foreach (var n in arr) {
-                var d = n?["data"]; var txt = Str(d, "text");
-                _notes.Add(new((int)Num(n, "id"), Str(n, "scope"), Str(n, "status") is { Length: > 0 } st ? st : "open",
-                    txt.Length > 0 ? txt : Str(n, "title"), (int)Num(d, "task_id"), Num(d, "request_id"), Num(n, "updated")));
-            }
-        } catch { }
-    }
-    private void SaveNotesCache() {
-        var arr = new JsonArray(_notes.Take(200).Select(n => (JsonNode?)new JsonObject {
-            ["id"] = n.Id, ["kind"] = "note", ["scope"] = n.Scope, ["status"] = n.Status, ["title"] = NoteTitle(n.Text), ["updated"] = n.Updated,
-            ["data"] = new JsonObject { ["text"] = n.Text, ["task_id"] = n.TaskId, ["request_id"] = n.RequestId }
-        }).ToArray());
-        WriteAtomic(NotesCachePath, arr.ToJsonString());
-    }
-    private static List<NoteQueueOp> LoadNoteQueue() {
-        try {
-            if (!File.Exists(NotesQueuePath)) return [];
-            if (JsonNode.Parse(File.ReadAllText(NotesQueuePath)) is not JsonArray arr) return [];
-            return arr.Select(x => new NoteQueueOp(Str(x, "op"), (int)Num(x, "id"), Str(x, "text"), Str(x, "scope"), Num(x, "updated"))).ToList();
-        } catch { return []; }
-    }
-    private static void SaveNoteQueue(List<NoteQueueOp> q) {
-        if (q.Count == 0) { try { File.Delete(NotesQueuePath); } catch { } return; }
-        var arr = new JsonArray(q.Select(op => (JsonNode?)new JsonObject { ["op"] = op.Op, ["id"] = op.Id, ["text"] = op.Text, ["scope"] = op.Scope, ["updated"] = op.Updated }).ToArray());
-        WriteAtomic(NotesQueuePath, arr.ToJsonString());
-    }
-    private static void UpsertNoteQueue(NoteQueueOp op) { var q = LoadNoteQueue(); q.RemoveAll(x => x.Id == op.Id); q.Add(op); SaveNoteQueue(q); }
-    private static void RemoveNoteQueue(int id) { var q = LoadNoteQueue(); if (q.RemoveAll(x => x.Id == id) > 0) SaveNoteQueue(q); }
-    private static List<NoteItem> MergeOfflineNotes(List<NoteItem> server) {
-        var q = LoadNoteQueue(); if (q.Count == 0) return server;
-        var map = server.ToDictionary(n => n.Id);
-        foreach (var op in q) {
-            if (op.Op == "delete") map.Remove(op.Id);
-            else map[op.Id] = map.TryGetValue(op.Id, out var prev) ? prev with { Text = op.Text, Updated = op.Updated } : new(op.Id, op.Scope, "open", op.Text, 0, 0, op.Updated);
-        }
-        return map.Values.OrderByDescending(n => n.Updated).ThenByDescending(n => n.Id).ToList();
-    }
-    private async Task FlushOfflineNotesAsync() {
-        if (_flushingNotes) return;
-        var q = LoadNoteQueue(); if (q.Count == 0) return;
-        _flushingNotes = true;
-        try {
-            var rest = new List<NoteQueueOp>();
-            foreach (var op in q) {
-                var title = NoteTitle(op.Text); bool ok = false;
-                if (op.Op == "create") {
-                    var res = await ApiAsync("POST", "/api/objects", new { kind = "note", scope = op.Scope, status = "open", title, data = new { text = op.Text } });
-                    if (Num(res, "id") is > 0 and var cid) { if (_selectedNoteId == op.Id) _selectedNoteId = (int)cid; ok = true; }
-                } else if (op.Op == "patch" && op.Id > 0) {
-                    var ex = _notes.FirstOrDefault(n => n.Id == op.Id);
-                    ok = await ApiAsync("PATCH", $"/api/objects/{op.Id}", new { title, data = NoteData(ex, op.Text) }) != null;
-                } else if (op.Op == "delete" && op.Id > 0) {
-                    ok = await ApiAsync("DELETE", $"/api/objects/{op.Id}") != null;
-                } else ok = true;
-                if (!ok) rest.Add(op);
-            }
-            SaveNoteQueue(rest);
-        } finally { _flushingNotes = false; }
-    }
 
     // Agents: + New Agent, what needs you (why and what it needs), what is running, and one quiet Digest line.
     private void RenderAgents() {
@@ -458,6 +290,29 @@ public sealed partial class MainWindow {
         var add = Row(0, 18, 0, 0);
         AddChildren(add, Quiet("+ New Agent", async () => { await OpenHomeAsync(false, direct: true); _composer.Focus(); }));
         _pageStack.Children.Add(add);
+        if (_lifePlanner is { } lp && Str(lp, "mode") != "off") {
+            var runningLp = Flag(lp, "running"); var planObj = lp["plan"] as JsonObject;
+            var items = (planObj?["items"] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+            var pend = items.Where(x => Str(x, "status") == "pending").ToList();
+            var appl = items.Where(x => Str(x, "status") == "applied" && Str(x, "external_id").Length > 0).ToList();
+            if (runningLp || pend.Count > 0 || (appl.Count > 0 && _now - Num(planObj, "applied_at") < 86_400_000)) {
+                _pageStack.Children.Add(Section("Life Plan"));
+                var box = new StackPanel { Margin = new(14, 12, 14, 12) };
+                if (runningLp) box.Children.Add(Lbl("Reading your Calendar, Reminders, and Knowledge Base…", Muted, 13));
+                else if (pend.Count > 0) {
+                    if (Str(planObj, "summary") is { Length: > 0 } sm) box.Children.Add(Lbl(sm, Muted, 12.5, m: new(0, 0, 0, 8)));
+                    foreach (var it in pend) box.Children.Add(Lbl($"{(Str(it, "kind") == "calendar" ? "[Calendar]" : "[Reminder]")} {Str(it, "title")}", Fg, 13, m: new(0, 0, 0, 4)));
+                    var row = Row(0, 8, 0, 0);
+                    var go = Pill($"Add {pend.Count} to Calendar & Reminders", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_apply" }, 60); await RefreshStateAsync(); }, true); go.Margin = new(0, 0, 8, 0);
+                    AddChildren(row, go, Pill("Dismiss", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_dismiss" }); await RefreshStateAsync(); }));
+                    box.Children.Add(row);
+                } else {
+                    var row = Row(0, 0, 0, 0); AddChildren(row, Lbl($"Synced {appl.Count} items to Calendar & Reminders.", Muted, 12.5, m: new(0, 4, 10, 0)), Pill("Undo", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_undo" }, 60); await RefreshStateAsync(); }));
+                    box.Children.Add(row);
+                }
+                _pageStack.Children.Add(CardBox(box));
+            }
+        }
         if (NeedsCount > 0) {
             _pageStack.Children.Add(Section("Needs You"));
             foreach (var a in _approvals) _pageStack.Children.Add(ApprovalBanner(a));
@@ -512,19 +367,6 @@ public sealed partial class MainWindow {
         _pageStack.Children.Add(CardBox(rows));
     }
 
-    // Notes are plain Data objects (kind "note"); each change is followed by a fresh state read, so Home redraws at once.
-    private async Task<bool> NoteAsync(string method, string path, object? body = null) {
-        var ok = await ApiAsync(method, path, body) != null; if (!ok) SetStatus(_lastFailure);
-        while (_pollingState) await Task.Delay(50);
-        await RefreshStateAsync(); return ok;
-    }
-    private async Task<long> AskHiveAsync(string text) => Num(await ApiAsync("POST", "/api/requests", new { text, node = "windows", context = new { project = _selectedProject } }, 30), "id");
-    private async Task HandNoteAsync(NoteItem n) {
-        if (n.Id <= 0) { await FlushOfflineNotesAsync(); await RefreshStateAsync(); SetStatus("Synced note — try Hand to Agent again."); return; }
-        var rid = await AskHiveAsync(n.Text);
-        if (rid <= 0) { SetStatus(_lastFailure); return; }
-        await NoteAsync("PATCH", $"/api/objects/{n.Id}", new { status = "handed", data = new { text = n.Text, request_id = rid } });
-    }
     private static string FormatObjectSummary(string kind, JsonObject? d) {
         if (kind == "transcript" || d == null) return "";
         return string.Join(" · ", d.Where(kv => kv.Key is not ("at" or "ts" or "updated" or "synced_at" or "target")).Select(kv => kv.Value switch {
@@ -649,34 +491,6 @@ public sealed partial class MainWindow {
         }
         _subStack.Children.Add(list);
     }
-    private async Task ReflectNotesAsync() {
-        var recent = string.Join("\n", _notes.Where(n => n.Status != "done").Take(20).Select(n => $"- #{n.Id}: {(n.Text.Length > 400 ? n.Text[..400] : n.Text)}"));
-        _ = ApiAsync("POST", "/api/life/sync", new { kind = "life_pulse", @event = "reflect", at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
-        SetStatus("Reviewing your notes & rhythm…");
-        if (await AskHiveAsync($"Reflect on my recent notes/diary, passive sleep/wake life_pulse, and Calendar/Reminders overlay (calendar_sync). Local timezone: {TimeZoneInfo.Local.Id}. Using Hive's Human Biology & Psychology Kernel, save at most 3 tiny actionable objects(kind=\"nudge\", status=\"open\") with <=12-word titles. Use action=\"reminder\" for single-moment cues like bedtime/wake, action=\"calendar_block\" ONLY for real duration blocks with start/end, focus_rule with sites array, task with prompt. Zero long essays.\n\n{recent}") <= 0) {
-            SetStatus(_lastFailure); return;
-        }
-        SetStatus("Reflecting on your notes & rhythm… suggestions will appear above shortly.");
-    }
-    private async Task ActNudgeAsync(ObjectItem n, bool dismiss) {
-        _nudges.RemoveAll(x => x.Id == n.Id); if (OnBoard) RenderBoard();
-        var res = await ApiAsync("POST", "/api/life/act", new { id = n.Id, mode = dismiss ? "dismiss" : "do", node = "windows" });
-        if (res == null) { _nudges.Insert(0, n); SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Couldn't apply suggestion."); }
-        else if (!dismiss) {
-            var msg = Str(res, "summary") is { Length: > 0 } m ? m : "Applied";
-            _lastUndo = res["undo"] is { } u ? (msg, u.DeepClone()) : null;
-            SetStatus(msg);
-        }
-        await RefreshStateAsync();
-    }
-    private async Task UndoReflectAsync() {
-        if (_lastUndo is not { } lu) return;
-        _lastUndo = null; if (OnBoard) RenderBoard();
-        var res = await ApiAsync("POST", "/api/life/undo", new JsonObject { ["undo"] = lu.Undo.DeepClone() });
-        SetStatus(res != null && Str(res, "summary") is { Length: > 0 } m ? m : "Undone");
-        await RefreshStateAsync();
-    }
-
     private void RenderPage() {
         _pageStack.Children.Clear();
         if (_page == "agents") RenderAgents();
@@ -933,6 +747,17 @@ public sealed partial class MainWindow {
             AddChildren(voiceCard, Listing("NVIDIA Parakeet voice", voiceDesc, voiceChip), Hair(),
                 new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(runBtns, Dock.Right), Lbl("Run on", Fg, 13.5) } });
             _pageStack.Children.Add(CardBox(voiceCard));
+            _pageStack.Children.Add(Section("Life Planner"));
+            var lpMode = Str(_lifePlanner, "mode") is { Length: > 0 } lm ? lm : "propose"; var lpRun = Flag(_lifePlanner, "running");
+            var lpBtns = Row(0, 0, 0, 0);
+            foreach (var (val, lbl) in new[] { ("off", "Off"), ("propose", "Propose"), ("auto", "Auto-sync") }) {
+                var on = lpMode == val;
+                var lb = Plain(Lbl(lbl, on ? Honey : Muted, 12.5, on), async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_config", mode = val }); await RefreshStateAsync(); }, () => on, new(10, 5, 10, 5), 14);
+                lb.Margin = new(4, 0, 0, 0); lpBtns.Children.Add(lb);
+            }
+            var lpDay = Pill(lpRun ? "Planning…" : "Plan day", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_run", horizon = "day" }); await RefreshStateAsync(); }); lpDay.IsEnabled = !lpRun; lpDay.Margin = new(8, 0, 0, 0); lpBtns.Children.Add(lpDay);
+            var lpWeek = Pill("Plan week", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_run", horizon = "week" }); await RefreshStateAsync(); }, lpMode != "off"); lpWeek.IsEnabled = !lpRun; lpWeek.Margin = new(6, 0, 0, 0); lpBtns.Children.Add(lpWeek);
+            _pageStack.Children.Add(CardBox(new StackPanel { Children = { Listing("Day & Week Planner", "Weekly plan on Sundays · daily check-ins into Apple Calendar (Hive) & Reminders.", Chip(lpRun ? "Planning…" : lpMode, lpMode == "off" ? Muted : Good, lpMode == "off" ? HoverBg : GoodBg)), Hair(), new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(lpBtns, Dock.Right), Lbl("Mode", Fg, 13.5) } } } }));
             if (_harnesses.Count > 0) {
                 var connect = Pill("Connect all", ConnectAllHarnessesAsync, true); connect.Margin = new(0, 8, 0, 0);
                 _pageStack.Children.Add(DockPair(connect, Dock.Right, Section("Connected coding harnesses")));

@@ -338,6 +338,8 @@ struct RulesPage: View {
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
+    @State private var deselectedPlan: Set<String> = []
+    @State private var hidReceiptAt: Int64 = 0
     var body: some View {
         let sessions = s.sessions
         let userSessions = sessions.filter { !$0.focus.isBackgroundService }
@@ -347,6 +349,7 @@ struct AgentsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).padding(.horizontal, 4).help("Start a new agent")
+                lifePlanCard
                 if !s.approvals.isEmpty || !needs.isEmpty {
                     SectionLabel(text: "Needs You")
                     ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
@@ -392,6 +395,63 @@ struct AgentsPage: View {
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
+    }
+
+    @ViewBuilder private var lifePlanCard: some View {
+        let lp = s.lifePlanner, pending = lp.pendingItems, applied = lp.appliedItems
+        let showApplied = !applied.isEmpty && lp.appliedAt > hidReceiptAt && (s.now - lp.appliedAt) < 86_400_000
+        if lp.mode != "off" && (lp.running || !pending.isEmpty || showApplied) {
+            SectionLabel(text: lp.horizon == "week" ? "Weekly Life Plan" : "Life Plan")
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "calendar.badge.clock").font(.system(size: 14)).foregroundStyle(Ink.honey)
+                        Text("Apple Calendar & Reminders").font(inter(13.5, .semibold))
+                        Tag(text: lp.running ? "Planning…" : !pending.isEmpty ? "Proposed" : "Synced", color: lp.running ? Ink.honey : (!pending.isEmpty ? Ink.honey : Ink.good), fill: !pending.isEmpty || lp.running ? Ink.honeyBg : Ink.goodBg).fixedSize()
+                        Spacer()
+                        Button("Settings ›") { s.show(.devices) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted)
+                    }
+                    if lp.running {
+                        HStack(spacing: 8) { Spinner(); Text("Reading your Calendar, Reminders, and Knowledge Base…").font(inter(12.5)).foregroundStyle(Ink.muted) }
+                    } else if !pending.isEmpty {
+                        if !lp.summary.isEmpty { Text(lp.summary).font(inter(12.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true) }
+                        let picked = pending.filter { !deselectedPlan.contains($0.id) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(pending) { it in
+                                let on = !deselectedPlan.contains(it.id)
+                                Button { if on { deselectedPlan.insert(it.id) } else { deselectedPlan.remove(it.id) } } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: on ? "checkmark.square.fill" : "square").font(.system(size: 13)).foregroundStyle(on ? Ink.honey : Ink.faint).padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Tag(text: it.kind == "calendar" ? "Calendar" : "Reminder", color: it.kind == "calendar" ? Ink.honey : Ink.text, fill: Ink.hover).fixedSize()
+                                                Text(it.title).font(inter(13, .medium)).foregroundStyle(on ? Ink.text : Ink.faint).lineLimit(2)
+                                            }
+                                            Text([it.timeLabel, it.rationale].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }.padding(.vertical, 3).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain())
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Button("Add \(picked.count) to Calendar & Reminders") { s.applyLifePlan(picked.map(\.id)); deselectedPlan.removeAll() }.buttonStyle(Pill(primary: true)).disabled(picked.isEmpty)
+                            Button("Dismiss") { s.dismissLifePlan(); deselectedPlan.removeAll() }.buttonStyle(Pill())
+                            Spacer()
+                            if lp.mode != "auto" { Button("Switch to Auto-sync") { s.setLifePlannerMode("auto") }.buttonStyle(HandPlain()).font(inter(11.5)).foregroundStyle(Ink.faint) }
+                        }
+                    } else if showApplied {
+                        let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
+                        HStack(spacing: 8) {
+                            Text("Synced \(calN) block\(calN == 1 ? "" : "s") (Hive calendar) & \(remN) reminder\(remN == 1 ? "" : "s").").font(inter(12.5)).foregroundStyle(Ink.muted)
+                            Spacer()
+                            Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
+                            Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
+                        }
+                    }
+                }.padding(14)
+            }
+        }
     }
 
     @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession]) -> some View {
@@ -826,6 +886,31 @@ struct DevicesPage: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) { voiceInfo; Spacer(minLength: 8); routeControls }
                     VStack(alignment: .leading, spacing: 10) { voiceInfo; routeControls.padding(.leading, 36) }
+                }.padding(.horizontal, 14).padding(.vertical, 12)
+            }
+            SectionLabel(text: "Life Planner").padding(.leading, -6)
+            Card {
+                let lp = s.lifePlanner
+                let badge = lp.running ? "Planning…" : lp.mode == "auto" ? "Auto-sync" : lp.mode == "off" ? "Off" : "Propose"
+                let sub = lp.lastError.isEmpty ? "Weekly plan on Sundays · daily check-ins into Apple Calendar (Hive) & Reminders" + (lp.lastRunAt > 0 ? " · Last plan \(IdeStore.ago(s.now, lp.lastRunAt))" : "") : lp.lastError
+                let info = HStack(spacing: 12) {
+                    Image(systemName: "calendar.badge.clock").font(.system(size: 15)).foregroundStyle(lp.mode == "off" ? Ink.muted : Ink.honey).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) { Text("Day & Week Planner").font(inter(14, .medium)); Tag(text: badge, color: lp.mode == "off" ? Ink.faint : Ink.good, fill: lp.mode == "off" ? Ink.hover : Ink.goodBg) }
+                        Text(sub).font(inter(12)).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                let ctls = HStack(spacing: 6) {
+                    filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
+                    filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
+                    filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
+                    Button(lp.running ? "Planning…" : "Plan day") { s.runLifePlanner("day") }.buttonStyle(Pill()).disabled(lp.running)
+                    Button("Plan week") { s.runLifePlanner("week") }.buttonStyle(Pill(primary: lp.mode != "off")).disabled(lp.running)
+                    if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { info; Spacer(minLength: 8); ctls }
+                    VStack(alignment: .leading, spacing: 10) { info; ctls.padding(.leading, 36) }
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }
             SectionLabel(text: "Permissions & Developer Mode").padding(.leading, -6)
