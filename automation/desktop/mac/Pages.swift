@@ -338,7 +338,8 @@ struct RulesPage: View {
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
-    @State private var deselectedPlan: Set<String> = []
+    @State private var showPlanner = false
+    @State private var plannerLoading = false
     @State private var hidReceiptAt: Int64 = 0
     var body: some View {
         let sessions = s.sessions
@@ -395,6 +396,20 @@ struct AgentsPage: View {
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
+        .sheet(isPresented: $showPlanner) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Life Planner · Apple Calendar & Reminders").font(inter(14, .semibold))
+                    Spacer()
+                    Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill())
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                Hair()
+                ZStack {
+                    TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading)
+                    if plannerLoading { Spinner() }
+                }
+            }.frame(width: 1120, height: 740).background(Ink.bg)
+        }
     }
 
     @ViewBuilder private var lifePlanCard: some View {
@@ -407,44 +422,28 @@ struct AgentsPage: View {
                     HStack(spacing: 8) {
                         Image(systemName: "calendar.badge.clock").font(.system(size: 14)).foregroundStyle(Ink.honey)
                         Text("Apple Calendar & Reminders").font(inter(13.5, .semibold))
-                        Tag(text: lp.running ? "Planning…" : !pending.isEmpty ? "Proposed" : "Synced", color: lp.running ? Ink.honey : (!pending.isEmpty ? Ink.honey : Ink.good), fill: !pending.isEmpty || lp.running ? Ink.honeyBg : Ink.goodBg).fixedSize()
+                        Tag(text: lp.running ? "Planning…" : !pending.isEmpty ? "Ready to review" : "Synced", color: lp.running || !pending.isEmpty ? Ink.honey : Ink.good, fill: lp.running || !pending.isEmpty ? Ink.honeyBg : Ink.goodBg).fixedSize()
                         Spacer()
                         Button("Settings ›") { s.show(.devices) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted)
                     }
                     if lp.running {
-                        HStack(spacing: 8) { Spinner(); Text("Reading your Calendar, Reminders, and Knowledge Base…").font(inter(12.5)).foregroundStyle(Ink.muted) }
+                        HStack(spacing: 8) { Spinner(); Text("Synthesizing Calendar blocks & Reminders from your Knowledge Base…").font(inter(12.5)).foregroundStyle(Ink.muted) }
                     } else if !pending.isEmpty {
                         if !lp.summary.isEmpty { Text(lp.summary).font(inter(12.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true) }
-                        let picked = pending.filter { !deselectedPlan.contains($0.id) }
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(pending) { it in
-                                let on = !deselectedPlan.contains(it.id)
-                                Button { if on { deselectedPlan.insert(it.id) } else { deselectedPlan.remove(it.id) } } label: {
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Image(systemName: on ? "checkmark.square.fill" : "square").font(.system(size: 13)).foregroundStyle(on ? Ink.honey : Ink.faint).padding(.top, 2)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Tag(text: it.kind == "calendar" ? "Calendar" : "Reminder", color: it.kind == "calendar" ? Ink.honey : Ink.text, fill: Ink.hover).fixedSize()
-                                                Text(it.title).font(inter(13, .medium)).foregroundStyle(on ? Ink.text : Ink.faint).lineLimit(2)
-                                            }
-                                            Text([it.timeLabel, it.rationale].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2)
-                                        }
-                                        Spacer(minLength: 0)
-                                    }.padding(.vertical, 3).contentShape(Rectangle())
-                                }.buttonStyle(HandPlain())
-                            }
-                        }
+                        let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
                         HStack(spacing: 8) {
-                            Button("Add \(picked.count) to Calendar & Reminders") { s.applyLifePlan(picked.map(\.id)); deselectedPlan.removeAll() }.buttonStyle(Pill(primary: true)).disabled(picked.isEmpty)
-                            Button("Dismiss") { s.dismissLifePlan(); deselectedPlan.removeAll() }.buttonStyle(Pill())
+                            Tag(text: "\(calN) calendar block\(calN == 1 ? "" : "s")", color: Ink.honey, fill: Ink.hover).fixedSize()
+                            Tag(text: "\(remN) reminder\(remN == 1 ? "" : "s")", color: Ink.text, fill: Ink.hover).fixedSize()
                             Spacer()
-                            if lp.mode != "auto" { Button("Switch to Auto-sync") { s.setLifePlannerMode("auto") }.buttonStyle(HandPlain()).font(inter(11.5)).foregroundStyle(Ink.faint) }
+                            Button("Review & Edit in Calendar ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill(primary: true))
+                            Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
                         }
                     } else if showApplied {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
                         HStack(spacing: 8) {
                             Text("Synced \(calN) block\(calN == 1 ? "" : "s") (Hive calendar) & \(remN) reminder\(remN == 1 ? "" : "s").").font(inter(12.5)).foregroundStyle(Ink.muted)
                             Spacer()
+                            Button("Open Planner ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
                             Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
                             Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
                         }
@@ -581,7 +580,8 @@ struct KnowledgePage: View {
         PageColumn(maxWidth: 1080) {
             HStack(spacing: 8) {
                 Button("Knowledge") { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
-                Button("Life OS") { category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
+                Button("Planner") { s.lifeViewTab = "plan"; category = "planner"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "planner")).help("Interactive Calendar & Reminders Life Planner")
+                Button("Life OS") { s.lifeViewTab = "goals"; category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
                 Spacer()
                 Button { showLearn.toggle() } label: {
@@ -722,7 +722,7 @@ struct KnowledgePage: View {
                 }
             } else {
                 ZStack {
-                    TaskDashboard(id: category == "life_os" ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 680)
+                    TaskDashboard(id: (category == "life_os" || category == "planner") ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 680)
                     if lifeLoading { Spinner() }
                 }.background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
             }

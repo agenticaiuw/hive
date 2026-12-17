@@ -562,10 +562,11 @@ extension IdeStore {
                 if let t = body["tab"] as? String, !t.isEmpty { kbViewTab = t }
                 return
             } else if type == "state" { return }
+            let silent = body["silent"] as? Bool == true
             Task {
-                if let r = await api("POST", ep, body: body) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
+                if let r = await api("POST", ep, body: body, timeout: 60) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
                     open(task: tid); refreshState()
-                } else { lifeViewRev += 1; refreshState() }
+                } else { if !silent { lifeViewRev += 1 }; refreshState() }
             }
             return
         }

@@ -857,8 +857,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
         ("GET", ["api", "life", "os"]) => Res::json(&crate::db::life_os::snapshot(hive)),
         ("GET", ["api", "life", "view"]) => {
-            let tab = match req.q("tab") { "tree" => "tree", "act" => "act", _ => "goals" };
-            let html = crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(hive));
+            let tab = match req.q("tab") { "tree" => "tree", "act" => "act", "plan" => "plan", _ => "goals" };
+            let html = if tab == "plan" { crate::db::planner_view::render_html(hive) } else { crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(hive)) };
             Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"home":"/api/life","state":{"tab":tab}})))
                 .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
         }

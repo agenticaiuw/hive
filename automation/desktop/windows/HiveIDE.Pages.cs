@@ -298,12 +298,12 @@ public sealed partial class MainWindow {
             if (runningLp || pend.Count > 0 || (appl.Count > 0 && _now - Num(planObj, "applied_at") < 86_400_000)) {
                 _pageStack.Children.Add(Section("Life Plan"));
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
-                if (runningLp) box.Children.Add(Lbl("Reading your Calendar, Reminders, and Knowledge Base…", Muted, 13));
+                if (runningLp) box.Children.Add(Lbl("Synthesizing Calendar blocks & Reminders from your Knowledge Base…", Muted, 13));
                 else if (pend.Count > 0) {
                     if (Str(planObj, "summary") is { Length: > 0 } sm) box.Children.Add(Lbl(sm, Muted, 12.5, m: new(0, 0, 0, 8)));
-                    foreach (var it in pend) box.Children.Add(Lbl($"{(Str(it, "kind") == "calendar" ? "[Calendar]" : "[Reminder]")} {Str(it, "title")}", Fg, 13, m: new(0, 0, 0, 4)));
-                    var row = Row(0, 8, 0, 0);
-                    var go = Pill($"Add {pend.Count} to Calendar & Reminders", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_apply" }, 60); await RefreshStateAsync(); }, true); go.Margin = new(0, 0, 8, 0);
+                    var calN = pend.Count(x => Str(x, "kind") == "calendar"); var remN = pend.Count - calN;
+                    var row = Row(0, 4, 0, 0);
+                    var go = Pill($"Review & Edit in Calendar ({calN} blocks · {remN} reminders) ›", () => { if (LoadNodeConf() is { } c) OpenUrl(c.BaseUrl + "/api/life/view?tab=plan"); return Task.CompletedTask; }, true); go.Margin = new(0, 0, 8, 0);
                     AddChildren(row, go, Pill("Dismiss", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_dismiss" }); await RefreshStateAsync(); }));
                     box.Children.Add(row);
                 } else {
