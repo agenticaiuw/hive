@@ -21,8 +21,15 @@ fn powershell(script: &str) -> Command {
         .creation_flags(0x0800_0000);
     c
 }
-pub fn tcc_status() -> (bool, bool) {
-    (true, true)
+pub fn tcc_status() -> (bool, bool) { (true, true) }
+pub fn full_disk_access() -> bool { true }
+pub fn developer_mode() -> bool { false }
+pub fn blocks_automation_popup(_cmd: &str) -> bool { false }
+pub fn close_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() { return Err("Give an app name to close.".into()); }
+    let _ = powershell("Get-Process -Name $env:HIVE_APP -ErrorAction SilentlyContinue | Stop-Process").env("HIVE_APP", name).output();
+    Ok(format!("Closed {name}."))
 }
 pub fn shell(cmd: &str) -> Command {
     powershell(cmd)

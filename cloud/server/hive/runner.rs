@@ -662,7 +662,13 @@ impl Hive {
         let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]), &s(&task["level"]));
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
-        let fresh = thread.is_empty() || s(&a["tools"]) != want_tools;
+        let thread_tok = (!thread.is_empty()).then(|| serde_json::from_str::<Value>(&s(&a["usage"])).ok().and_then(|u| u[&thread]["total"].as_i64()).unwrap_or(0)).unwrap_or(0);
+        let rollover = matches!(eng, Engine::Antigravity { .. }) && thread_tok > 700_000;
+        let fresh = thread.is_empty() || rollover || s(&a["tools"]) != want_tools;
+        if rollover {
+            self.db.run("update agents set thread=NULL where id=?", args!(agent));
+            self.log(agent, tid, 0, "hive", &format!("Context reached {}k tokens — rolling over cleanly to a fresh thread.", thread_tok / 1000));
+        }
         let sys = if !fresh {
             self.db
                 .get("select text from log where agent_id=? and task_id=? and who='session input' order by id desc limit 1", args!(agent, tid))
@@ -752,7 +758,8 @@ impl Hive {
                 if !fresh {
                     c.args(["--conversation", &thread]);
                 }
-                let msg = if fresh { format!("{sys}\n\n{text}") } else { text.to_string() };
+                let body = if rollover { format!("Context rolled over cleanly to a fresh thread — check saved Hive objects/memory/files and continue without duplicating saved items.\n\n{text}") } else { text.to_string() };
+                let msg = if fresh { format!("{sys}\n\n{body}") } else { body };
                 c.args(["--print", &short(&msg, 110_000)]);
                 (c, String::new())
             }

@@ -575,7 +575,7 @@ impl Hive {
         let title = { let t = s(&b["title"]); if t.trim().is_empty() { hive_protocol::derive_session_title(&prompt, &proj) } else { t.trim().into() } };
         let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else if let Some(ref pr) = parent_row { list(&pr["nodes"]) } else { vec!["vm".into()] };
         if nodes.is_empty() { nodes.push("vm".into()); }
-        if !b["nodes"].is_array() || pa_plan.is_some() {
+        if !b["nodes"].is_array() || pa_plan.is_some() || nodes.iter().any(|n| n == "vm") {
             for r in self.db.all("select distinct kind from nodes order by seen desc", &[]) {
                 let k = s(&r["kind"]);
                 if matches!(k.as_str(), "browser" | "mac" | "windows" | "phone") && !nodes.iter().any(|n| n == &k) {

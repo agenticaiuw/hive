@@ -971,4 +971,16 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(msg25.contains("25 tool calls since your last Workspace refresh"));
     let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<div class='hive-kpis'><button>ok</button></div><svg></svg>"}), p_aid, p_tid);
     assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
+    // API 400 / INVALID_ARGUMENT clears corrupted provider thread and auto-recovers cleanly (up to 2 attempts, then stops).
+    let a400_tid = hive.add_task(p_req, &json!({"title":"Subagent 400 recovery","quote":"work","nodes":["vm"]}));
+    let a400_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(?,'antigravity','worker','Sub400','working','corrupt-thr',1,1)", args!(a400_tid));
+    hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(a400_aid, a400_tid));
+    hive.after_turn(a400_aid, a400_tid, "completed", Some("INVALID_ARGUMENT (code 400): Request contains an invalid argument."));
+    assert_ne!(s(&hive.db.get("select coalesce(thread,'') as t from agents where id=?", args!(a400_aid)).unwrap()["t"]), "corrupt-thr", "400 recovery must clear corrupted provider thread");
+    assert!(hive.db.all("select text from log where task_id=? and who='hive'", args!(a400_tid)).iter().any(|r| s(&r["text"]).contains("auto-recovering cleanly in a fresh thread")));
+    // Direct VM sessions still attach connected browser/mac nodes even when caller passes nodes:["vm"] (#884).
+    hive.db.run("insert or replace into nodes(id,kind,name,tools,seen) values('br-1','browser','Safari','[]',?),('mac-1','mac','Mac','[]',?)", args!(crate::db::now(), crate::db::now()));
+    let vm_s = hive.start_direct_session(&json!({"prompt":"Download APNs cert","nodes":["vm"]})).unwrap();
+    let vm_nodes = s(&hive.db.get("select nodes from tasks where id=?", args!(vm_s["id"].clone())).unwrap()["nodes"]);
+    assert!(vm_nodes.contains("browser") && vm_nodes.contains("mac"), "direct vm session must keep browser+mac nodes: {vm_nodes}");
 }

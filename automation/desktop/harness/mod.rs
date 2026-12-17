@@ -644,17 +644,13 @@ pub mod hook {
         let slice = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
         select_context_rules(slice, event, folder, prompt, full, if full { 900 } else { 400 })
     }
-    fn stop_bucket() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0)
-    }
+    fn stop_bucket() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0) }
     fn open_task_lines(rows: &[Value]) -> String {
-        rows.iter()
-            .map(|t| {
-                let blocked: Vec<String> = t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|d| format!("#{d}")).collect();
-                let suffix = if blocked.is_empty() { String::new() } else { format!(" (waiting on {})", blocked.join(", ")) };
-                format!("- [ ] #{} [{}] {}{}", t["id"], t["status"].as_str().unwrap_or("working"), t["title"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(220).collect::<String>(), suffix)
-            })
-            .collect::<Vec<_>>().join("\n")
+        rows.iter().map(|t| {
+            let blocked: Vec<String> = t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|d| format!("#{d}")).collect();
+            let suffix = if blocked.is_empty() { String::new() } else { format!(" (waiting on {})", blocked.join(", ")) };
+            format!("- [ ] #{} [{}] {}{}", t["id"], t["status"].as_str().unwrap_or("working"), t["title"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(220).collect::<String>(), suffix)
+        }).collect::<Vec<_>>().join("\n")
     }
     fn write_payload_lines(e: &Value, target: &str) -> usize {
         let mut net = 0usize;
@@ -682,9 +678,7 @@ pub mod hook {
         }
         net
     }
-    fn deny_pretool(agy: bool, reason: String) -> Value {
-        json!({"decision": if agy { "deny" } else { "block" }, "reason": reason})
-    }
+    fn deny_pretool(agy: bool, reason: String) -> Value { json!({"decision": if agy { "deny" } else { "block" }, "reason": reason}) }
     fn is_substantive_prompt(prompt: &str) -> bool {
         let clean = prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" ");
         let low = clean.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
@@ -716,7 +710,11 @@ pub mod hook {
     }
     fn is_done_end(e: &Value, tname: &str) -> bool {
         let low = inner_mcp_tool(e, tname);
-        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true)
+        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true || o["tasks"].is_array() || o["Arguments"]["tasks"].is_array())
+    }
+    fn is_pause_end(e: &Value, tname: &str) -> bool {
+        let low = inner_mcp_tool(e, tname);
+        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == false || o["Arguments"]["done"] == false || o["arguments"]["done"] == false)
     }
     fn is_work_tool(e: &Value, tname: &str, is_edit: bool) -> bool {
         if (is_edit && !tname.contains("todo")) || shell_cmd(e).is_some() { return true; }
@@ -745,11 +743,7 @@ pub mod hook {
             if reachable { send_telemetry(hive, &rids, trigger, session, folder, true); }
         }
     }
-    fn append_bullets(out: &mut String, header: &str, items: &[String]) {
-        if !items.is_empty() {
-            *out += &format!("{header}:\n{}\n", items.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n"));
-        }
-    }
+    fn append_bullets(out: &mut String, header: &str, items: &[String]) { if !items.is_empty() { *out += &format!("{header}:\n{}\n", items.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")); } }
     fn recall_memory(hive: Hive, seen: &mut SeenCache, session: &str, prompt: &str) -> String {
         let q: String = prompt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|w| w.len() >= 2).take(10).collect::<Vec<_>>().join(" ");
         if q.len() < 3 { return String::new(); }
@@ -852,6 +846,7 @@ pub mod hook {
                 hook_state::mark_task_recorded(&state_path, session, allow_prepay);
             }
             if is_ws_publish(e, &tname) { hook_state::set_flag_val(&state_path, session, "ws_dirty", false); hook_state::set_flag(&state_path, session, "ws_nudged"); }
+            if is_pause_end(e, &tname) { hook_state::set_flag(&state_path, session, "paused_needs"); }
             if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); }
             if is_edit && !target.is_empty() && is_protected_path(&target) {
@@ -911,7 +906,7 @@ pub mod hook {
                         hook_state::set_flag(&state_path, session, "ws_nudged");
                         let verb = if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) { "Hive Workspace is stale (you edited files since the last update): refresh" } else { "Hive Workspace required: publish" };
                         let cli = if cfg!(target_os = "macos") { format!(" (or `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or `hive view {tid} <file.html>`)") };
-                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` (`ui(action=\"kit_guide\")` for primitives){cli}, then retry.")));
+                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` with real data/controls/diffs (never decorative summary boxes — or retry to skip for tiny fixes){cli}.")));
                     }
                 }
             }
@@ -961,18 +956,14 @@ pub mod hook {
                 return None;
             }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
-            let has_needs = open_res.as_ref().ok().and_then(Value::as_array).is_some_and(|a| a.iter().any(|t| t["status"] == "needs"));
-            if has_needs || (hook_state::has_flag(&state_path, session, "turn_question") && !hook_state::has_flag(&state_path, session, "acted")) {
-                let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None);
-                return None;
-            }
+            if hook_state::has_flag(&state_path, session, "paused_needs") || (hook_state::has_flag(&state_path, session, "turn_question") && !hook_state::has_flag(&state_path, session, "acted")) { let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None); return None; }
             let list = match &open_res {
                 Ok(v) => open_task_lines(&v.as_array().cloned().unwrap_or_default().into_iter().filter(|t| t["status"] != "needs" && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).collect::<Vec<_>>()),
                 Err(_) => hook_state::offline_open(&state_path, session),
             };
             if !list.is_empty() {
                 if seen.mark_once(&format!("stop:{session}:{:016x}:{}", fnv1a(&list), stop_bucket())) { return None; }
-                let msg = format!("Unfinished Hive Tasks remain for this session:\n{list}\nFinish & verify open Tasks via `end_task(task=ID, done=true, outcome=...)`, or pause cleanly for owner confirmation/input via `end_task(task=ID, done=false, why=..., need=...)`. {DONE_INVARIANT}");
+                let msg = format!("Unfinished Hive Tasks remain for this session:\n{list}\nClose EVERY already-completed task immediately via `end_task(task=ID, done=true, outcome=...)` (or batch `end_task(tasks=[{{task, done:true, outcome}}, ...])`), finish remaining work, or pause cleanly via `end_task(task=ID, done=false, why=..., need=...)`. {DONE_INVARIANT}");
                 return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
             }
             if !folder.is_empty() {
@@ -1072,7 +1063,9 @@ pub mod hook {
                 if !mem.is_empty() { out += &format!("Relevant Hive memory:\n{mem}\n"); }
                 hook_state::record_prompt(&state_path, session, prompt);
                 hook_state::set_flag_val(&state_path, session, "acted", false);
+                hook_state::set_flag_val(&state_path, session, "paused_needs", false);
                 hook_state::set_flag_val(&state_path, session, "turn_question", prompt.contains('?') || prompt.contains('？'));
+                for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
                 if is_substantive_prompt(prompt) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
                 let tl = open_task_lines(&tasks);
                 if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
@@ -1488,6 +1481,8 @@ pub mod hook {
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none());
             assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
             let needs_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"},{"id":2,"status":"needs","title":"Confirm"}]) } else { json!([]) });
+            assert_eq!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).unwrap()["decision"], "continue");
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws-needs","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":2,"done":false,"why":"need choice","need":"pick A or B"}}}}), "antigravity", "PreToolUse", &needs_hive, Some(&seen)).is_none());
             assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).is_none());
             let qa_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"}]) } else { json!([]) });
             let _ = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"ws-qa","workspacePaths":[&dir_s],"lastUserInput":"why do you like 3 tiers?","invocationNum":0}), "antigravity", "PreInvocation", &qa_hive, Some(&seen));

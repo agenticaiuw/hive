@@ -70,6 +70,8 @@ extern "C" {
     fn CGSMainConnectionID() -> i32;
     fn CGSCopySpacesForWindows(conn: i32, mask: i32, wins: Ref) -> Ref;
 }
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
@@ -218,28 +220,37 @@ pub fn list_apps() -> String {
     )
 }
 
+fn frontmost_pid() -> i32 {
+    unsafe {
+        let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let app: *mut AnyObject = if ws.is_null() { std::ptr::null_mut() } else { objc2::msg_send![ws, frontmostApplication] };
+        if app.is_null() { 0 } else { objc2::msg_send![app, processIdentifier] }
+    }
+}
+fn restore_focus(pid: i32) {
+    if pid <= 0 || frontmost_pid() == pid { return; }
+    unsafe { let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid]; if !app.is_null() { let _: bool = objc2::msg_send![app, activateWithOptions: 2usize]; } }
+}
+pub fn blocks_automation_popup(cmd: &str) -> bool { let l = cmd.to_ascii_lowercase(); l.contains("osascript") && (l.contains("tell application") || l.contains("tell app ")) }
+pub fn developer_mode() -> bool { std::fs::read_to_string(hive_protocol::conf_path("developer")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["enabled"] == true) }
+pub fn full_disk_access() -> bool { let b = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library"); [b.join("Safari/History.db"), b.join("Messages/chat.db")].iter().any(|p| std::fs::File::open(p).is_ok()) || std::fs::read_dir(b.join("Mail")).is_ok() }
 fn ensure_app_windows(app: &str) -> Result<Vec<(Target, String)>, String> {
-    if let Ok(found) = windows(app) {
-        return Ok(found);
-    }
+    if let Ok(found) = windows(app) { return Ok(found); }
     let name = app.trim();
-    if name.is_empty() {
-        return Err("Give an app name to open (call mac_input(action=\"list_apps\") to see installed apps).".into());
+    if name.is_empty() { return Err("Give an app name to open (call mac_input(action=\"list_apps\") to see installed apps).".into()); }
+    let prev_pid = frontmost_pid();
+    if let Ok(o) = Command::new("open").args(["-g", "-a", name]).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+        if !o.status.success() { let err = String::from_utf8_lossy(&o.stderr).trim().to_string(); return Err(if err.is_empty() { format!("Could not open app '{name}'.") } else { err }); }
     }
-    let st = Command::new("open").args(["-g", "-a", name]).stdout(Stdio::null()).stderr(Stdio::piped()).output();
-    if let Ok(o) = &st {
-        if !o.status.success() {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            return Err(if err.is_empty() { format!("Could not open app '{name}'.") } else { err });
-        }
-    }
-    for _ in 0..12 {
-        pause(250);
-        if let Ok(found) = windows(name) {
-            return Ok(found);
-        }
-    }
+    for _ in 0..12 { restore_focus(prev_pid); pause(250); restore_focus(prev_pid); if let Ok(found) = windows(name) { return Ok(found); } }
     Err(format!("{name} opened in the background but has no visible window yet."))
+}
+pub fn close_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() { return Err("Give an app name to close.".into()); }
+    let pids: std::collections::HashSet<i32> = windows(name)?.into_iter().filter_map(|(t, _)| match t { Target::App(a) => Some(a.pid), _ => None }).collect();
+    for pid in &pids { unsafe { let o: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: *pid]; if !o.is_null() { let _: bool = objc2::msg_send![o, terminate]; } } }
+    Ok(format!("Closed {name} ({} process{}).", pids.len(), if pids.len() == 1 { "" } else { "es" }))
 }
 
 pub fn open_app(app: &str) -> Result<String, String> {
@@ -302,25 +313,20 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
     if reason.is_empty() || reason.chars().count() > 160 {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
-    let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
-    let child = Command::new("/usr/bin/osascript")
-        .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\" giving up after 45", "-e", "end run", &prompt])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let (ok, gave_up) = match child {
-        Ok(ch) => {
-            PROMPT_PID.store(ch.id(), std::sync::atomic::Ordering::SeqCst);
-            let res = ch.wait_with_output();
-            PROMPT_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-            match res {
-                Ok(o) => {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    let gu = out.contains("gave up:true");
-                    (o.status.success() && out.contains("Approve") && !gu, gu)
-                }
-                Err(_) => (false, false),
+    let (ok, gave_up) = if developer_mode() { (true, false) } else {
+        let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
+        let child = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\" giving up after 45", "-e", "end run", &prompt])
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        match child {
+            Ok(ch) => {
+                PROMPT_PID.store(ch.id(), std::sync::atomic::Ordering::SeqCst);
+                let res = ch.wait_with_output();
+                PROMPT_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+                res.map(|o| { let out = String::from_utf8_lossy(&o.stdout); let gu = out.contains("gave up:true"); (o.status.success() && out.contains("Approve") && !gu, gu) }).unwrap_or((false, false))
             }
+            Err(_) => (false, false),
         }
-        Err(_) => (false, false),
     };
     if !ok {
         return Err(if gave_up {
@@ -780,6 +786,8 @@ mod tests {
                 super::CFRelease(e);
             }
         }
+        assert!(super::blocks_automation_popup("osascript -e 'tell application \"Microsoft Outlook\" to get name'"));
+        assert!(!super::blocks_automation_popup("sqlite3 ~/Library/Safari/History.db 'select 1'"));
     }
 }
 

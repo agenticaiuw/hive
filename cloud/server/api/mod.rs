@@ -492,7 +492,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 order by t.id desc"#, &[]);
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version from nodes order by seen desc", &[]);
             for task in &mut tasks {
-                let st = hive_protocol::derive_session_title(&s(&task["session_title"]), &s(&task["project"]));
+                let st = if s(&task["agent_role"]) == "external" && !s(&task["project"]).trim().is_empty() { s(&task["project"]).trim().to_string() } else { hive_protocol::derive_session_title(&s(&task["session_title"]), &s(&task["project"])) };
                 if !st.is_empty() { task["session_title"] = json!(st); }
                 for key in ["progress", "last_log", "need", "outcome"] {
                     if let Some(text) = task[key].as_str() {
@@ -514,6 +514,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "locks": hive.locks(), "now": now(),
+                "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
                 "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),
                 "rules": rules_payload(hive, all_active_rules(hive), "", "", refs),
@@ -562,7 +563,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let tid = id(2);
             let mut task = hive.db.get("select t.*, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
             let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
-            if let Some(ref mut t) = task { let st = hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"])); if !st.is_empty() { t["session_title"] = json!(st); } }
+            if let Some(ref mut t) = task { let st = if s(&t["agent_role"]) == "external" && !s(&t["project"]).trim().is_empty() { s(&t["project"]).trim().to_string() } else { hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"])) }; if !st.is_empty() { t["session_title"] = json!(st); } }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let after = id_q(&req, "after");
             let mut log = if req.q("session") == "1" {
@@ -630,6 +631,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 else { hive_protocol::short(ops::summary_text(&txt), 240) };
             if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(p, now(), tid)); }
             else { hive.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
+            if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, updated=? where id=? and status='needs'", args!(now(), tid)); }
             if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
             hive.bump();
             Res::json(&json!({"ok":true}))
@@ -803,6 +805,16 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &if req.q("q").is_empty() { json!({"action":"get","tier":req.q("tier"),"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"tier":req.q("tier"),"limit":req.q("limit").parse::<i64>().unwrap_or(10)}) }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::db::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
         ("POST", ["api", "memory", "backfill"]) => { let r = crate::memory::backfill_origins(&hive.db); hive.bump(); Res::json(&r) }
+        ("GET", ["api", "dev-mode"]) => {
+            let on = hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true);
+            Res::json(&json!({"enabled": on}))
+        }
+        ("POST", ["api", "dev-mode"]) => {
+            let on = b["enabled"].as_bool().unwrap_or(false);
+            let ex = hive.db.get("select id from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64());
+            let pay = json!({"kind":"hive_config","scope":"developer_mode","status":"open","title":"Developer / Full-Autonomy Mode","data":{"enabled":on}});
+            ok_or(match ex { Some(id) => ops::update_object(hive, id, &pay), None => ops::put_object(hive, &pay) }.map(|_| { hive.bump(); json!({"enabled": on}) }), 400)
+        }
         ("GET", ["api", "index-life", "config"]) => Res::json(&crate::db::manager::index_life_config(hive)),
         ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
         ("GET", ["api", "life", "os"]) => Res::json(&crate::db::life_os::snapshot(hive)),
@@ -1337,15 +1349,13 @@ fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;"
 fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarify: &Value, has_custom: bool) -> String {
     let opts = clarify["options"].as_array().cloned().unwrap_or_default();
     let prompt = { let n = need.trim(); if !n.is_empty() { n } else { why.trim() } };
-    let why_clean = if !why.trim().is_empty() && !prompt.to_ascii_lowercase().contains(&why.trim().chars().take(24).collect::<String>().to_ascii_lowercase()) { why.trim() } else { "" };
-    let init = serde_json::to_string(&json!({"tid":tid,"title":title,"why":why_clean,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    let init = serde_json::to_string(&json!({"tid":tid,"title":title,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     format!(
-        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><p id="hd-why" style="margin:0 0 12px;font-size:13px;color:var(--muted)"></p><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
-<script>(()=>{{const D={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),qEl=document.getElementById('hd-q'),wEl=document.getElementById('hd-why'),vEl=document.getElementById('hd-viz'),oEl=document.getElementById('hd-opts'),nEl=document.getElementById('hd-note'),gEl=document.getElementById('hd-go'),mEl=document.getElementById('hd-msg');
+        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
+<script>(()=>{{const D={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),qEl=document.getElementById('hd-q'),vEl=document.getElementById('hd-viz'),oEl=document.getElementById('hd-opts'),nEl=document.getElementById('hd-note'),gEl=document.getElementById('hd-go'),mEl=document.getElementById('hd-msg');
 let sel=Math.max(0,D.options.findIndex(o=>o.recommended));
 const head=D.prompt.split(/\(Option\s+\d|Option\s+1:/i)[0].trim().replace(/[:;,\s]+$/,'');
 qEl.textContent=head||D.title||'Choose how to proceed';
-if(D.why){{wEl.textContent=D.why;}}else{{wEl.style.display='none';}}
 if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{
   const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];
   const edges=D.options.map((_,i)=>['ask','o'+i,'']);
@@ -1363,7 +1373,7 @@ gEl.onclick=()=>{{
   window.hive?.action?.({{kind:'clarify',direct:true,option_index:o?sel:null,choice,detail:o?.detail||'',note}});
 }};
 const tg=document.getElementById('hd-tg');
-if(tg)tg.onclick=()=>{{const body=[wEl,vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&!D.why)wEl.style.display='none';if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};
+if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};
 paint();}})();</script>"#,
         toggle = if has_custom { r#"<button type="button" id="hd-tg" style="min-height:26px;padding:0 10px;font-size:12px">Hide</button>"# } else { "" }
     )

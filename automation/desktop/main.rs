@@ -39,9 +39,11 @@ mod os {
     pub fn list_apps() -> String {
         "Open windows: (unsupported on Linux)".into()
     }
-    pub fn open_app(_app: &str) -> Result<String, String> {
-        unsupported()
-    }
+    pub fn open_app(_app: &str) -> Result<String, String> { unsupported() }
+    pub fn close_app(_app: &str) -> Result<String, String> { unsupported() }
+    pub fn full_disk_access() -> bool { true }
+    pub fn developer_mode() -> bool { false }
+    pub fn blocks_automation_popup(_cmd: &str) -> bool { false }
     pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> {
         unsupported()
     }
@@ -391,9 +393,9 @@ mod common {
         };
         shot["lock"] = json!("input");
         let acts = if cfg!(target_os = "macos") {
-            "list_apps|open|read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
+            "list_apps|open|close_app|read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
         } else {
-            "list_apps|open|read|press|set_value|click|drag|scroll|type|key"
+            "list_apps|open|close_app|read|press|set_value|click|drag|scroll|type|key"
         };
         let mut input = tool(
             &format!("{k}_input"),
@@ -452,6 +454,7 @@ mod common {
             "screenshot" => os::screenshot(st("app")),
             "list_apps" => done(&os::list_apps()),
             "open" => done(&os::open_app(st("app"))?),
+            "close_app" => done(&os::close_app(st("app"))?),
             "read" => done(&os::read_ui(st("app"), st("query"))?),
             "press" => done(&os::press_ui(a["index"].as_u64().ok_or("press requires index")? as usize)?),
             "set_value" => {
@@ -504,6 +507,9 @@ mod common {
                     return Err(
                         "Hand back Mac control before running shell commands: mac_input(action=\"hand_back\").".into(),
                     );
+                }
+                if os::blocks_automation_popup(st("command")) {
+                    return Err("Blocked osascript 'tell application' (triggers per-app macOS Automation popups). Use Hive's zero-popup universal tools instead: mac_input(action=\"open\"|\"read\"|\"press\"|\"set_value\"|\"close_app\", app=...), mac_screenshot(app=...), mac_apple, or direct SQLite/file reads.".into());
                 }
                 let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
                 let (ok, out, err) = hive_protocol::run_timed_cmd(os::shell(st("command")), secs)?;
@@ -735,7 +741,7 @@ mod status {
 
     pub fn write(online: bool, server: &str, error: &str) {
         let p = hive_protocol::conf_path("status");
-        let (tcc_ax, tcc_screen) = crate::os::tcc_status();
+        let (tcc_ax, tcc_screen, tcc_fda, dev_mode) = (crate::os::tcc_status().0, crate::os::tcc_status().1, crate::os::full_disk_access(), crate::os::developer_mode());
         let prev_mtime = std::fs::read_to_string(&p)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -752,6 +758,8 @@ mod status {
             "error": error,
             "tcc_ax": tcc_ax,
             "tcc_screen": tcc_screen,
+            "tcc_fda": tcc_fda,
+            "dev_mode": dev_mode,
             "tcc_stale": tcc_stale,
             "app_mtime": cur_mtime,
             "updated": now_ms(),

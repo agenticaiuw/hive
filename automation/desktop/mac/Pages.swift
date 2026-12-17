@@ -1064,6 +1064,24 @@ struct DevicesPage: View {
                     VStack(alignment: .leading, spacing: 10) { voiceInfo; routeControls.padding(.leading, 36) }
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }
+            SectionLabel(text: "Permissions & Developer Mode").padding(.leading, -6)
+            Card {
+                devRow("wrench.and.screwdriver", "Developer / Full-Autonomy Mode", "Optional power-user toggle: skips takeover confirmation popups (⌃⌥⎋ always reclaims control). Off by default.") {
+                    Button(s.developerMode ? "On" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill(primary: s.developerMode))
+                }
+                ForEach([
+                    ("hand.raised", "Accessibility", "Universal app UI control across all Mac apps (zero per-app popups).", s.tccAx, "Privacy_Accessibility"),
+                    ("rectangle.dashed.badge.record", "Screen Recording", "Background window capture without stealing focus.", s.tccScreen, "Privacy_ScreenCapture"),
+                    ("externaldrive", "Full Disk Access", "Silent local reading of Mail, Messages, Notes, Photos, and Safari.", s.tccFda, "Privacy_AllFiles"),
+                    ("terminal", "Developer Tools", "Allows unsigned local builds without Gatekeeper prompts.", true, "Privacy_DevTools"),
+                ], id: \.1) { icon, title, desc, ok, pane in
+                    Hair()
+                    devRow(icon, title, desc) {
+                        if pane != "Privacy_DevTools" { Tag(text: ok ? "Granted" : "Off", color: ok ? Ink.good : Ink.honey, fill: ok ? Ink.goodBg : Ink.hover) }
+                        Button("Open Settings") { s.openPrivacyPane(pane) }.buttonStyle(Pill())
+                    }
+                }
+            }
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
                 devRow("safari", "Safari", "Built into Hive — turn on once; connects automatically.") { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }

@@ -584,6 +584,17 @@ extension IdeStore {
         if let url = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) }
     }
 
+    func openPrivacyPane(_ pane: String) {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    }
+    func setDeveloperMode(_ on: Bool) {
+        developerMode = on
+        let p = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/developer.json")
+        try? FileManager.default.createDirectory(at: p.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("{\"enabled\":\(on ? "true" : "false")}".utf8).write(to: p, options: .atomic)
+        Task { _ = await api("POST", "/api/dev-mode", body: ["enabled": on]); refreshState() }
+        flash(on ? "Developer Mode enabled — agents can control apps automatically (⌃⌥⎋ always takes back control)." : "Developer Mode disabled.")
+    }
     // Start Hive Server on this Mac (no VM); `hive local-start` rewrites the node config the app reads on every call.
     func runLocally() {
         guard !startingLocal else { return }

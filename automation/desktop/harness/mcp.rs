@@ -57,7 +57,7 @@ fn tools() -> Vec<Value> {
         tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] for multi-task prompts; ALWAYS pass session and folder from your Hive hook context so parallel conversations stay isolated; pass optional replaces=<task_id> to supersede an outdated task, and optional depends_on=[task_id, ...] so Hive auto-triggers this task into your context/inbox the moment all prerequisites complete).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs that must finish before this task auto-triggers","items":{"type":"integer"}},"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task"),"depends_on":{"type":"array","items":{"type":"integer"}}},"required":["title"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &[]),
         tool("hand_off", "Hand work to another AI agent (set optional provider/model/effort/folder to spawn a live agent visible on Hive's Board; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional delay_minutes schedules the start on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target provider id (omit for server default)"),"model":s("Optional model id (omit for provider default)"),"effort":s("Optional reasoning effort supported by the provider"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server (e.g. wait for quota reset while laptop sleeps)"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
-        tool("end_task", &format!("Finish a Hive task (done+outcome or not done+why+need+optional options[] for 1-click clarification cards; cite [R<id>] or [M<id>] in outcome ONLY for rules/memories that genuinely guided your decision). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"options":{"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["task", "done"]),
+        tool("end_task", &format!("Finish one or more Hive tasks (single {{task, done, outcome}} or batch tasks:[{{task, done, outcome, why?, need?}}, ...]; cite [R<id>] or [M<id>] in outcome ONLY for rules/memories that genuinely guided your decision). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"options":{"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, why?, need?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable"),"why":s("Why stopped"),"need":s("Owner need")},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks & Workspace panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
         tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, resume, clarify, view, view_action, view_state, open_app, ui_html) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|resume|clarify|view|view_action|view_state|open_app|ui_html"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"], Some(app_only)),
         tool("ui", "Open or build a project-native interactive HTML Workspace for this session's task (shown live in both Hive Desktop and the Hive Tasks right sidebar) so the owner can visually explore structure, inspect details on demand, and directly manipulate/steer work (drag clips, explore dependency graphs, scrub timelines, compare metrics) instead of flat text. Commit to `idiom` and `controls` before `html`; call action='kit_guide' for Hive's zero-dependency offline primitives (`hive.viz.{graph,timeline,chart}`, `.hive-split`/`.hive-stage`/`.hive-inspector`/`.hive-kpis`/`.hive-matrix`/`.hive-clip`/`.hive-trim`, and `window.hive.{action,setState}`).", json!({"action":s("task_view|kit_guide|use_interface|list_apps|search_addons|install_addon|publish_app"),"task":n("Task id (defaults to this session's latest active task)"),"idiom":s("Primary visual structure for task_view: graph|timeline|canvas|metrics|diff|matrix|studio"),"controls":{"type":"array","items":{"type":"string"},"description":"Interactive controls/manipulations wired in this Workspace (task_view)"},"html":s("Self-contained offline HTML (no external CDNs; include visual structure + interactive controls)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
@@ -175,7 +175,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 let label = if !list.is_empty() { list.join(", ") } else { format!("#{}", res["id"]) };
                 let panel = panel_state(&folder, &project, &sess_id);
                 let has_view = panel["tasks"].as_array().is_some_and(|a| a.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true));
-                let ws_note = if has_view { "" } else { " Also publish a project-native interactive HTML Workspace for this session via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives)." };
+                let ws_note = if has_view { "" } else { " Publish an interactive HTML Workspace via `ui(action=\"task_view\")` only when visual/interactive state helps (skip filler boxes on tiny fixes)." };
                 return ok_panel(format!("Saved {} task(s) in Hive for this session: {label}. Call end_task immediately as soon as each deliverable is completed, rendered/delivered, and verified (never wait for session end).{ws_note}", items.len()), panel);
             }
             let title = text("title");
@@ -192,8 +192,10 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             mark_recorded(&sess_id, true);
             let panel = panel_state(&folder, &project, &sess_id);
             let has_view = panel["tasks"].as_array().is_some_and(|a| a.iter().any(|x| x["has_view"].as_i64().unwrap_or(0) > 0 || x["has_view"] == true));
-            let ws_note = if has_view { "" } else { " Publish a project-native interactive HTML Workspace for this session via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives)." };
-            ok_panel(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.{ws_note}", t["id"]), panel)
+            let ws_note = if has_view { "" } else { " Publish an interactive HTML Workspace via `ui(action=\"task_view\")` only when visual/interactive state helps (skip filler boxes on tiny fixes)." };
+            let open_cnt = panel["tasks"].as_array().map(|a| a.iter().filter(|x| matches!(x["status"].as_str(), Some("working" | "open"))).count()).unwrap_or(0);
+            let stale_note = if open_cnt >= 3 { format!(" ({open_cnt} tasks open in this session — close any already-completed tasks immediately via `end_task(tasks=[...])`.)") } else { String::new() };
+            ok_panel(format!("Task #{} is saved in Hive, and it's yours. Call end_task immediately once its deliverable is completed, rendered/delivered, and verified.{stale_note}{ws_note}", t["id"]), panel)
         }
         "hand_off" => {
             let (folder, project, sess_id, _) = resolve_ctx();
@@ -271,17 +273,27 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             ok(out + &format!("\nFollow it with task_status (request {}, or a task's id).", r["id"]))
         }
         "end_task" => {
-            let done = a["done"] == true;
-            let outcome = text("outcome");
-            if done && outcome.trim().is_empty() {
-                return Err("Cannot mark done without a concrete `outcome` describing what has ALREADY been delivered, rendered, or verified.".into());
-            }
-            let mut body = json!({"done":done,"outcome":outcome,"why":text("why"),"need":text("need")});
-            if a["options"].is_array() { body["options"] = a["options"].clone(); }
-            hive("POST", &format!("/api/tasks/{}/end", id("task")?), Some(&body))?;
+            let close_one = |item: &Value| -> Result<i64, String> {
+                let tid = item["task"].as_i64().filter(|&n| n > 0).ok_or("give task as a positive number")?;
+                let done = item["done"] == true;
+                let outcome = item["outcome"].as_str().unwrap_or("");
+                if done && outcome.trim().is_empty() {
+                    return Err(format!("Cannot mark task #{tid} done without a concrete `outcome` describing what has ALREADY been delivered, rendered, or verified."));
+                }
+                let mut body = json!({"done":done,"outcome":outcome,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
+                if item["options"].is_array() { body["options"] = item["options"].clone(); }
+                hive("POST", &format!("/api/tasks/{tid}/end"), Some(&body))?;
+                Ok(tid)
+            };
+            let closed = if let Some(arr) = a["tasks"].as_array().filter(|x| !x.is_empty()) {
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr { ids.push(close_one(item)?); }
+                ids
+            } else { vec![close_one(a)?] };
             let (folder, project, sess_id, _) = resolve_ctx();
             mark_recorded(&sess_id, false);
-            ok_panel("Recorded in Hive.".into(), panel_state(&folder, &project, &sess_id))
+            let msg = if closed.len() > 1 { format!("Recorded {} tasks in Hive.", closed.len()) } else { "Recorded in Hive.".into() };
+            ok_panel(msg, panel_state(&folder, &project, &sess_id))
         }
         "task_status" => {
             let (folder, project, sess_id, _) = resolve_ctx();
@@ -762,7 +774,7 @@ mod tests {
                 "/api/tasks/12/progress" => json!({"ok":true}),
                 "/api/rules" => json!({"id":9}),
                 p if p.starts_with("/api/rules?") => json!([{"id":3,"text":"Use tabs","code":null},{"id":4,"text":"x","code":"js"}]),
-                "/api/tasks/12/end" => json!({"ok":true}),
+                "/api/tasks/12/end" | "/api/tasks/13/end" => json!({"ok":true}),
                 "/api/tasks/12/view" => json!({"ok":true,"message":"Updated live HTML dashboard for task #12."}),
                 "/api/tasks/12/view?raw=1" => json!({"task":12,"title":"Fix","html":"<div class=\"hive-stage\"></div><button>Run</button>","state":{"clip":1},"rev":2}),
                 "/api/tasks/12/action" => json!({"ok":true,"state":{"clip":2}}),
@@ -822,6 +834,7 @@ mod tests {
         assert!(!batch_res.0 && batch_res.1.contains("#12 A") && batch_res.1.contains("#13 B"));
         assert!(tool("task_status", json!({"task":12})).1.contains("no key"));
         assert!(!tool("end_task", json!({"task":12,"done":true,"outcome":"ok"})).0);
+        assert!(!tool("end_task", json!({"tasks":[{"task":12,"done":true,"outcome":"a"},{"task":13,"done":true,"outcome":"b"}]})).0);
         assert!(tool("end_task", json!({"task":12,"done":true,"outcome":"   "})).0);
         assert!(tool("end_task", json!({"done":true})).0);
         assert!(tool("get_rules", json!({})).1.contains("R3 Use tabs"));
@@ -937,7 +950,7 @@ mod tests {
         let (_, _, up) = run("tasks_panel_action", &json!({"action": "ui_html"}), &me, &hive).unwrap();
         let up = up.unwrap();
         let html = up["html"].as_str().unwrap_or("");
-        assert!(up["ui_rev"] == json!(ui_rev()) && html.contains("hotUpgrade") && html.contains("document.open()") && html.contains(ui_rev()) && !html.contains("close &amp; reopen"));
+        assert!(up["ui_rev"] == json!(ui_rev()) && html.contains("hotUpgrade") && html.contains("document.open()") && html.contains("(function(){") && html.contains("needs-bar") && html.contains(ui_rev()) && !html.contains("close &amp; reopen"));
     }
 
     #[test]

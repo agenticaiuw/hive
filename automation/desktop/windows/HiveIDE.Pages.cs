@@ -1083,6 +1083,8 @@ public sealed partial class MainWindow {
             if (!VmConnected) _pageStack.Children.Add(new TextBlock { Text = "Tip: an old laptop left plugged in with Hive running keeps your agents working 24/7.", Foreground = Faint, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(10, 8, 10, 0) });
             _pageStack.Children.Add(Section("Hive Server"));
             var srv = new StackPanel(); srv.Children.Add(Listing("Automatic server updates", "Hive Server updates itself automatically when idle.", Chip("Auto", Good, GoodBg)));
+            srv.Children.Add(Hair());
+            srv.Children.Add(Listing("Developer / Full-Autonomy Mode", "Optional power-user mode: lets agents control apps & local tools automatically without confirmation popups.", Pill(_devMode ? "On" : "Enable", async () => { _devMode = !_devMode; await ApiAsync("POST", "/api/dev-mode", new JsonObject { ["enabled"] = _devMode }); RenderPage(); }, primary: _devMode)));
             if (_buildChanges.Count > 0) {
                 var notes = new StackPanel { Margin = new(14, 10, 14, 12) }; notes.Children.Add(Lbl(_buildNote, Faint, 11.5, true, new(0, 0, 0, 4)));
                 foreach (var c in _buildChanges) notes.Children.Add(new TextBlock { Text = "•  " + c, Foreground = Muted, FontSize = 13, LineHeight = 19, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });

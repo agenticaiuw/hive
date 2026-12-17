@@ -313,8 +313,7 @@ final class QuickBar: ObservableObject {
 
     func openTask(_ id: Int) {
         hide(); IdeStore.shared.open(task: id)
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.windows.first { !($0 is QuickBarPanel) && $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+        (NSApp.delegate as? AppDelegate)?.showDesktopWindow()
     }
 }
 

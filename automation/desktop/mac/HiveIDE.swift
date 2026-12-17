@@ -509,19 +509,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    static func desktopCollectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
+        current.subtracting([.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace, .stationary, .transient]).union([.managed, .fullScreenPrimary])
+    }
+    static func activationDelay(wasAccessory: Bool) -> TimeInterval { wasAccessory ? 0.16 : 0.0 }
+    static func configureDesktopWindow(_ w: NSWindow) { w.collectionBehavior = desktopCollectionBehavior(from: w.collectionBehavior); w.level = .normal }
+
     func showDesktopWindow() {
         suppressInitialWindow = false
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
+        let wasAccessory = NSApp.activationPolicy() != .regular || NSRunningApplication.current.activationPolicy != .regular
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]); NSApp.activate(ignoringOtherApps: true) }
+        let present = { [weak self] in
+            guard let self else { return }
+            let wins = self.mainWindows()
+            if let existing = wins.first {
+                for extra in wins.dropFirst() { extra.close() }
+                Self.configureDesktopWindow(existing); activate(); existing.makeKeyAndOrderFront(nil)
+            } else {
+                for w in NSApp.windows where !(w is NSPanel) && w.canBecomeMain { Self.configureDesktopWindow(w) }
+                self.openMainWindowAction?()
+                DispatchQueue.main.async { for w in self.mainWindows() { Self.configureDesktopWindow(w); w.makeKeyAndOrderFront(nil) }; activate() }
+            }
         }
-        let wins = mainWindows()
-        if let existing = wins.first {
-            for extra in wins.dropFirst() { extra.close() }
-            existing.makeKeyAndOrderFront(nil)
-        } else {
-            openMainWindowAction?()
+        func waitRegular(_ left: Int) {
+            if NSRunningApplication.current.activationPolicy == .regular || left <= 0 { present() }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { waitRegular(left - 1) } }
         }
-        NSApp.activate(ignoringOtherApps: true)
+        let delay = Self.activationDelay(wasAccessory: wasAccessory)
+        if delay > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { waitRegular(8) } } else { DispatchQueue.main.async(execute: present) }
     }
 
     func quitCompletely() {
@@ -629,7 +645,9 @@ private struct QuietWindowSuppressor: NSViewRepresentable {
         weak var delegate: AppDelegate?
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
-            guard let w = newWindow, let d = delegate, d.suppressInitialWindow else { return }
+            guard let w = newWindow else { return }
+            AppDelegate.configureDesktopWindow(w)
+            guard let d = delegate, d.suppressInitialWindow else { return }
             w.alphaValue = 0
             DispatchQueue.main.async {
                 guard d.suppressInitialWindow else { w.alphaValue = 1; return }

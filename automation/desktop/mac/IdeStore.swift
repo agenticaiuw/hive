@@ -136,6 +136,10 @@ final class IdeStore: ObservableObject {
     @Published var tccStale = false
     @Published var tccMissing = false
     @Published var tccDismissed = false
+    @Published var tccAx = true
+    @Published var tccScreen = true
+    @Published var tccFda = false
+    @Published var developerMode = false
     @Published var startingLocal = false
 
     @Published var searchResult = ""
@@ -504,7 +508,10 @@ final class IdeStore: ObservableObject {
         let daemonError = (st["online"] as? Bool) == false ? st["error"] as? String ?? "" : ""
         let error = ok ? "" : daemonError.isEmpty ? lastFailure : daemonError
         if error != connectionError { connectionError = error }
-        let ax = st["tcc_ax"] as? Bool ?? true, screen = st["tcc_screen"] as? Bool ?? true, stale = st["tcc_stale"] as? Bool ?? false
+        let ax = st["tcc_ax"] as? Bool ?? true, screen = st["tcc_screen"] as? Bool ?? true, fda = st["tcc_fda"] as? Bool ?? false, stale = st["tcc_stale"] as? Bool ?? false
+        if ax != tccAx { tccAx = ax }; if screen != tccScreen { tccScreen = screen }; if fda != tccFda { tccFda = fda }
+        let localDev = (Self.config("developer")["enabled"] as? Bool) ?? (st["dev_mode"] as? Bool) ?? false
+        if localDev != developerMode { developerMode = localDev }
         if stale != tccStale { tccStale = stale }
         if (!ax || !screen) != tccMissing { tccMissing = !ax || !screen }
         privacyPane = ax ? "Privacy_ScreenCapture" : "Privacy_Accessibility"

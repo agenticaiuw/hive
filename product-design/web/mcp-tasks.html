@@ -98,6 +98,7 @@ button:disabled{opacity:.45;cursor:default}
   <button id="open-app" class="ibtn" title="Open in Hive app" aria-label="Open in Hive app">↗</button>
   <button id="ref" class="ibtn" title="Refresh" aria-label="Refresh">↻</button>
 </div>
+<div id="needs-bar" class="list" style="margin-bottom:10px" hidden></div>
 <div id="tasks-pane">
   <form id="add" class="add">
     <input id="inp" type="text" placeholder="Add a task for this agent…" autocomplete="off">
@@ -158,7 +159,7 @@ function mountView(v,reqKey=''){
   $('ws-title').textContent=v.title||'Workspace';
   const stage=$('ws-stage');stage.innerHTML=v.html;
   for(const old of [...stage.querySelectorAll('script')]){
-    const sc=document.createElement('script');sc.textContent=old.textContent;old.replaceWith(sc);
+    const sc=document.createElement('script');sc.textContent=`(function(){\n${old.textContent}\n})();`;old.replaceWith(sc);
   }
   notifySize();
 }
@@ -184,22 +185,22 @@ function applyContext(ctx){
 }
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function detailOf(t){
-  if(t.status==='needs')return [t.why,t.need].filter(Boolean).join(' — ');
+  if(t.status==='needs')return t.need||t.why||'';
   if(t.status==='done')return t.outcome||'';
   return t.progress||'';
 }
-function rowHtml(t){
-  const done=t.status==='done',needs=t.status==='needs',isErr=needs&&t.needs_is_error===true,clarifyOpen=needs&&openClarifyId===t.id;
+function rowHtml(t,inlineNeeds=false){
+  const done=t.status==='done',needs=t.status==='needs',isErr=needs&&t.needs_is_error===true,clarifyOpen=needs&&(inlineNeeds||openClarifyId===t.id);
   const det=detailOf(t),opts=needs&&t.clarify&&Array.isArray(t.clarify.options)?t.clarify.options:[];
   const optHtml=opts.length?`<div class="clarify-acts" style="margin-top:6px;flex-wrap:wrap">${opts.map((o,i)=>`<button type="button" class="${o.recommended?'go':''}" data-copt="${t.id}:${i}" title="${esc(o.detail||o.label)}">${o.recommended?'★ ':''}${esc(o.label)}</button>`).join('')}</div>`:'';
   return `<div class="item ${esc(t.status)}${isErr?' err':''}">
-    <button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
+    ${inlineNeeds?'':`<button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>`}
     <div class="body">
       <div class="top"><span class="title">${esc(t.title)}</span>${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}</div>
       ${det?`<div class="meta">${esc(det)}</div>`:''}
       ${optHtml}
-      <div class="chips">${needs?`<button class="clarify-btn" data-clarify="${t.id}">${clarifyOpen?'Close':'Clarify / Continue'}</button>`:''}${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>
-      ${clarifyOpen?`<div class="clarify-box" data-cbox="${t.id}"><input type="text" data-cinput="${t.id}" placeholder="Reply to unblock, or click Ask me in chat…" autocomplete="off"><div class="clarify-acts"><button type="button" class="go" data-cask="${t.id}">Ask me in chat</button><button type="button" data-csend="${t.id}">Send &amp; continue</button><button type="button" data-ccancel="${t.id}">Cancel</button></div></div>`:''}
+      ${inlineNeeds?'':`<div class="chips">${needs?`<button class="clarify-btn" data-clarify="${t.id}">${clarifyOpen?'Close':'Clarify / Continue'}</button>`:''}${t.has_view?`<button class="dev" data-view="${t.id}">View</button>`:''}${t.device?`<span class="dev">${esc(t.device)}</span>`:''}<span class="id">#${t.id}</span></div>`}
+      ${clarifyOpen?`<div class="clarify-box" data-cbox="${t.id}"><input type="text" data-cinput="${t.id}" placeholder="Reply to unblock, or click Ask me in chat…" autocomplete="off"><div class="clarify-acts"><button type="button" class="go" data-csend="${t.id}">Send &amp; continue</button><button type="button" data-cask="${t.id}">Ask me in chat</button>${inlineNeeds?'':`<button type="button" data-ccancel="${t.id}">Cancel</button>`}</div></div>`:''}
     </div>
   </div>`;
 }
@@ -273,8 +274,10 @@ function render(next,authoritative=false){
   const sig=JSON.stringify([state.session,showDone,openClarifyId,open.map(t=>[t.id,t.status,t.title,t.progress,t.why,t.need,t.has_view,t.clarify]),done.map(t=>[t.id,t.title,t.outcome])]);
   if(sig!==tasksSig){
     tasksSig=sig;
-    $('open').innerHTML=open.length?open.map(rowHtml).join(''):'<div class="empty">No active tasks for this agent yet.</div>';
-    if(openClarifyId){const inp=$('open').querySelector(`input[data-cinput="${openClarifyId}"]`);if(inp)inp.focus();}
+    const needs=open.filter(t=>t.status==='needs'),rest=open.filter(t=>t.status!=='needs');
+    $('needs-bar').hidden=!needs.length;$('needs-bar').innerHTML=needs.map(t=>rowHtml(t,true)).join('');
+    $('open').innerHTML=rest.length?rest.map(t=>rowHtml(t,false)).join(''):(needs.length?'':'<div class="empty">No active tasks for this agent yet.</div>');
+    if(openClarifyId){const inp=document.querySelector(`input[data-cinput="${openClarifyId}"]`);if(inp)inp.focus();}
     paintDoneList();
   }
 }
@@ -337,7 +340,7 @@ const onMsg=ev=>{
   }
 };
 window.addEventListener('message',onMsg);
-$('open').onclick=ev=>{
+const onTaskClick=ev=>{
   const co=ev.target.closest('button[data-copt]');
   if(co){const [tid,idx]=co.dataset.copt.split(':').map(Number);const t=state.tasks.find(x=>x.id===tid),o=t?.clarify?.options?.[idx];if(o){callPanel({action:'clarify',task:tid,payload:{option_index:idx,choice:o.label,detail:o.detail||''}});if(hostCaps.message)rpc('ui/message',{role:'user',content:[{type:'text',text:`Clarification for "${t.title}": ${o.label}${o.detail?` — ${o.detail}`:''}. Proceed now.`}]}).catch(()=>{});}return;}
   const cl=ev.target.closest('button[data-clarify]');
@@ -345,7 +348,7 @@ $('open').onclick=ev=>{
   const ca=ev.target.closest('button[data-cask]');
   if(ca){resumeBlocked(Number(ca.dataset.cask),'');return;}
   const cs=ev.target.closest('button[data-csend]');
-  if(cs){const id=Number(cs.dataset.csend),inp=$('open').querySelector(`input[data-cinput="${id}"]`);resumeBlocked(id,inp?inp.value:'');return;}
+  if(cs){const id=Number(cs.dataset.csend),inp=ev.currentTarget.querySelector(`input[data-cinput="${id}"]`);resumeBlocked(id,inp?inp.value:'');return;}
   const cc=ev.target.closest('button[data-ccancel]');
   if(cc){openClarifyId=0;tasksSig='';render();return;}
   const v=ev.target.closest('button[data-view]');
@@ -353,12 +356,14 @@ $('open').onclick=ev=>{
   const b=ev.target.closest('button[data-done]');
   if(b&&!b.disabled)callPanel({action:'done',task:Number(b.dataset.done)});
 };
-$('open').onkeydown=ev=>{
+const onTaskKey=ev=>{
   if(ev.key==='Enter'&&ev.target&&ev.target.matches('input[data-cinput]')){
     ev.preventDefault();
     resumeBlocked(Number(ev.target.dataset.cinput),ev.target.value);
   }
 };
+$('needs-bar').onclick=$('open').onclick=onTaskClick;
+$('needs-bar').onkeydown=$('open').onkeydown=onTaskKey;
 $('tab-tasks').onclick=()=>setPane('tasks',true);
 $('tab-ws').onclick=()=>setPane('ws',true);
 $('open-app').onclick=()=>{const tid=activeView.task||(state.tasks.find(t=>t.status!=='done'&&t.status!=='dropped')||state.tasks[0]||{}).id||0;callPanel({action:'open_app',task:tid},true);};

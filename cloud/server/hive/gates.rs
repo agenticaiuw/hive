@@ -358,9 +358,9 @@ impl Hive {
                     return Err((
                         if view_missing { "missing workspace" } else { "stale workspace" },
                         if view_missing {
-                            "Publish a project-native interactive visual Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` (call `ui(action=\"kit_guide\")` for Hive's offline visual primitives — never a static text/table dump), then end again.".into()
+                            "Publish a genuinely useful interactive Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with real live data, visual comparisons, media, or direct controls (never decorative summary boxes), then end again.".into()
                         } else {
-                            "Your Workspace HTML is stale — you edited code/work this turn without updating it. Refresh the live interactive HTML Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` so the owner sees your latest changes, then end again.".into()
+                            "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with live data/controls reflecting your latest changes (never decorative summary boxes), then end again.".into()
                         },
                     ));
                 }
@@ -580,11 +580,17 @@ impl Hive {
             (Some(e), None) if self.finish(agent, task, &e) => {}
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
-                if why.contains("ActiveTurnOutputSchemaMismatch") && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()) {
+                let low_err = why.to_ascii_lowercase();
+                let bad_turn_state = low_err.contains("invalid_argument") || low_err.contains("code 400") || low_err.contains("thought_signature") || (why.contains("ActiveTurnOutputSchemaMismatch") && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()));
+                if bad_turn_state {
                     self.db.run("update agents set thread=NULL where id=?", args!(agent));
-                    self.log(agent, task, 0, "hive", "Codex thread schema mismatch after restart — resuming cleanly in a fresh thread.");
-                    self.spawn_turn(agent, "Hive restarted while your previous turn was in flight; continue from the current files on disk right where you left off.".into());
-                    self.bump(); return;
+                    let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+                    let cap = if is_goal { 6 } else { 2 };
+                    if n <= cap {
+                        self.log(agent, task, 0, "hive", &format!("Provider rejected turn state ({}) — auto-recovering cleanly in a fresh thread (attempt {n}/{cap}).", short(&why, 120)));
+                        self.spawn_turn(agent, "Your previous provider turn hit an API 400 / invalid-argument or thread-schema error (often from a large parallel tool batch or context limit). You are now in a fresh thread — inspect what you already saved in Hive (`objects`/`memory`/files) and continue right where you left off in smaller batches (≤4 tool calls per turn) without duplicating saved items.".into());
+                        self.bump(); return;
+                    }
                 }
                 if is_goal {
                     if let Some(wait_secs) = Self::parse_quota_reset_secs(&why, now()) {
