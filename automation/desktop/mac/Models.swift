@@ -310,20 +310,22 @@ struct Fact: Identifiable, Equatable {
     }
 }
 struct UsageEvent: Identifiable, Equatable {
-    let id: String; let at: Int64; let taskId: Int; let sessionTitle, project, trigger, kind, note: String
+    let id: String; let at: Int64; let taskId: Int; let sessionTitle, project, trigger, kind, note, defaultAction, changedTo: String
     static func parse(_ r: [String: Any], idx: Int) -> UsageEvent {
         let at = (r["at"] as? NSNumber)?.int64Value ?? 0, tid = (r["task_id"] as? NSNumber)?.intValue ?? 0
-        return UsageEvent(id: "\(at)-\(tid)-\(idx)", at: at, taskId: tid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "")
+        return UsageEvent(id: "\(at)-\(tid)-\(idx)", at: at, taskId: tid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "", defaultAction: r["default_action"] as? String ?? "", changedTo: r["changed_to"] as? String ?? "")
     }
 }
 struct ManagerDecision: Identifiable, Equatable { let id: Int; let title, scope, summary, recommendation: String; let urgent: Bool }
 struct AlwaysOnAgent: Identifiable, Equatable {
-    let id, name, status, summary: String; let lastRunAt: Int64; let pendingEvents, intervalHours: Int
+    let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openGaps, activeTaskId: Int
     init(_ r: [String: Any]) {
-        id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "idle"
+        id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "watching"
+        statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Live · Watching")
         lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
-        intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 0
-        if let m = r["last_summary"] as? [String: Any] {
+        openGaps = (r["open_gaps"] as? NSNumber)?.intValue ?? 0; activeTaskId = (r["active_task_id"] as? NSNumber)?.intValue ?? 0
+        if let s = r["summary"] as? String, !s.isEmpty { summary = s }
+        else if let m = r["last_summary"] as? [String: Any] {
             let cm = (m["contacts_merged"] as? NSNumber)?.intValue ?? 0, ou = (m["orgs_unified"] as? NSNumber)?.intValue ?? 0, pr = (m["pruned"] as? NSNumber)?.intValue ?? 0
             summary = [cm > 0 ? "\(cm) dupes merged" : "", ou > 0 ? "\(ou) orgs unified" : "", pr > 0 ? "\(pr) pruned" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
         } else { summary = "" }

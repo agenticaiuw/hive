@@ -192,7 +192,8 @@ final class VoiceEngine: ObservableObject {
     }
 
     @Published private(set) var target: Target?
-    @Published private(set) var phase: Phase = .starting {
+    @Published private(set) var phase: Phase = .starting
+    @Published private(set) var lastTranscript: String = "" {
         didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } }
     }
     private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
@@ -240,7 +241,10 @@ final class VoiceEngine: ObservableObject {
         guard case .listening = phase else { return }
         recorder?.stop()
         phase = .transcribing
-        work = Task { await transcribe(destination) }
+        work = Task {
+            try? await Task.sleep(for: .milliseconds(80))
+            await transcribe(destination)
+        }
     }
 
     func cancel() {
@@ -303,10 +307,14 @@ final class VoiceEngine: ObservableObject {
 
     private func transcribe(_ destination: Target) async {
         guard !Task.isCancelled, let wav = recorder?.url else { return }
-        let output: String?
+        var output: String?
+        let nonEmpty = { (s: String?) -> String? in
+            let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return t.isEmpty ? nil : t
+        }
         switch route {
         case .local:
-            if let fast = await warm.transcribe(wav.path) {
+            if let fast = nonEmpty(await warm.transcribe(wav.path)) {
                 output = fast
             } else {
                 let command = Process()
@@ -314,20 +322,26 @@ final class VoiceEngine: ObservableObject {
                 let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
                     IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
                 }.value
-                output = ok ? text : nil
+                output = ok ? nonEmpty(text) : nil
                 warm.warmup()
             }
+            if output == nil, IdeStore.shared.node != nil {
+                output = nonEmpty(await IdeStore.shared.transcribeVoice(wav))
+            }
         case .vm:
-            output = await IdeStore.shared.transcribeVoice(wav)
+            output = nonEmpty(await IdeStore.shared.transcribeVoice(wav))
+            if output == nil, localReady {
+                output = nonEmpty(await warm.transcribe(wav.path))
+            }
         }
         guard !Task.isCancelled else { return }
         process = nil
         discardAudio()
-        guard let words = output?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            phase = .notice("Transcription failed")
+        guard let words = nonEmpty(output) else {
+            showNotice("No speech detected", dismissAfter: 5.0)
             return
         }
-        guard !words.isEmpty else { showNotice("No speech detected", dismissAfter: 5.0); return }
+        lastTranscript = words
         saveTranscript(words, target: destination)
         switch destination {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
@@ -472,7 +486,8 @@ final class VoiceEngine: ObservableObject {
         }
         if !settings.copyClipboard {
             let count = board.changeCount
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            // Keep transcript on clipboard for 15s (not 0.7s) so manual ⌘V always rescues it if an app drops synthetic paste.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) {
                 guard board.changeCount == count else { return }
                 board.clearContents()
                 if !saved.isEmpty { board.writeObjects(saved) }

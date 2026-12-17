@@ -204,7 +204,10 @@ pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, rep
     let (text, quote) = (text.trim(), quote.trim());
     if text.is_empty() || quote.is_empty() { return Err("give the rule and the owner's exact words".into()); }
     let scope = validate_scope(hive, scope)?;
-    if replaces > 0 { hive.db.run("update rules set active=0 where id=?", args!(replaces)); }
+    if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
+        hive.db.run("update rules set text=?, quote=?, scope=?, active=1, archived_at=0, superseded_by=0, at=? where id=?", args!(text, quote, scope, now(), replaces));
+        hive.bump(); return Ok(replaces);
+    }
     for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
         if is_duplicate_rule(&s(&row["text"]), text) {
             let id = row["id"].as_i64().unwrap_or(0);
@@ -411,15 +414,16 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
     let field = if want_mem { "memory_ids" } else { "rule_ids" };
     let mut events = Vec::new();
     if id > 0 {
-        for r in hive.db.all("select l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who='context' order by l.id desc limit 1000", &[]) {
+        for r in hive.db.all("select l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') order by l.id desc limit 1000", &[]) {
             let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
-            if !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(id))) { continue; }
+            let inf = v["influences"].as_array().and_then(|arr| arr.iter().find(|x| x["id"].as_i64() == Some(id) && x["kind"].as_str().unwrap_or("rule").eq_ignore_ascii_case(if want_mem { "memory" } else { "rule" })));
+            if inf.is_none() && !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(id))) { continue; }
             let (trig, raw_k) = (s(&v["trigger"]), s(&v["kind"]));
             let ek = match raw_k.as_str() {
-                "exposure" | "" => if trig.starts_with("check") { "check" } else { "shown" },
+                "exposure" | "" => if inf.is_some() { "influenced" } else if trig.starts_with("check") { "check" } else { "shown" },
                 other => other,
             };
-            events.push(json!({"at": r["at"], "task_id": r["task_id"].as_i64().unwrap_or(0), "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": trig, "kind": ek, "note": s(&v["note"])}));
+            events.push(json!({"at": r["at"], "task_id": r["task_id"].as_i64().unwrap_or(0), "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": trig, "kind": ek, "note": s(&v["note"]), "default_action": inf.map(|x| s(&x["default_action"])).unwrap_or_default(), "changed_to": inf.map(|x| s(&x["changed_to"])).unwrap_or_default()}));
             if events.len() >= 30 { break; }
         }
     }
@@ -1452,9 +1456,9 @@ mod tests {
         let r1 = add_rule(&hive, "Keep Hive harness lean and clean", "keep it lean", "folder:/repo/hive/").unwrap();
         assert_eq!(r1, add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap());
         let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
+        hive.db.run("update rules set hits=12, exposures=12, acks=5 where id=?", args!(r2));
         let r3 = add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
-        assert_ne!(r2, r3);
-        assert_eq!(hive.db.get("select active from rules where id=?", args!(r2)).unwrap()["active"], 0);
+        assert_eq!((r2, hive.db.get("select acks, exposures from rules where id=?", args!(r3)).unwrap()), (r3, json!({"acks":5,"exposures":12})));
         assert_eq!(update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap()["scope"], "project:hive");
         let text = format_rules_organized(&rules_for(&hive, &[], "", "", "", "hive"));
         assert!(text.find("[project:hive]").unwrap() < text.find("[global]").unwrap());

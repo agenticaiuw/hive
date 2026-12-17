@@ -1009,6 +1009,37 @@ extension IdeStore {
             if tid > 0 { open(task: tid) } else { openHive(); dashboard = false }
         }
     }
+    func planWeekFromNotes() {
+        Task {
+            let prompt = "Read my Hive Ideas/Notes (objects kind=note), active Life Goals (life_goal), Apple Calendar free slots over the next 7 days, and open/overdue Apple Reminders via mac_apple. Propose concrete Apple Calendar time blocks and prioritized Apple Reminders as actionable objects(kind=opportunity, action_kind=calendar/reminder) with exact ISO start/end/due times."
+            if let r = await api("POST", "/api/life/action", body: ["kind": "plan_week", "prompt": prompt]) as? [String: Any], ((r["task_id"] as? NSNumber)?.intValue ?? 0) > 0 {
+                flash("Weekly planner started — proposals will appear here & in Life OS."); refreshState()
+            }
+        }
+    }
+    func actOnOpportunity(_ o: ObjectItem, mode: String) {
+        Task {
+            let r = await api("POST", "/api/life/opportunity", body: ["id": o.id, "mode": mode]) as? [String: Any]
+            if mode == "dismiss" { flash("Skipped suggestion.") }
+            else if let ex = r?["executed"] as? String, !ex.isEmpty { flash("Scheduled & checked off.") }
+            else if let tid = (r?["task_id"] as? NSNumber)?.intValue, tid > 0 { flash("Delegated to Hive agent."); open(task: tid) }
+            refreshState()
+        }
+    }
+    func scheduleDelegatedAction(target: String, when: String, draft: String) {
+        let dest = target.trimmingCharacters(in: .whitespacesAndNewlines), body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return }
+        Task {
+            let prompt = "Execute this owner-approved write-only action headlessly from the always-on Cloud VM (using Saved Logins / headless browser or official API so the owner's Mac site blockers stay locked and feeds are never opened). Destination: \(dest.isEmpty ? "as specified" : dest).\n\nApproved draft:\n\(body)\n\nPublish/send it, verify live, and return the live receipt link."
+            var req: [String: Any] = ["title": dest.isEmpty ? "Scheduled Action" : "Post to \(dest)", "prompt": prompt, "node": "vm", "approved_draft": true]
+            let w = when.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !w.isEmpty && w.lowercased() != "now" { req["run_at"] = w }
+            if let r = await api("POST", "/api/sessions", body: req) as? [String: Any], let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 {
+                flash(w.isEmpty || w.lowercased() == "now" ? "Delegated to Cloud VM." : "Scheduled on Cloud VM (\(w)).")
+                refreshState(); open(task: tid)
+            }
+        }
+    }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).
     func newAgent() { openSession(nil, direct: true) }
     func transferWorkspaceToVm() {

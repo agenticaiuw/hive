@@ -849,7 +849,6 @@ pub mod hook {
             if is_pause_end(e, &tname) { hook_state::set_flag(&state_path, session, "paused_needs"); }
             if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); }
-            if is_edit && hook_state::has_flag(&state_path, session, "turn_question") { return Some(deny_pretool(agy, "Question-first rule: the owner asked a discussion question in this turn. Answer their question directly first before editing files.".into())); }
             if is_edit && !target.is_empty() && is_protected_path(&target) {
                 return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
             }
@@ -957,7 +956,7 @@ pub mod hook {
                 return None;
             }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
-            if hook_state::has_flag(&state_path, session, "paused_needs") || hook_state::has_flag(&state_path, session, "turn_question") { let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None); return None; }
+            if hook_state::has_flag(&state_path, session, "paused_needs") { let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None); return None; }
             let list = match &open_res {
                 Ok(v) => open_task_lines(&v.as_array().cloned().unwrap_or_default().into_iter().filter(|t| t["status"] != "needs" && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).collect::<Vec<_>>()),
                 Err(_) => hook_state::offline_open(&state_path, session),
@@ -1065,9 +1064,6 @@ pub mod hook {
                 hook_state::record_prompt(&state_path, session, prompt);
                 hook_state::set_flag_val(&state_path, session, "acted", false);
                 hook_state::set_flag_val(&state_path, session, "paused_needs", false);
-                let ql = prompt.to_ascii_lowercase();
-                let is_q = ["answer my question", "answer first", "before working", "without editing"].iter().any(|k| ql.contains(k)) || ((prompt.contains('?') || prompt.contains('？')) && !["fix ", "build ", "ship ", "implement ", "deploy ", "reinstall", "keep working", "go ahead", "start building", "start them", "do it", "run ", "update ", "delete ", "remove ", "add "].iter().any(|k| ql.contains(k)));
-                hook_state::set_flag_val(&state_path, session, "turn_question", is_q);
                 for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
                 if is_substantive_prompt(prompt) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
                 let tl = open_task_lines(&tasks);
@@ -1487,10 +1483,6 @@ pub mod hook {
             assert_eq!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).unwrap()["decision"], "continue");
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws-needs","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":2,"done":false,"why":"need choice","need":"pick A or B"}}}}), "antigravity", "PreToolUse", &needs_hive, Some(&seen)).is_none());
             assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).is_none());
-            let qa_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"}]) } else { json!([]) });
-            let _ = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"ws-qa","workspacePaths":[&dir_s],"lastUserInput":"why do you like 3 tiers?","invocationNum":0}), "antigravity", "PreInvocation", &qa_hive, Some(&seen));
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws-qa","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"c.rs","Replacement":"fn c(){}"}}}), "antigravity", "PreToolUse", &qa_hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Question-first"));
-            assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-qa","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &qa_hive, Some(&seen)).is_none());
             std::fs::remove_dir_all(&dir).ok();
         }
     }

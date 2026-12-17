@@ -865,10 +865,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
     hive.drop_task(pa["id"].as_i64().unwrap());
     hive.drop_task(pa_broad["id"].as_i64().unwrap());
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 3_600_000})).unwrap();
-    assert!(hive.maybe_run_continuous_index().is_none(), "must wait for 24h interval when no gap");
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 60_000})).unwrap();
+    assert!(hive.maybe_run_continuous_index().is_none(), "must respect 20m anti-spam cooldown");
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 60_000})).unwrap();
     crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
-    let delta_tid = hive.maybe_run_continuous_index().expect("gap event past 4h cooldown must spawn delta sync");
+    let delta_tid = hive.maybe_run_continuous_index().expect("gap/fresh activity past 20m cooldown must spawn delta sync");
     assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Delta (~5 min)"));
     hive.db.run("update tasks set status='done' where id=?", args!(delta_tid));
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();

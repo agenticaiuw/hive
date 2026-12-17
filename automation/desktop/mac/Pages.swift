@@ -13,38 +13,19 @@ private struct UsageHistoryDrawer: View {
             else {
                 ForEach(events.prefix(12)) { ev in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        let ok = ev.kind == "ack" || ev.kind == "check", bad = ev.kind == "fail"
+                        let ok = ev.kind == "ack" || ev.kind == "check" || ev.kind == "influence", bad = ev.kind == "fail"
                         Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                if !ev.trigger.isEmpty { Text("· \(ev.trigger)").font(inter(11)).foregroundStyle(Ink.faint).lineLimit(1) }
-                                if ev.at > 0 { Text("· \(IdeStore.ago(s.now, ev.at))").font(inter(11)).foregroundStyle(Ink.faint) }
-                            }
-                            if !ev.note.isEmpty { Text(ev.note).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
+                            Text([ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle, ev.trigger, ev.at > 0 ? IdeStore.ago(s.now, ev.at) : ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            if !ev.defaultAction.isEmpty || !ev.changedTo.isEmpty { Text("Would have: \(ev.defaultAction) → \(ev.changedTo)").font(inter(11.5)).foregroundStyle(Ink.honey).lineLimit(2) }
+                            else if !ev.note.isEmpty { Text(ev.note).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
                         }
                         Spacer(minLength: 4)
-                        if ev.taskId > 0 { Button("Open session ›") { s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
+                        if ev.taskId > 0 { Button("Open ›") { s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
                     }
                 }
             }
         }.padding(9).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-    }
-}
-
-private struct KnowledgeManagerPanel: View {
-    @ObservedObject var s: IdeStore
-    var body: some View {
-        let h = s.knowledgeHealth
-        Card {
-            HStack(spacing: 8) {
-                Text("Ambient Manager").font(inter(14, .semibold))
-                if let h { Text("\(h.activeRules) rules · \(h.activeMemories) memories · \(h.archivedRules + h.archivedMemories) archived").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                Spacer()
-                Button(s.runningConsolidation ? "Running…" : "Run consolidation") { s.runConsolidation() }.buttonStyle(Pill(primary: true)).disabled(s.runningConsolidation)
-                Button("Knowledge Base ›") { s.show(.knowledge) }.buttonStyle(Pill())
-            }.padding(14)
-        }.padding(.bottom, 10)
     }
 }
 
@@ -66,7 +47,6 @@ struct RulesPage: View {
     @State private var query = ""
     @State private var expandedRefs: Set<Int> = []
     @State private var expandedUsage: Set<Int> = []
-    @State private var showManager = false
 
     init(s: IdeStore) {
         self.s = s; _query = State(initialValue: s.searchResult)
@@ -222,11 +202,8 @@ struct RulesPage: View {
                 tabBtn("Agent rules", agentRules.count, 0)
                 tabBtn("Meta-extension", siteTweaks.count, 1)
                 Spacer(minLength: 8)
-                let decCount = s.knowledgeHealth?.decisions.count ?? 0
-                Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 FilterField(prompt: "Filter rules…", text: $query)
             }.padding(.bottom, 12)
-            if showManager { KnowledgeManagerPanel(s: s) }
             if tab == 0 {
                 HStack(spacing: 8) {
                     Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? "") }
@@ -421,21 +398,19 @@ struct AgentsPage: View {
                             ForEach(Array(s.alwaysOnAgents.enumerated()), id: \.element.id) { idx, a in
                                 if idx > 0 { Hair() }
                                 HStack(spacing: 10) {
-                                    Image(systemName: a.id == "consolidation_manager" ? "arrow.triangle.2.circlepath" : "sparkles").font(.system(size: 13)).foregroundStyle(Ink.muted).frame(width: 20)
+                                    let live = a.status != "paused"
+                                    Circle().fill(live ? Ink.good : Ink.faint).frame(width: 7, height: 7).padding(.leading, 4)
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
                                             Text(a.name).font(inter(13, .medium)).foregroundStyle(Ink.text)
-                                            Tag(text: a.status, color: (a.status == "running" || a.status == "active") ? Ink.good : Ink.muted, fill: (a.status == "running" || a.status == "active") ? Ink.goodBg : Ink.hover).fixedSize()
+                                            Tag(text: a.statusLabel, color: live ? Ink.good : Ink.muted, fill: live ? Ink.goodBg : Ink.hover).fixedSize()
                                         }
-                                        let meta = [a.lastRunAt > 0 ? "Last run \(IdeStore.ago(s.now, a.lastRunAt))" : "Standing by", a.pendingEvents > 0 ? "\(a.pendingEvents) queued" : "", a.intervalHours > 0 ? "every \(a.intervalHours)h" : "", a.summary].filter { !$0.isEmpty }.joined(separator: " · ")
+                                        let meta = [a.lastRunAt > 0 ? "Last pass \(IdeStore.ago(s.now, a.lastRunAt))" : "Watching live", a.pendingEvents > 0 ? "\(a.pendingEvents) queued" : "", a.openGaps > 0 ? "\(a.openGaps) open gaps" : "", a.summary].filter { !$0.isEmpty }.joined(separator: " · ")
                                         Text(meta).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                                     }
                                     Spacer(minLength: 6)
-                                    if a.id == "consolidation_manager" {
-                                        Button(s.runningConsolidation ? "Running…" : "Run now") { s.runConsolidation() }.buttonStyle(Pill()).disabled(s.runningConsolidation).fixedSize()
-                                    } else {
-                                        Button("Activity ›") { s.show(.knowledge) }.buttonStyle(Pill()).fixedSize()
-                                    }
+                                    if a.activeTaskId > 0 { Button("Open ›") { s.open(task: a.activeTaskId) }.buttonStyle(Pill()).fixedSize() }
+                                    else { Button("Activity ›") { s.show(.knowledge) }.buttonStyle(Pill()).fixedSize() }
                                 }.padding(.horizontal, 12).padding(.vertical, 9)
                             }
                         }
@@ -564,7 +539,6 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
-    @State private var showManager = false
     var body: some View {
         PageColumn(maxWidth: 1080) {
             HStack(spacing: 8) {
@@ -572,13 +546,10 @@ struct KnowledgePage: View {
                 Button("Life OS") { category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
                 Spacer()
-                let decCount = s.knowledgeHealth?.decisions.count ?? 0
-                Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 Button { showLearn.toggle() } label: {
                     HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Index My Life") }
                 }.buttonStyle(Pill(primary: true)).help("Index your recurring defaults, playbooks, and habits so agents can act from 1-sentence commands")
             }.padding(.bottom, 8)
-            if showManager { KnowledgeManagerPanel(s: s) }
             if showLearn {
                 let syncOn = s.knowledgeHealth?.indexLifeEnabled ?? true
                 Card {

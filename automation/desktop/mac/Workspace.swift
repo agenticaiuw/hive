@@ -99,7 +99,7 @@ struct TaskDashboard: NSViewRepresentable {
     let version: Int64
     @Binding var loading: Bool
     static let base = URL(string: "hive-view://task/")!
-    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
+    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()

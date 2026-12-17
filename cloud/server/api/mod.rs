@@ -662,11 +662,23 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
                 let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                 Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
-        ("PUT" | "POST", ["api", "tasks", _, "view"]) => ok_or(ops::set_task_view_checked(hive, id(2), &s(&b["html"]), &b["state"], b["enforce"].as_bool().unwrap_or(false)).map(|m| json!({"ok":true,"message":m})), 400),
+        ("PUT" | "POST", ["api", "tasks", _, "view"]) => {
+            let live_url = s(&b["url"]);
+            let raw_html = s(&b["html"]);
+            let (html_out, enforce) = if !live_url.trim().is_empty() {
+                match wrap_live_dashboard_url(live_url.trim(), &raw_html) {
+                    Ok(h) => (h, false),
+                    Err(e) => return Res::err(400, &e),
+                }
+            } else {
+                (raw_html, b["enforce"].as_bool().unwrap_or(false))
+            };
+            ok_or(ops::set_task_view_checked(hive, id(2), &html_out, &b["state"], enforce).map(|m| json!({"ok":true,"message":m})), 400)
+        }
         ("GET", ["api", "ui", "kit-guide"]) => Res::json(&json!({"guide": ops::KIT_GUIDE})),
         ("GET", ["api", "sessions"]) => Res::json(&json!(ops::list_sessions(hive))),
         ("POST", ["api", "sessions"]) => ok_or(hive.start_direct_session(&b), 400),
@@ -802,6 +814,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 _ => { ops::record_rule_telemetry(hive, &ids, passed); if !mids.is_empty() { crate::memory::record_exposures(&hive.db, &mids); } }
             }
             ops::record_telemetry_event(hive, tid, aid, &trigger, if kind.is_empty() { "shown" } else { &kind }, &ids, &mids, &s(&b["note"]));
+            if let Some(infs) = b["influences"].as_array().filter(|a| !a.is_empty()) {
+                hive.log(aid, tid, 0, "influence", &json!({"items": infs, "rule_ids": ids, "memory_ids": mids}).to_string());
+                ops::record_rule_acks(hive, &ids, true); if !mids.is_empty() { crate::memory::record_acks(&hive.db, &mids, true); }
+            }
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
         ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
@@ -1109,6 +1125,24 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         },
         _ => Res::err(404, "no such route"),
     }
+}
+
+fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
+    let ok = raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://localhost:");
+    if !ok || raw_url.contains('"') || raw_url.contains('<') || raw_url.contains('\'') || raw_url.contains('\n') {
+        return Err("Live Workspace url must be a safe localhost URL (http://127.0.0.1:<port> or http://localhost:<port>).".into());
+    }
+    let has_plan = !plan_html.trim().is_empty();
+    let label = raw_url.trim_start_matches("http://");
+    let tabs = if has_plan {
+        format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>")
+    } else {
+        format!("<span class=\"lbl\">Live App · {label}</span>")
+    };
+    let plan_div = if has_plan { format!("<div id=\"lp-plan\" hidden>{plan_html}</div>") } else { String::new() };
+    Ok(format!(
+        "<style>.lp-bar{{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 46px);min-height:620px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<a class=\"end\" href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\"></iframe>{plan_div}<script>document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
+    ))
 }
 
 fn focus_page_code(site: &str, secs: i64, custom_css: &str) -> (String, String) {

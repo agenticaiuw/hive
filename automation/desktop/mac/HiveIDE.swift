@@ -506,23 +506,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func hideToMenuBar() {
         for w in mainWindows() { w.close() }
-        if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
-        }
     }
 
     static func desktopCollectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
         current.subtracting([.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace, .stationary, .transient]).union([.managed, .fullScreenPrimary])
     }
-    static func activationDelay(wasAccessory: Bool) -> TimeInterval { wasAccessory ? 0.16 : 0.0 }
     static func configureDesktopWindow(_ w: NSWindow) { w.collectionBehavior = desktopCollectionBehavior(from: w.collectionBehavior); w.level = .normal }
 
     func showDesktopWindow() {
         suppressInitialWindow = false
-        let wasAccessory = NSApp.activationPolicy() != .regular || NSRunningApplication.current.activationPolicy != .regular
-        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]); NSApp.activate(ignoringOtherApps: true) }
-        let present = { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let wins = self.mainWindows()
             if let existing = wins.first {
@@ -534,12 +528,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { for w in self.mainWindows() { Self.configureDesktopWindow(w); w.makeKeyAndOrderFront(nil) }; activate() }
             }
         }
-        func waitRegular(_ left: Int) {
-            if NSRunningApplication.current.activationPolicy == .regular || left <= 0 { present() }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { waitRegular(left - 1) } }
-        }
-        let delay = Self.activationDelay(wasAccessory: wasAccessory)
-        if delay > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { waitRegular(8) } } else { DispatchQueue.main.async(execute: present) }
     }
 
     func quitCompletely() {
@@ -548,9 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        if suppressInitialWindow {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        NSApp.setActivationPolicy(.regular)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -568,14 +554,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.suppressInitialWindow else { return }
                 self.hideToMenuBar()
-            }
-        }
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self, let closing = note.object as? NSWindow, !(closing is NSPanel), closing.canBecomeMain else { return }
-            DispatchQueue.main.async {
-                if !self.mainWindows(excluding: closing).contains(where: { $0.isVisible }) {
-                    NSApp.setActivationPolicy(.accessory)
-                }
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
@@ -603,7 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if allowFullQuit || NSApp.activationPolicy() != .regular { return .terminateNow }
+        if allowFullQuit { return .terminateNow }
         hideToMenuBar()
         return .terminateCancel
     }
@@ -656,7 +634,6 @@ private struct QuietWindowSuppressor: NSViewRepresentable {
                 w.orderOut(nil)
                 w.close()
                 w.alphaValue = 1
-                NSApp.setActivationPolicy(.accessory)
             }
         }
     }

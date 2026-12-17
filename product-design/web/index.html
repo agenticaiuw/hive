@@ -1019,9 +1019,9 @@ function renderHome() {
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (done.length ? `<div class="label">Finished</div><div class="card">${done.map(digestRow).join('')}</div>` : '') + '</details>';
   const ao = (state.always_on_agents || []).map(a => {
-    const meta = [a.last_run_at > 0 ? `Last run ${ago(now, a.last_run_at)}` : 'Standing by', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.interval_hours > 0 ? `every ${a.interval_hours}h` : ''].filter(Boolean).join(' · ');
-    const act = a.id === 'consolidation_manager' ? `<button class="btn" onclick="runConsolidation()">Run now</button>` : `<button class="btn" onclick="go('knowledge')">Activity ›</button>`;
-    return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status === 'running' || a.status === 'active' ? 'done' : ''}">${esc(a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
+    const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
+    const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="go('knowledge')">Activity ›</button>`;
+    return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
   }).join('');
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>'
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')

@@ -171,7 +171,7 @@ final class QuickBar: ObservableObject {
             } else if fn && flags.contains(.function) {
                 fnDown = Date()
             } else {
-                if fn, let start = fnDown, Date().timeIntervalSince(start) < 0.6 {
+                if fn, let start = fnDown, Date().timeIntervalSince(start) < 1.2 {
                     VoiceEngine.shared.toggle(.superwhisper)
                     fnDown = nil
                     return true

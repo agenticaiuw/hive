@@ -502,7 +502,7 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     assert!(page.contains(&format!("<video src=\"/api/files/{pass}/7\">")) && !page.contains(&token), "media links carry the file pass, never the token");
     let policy = csp(&served);
     assert!(policy.starts_with("default-src 'none';") && policy.contains("media-src blob: 127.0.0.1:8790/api/files/;") && policy.contains("img-src data: blob: 127.0.0.1:8790/api/files/;"), "got: {policy}");
-    assert!(policy.contains(&format!("connect-src 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state;")) && policy.ends_with("form-action 'none'") && !policy.contains("http"), "got: {policy}");
+    assert!(policy.contains("frame-src http://127.0.0.1:* http://localhost:*;") && policy.contains(&format!("connect-src 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state;")) && policy.ends_with("form-action 'none'") && !policy.contains("https://"), "got: {policy}");
 
     // The file pass opens stored files (ranges included, for video) and nothing else; a link with the key trades it for the cookie.
     let path = hive.save_file("clip.mp4", b"0123456789", "test");

@@ -28,6 +28,7 @@ impl Hive {
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
                 p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
+                p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }
             es["additionalProperties"] = json!(true);
             t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with concise 1-sentence why/need and structured options[] after wiring interactive visual option diagrams/buttons via ui(action='task_view') calling hive.action({kind:'clarify',direct:true,option_index,choice,detail})).","inputSchema":es}));
@@ -39,6 +40,13 @@ impl Hive {
             }
             if !a["done"].is_boolean() {
                 return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]);
+            }
+            if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
+                let rids: Vec<i64> = infs.iter().filter(|x| x["kind"].as_str().unwrap_or("rule") == "rule").filter_map(|x| x["id"].as_i64()).collect();
+                let mids: Vec<i64> = infs.iter().filter(|x| x["kind"].as_str() == Some("memory")).filter_map(|x| x["id"].as_i64()).collect();
+                if !rids.is_empty() { ops::record_rule_acks(self, &rids, true); }
+                if !mids.is_empty() { crate::memory::record_acks(&self.db, &mids, true); }
+                self.log(agent, tid, 0, "influence", &json!({"kind":"influenced","trigger":"end_turn","rule_ids":rids,"memory_ids":mids,"influences":infs}).to_string());
             }
             self.last.lock().unwrap().insert(
                 agent,

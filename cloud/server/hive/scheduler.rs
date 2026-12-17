@@ -696,10 +696,13 @@ impl Hive {
         let ts = now();
         if self.db.get("select 1 from nodes where kind in ('browser','mac','windows','phone') and seen>=? limit 1", args!(ts - 600_000)).is_none() { return None; }
         let last = cfg["last_run_at"].as_i64().unwrap_or(0);
-        let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(4, 168) * 3_600_000;
+        let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(1, 168) * 3_600_000;
+        let cooldown_ms = cfg["cooldown_mins"].as_i64().unwrap_or(20).clamp(10, 1440) * 60_000;
         let elapsed = ts.saturating_sub(last);
         let gaps = self.db.all("select id, scope, json_extract(data_json,'$.summary') as summary from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' order by id desc limit 5", &[]);
-        if elapsed < interval_ms && (gaps.is_empty() || elapsed < 4 * 3_600_000) { return None; }
+        let fresh_act = self.db.get("select 1 from objects where kind in ('note','hive_event') and updated>? limit 1", args!(last)).is_some()
+            || self.db.get("select 1 from tasks where status='done' and updated>? limit 1", args!(last)).is_some();
+        if elapsed < interval_ms && ((gaps.is_empty() && !fresh_act) || elapsed < cooldown_ms) { return None; }
         let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
         let started = self.start_direct_session(&json!({
             "title": "Index My Life (Delta Sync)", "node": "continuous",

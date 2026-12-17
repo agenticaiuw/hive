@@ -358,7 +358,9 @@ struct MessageView: View, Equatable {
     let quoteText: (String) -> Void
     static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e && a.source == b.source }
     var body: some View {
-        if ["session input", "model input"].contains(e.who) {
+        if e.who == "influence" {
+            InfluenceDisclosureView(raw: e.text)
+        } else if ["session input", "model input"].contains(e.who) {
             DisclosureGroup(e.who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input") {
                 Text(e.text).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(inter(13)).foregroundStyle(Ink.muted)
@@ -406,6 +408,47 @@ struct MessageView: View, Equatable {
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct InfluenceDisclosureView: View {
+    let raw: String
+    @State private var open = false
+    private struct Item: Identifiable { let id: String; let refId: Int; let kind, def, changed: String }
+    private var items: [Item] {
+        guard let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let arr = o["items"] as? [[String: Any]] else { return [] }
+        return arr.enumerated().map { i, x in
+            Item(id: "\(i)-\(x["id"] ?? 0)", refId: (x["id"] as? NSNumber)?.intValue ?? 0, kind: (x["kind"] as? String) ?? "rule", def: (x["default_action"] as? String) ?? "", changed: (x["changed_to"] as? String) ?? "")
+        }.filter { !$0.def.isEmpty || !$0.changed.isEmpty }
+    }
+    var body: some View {
+        let list = items
+        if !list.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Button { open.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 10)).foregroundStyle(Ink.honey)
+                        Text("Adjusted by \(list.count) \(list.count == 1 ? "rule/memory" : "rules & memories")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(open ? 90 : 0))
+                    }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain())
+                if open {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(list) { it in
+                            HStack(alignment: .top, spacing: 8) {
+                                Tag(text: it.kind == "memory" ? "M\(it.refId)" : "R\(it.refId)", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if !it.def.isEmpty { Text("Would have: \(it.def)").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                                    if !it.changed.isEmpty { Text("Changed to: \(it.changed)").font(inter(12)).foregroundStyle(Ink.text) }
+                                }
+                                Spacer(minLength: 4)
+                                if it.kind != "memory" && it.refId > 0 { Button("Not useful") { IdeStore.shared.overrideRule(it.refId) }.buttonStyle(Pill()).fixedSize() }
+                            }
+                        }
+                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                }
+            }
         }
     }
 }

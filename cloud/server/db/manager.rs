@@ -18,10 +18,11 @@ pub fn index_life_config(hive: &Hive) -> Value {
     let cur = hive.db.get("select data_json from objects where kind='index_life_config' and status!='deleted' order by id desc limit 1", &[])
         .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
     json!({
-        "enabled": cur["enabled"].as_bool().unwrap_or(false),
+        "enabled": cur["enabled"].as_bool().unwrap_or(true),
         "exclude": cur["exclude"].as_array().cloned().unwrap_or_default(),
         "provider": s(&cur["provider"]), "model": s(&cur["model"]), "effort": s(&cur["effort"]),
-        "interval_hours": cur["interval_hours"].as_i64().unwrap_or(24).clamp(4, 168),
+        "interval_hours": cur["interval_hours"].as_i64().unwrap_or(24).clamp(1, 168),
+        "cooldown_mins": cur["cooldown_mins"].as_i64().unwrap_or(20).clamp(10, 1440),
         "last_run_at": cur["last_run_at"].as_i64().unwrap_or(0),
     })
 }
@@ -104,9 +105,14 @@ pub fn always_on_agents(hive: &Hive) -> Value {
     let il = index_life_config(hive);
     let pending = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'");
     let gaps = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap'");
+    let active_idx = hive.db.get("select t.id, coalesce(t.progress,'') as p from tasks t join requests r on r.id=t.request_id where t.status in ('open','working') and coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' order by t.updated desc limit 1", &[]);
+    let cm_run = s(&ms["status"]) == "running";
+    let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(ref r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["p"]), 90)) }
+        else if il["enabled"] == true { ("watching", "Live · Watching", 0, String::new()) }
+        else { ("paused", "Paused", 0, String::new()) };
     json!([
-        {"id":"consolidation_manager","name":"Consolidation Manager","status":if s(&ms["status"]).is_empty() { "idle".into() } else { s(&ms["status"]) },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"last_summary":ms["last_summary"],"history":ms["history"].as_array().cloned().unwrap_or_default()},
-        {"id":"continuous_indexer","name":"Index My Life (Continuous)","status":if il["enabled"] == true { "active" } else { "paused" },"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"interval_hours":il["interval_hours"].as_i64().unwrap_or(24),"open_gaps":gaps}
+        {"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run { "consolidating" } else { "watching" },"status_label":if cm_run { "Consolidating…" } else { "Live · Watching" },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"last_summary":ms["last_summary"],"history":ms["history"].as_array().cloned().unwrap_or_default()},
+        {"id":"continuous_indexer","name":"Index My Life (Continuous)","status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gaps}
     ])
 }
 
