@@ -362,7 +362,7 @@ impl Hive {
                     }
                 }
                 let raw = if v.is_string() { s(&v) } else { s(&v["text"]) };
-                let text = if raw.chars().count() <= 6_000 {
+                let mut text = if raw.chars().count() <= 6_000 {
                     raw
                 } else {
                     let path = self.save_file(&format!("{name}-output.txt"), raw.as_bytes(), "tool");
@@ -373,6 +373,12 @@ impl Hive {
                         path.display()
                     )
                 };
+                if agent > 0 && task > 0 && name != "ui" {
+                    let n = { let mut g = self.evidence.lock().unwrap(); let e = g.entry(agent).or_default(); e.calls_since_view += 1; e.calls_since_view };
+                    if n % 25 == 0 {
+                        text.push_str("\n[Hive: 25 tool calls since your last Workspace refresh — call ui(action=\"task_view\") soon so the owner sees live progress, browser/app sources touched, and updated counts.]");
+                    }
+                }
                 rec("completed", &text);
                 (true, text, images)
             }
@@ -556,7 +562,10 @@ impl Hive {
                 let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
                 let out = self.run_ui_tool(a, target_tid)?;
                 if matches!(s(&a["action"]).trim(), "task_view" | "use_interface") {
-                    self.evidence.lock().unwrap().entry(agent).or_default().workspace_updated = true;
+                    let mut g = self.evidence.lock().unwrap();
+                    let ev = g.entry(agent).or_default();
+                    ev.workspace_updated = true;
+                    ev.calls_since_view = 0;
                 }
                 return Ok(json!(out));
             }

@@ -28,6 +28,7 @@ pub(super) struct TurnEvidence {
     pub(super) verifier_done: bool,
     pub(super) workspace_nudged: bool,
     pub(super) workspace_updated: bool,
+    pub(super) calls_since_view: u32,
     pub(super) base_head: Option<String>,
 }
 

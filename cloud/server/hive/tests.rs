@@ -965,4 +965,10 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.db.run("update tasks set agent_id=? where id=?", args!(c_aid, c_tid));
     assert!(hive.finish(c_aid, c_tid, &json!({"done":true,"outcome":"Indexed 42 recurring defaults"})));
     assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(p_tid)).iter().any(|r| s(&r["text"]).contains("Indexed 42 recurring defaults")));
+    // Mid-turn Workspace freshness reminder triggers every 25 tool calls and resets after ui(action='task_view').
+    hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
+    let (_, msg25, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
+    assert!(msg25.contains("25 tool calls since your last Workspace refresh"));
+    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<div class='hive-kpis'><button>ok</button></div><svg></svg>"}), p_aid, p_tid);
+    assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
 }
