@@ -19,9 +19,9 @@ create table if not exists nodes(id text primary key, kind text, name text, disp
 create table if not exists calls(id integer primary key, node text, tool text, args text, status text default 'queued', result text, agent_id integer, at integer);
 create table if not exists tokens(hash text primary key, node text, node_id text default '', at integer);
 create table if not exists memory(id integer primary key, tier text not null, key text default '', title text default '', value text default '', meta text default '{}', uses integer default 0, fails integer default 0, verified_at integer default 0, updated integer default 0);
-create virtual table if not exists memory_fts using fts5(tier, ref_id unindexed, key_or_host, body, tokenize='porter unicode61');
+create virtual table if not exists memory_fts using fts5(tier unindexed, ref_id unindexed, key_or_host, body, tokenize='porter unicode61');
 create table if not exists objects(id integer primary key, kind text not null, scope text not null default '', status text not null default 'open', title text not null default '', when_json text not null default '', check_cmd text not null default '', data_json text not null default '{}', view_html text not null default '', created integer not null, updated integer not null);
-create virtual table if not exists objects_fts using fts5(kind, ref_id unindexed, scope, title, body, tokenize='porter unicode61');
+create virtual table if not exists objects_fts using fts5(kind unindexed, ref_id unindexed, scope, title, body, tokenize='porter unicode61');
 create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
@@ -135,8 +135,17 @@ impl Db {
             "update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0",
         )
         .expect("repair message authors");
+        let needs_fts_mig = c.query_row("select sql from sqlite_master where type='table' and name='memory_fts'", [], |r| r.get::<_, String>(0)).ok().is_some_and(|s| !s.to_ascii_lowercase().contains("tier unindexed"));
+        if needs_fts_mig {
+            c.execute_batch("drop table if exists memory_fts; drop table if exists objects_fts; create virtual table memory_fts using fts5(tier unindexed, ref_id unindexed, key_or_host, body, tokenize='porter unicode61'); create virtual table objects_fts using fts5(kind unindexed, ref_id unindexed, scope, title, body, tokenize='porter unicode61');").ok();
+        }
         let db = Db(Mutex::new(c), AtomicU64::new(0));
         crate::memory::sync_fts(&db);
+        if needs_fts_mig {
+            for r in db.all("select id, kind, scope, title, data_json from objects where status not in ('deleted','archived')", &[]) {
+                db.run("insert into objects_fts(kind, ref_id, scope, title, body) values(?,?,?,?,?)", args!(r["kind"].clone(), r["id"].to_string(), r["scope"].clone(), r["title"].clone(), r["data_json"].clone()));
+            }
+        }
         let _ = crate::memory::backfill_origins(&db);
         db
     }

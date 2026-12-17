@@ -270,21 +270,6 @@ extension IdeStore {
             } else if usageCache[key] == nil { usageCache[key] = [] }
         }
     }
-    func runConsolidation() {
-        guard !runningConsolidation else { return }; runningConsolidation = true
-        Task {
-            defer { runningConsolidation = false }
-            let ok = await api("POST", "/api/knowledge/consolidate", body: [:], timeout: 120) != nil
-            flash(ok ? "Consolidation complete" : "Consolidation failed")
-            refreshState()
-        }
-    }
-    func resolveDecision(_ id: Int, choice: String) {
-        Task { _ = await api("POST", "/api/knowledge/resolve", body: ["id": id, "choice": choice]); flash("Decision resolved"); refreshState() }
-    }
-    func restoreArchived(_ kind: String, id: Int) {
-        Task { _ = await api("POST", "/api/knowledge/restore", body: ["kind": kind, "id": id]); flash("Restored"); refreshState() }
-    }
     func answerClarification(task: Int, option: ClarifyOption) {
         Task {
             _ = await api("POST", "/api/tasks/\(task)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail])
@@ -536,6 +521,7 @@ extension IdeStore {
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
     func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
         if type == "openNative", let target = body["target"] as? String {
+            if target.hasPrefix("hive://task/"), let tid = Int(target.dropFirst("hive://task/".count)), tid > 0 { open(task: tid); return }
             if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
@@ -556,8 +542,6 @@ extension IdeStore {
         Task { _ = await api("POST", "/api/tasks/\(task)/\(type == "state" ? "state" : "action")", body: body) }
     }
     func deleteApp(_ slug: String) { apps.removeAll { $0.slug == slug }; Task { _ = await api("DELETE", "/api/apps/\(slug)"); refreshState() } }
-    func deleteObject(_ id: Int) { objects.removeAll { $0.id == id }; notes.removeAll { $0.id == id }; Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() } }
-    func openObjectView(_ id: Int) { if let url = URL(string: "http://127.0.0.1:8791/api/objects/\(id)/view") { NSWorkspace.shared.open(url) } }
     func enableSafariExtension() {
         Task {
             if let appex = Bundle.main.builtInPlugInsURL?.appendingPathComponent("Safari.appex").path, FileManager.default.fileExists(atPath: appex) {

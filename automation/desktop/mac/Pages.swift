@@ -2,30 +2,77 @@ import AppKit
 import Foundation
 import SwiftUI
 // MARK: - Pages
-private struct UsageHistoryDrawer: View {
+private struct RuleUsageSheet: View {
     @ObservedObject var s: IdeStore
-    let kind: String; let id: Int
+    let rule: RuleItem; let close: () -> Void
     var body: some View {
-        let key = "\(kind):\(id)", loading = s.usageLoading.contains(key), events = s.usageCache[key] ?? []
-        VStack(alignment: .leading, spacing: 6) {
-            if loading && events.isEmpty { Text("Loading usage history…").font(inter(11.5)).foregroundStyle(Ink.faint) }
-            else if events.isEmpty { Text("No detailed usage context recorded yet.").font(inter(11.5)).foregroundStyle(Ink.faint) }
+        let key = "rule:\(rule.id)", loading = s.usageLoading.contains(key), events = s.usageCache[key] ?? []
+        let exp = max(rule.exposures, rule.hits)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("R\(rule.id)").font(mono(12)).foregroundStyle(Ink.faint)
+                Tag(text: IdeStore.scopeName(rule.scope)).fixedSize()
+                Tag(text: "\(rule.acks) ack\(rule.acks == 1 ? "" : "s") · \(exp) shown", color: rule.acks > 0 ? Ink.good : Ink.muted, fill: rule.acks > 0 ? Ink.goodBg : Ink.hover).fixedSize()
+                if rule.fails > 0 { Tag(text: "\(rule.fails) fail\(rule.fails == 1 ? "" : "s")", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
+                Spacer()
+                RuleNotUsefulButton { s.overrideRule(rule.id) }
+                Button("Done", action: close).buttonStyle(Pill())
+            }
+            Text(rule.text).font(inter(13.5)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Hair()
+            if loading && events.isEmpty { HStack(spacing: 8) { Spinner(); Text("Loading usage history…").font(inter(12.5)).foregroundStyle(Ink.faint) } }
+            else if events.isEmpty { Text("No detailed usage context recorded yet.").font(inter(12.5)).foregroundStyle(Ink.faint) }
             else {
-                ForEach(events.prefix(12)) { ev in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        let ok = ev.kind == "ack" || ev.kind == "check" || ev.kind == "influence", bad = ev.kind == "fail"
-                        Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text([ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle, ev.trigger, ev.at > 0 ? IdeStore.ago(s.now, ev.at) : ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                            if !ev.defaultAction.isEmpty || !ev.changedTo.isEmpty { Text("Would have: \(ev.defaultAction) → \(ev.changedTo)").font(inter(11.5)).foregroundStyle(Ink.honey).lineLimit(2) }
-                            else if !ev.note.isEmpty { Text(ev.note).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(events.prefix(40)) { ev in
+                            HStack(alignment: .top, spacing: 8) {
+                                let ok = ev.kind == "ack" || ev.kind == "check" || ev.kind == "influence", bad = ev.kind == "fail"
+                                Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text([ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle, ev.trigger, ev.at > 0 ? IdeStore.ago(s.now, ev.at) : ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12.5, .medium)).foregroundStyle(Ink.text)
+                                    if !ev.defaultAction.isEmpty || !ev.changedTo.isEmpty {
+                                        Text("Would have: \(ev.defaultAction) → Changed to: \(ev.changedTo)").font(inter(12)).foregroundStyle(Ink.honey).fixedSize(horizontal: false, vertical: true)
+                                    } else if !ev.note.isEmpty {
+                                        Text(ev.note).font(inter(12)).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if ev.taskId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
+                            }.padding(9).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
                         }
-                        Spacer(minLength: 4)
-                        if ev.taskId > 0 { Button("Open ›") { s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
                     }
                 }
             }
-        }.padding(9).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+        }.padding(18).frame(width: 560, height: 480).background(Ink.bg)
+    }
+}
+
+private struct DelegatedActionSheet: View {
+    @ObservedObject var s: IdeStore
+    @State var target = "X"
+    @State var when = ""
+    @State var draft: String
+    let close: () -> Void
+    private let targets = ["X", "LinkedIn", "Instagram", "Email", "Custom"]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack { Text("Schedule / Post via Cloud VM").font(inter(15, .semibold)); Spacer(); Button("Close", action: close).buttonStyle(Pill()) }
+            Text("Runs write-only on your Cloud VM so local site blockers stay locked.").font(inter(12)).foregroundStyle(Ink.faint)
+            HStack(spacing: 6) {
+                ForEach(targets, id: \.self) { t in
+                    Button(t) { target = t }.buttonStyle(Pill(primary: target == t))
+                }
+            }
+            Field(prompt: "When (blank = now, or e.g. +2h, tomorrow 9am, 2026-12-17T14:00)", text: $when) {}
+            TextEditor(text: $draft).font(inter(13.5)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
+                .padding(8).frame(height: 120).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
+            HStack {
+                Spacer()
+                Button("Queue on Cloud VM") { s.scheduleDelegatedAction(target: target, when: when, draft: draft); close() }
+                    .buttonStyle(Pill(primary: true)).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(18).frame(width: 500).background(Ink.bg)
     }
 }
 
@@ -46,7 +93,12 @@ struct RulesPage: View {
     @State private var selectedScope: String? = nil
     @State private var query = ""
     @State private var expandedRefs: Set<Int> = []
-    @State private var expandedUsage: Set<Int> = []
+    @State private var sortBy = "default"
+    @State private var inspectedRule: RuleItem? = nil
+    private static let sortModes: [(id: String, label: String)] = [
+        ("default", "Default"), ("shown", "Most shown"), ("acked", "Most acked"),
+        ("noise", "0-ack noise"), ("unused", "Unused"), ("failed", "Failed"), ("newest", "Newest")
+    ]
 
     init(s: IdeStore) {
         self.s = s; _query = State(initialValue: s.searchResult)
@@ -60,7 +112,7 @@ struct RulesPage: View {
         guard let sc = selectedScope, scopeSummary.contains(where: { $0.scope == sc }) else { return nil }
         return sc
     }
-    private var groups: [(scope: String, rules: [RuleItem])] { Self.organize(activeRules, scope: effectiveScope, query: query) }
+    private var groups: [(scope: String, rules: [RuleItem])] { Self.organize(activeRules, scope: effectiveScope, query: query, sortBy: sortBy) }
     private var addPrompt: String {
         guard let sc = effectiveScope, !sc.isEmpty else { return "Something Hive should always do" }
         return "Add a rule for \(IdeStore.scopeName(sc))"
@@ -74,7 +126,7 @@ struct RulesPage: View {
         }
     }
 
-    static func organize(_ rules: [RuleItem], scope: String?, query: String) -> [(scope: String, rules: [RuleItem])] {
+    static func organize(_ rules: [RuleItem], scope: String?, query: String, sortBy: String = "default") -> [(scope: String, rules: [RuleItem])] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = rules.filter { r in
             if let sc = scope, IdeStore.rootScope(r.scope) != sc && r.scope != sc { return false }
@@ -85,8 +137,26 @@ struct RulesPage: View {
                 || "r\(r.id)".contains(q)
                 || r.codeRefs.contains { $0.label.lowercased().contains(q) }
         }
+        let sortList: ([RuleItem]) -> [RuleItem] = { items in
+            items.sorted { a, b in
+                let (ea, eb) = (max(a.exposures, a.hits), max(b.exposures, b.hits))
+                switch sortBy {
+                case "shown": return ea != eb ? ea > eb : a.acks > b.acks
+                case "acked": return a.acks != b.acks ? a.acks > b.acks : ea > eb
+                case "noise":
+                    let (na, nb) = (a.acks == 0 && !a.isGuardrail ? ea : -1, b.acks == 0 && !b.isGuardrail ? eb : -1)
+                    return na != nb ? na > nb : a.overrides > b.overrides
+                case "unused":
+                    let (ua, ub) = (ea == 0 && a.acks == 0 ? 1 : 0, eb == 0 && b.acks == 0 ? 1 : 0)
+                    return ua != ub ? ua > ub : a.id > b.id
+                case "failed": return a.fails != b.fails ? a.fails > b.fails : a.overrides > b.overrides
+                case "newest": return a.id > b.id
+                default: return a.id < b.id
+                }
+            }
+        }
         let rootCounts = Dictionary(grouping: filtered, by: { IdeStore.rootScope($0.scope) }).mapValues(\.count)
-        return Dictionary(grouping: filtered, by: \.scope).map { ($0.key, $0.value) }.sorted { a, b in
+        return Dictionary(grouping: filtered, by: \.scope).map { ($0.key, sortList($0.value)) }.sorted { a, b in
             if a.0.isEmpty != b.0.isEmpty { return a.0.isEmpty }
             let (ra, rb) = (IdeStore.rootScope(a.0), IdeStore.rootScope(b.0))
             if ra != rb {
@@ -135,16 +205,18 @@ struct RulesPage: View {
             Tag(text: "guardrail", color: Ink.muted, fill: Ink.hover).fixedSize()
                 .help("Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias")
         }
-        let usageOpen = expandedUsage.contains(r.id)
+        let usageOpen = inspectedRule?.id == r.id
         if r.acks > 0 || exp > 0 {
             let lbl = r.acks > 0 ? "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown" : "0 acks · \(exp) shown"
             let fg = r.acks > 0 ? Ink.muted : (r.unusedNoise ? Ink.honey : Ink.faint), bg = usageOpen ? Ink.on : (r.acks == 0 && r.unusedNoise ? Ink.honeyBg : Ink.hover)
-            Button { if usageOpen { expandedUsage.remove(r.id) } else { expandedUsage.insert(r.id); s.loadUsage(kind: "rule", id: r.id) } } label: {
-                Tag(text: lbl + (usageOpen ? " ▴" : " ▾"), color: usageOpen ? Ink.text : fg, fill: bg).fixedSize()
+            Button { inspectedRule = r; s.loadUsage(kind: "rule", id: r.id) } label: {
+                Tag(text: lbl + " ›", color: usageOpen ? Ink.text : fg, fill: bg).fixedSize()
             }.buttonStyle(HandPlain()).help("Inspect sessions where this rule was shown or acknowledged")
         } else if !r.isExtension && !hasCheck && r.fails == 0 {
-            Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint).padding(.horizontal, 7).padding(.vertical, 2)
-                .overlay(Capsule().strokeBorder(Ink.line)).fixedSize().help("No recorded rule exposures or acknowledgments yet")
+            Button { inspectedRule = r; s.loadUsage(kind: "rule", id: r.id) } label: {
+                Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint).padding(.horizontal, 7).padding(.vertical, 2)
+                    .overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
+            }.buttonStyle(HandPlain()).help("No recorded rule exposures or acknowledgments yet")
         }
         if r.fails > 0 {
             Tag(text: "\(r.fails) fail\(r.fails == 1 ? "" : "s")", color: Ink.alert, fill: Ink.alertBg).fixedSize().help("Failed \(r.fails) time\(r.fails == 1 ? "" : "s")")
@@ -188,7 +260,6 @@ struct RulesPage: View {
                     }
                 }.padding(.top, 2)
             }
-            if expandedUsage.contains(r.id) { UsageHistoryDrawer(s: s, kind: "rule", id: r.id).padding(.top, 2) }
         }
         .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
@@ -223,6 +294,13 @@ struct RulesPage: View {
                     }.padding(.vertical, 2)
                 }.padding(.bottom, 6)
             }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Self.sortModes, id: \.id) { m in
+                        filterPill(m.label, count: 0, active: sortBy == m.id) { sortBy = m.id }
+                    }
+                }.padding(.vertical, 2)
+            }.padding(.bottom, 6)
             if groups.isEmpty {
                 Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet."))
                     .font(inter(13.5)).foregroundStyle(Ink.faint).padding(.top, 18)
@@ -234,6 +312,7 @@ struct RulesPage: View {
                 }.padding(.bottom, 6)
             }
         }
+        .sheet(item: $inspectedRule) { r in RuleUsageSheet(s: s, rule: r) { inspectedRule = nil } }
     }
 }
 
@@ -242,6 +321,8 @@ struct HomeView: View {
     @ObservedObject var s: IdeStore
     @State private var filter = ""
     @State private var armedDelete: Int? = nil
+    @State private var showSchedule = false
+    private var topOpportunity: ObjectItem? { s.objects.first { $0.kind == "opportunity" && $0.status == "open" } }
 
     private var activeNote: ObjectItem? { s.selectedNoteId.flatMap { id in s.notes.first { $0.id == id } } }
     private var visibleNotes: [ObjectItem] {
@@ -280,7 +361,7 @@ struct HomeView: View {
                                 Button { s.openNoteEditor(n.id) } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(firstLine(n.text, fallback: "Untitled")).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
-                                        Text(IdeStore.ago(s.now, n.updated)).font(inter(11)).foregroundStyle(Ink.faint)
+                                        Text(IdeStore.ago(s.now, n.updated) + (n.status == "handed" ? " · Handed" : "")).font(inter(11)).foregroundStyle(n.status == "handed" ? Ink.honey : Ink.faint)
                                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }.buttonStyle(HandPlain())
                                 if on || armedDelete == n.id {
@@ -311,6 +392,7 @@ struct HomeView: View {
                         }.buttonStyle(HandPlain()).help("Grant Calendar & Reminders access for Reflect nudges")
                     }
                     if !s.notes.isEmpty {
+                        Button { s.planWeekFromNotes() } label: { Text("Plan Week").font(inter(12)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).help("Turn open notes and goals into Apple Calendar blocks and Reminders")
                         Button { s.reflectOnNotes() } label: {
                             HStack(spacing: 5) {
                                 if s.reflecting { Spinner() }
@@ -318,6 +400,7 @@ struct HomeView: View {
                             }.foregroundStyle(s.reflecting ? Ink.honey : Ink.muted)
                         }.buttonStyle(HandPlain()).disabled(s.reflecting).help("Review your notes, calendar & sleep rhythm to suggest 1-tap next actions")
                     }
+                    Button { showSchedule = true } label: { Text("Schedule / Post").font(inter(12)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).help("Queue a write-only post or action on Cloud VM")
                     if let n = activeNote, n.status == "handed" {
                         Button { s.openNote(n) } label: { Text(n.taskId > 0 ? "Agent #\(n.taskId) ›" : "Handed ›").font(inter(12)).foregroundStyle(Ink.link) }.buttonStyle(HandPlain())
                     } else if !s.idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -352,6 +435,18 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
                     Hair()
+                } else if let opp = topOpportunity {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(opp.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            if !opp.summary.isEmpty { Text(opp.summary).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
+                        }
+                        Spacer(minLength: 6)
+                        Button("Apply / Schedule") { s.actOnOpportunity(opp, mode: "execute") }.buttonStyle(Pill(primary: true))
+                        Button("Skip") { s.actOnOpportunity(opp, mode: "dismiss") }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
+                    Hair()
                 }
                 VoiceStatus(target: .idea).padding(.horizontal, 24)
                 TextEditor(text: $s.idea)
@@ -368,6 +463,7 @@ struct HomeView: View {
         .onChange(of: s.notes.count) { _, _ in
             if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
         }
+        .sheet(isPresented: $showSchedule) { DelegatedActionSheet(s: s, draft: s.idea) { showSchedule = false } }
     }
 }
 
@@ -375,12 +471,14 @@ struct HomeView: View {
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
+    @State private var showSchedule = false
     var body: some View {
         let sessions = s.sessions, needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Start a new agent")
+                    Button("Schedule / Post") { showSchedule = true }.buttonStyle(Pill()).help("Queue a write-only post or action on Cloud VM")
                 }.padding(.horizontal, 4)
                 if !s.approvals.isEmpty || !needs.isEmpty {
                     SectionLabel(text: "Needs You")
@@ -423,6 +521,7 @@ struct AgentsPage: View {
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
+        .sheet(isPresented: $showSchedule) { DelegatedActionSheet(s: s, draft: "") { showSchedule = false } }
     }
 
     @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession]) -> some View {

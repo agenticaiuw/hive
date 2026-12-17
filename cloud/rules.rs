@@ -175,97 +175,81 @@ pub fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str)
 
 pub fn match_jit_rules<'a>(rows: &'a [Value], target_path: &str, tool_name: &str, cmd: &str, domain: &str) -> Vec<&'a Value> {
     let (cmd_low, dom_low) = (cmd.trim().to_ascii_lowercase(), domain.trim().trim_start_matches("www.").to_ascii_lowercase());
-    rows.iter().filter(|r| {
-        if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() { return false; }
-        if !crate::str_val(&r["check_cmd"]).trim().is_empty() { return false; }
-        let Some(obj) = rule_when_obj(r) else { return false };
+    let segs: Vec<&str> = cmd_low.split([';', '\n', '&', '|']).map(str::trim_start).filter(|s| !s.is_empty()).collect();
+    let mut hits: Vec<(usize, i64, i64, &'a Value)> = rows.iter().filter_map(|r| {
+        if r["noisy"].as_bool() == Some(true) || (!r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty()) || !crate::str_val(&r["check_cmd"]).trim().is_empty() { return None; }
+        let obj = rule_when_obj(r)?;
         let get = |k: &str| obj.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "*");
         let (pg, tg, cp, dm) = (get("path_glob"), get("tool_glob"), get("cmd_prefix"), get("domain"));
         let has_ev = obj.get("event").and_then(Value::as_str).is_some_and(|ev| ev.split('|').any(|e| norm_event_eq(e, "before_edit")));
-        if pg.is_none() && tg.is_none() && cp.is_none() && dm.is_none() && !has_ev { return false; }
-        if let Some(g) = pg { if target_path.is_empty() || !glob_matches(g, target_path) { return false; } }
-        if let Some(g) = tg { if tool_name.is_empty() || !glob_matches(g, tool_name) { return false; } }
-        if let Some(p) = cp { if cmd_low.is_empty() || !p.split('|').any(|pre| !pre.trim().is_empty() && cmd_low.contains(&pre.trim().to_ascii_lowercase())) { return false; } }
-        if let Some(d) = dm { if dom_low.is_empty() || !d.split('|').any(|h| { let h = h.trim().trim_start_matches("www.").to_ascii_lowercase(); !h.is_empty() && (dom_low == h || dom_low.ends_with(&format!(".{h}"))) }) { return false; } }
-        true
-    }).take(4).collect()
+        let preds = usize::from(pg.is_some()) + usize::from(tg.is_some()) + usize::from(cp.is_some()) + usize::from(dm.is_some());
+        if preds == 0 && !has_ev { return None; }
+        if let Some(g) = pg { if target_path.is_empty() || !glob_matches(g, target_path) { return None; } }
+        if let Some(g) = tg { if tool_name.is_empty() || !glob_matches(g, tool_name) { return None; } }
+        if let Some(p) = cp { if segs.is_empty() || !p.split('|').any(|pre| { let pl = pre.trim().to_ascii_lowercase(); !pl.is_empty() && segs.iter().any(|s| s.starts_with(&pl)) }) { return None; } }
+        if let Some(d) = dm { if dom_low.is_empty() || !d.split('|').any(|h| { let h = h.trim().trim_start_matches("www.").to_ascii_lowercase(); !h.is_empty() && (dom_low == h || dom_low.ends_with(&format!(".{h}"))) }) { return None; } }
+        Some((preds, (r["utility"].as_f64().unwrap_or(0.2) * 1000.0) as i64, r["id"].as_i64().unwrap_or(0), r))
+    }).collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    hits.into_iter().take(3).map(|x| x.3).collect()
 }
 
 pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prompt: &str, full: bool, max_chars: usize) -> (String, Vec<i64>) {
-    const STOP: &[&str] = &[
-        "about", "after", "again", "agent", "agents", "also", "always", "another", "back", "because", "been", "before",
-        "being", "better", "build", "built", "change", "check", "code", "codebase", "could", "create", "current", "data",
-        "delete", "doing", "done", "dont", "edit", "even", "every", "everything", "file", "files", "first", "from",
-        "good", "have", "help", "here", "hive", "into", "issue", "just", "keep", "know", "like", "lines", "list",
-        "local", "look", "make", "many", "maybe", "more", "most", "much", "must", "need", "needs", "never", "next",
-        "only", "open", "other", "over", "owner", "page", "part", "please", "point", "problem", "project", "prompt",
-        "prompts", "really", "remember", "remove", "right", "rule", "rules", "running", "same", "save", "saved",
-        "send", "session", "should", "show", "since", "some", "something", "start", "still", "stop", "sure", "system",
-        "take", "task", "tasks", "tell", "than", "that", "their", "them", "then", "there", "these", "they", "thing",
-        "things", "think", "this", "those", "time", "today", "tool", "tools", "turn", "update", "used", "user", "using",
-        "very", "want", "well", "were", "what", "when", "where", "which", "while", "will", "with", "work", "working",
-        "would", "write", "your",
-    ];
     let prompt_low = prompt.to_ascii_lowercase();
     let prose: Vec<&Value> = rows.iter().filter(|x| {
         (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
             && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
-            && x["noisy"].as_bool() != Some(true)
-            && !is_jit_rule(x)
+            && x["noisy"].as_bool() != Some(true) && x["unused_noise"].as_bool() != Some(true) && !is_jit_rule(x)
     }).collect();
     let jit_hidden = rows.iter().filter(|x| {
-        (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty))
-            && x["check_cmd"].as_str().unwrap_or("").trim().is_empty()
-            && is_jit_rule(x)
+        (x["code"].is_null() || x["code"].as_str().is_some_and(str::is_empty)) && x["check_cmd"].as_str().unwrap_or("").trim().is_empty() && is_jit_rule(x)
     }).count();
-    let fmt = |r: &Value| {
-        let sc = r["scope"].as_str().unwrap_or("").trim();
-        if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) }
-    };
+    let fmt = |r: &Value| { let sc = r["scope"].as_str().unwrap_or("").trim(); if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) } };
     let rid = |r: &Value| r["id"].as_i64().unwrap_or(0);
     if !full {
-        let pwords: Vec<String> = words_of(&prompt_low).into_iter().filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str())).collect();
-        let rule_words: Vec<(&Value, Vec<String>)> = prose.iter().copied()
-            .filter(|r| when_matches(r, event, target_path, &prompt_low))
-            .map(|r| {
-                let hay = format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""));
-                let ws: Vec<String> = words_of(&hay).into_iter().filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str())).collect();
-                (r, ws)
-            }).collect();
-        let mut hits: Vec<(usize, i64, &Value)> = Vec::new();
-        for (r, rws) in &rule_words {
+        let mut pwords: Vec<String> = words_of(&prompt_low).into_iter().filter(|w| w.len() >= 3).collect();
+        pwords.sort(); pwords.dedup();
+        let rule_docs: Vec<(&Value, Vec<String>)> = prose.iter().copied().filter(|r| when_matches(r, event, target_path, &prompt_low)).map(|r| {
+            let mut ws: Vec<String> = words_of(&format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))).into_iter().filter(|w| w.len() >= 3).collect();
+            ws.sort(); ws.dedup(); (r, ws)
+        }).collect();
+        let n_docs = (rule_docs.len().max(4)) as f64;
+        let idf = |t: &str| -> f64 { let df = rule_docs.iter().filter(|(_, ws)| ws.iter().any(|w| w == t)).count() as f64; (1.0 + (n_docs - df + 0.5).max(0.5) / (df + 0.5)).ln() };
+        let mut q_idfs: Vec<f64> = pwords.iter().map(|w| idf(w)).collect();
+        q_idfs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let cm: f64 = q_idfs.iter().take(6).sum::<f64>().max(1.0);
+        let mut hits: Vec<(i64, i64, &Value)> = Vec::new();
+        for (r, rws) in &rule_docs {
             let explicit_kw = rule_when_obj(r).and_then(|o| o.get("keywords").and_then(Value::as_array).cloned()).is_some_and(|a| !a.is_empty());
-            if explicit_kw {
-                hits.push((100, rid(r), *r));
-                continue;
-            }
-            let mut matched: Vec<&str> = Vec::new();
-            for pw in &pwords {
-                if !matched.contains(&pw.as_str()) && rws.iter().any(|rw| rw == pw || (pw.len() >= 6 && rw.len() >= 6 && (rw.starts_with(pw.as_str()) || pw.starts_with(rw.as_str())))) {
-                    matched.push(pw.as_str());
-                }
-            }
-            let rare_single = matched.len() == 1 && matched[0].len() >= 6 && rule_words.iter().filter(|(_, ws)| ws.iter().any(|w| w == matched[0])).count() <= 2;
-            if matched.len() >= 2 || rare_single {
-                hits.push((matched.len() * 10 + usize::from(rare_single), rid(r), *r));
+            if explicit_kw { hits.push((10_000, rid(r), *r)); continue; }
+            let mut score = 0.0f64; let mut m_cnt = 0usize;
+            for pw in &pwords { if rws.iter().any(|rw| rw == pw) { score += idf(pw); m_cnt += 1; } }
+            let rel = ((score / cm).min(1.0) * (score / (score + 4.5))).sqrt();
+            if m_cnt >= 2 && rel >= 0.45 {
+                let u = r["utility"].as_f64().unwrap_or(0.2);
+                hits.push((((rel * (1.0 + 0.3 * (u - 0.2))) * 1000.0) as i64, rid(r), *r));
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let cap = max_chars.min(450);
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let cap = max_chars.min(360);
         let (mut lines, mut ids, mut used) = (Vec::new(), Vec::new(), 0usize);
         for (_, id, r) in hits.into_iter().take(2) {
             let line = fmt(r);
             if used + line.len() + 1 > cap && !lines.is_empty() { break; }
-            used += line.len() + 1;
-            if id > 0 { ids.push(id); }
-            lines.push(line);
+            used += line.len() + 1; if id > 0 { ids.push(id); } lines.push(line);
         }
         return (lines.join("\n"), ids);
     }
     let standing: Vec<&Value> = prose.into_iter().filter(|r| when_matches(r, event, target_path, &prompt_low)).collect();
+    let sc_rank = |sc: &str| ["site:", "app:", "folder:", "project:", "node:"].iter().position(|p| sc.trim().starts_with(p)).unwrap_or(5);
+    let rank_key = |r: &Value| {
+        let g = i64::from(r["enforcement_mode"].as_str() == Some("negative_guardrail"));
+        let u = (r["utility"].as_f64().unwrap_or(0.2) * 1000.0) as i64;
+        (sc_rank(r["scope"].as_str().unwrap_or("")), std::cmp::Reverse(g), std::cmp::Reverse(u), std::cmp::Reverse(rid(r)))
+    };
     let (mut scoped, mut global): (Vec<&Value>, Vec<&Value>) = standing.into_iter().partition(|r| !r["scope"].as_str().unwrap_or("").trim().is_empty());
-    scoped.sort_by_key(|r| rid(r));
-    global.sort_by_key(|r| rid(r));
+    scoped.sort_by_key(|r| rank_key(r));
+    global.sort_by_key(|r| rank_key(r));
     let (mut lines, mut ids, mut omitted) = (Vec::new(), Vec::new(), jit_hidden);
     let (sc_cap, gl_cap) = (max_chars * 3 / 5, max_chars - max_chars * 3 / 5);
     let mut pack = |items: Vec<&Value>, max_n: usize, cap: usize| {
@@ -273,12 +257,10 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
         for r in items {
             let line = fmt(r);
             if n >= max_n || (used + line.len() + 1 > cap && used > 0) { omitted += 1; continue; }
-            used += line.len() + 1; n += 1;
-            if rid(r) > 0 { ids.push(rid(r)); }
-            lines.push(line);
+            used += line.len() + 1; n += 1; if rid(r) > 0 { ids.push(rid(r)); } lines.push(line);
         }
     };
-    pack(scoped, 6, sc_cap);
+    pack(scoped, 5, sc_cap);
     pack(global, 4, gl_cap);
     if omitted > 0 { lines.push(format!("(+{omitted} JIT/extra rules fire on matching files/tools or via get_rules)")); }
     (lines.join("\n"), ids)
@@ -415,19 +397,16 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
 
 pub fn is_verify_command(cmd: &str) -> bool {
     const VERIFY_CMDS: &[&str] = &[
-        "cargo test", "cargo clippy", "swiftc", "chat.test.sh", "node --test", "npm test", "pytest",
-        "go test", "dotnet test", "jest", "vitest", "privacy.test.mjs", "browser.test.cjs",
-        "chat.test.cjs", "browser_verify", "browser_read", "browser_screenshot", "mac_screenshot",
-        "lake build", "lake test", "lake env lean", "lean",
+        "cargo test", "cargo clippy", "swiftc", "node --test", "npm test", "pytest",
+        "go test", "dotnet test", "jest", "vitest", "browser_verify", "browser_read",
+        "browser_screenshot", "mac_screenshot", "lake build", "lake test", "lake env lean", "lean",
     ];
     cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {
         let s = seg.trim().to_ascii_lowercase();
-        if s.is_empty() || s.starts_with("echo ") || s.starts_with("printf ") || s.starts_with('#') {
-            return false;
-        }
-        VERIFY_CMDS.iter().any(|k| s == *k || s.starts_with(&format!("{k} ")) || s.contains(&format!("/{k}")) || s.starts_with(&format!("bash {k}")) || s.starts_with(&format!("sh {k}")))
-            || ((s.starts_with("python3 ") || s.starts_with("python "))
-                && (s.contains("-m unittest") || s.split_whitespace().any(|w| w.ends_with(".py") && (w.contains("test") || w.contains("check")))))
+        if s.is_empty() || s.starts_with("echo ") || s.starts_with("printf ") || s.starts_with('#') { return false; }
+        VERIFY_CMDS.iter().any(|k| s == *k || s.starts_with(&format!("{k} ")) || s.contains(&format!("/{k}")))
+            || ((s.starts_with("bash ") || s.starts_with("sh ") || s.starts_with("python3 ") || s.starts_with("python "))
+                && (s.contains("-m unittest") || s.split_whitespace().any(|w| (w.ends_with(".py") || w.ends_with(".sh")) && (w.contains("test") || w.contains("check")))))
     })
 }
 
@@ -1065,7 +1044,7 @@ pub fn diff_risk_tier_from(folder: &str, base_ref: &str) -> (u8, String, Vec<Str
     let (mut added, mut deleted, mut files, mut sensitive) = (0usize, 0usize, Vec::new(), false);
     let is_sens = |f: &str| {
         let low = f.to_ascii_lowercase();
-        is_protected_path(f) || ["db.rs", "ops.rs", "p2p", "auth", "cred", "vm.rs", "migration", ".github/workflows"].iter().any(|k| low.contains(k))
+        is_protected_path(f) || ["auth", "cred", "migration", ".github/workflows"].iter().any(|k| low.contains(k))
     };
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         let mut cols = line.split('\t');

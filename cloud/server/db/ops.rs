@@ -83,14 +83,9 @@ pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &
 fn scope_rank(scope: &str) -> u8 { ["site:", "app:", "folder:", "project:", "node:"].iter().position(|p| scope.trim().starts_with(p)).unwrap_or(5) as u8 }
 
 pub fn is_duplicate_rule(a: &str, b: &str) -> bool {
-    const STOP: &[&str] = &["the", "a", "an", "to", "for", "of", "in", "on", "is", "are", "be", "and", "or", "with", "that", "this", "it"];
     let norm = |t: &str| t.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     let (na, nb) = (norm(a), norm(b));
-    if na.is_empty() || nb.is_empty() { return false; }
-    if na == nb { return true; }
-    let toks = |t: &str| -> HashSet<String> { t.split_whitespace().filter(|w| w.len() > 1 && !STOP.contains(w)).map(String::from).collect() };
-    let (ta, tb) = (toks(&na), toks(&nb));
-    ta.len() >= 4 && tb.len() >= 4 && (ta.intersection(&tb).count() as f64 / ta.union(&tb).count() as f64) >= 0.78
+    !na.is_empty() && na == nb
 }
 
 pub fn resolve_project(hive: &Hive, folder: &str, project: &str) -> String {
@@ -167,7 +162,7 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
     let eff_proj = resolve_project(hive, folder, project);
     let proj_path = (!eff_proj.is_empty()).then(|| crate::db::project_paths(&hive.db).into_iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p)).flatten().unwrap_or_default();
     let mut rows: Vec<Value> = hive.db
-        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides from rules where active=1 order by id", &[])
+        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode from rules where active=1 order by id", &[])
         .into_iter()
         .filter(|r| { let sc = r["scope"].as_str().unwrap_or(""); scope_applies(sc, nodes, site, app, folder, &eff_proj) || (!proj_path.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&proj_path, v))) })
         .map(hydrate_rule).collect();

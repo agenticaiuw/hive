@@ -1,7 +1,10 @@
 // HiveApp framework: Dashboard UI, WebSocket Link, P2P Pairing, and embedded Iroh QUIC proxy.
+import AppIntents
+import AVFoundation
 import CoreText
 import Foundation
 import HiveP2p
+import Speech
 import UIKit
 import WebKit
 
@@ -43,7 +46,7 @@ import WebKit
     }
 
     private let status = UILabel(), control = UILabel(), card = UIView(), actions = UIStackView()
-    private let connectBtn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system), safari = UIButton(type: .system)
+    private let connectBtn = UIButton(type: .system), reload = UIButton(type: .system), install = UIButton(type: .system), safari = UIButton(type: .system), voice = UIButton(type: .system)
     private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
     private var shown: URL?, page = "nothing yet"
 
@@ -86,10 +89,13 @@ import WebKit
         r.image = UIImage(systemName: "safari", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
         safari.configuration = r; safari.accessibilityLabel = "Safari Extension"
         safari.addAction(UIAction { [weak self] _ in self?.showSafariExtension() }, for: .touchUpInside)
+        r.image = UIImage(systemName: "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        voice.configuration = r; voice.accessibilityLabel = "Voice & Wake Word"
+        voice.addAction(UIAction { [weak self] _ in self?.showVoiceMenu() }, for: .touchUpInside)
         Dashboard.pill(install, "Update Hive", primary: false)
         install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
-        for b in [install, connectBtn, reload, safari] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let top = UIStackView(arrangedSubviews: [status, safari, reload]); top.alignment = .center; top.spacing = 8
+        for b in [install, connectBtn, reload, safari, voice] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let top = UIStackView(arrangedSubviews: [status, voice, safari, reload]); top.alignment = .center; top.spacing = 8
         for v in [connectBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
         control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; control.translatesAutoresizingMaskIntoConstraints = false
         card.backgroundColor = Dashboard.surface; card.layer.cornerRadius = 16; card.layer.borderWidth = 1; card.layer.borderColor = Dashboard.line.cgColor; card.addSubview(control)
@@ -144,6 +150,16 @@ import WebKit
         present(a, animated: true)
     }
 
+    private func showVoiceMenu() {
+        guard presentedViewController == nil else { return }
+        let on = WakeWordListener.shared.active
+        let a = UIAlertController(title: "Hands-Free Voice", message: on ? "Listening for exact wake word “hive”. Say “Hey Siri, Ask Hive” when closed or locked." : "Enable Always-Listening for exact wake word “hive”, or say “Hey Siri, Ask Hive” when closed or locked.", preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: on ? "Turn Off “hive” Listening" : "Enable “hive” Wake Word", style: .default) { [weak self] _ in
+            WakeWordListener.shared.setEnabled(!on) { err in if let err { self?.showNotice("Voice permission", err) }; self?.refresh() }
+        })
+        a.addAction(UIAlertAction(title: "Done", style: .cancel)); present(a, animated: true)
+    }
+
     private func showNotice(_ title: String, _ message: String) {
         guard presentedViewController == nil else { return }
         let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
@@ -153,6 +169,9 @@ import WebKit
     private func refresh() {
         let link = Link.shared
         status.text = link.connected ? link.pairing?.label : link.summary; status.textColor = link.connected ? Dashboard.faint : Dashboard.muted
+        let listening = WakeWordListener.shared.active
+        voice.configuration?.image = UIImage(systemName: listening ? "mic.fill" : "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        voice.configuration?.baseForegroundColor = listening ? Dashboard.honey : Dashboard.muted
         connectBtn.isHidden = link.connected
         connectBtn.configuration?.title = link.pairing == nil ? "Connect to Hive" : "Switch Server"
         install.isHidden = link.update == nil; actions.isHidden = connectBtn.isHidden && install.isHidden
@@ -194,9 +213,8 @@ import WebKit
     }
 
     @objc public func start() {
-        pairing = Pairing.load()
-        connect()
-        checkPublishedUpdate()
+        pairing = Pairing.load(); connect(); checkPublishedUpdate()
+        if UserDefaults.standard.bool(forKey: WakeWordListener.prefKey) { WakeWordListener.shared.setEnabled(true) { _ in } }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let ws = self?.socket else { return }
             ws.sendPing { err in DispatchQueue.main.async { guard let self else { return }; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
@@ -369,6 +387,80 @@ import WebKit
         let (s, t) = txt.utf8.count > 12 << 20 ? (502, "{\"error\":\"response too large\"}") : (st, txt)
         guard let j = try? JSONSerialization.data(withJSONObject: ["id": id, "status": s, "body": t]), let str = String(data: j, encoding: .utf8) else { return }
         ws.send(.string(str)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
+    }
+
+    func sendVoiceRequest(_ text: String) async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Say a command for Hive." }
+        guard let p = pairing ?? Pairing.load() else { return "Connect Hive on this iPhone first." }
+        guard let base = await withCheckedContinuation({ (c: CheckedContinuation<URL?, Never>) in DispatchQueue.global().async { c.resume(returning: P2p.shared.start(endpointId: p.endpointId)) } }) else { return "Couldn't reach your Hive Server." }
+        var r = URLRequest(url: base.appendingPathComponent("api/requests"))
+        r.httpMethod = "POST"; r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: ["text": trimmed, "node": "phone:iphone"])
+        let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 20
+        do { let (_, res) = try await URLSession(configuration: cfg).data(for: r); return (res as? HTTPURLResponse)?.statusCode == 200 ? "Sent to Hive." : "Hive Server refused that request." }
+        catch { return "Couldn't send to Hive: \(error.localizedDescription)" }
+    }
+}
+
+public struct AskHiveIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Ask Hive"
+    public static var openAppWhenRun: Bool = false
+    @Parameter(title: "Request") public var request: String
+    public init() {}
+    public func perform() async throws -> some IntentResult & ProvidesDialog { .result(dialog: IntentDialog(stringLiteral: await Link.shared.sendVoiceRequest(request))) }
+}
+public struct HiveShortcuts: AppShortcutsProvider {
+    public static var appShortcuts: [AppShortcut] { AppShortcut(intent: AskHiveIntent(), phrases: ["Ask \(.applicationName)", "Ask \(.applicationName) to \(\.$request)"], shortTitle: "Ask Hive", systemImageName: "sparkles") }
+}
+final class WakeWordListener: NSObject, @unchecked Sendable {
+    static let shared = WakeWordListener(), prefKey = "HiveWakeWordEnabled"
+    private let engine = AVAudioEngine()
+    private var recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), req: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?, debounce: DispatchWorkItem?, lastSent = ""
+    private(set) var active = false
+    static func extractCommand(from transcript: String) -> String? {
+        let words = transcript.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard let i = words.lastIndex(where: { $0.lowercased() == "hive" }), i + 1 < words.count else { return nil }
+        let cmd = words[(i + 1)...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cmd.count >= 3 ? cmd : nil
+    }
+    func setEnabled(_ on: Bool, done: @escaping (String?) -> Void) {
+        UserDefaults.standard.set(on, forKey: Self.prefKey)
+        if !on { stop(); done(nil); return }
+        SFSpeechRecognizer.requestAuthorization { auth in
+            guard auth == .authorized else { DispatchQueue.main.async { UserDefaults.standard.set(false, forKey: Self.prefKey); done("Enable Speech Recognition in iOS Settings for Hive.") }; return }
+            AVAudioApplication.requestRecordPermission { ok in DispatchQueue.main.async {
+                guard ok else { UserDefaults.standard.set(false, forKey: Self.prefKey); done("Enable Microphone access in iOS Settings for Hive."); return }
+                self.startLoop(); done(nil)
+            }}
+        }
+    }
+    private func stop() {
+        debounce?.cancel(); debounce = nil; active = false; task?.cancel(); task = nil; req?.endAudio(); req = nil
+        if engine.isRunning { engine.stop(); engine.inputNode.removeTap(onBus: 0) }
+        NotificationCenter.default.post(name: P2p.changed, object: nil)
+    }
+    private func startLoop() {
+        stop()
+        do {
+            let s = AVAudioSession.sharedInstance()
+            try s.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
+            try s.setActive(true, options: .notifyOthersOnDeactivation)
+            let r = SFSpeechAudioBufferRecognitionRequest(); r.shouldReportPartialResults = true
+            if recognizer?.supportsOnDeviceRecognition == true { r.requiresOnDeviceRecognition = true }
+            req = r; let input = engine.inputNode
+            input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { [weak r] b, _ in r?.append(b) }
+            engine.prepare(); try engine.start(); active = true; NotificationCenter.default.post(name: P2p.changed, object: nil)
+            task = recognizer?.recognitionTask(with: r) { [weak self] res, err in
+                guard let self, self.active else { return }
+                if let txt = res?.bestTranscription.formattedString, let cmd = Self.extractCommand(from: txt), cmd != self.lastSent {
+                    self.debounce?.cancel()
+                    let w = DispatchWorkItem { [weak self] in guard let self, self.active else { return }; self.lastSent = cmd; Task { _ = await Link.shared.sendVoiceRequest(cmd); DispatchQueue.main.async { if self.active { self.startLoop() } } } }
+                    self.debounce = w; DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: w)
+                }
+                if err != nil || res?.isFinal == true { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { if self.active { self.startLoop() } } }
+            }
+        } catch { active = false; NotificationCenter.default.post(name: P2p.changed, object: nil) }
     }
 }
 

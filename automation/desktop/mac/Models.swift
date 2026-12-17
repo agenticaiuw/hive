@@ -208,7 +208,6 @@ struct ObjectItem: Identifiable, Equatable {
     }
     var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
-struct ObjectKindCount: Identifiable, Equatable { var id: String { kind }; let kind: String; let count: Int }
 struct RuleCodeRef: Identifiable, Equatable, Hashable {
     let path: String; let line: Int; let kind: String
     var id: String { "\(kind):\(path):\(line)" }
@@ -316,7 +315,6 @@ struct UsageEvent: Identifiable, Equatable {
         return UsageEvent(id: "\(at)-\(tid)-\(idx)", at: at, taskId: tid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "", defaultAction: r["default_action"] as? String ?? "", changedTo: r["changed_to"] as? String ?? "")
     }
 }
-struct ManagerDecision: Identifiable, Equatable { let id: Int; let title, scope, summary, recommendation: String; let urgent: Bool }
 struct AlwaysOnAgent: Identifiable, Equatable {
     let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openGaps, activeTaskId: Int
     init(_ r: [String: Any]) {
@@ -331,26 +329,10 @@ struct AlwaysOnAgent: Identifiable, Equatable {
         } else { summary = "" }
     }
 }
-struct ArchivedItem: Identifiable, Equatable { var id: String { "\(kind):\(itemId)" }; let kind: String; let itemId: Int; let title: String }
-struct ResearchBackingItem: Identifiable, Equatable { var id: String { area }; let area, summary: String; let sources: [String] }
 struct KnowledgeHealth: Equatable {
-    let activeRules, archivedRules, activeMemories, archivedMemories: Int
     let indexLifeEnabled: Bool
-    let decisions: [ManagerDecision]; let archived: [ArchivedItem]; let research: [ResearchBackingItem]
     static func parse(_ d: [String: Any]) -> KnowledgeHealth {
-        let rr = d["rules"] as? [String: Any] ?? [:], mm = d["memories"] as? [String: Any] ?? [:], arch = d["archived"] as? [String: Any] ?? [:]
-        let num = { (o: [String: Any], k: String) in (o[k] as? NSNumber)?.intValue ?? 0 }
-        let decs = (d["open_decisions"] as? [[String: Any]] ?? []).compactMap { o -> ManagerDecision? in
-            let id = num(o, "id"); guard id > 0 else { return nil }; let dat = o["data"] as? [String: Any] ?? [:]
-            return ManagerDecision(id: id, title: o["title"] as? String ?? "", scope: o["scope"] as? String ?? "", summary: dat["summary"] as? String ?? "", recommendation: dat["recommendation"] as? String ?? "", urgent: (dat["urgent"] as? Bool) ?? false)
-        }
-        var items: [ArchivedItem] = []
-        for r in (arch["rules"] as? [[String: Any]] ?? []).prefix(12) { let id = num(r, "id"); if id > 0 { items.append(ArchivedItem(kind: "rule", itemId: id, title: "R\(id): \(r["text"] as? String ?? "")")) } }
-        for m in (arch["memories"] as? [[String: Any]] ?? []).prefix(15) { let id = num(m, "id"); if id > 0 { items.append(ArchivedItem(kind: "memory", itemId: id, title: "\((m["key"] as? String ?? "").replacingOccurrences(of: "_", with: " ")): \(m["value"] as? String ?? "")")) } }
-        for o in (arch["objects"] as? [[String: Any]] ?? []).prefix(10) { let id = num(o, "id"); if id > 0 { items.append(ArchivedItem(kind: "object", itemId: id, title: "\(o["kind"] as? String ?? "item"): \(o["title"] as? String ?? "#\(id)")")) } }
-        let res = (d["research_backing"] as? [[String: Any]] ?? []).map { ResearchBackingItem(area: $0["area"] as? String ?? "", summary: $0["summary"] as? String ?? "", sources: $0["sources"] as? [String] ?? []) }
-        let ilOn = (d["index_life"] as? [String: Any])?["enabled"] as? Bool ?? false
-        return KnowledgeHealth(activeRules: num(rr, "active"), archivedRules: num(rr, "archived"), activeMemories: num(mm, "active"), archivedMemories: num(mm, "archived"), indexLifeEnabled: ilOn, decisions: decs, archived: items, research: res)
+        KnowledgeHealth(indexLifeEnabled: (d["index_life"] as? [String: Any])?["enabled"] as? Bool ?? false)
     }
 }
 struct SavedCredential: Identifiable, Equatable {

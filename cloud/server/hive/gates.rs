@@ -147,7 +147,7 @@ impl Hive {
         if !rules.is_empty() {
             t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
-        let mem_hits = crate::memory::search(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 5);
+        let mem_hits = crate::memory::search_jit(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
         let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
         if !mem_hits.is_empty() {
             crate::memory::record_exposures(&self.db, &mids);
@@ -561,8 +561,7 @@ impl Hive {
             }
             (Some(e), None) if e["done"] != true && (is_goal || total_tokens <= 600_000) && (self.rechecked.lock().unwrap().insert(agent) || is_goal) => {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
-                let low = format!("{} {}", s(&e["why"]), s(&e["need"])).to_ascii_lowercase();
-                let human_only = ["sign in", "password", "2fa", "billing", "credit card", "biometric", "approval"].iter().any(|k| low.contains(k));
+                let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty());
                 let cap = self.goal_nudge_cap(task) as u32;
                 if is_goal && (human_only || goal_n > cap) { let _ = self.finish(agent, task, &e); }
                 else {

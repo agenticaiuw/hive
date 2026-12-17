@@ -187,17 +187,61 @@ export function clarifyNeedsHtml(task, summary, esc, altProviders = [], inActivi
   return acts.length ? `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${acts.join('')}</div>` : body;
 }
 
+export const RULE_SORTS = [['default', 'Default'], ['shown', 'Most shown'], ['acked', 'Most acked'], ['noise', '0-ack noise'], ['unused', 'Unused'], ['failed', 'Failed'], ['newest', 'Newest']];
+export function sortRules(list, mode = 'default') {
+  return [...(list || [])].sort((a, b) => {
+    const ea = Math.max(Number(a.exposures || 0), Number(a.hits || 0)), eb = Math.max(Number(b.exposures || 0), Number(b.hits || 0));
+    const aa = Number(a.acks || 0), ab = Number(b.acks || 0), fa = Number(a.fails || 0), fb = Number(b.fails || 0);
+    if (mode === 'shown') return (eb - ea) || (ab - aa);
+    if (mode === 'acked') return (ab - aa) || (eb - ea);
+    if (mode === 'noise') { const na = aa === 0 && a.enforcement_mode !== 'negative_guardrail' ? ea : -1, nb = ab === 0 && b.enforcement_mode !== 'negative_guardrail' ? eb : -1; return (nb - na) || (Number(b.overrides || 0) - Number(a.overrides || 0)); }
+    if (mode === 'unused') return ((eb === 0 && ab === 0 ? 1 : 0) - (ea === 0 && aa === 0 ? 1 : 0)) || (b.id - a.id);
+    if (mode === 'failed') return (fb - fa) || (Number(b.overrides || 0) - Number(a.overrides || 0));
+    if (mode === 'newest') return b.id - a.id;
+    return a.id - b.id;
+  });
+}
+
 export function usageHistoryHtml(events, loading, now, ago, esc) {
   if (loading && (!events || !events.length)) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">Loading usage history…</div>';
   if (!events || !events.length) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">No detailed usage context recorded yet.</div>';
-  const rows = events.slice(0, 12).map(ev => {
-    const cls = ev.kind === 'ack' || ev.kind === 'check' ? ' good' : ev.kind === 'fail' ? ' fail' : '';
+  const rows = events.slice(0, 20).map(ev => {
+    const cls = ev.kind === 'ack' || ev.kind === 'check' || ev.kind === 'influence' ? ' good' : ev.kind === 'fail' ? ' fail' : '';
     const title = ev.session_title || (ev.task_id > 0 ? `Session #${ev.task_id}` : ev.trigger || 'Context');
     const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join(' · ');
+    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:11.5px;color:var(--accent);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
     const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
-    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(ev.kind || 'shown')}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : ''}</div>${jump}</div>`;
+    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(ev.kind || 'shown')}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
   }).join('');
   return `<div style="margin-top:6px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px">${rows}</div>`;
+}
+
+export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc) {
+  if (!rule) return '';
+  const exp = Math.max(Number(rule.exposures || 0), Number(rule.hits || 0)), acks = Number(rule.acks || 0);
+  const body = usageHistoryHtml(events, loading, now, ago, esc);
+  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><small style="color:var(--faint)">R${rule.id}</small><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} · ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:13.5px;line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
+}
+
+export function influenceMsgHtml(r, esc) {
+  let d = null; try { d = JSON.parse(r.text || ''); } catch {}
+  const items = Array.isArray(d?.items) ? d.items : [];
+  if (!items.length) return '';
+  const ids = items.map(i => (i.kind === 'memory' ? `M${i.id}` : `R${i.id}`)).join(', ');
+  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? `M${i.id}` : `R${i.id}`}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--accent)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
+  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--accent)">Adjusted by ${esc(ids)} (${items.length})</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
+}
+
+export function auditPlanHtml(p, esc) {
+  if (!p) return '';
+  const loc = p.total_loc >= 1000 ? `${(p.total_loc / 1000).toFixed(1)}k` : String(p.total_loc || 0);
+  const steps = (p.steps || []).map((st, i) => `<label class="row session" style="cursor:pointer;padding:8px 10px"><input type="checkbox"${st.enabled ? ' checked' : ''} onchange="toggleAuditStep(${i})"><span><strong>${esc(st.title)}</strong><small>${esc(st.detail)}</small></span></label>`).join('');
+  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan · ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="font-size:12px;color:var(--muted);margin-bottom:10px">${p.code_files} files · ${loc} LOC · ${p.git_commits} commits · ${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'}) · ${(p.hotspots || []).length} hotspots · ${p.findings_total || 0} flags</div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
+}
+
+export function scheduleModalHtml(open, draft, esc) {
+  if (!open) return '';
+  return `<div style="position:fixed;inset:0;z-index:42;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px" onclick="if(event.target===this)toggleSchedule()"><div class="card" style="width:min(480px,100%);padding:18px;display:flex;flex-direction:column;gap:10px"><div style="display:flex;align-items:center;gap:8px"><b>Schedule / Post via Cloud VM</b><button type="button" class="x end" onclick="toggleSchedule()">✕</button></div><small style="color:var(--faint)">Runs write-only on your Cloud VM so local site blockers stay locked.</small><div style="display:flex;gap:8px"><select id="sch-target" style="padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><option>X</option><option>LinkedIn</option><option>Instagram</option><option>Email</option><option>Custom</option></select><input id="sch-when" placeholder="When (blank = now, or +2h, tomorrow 9am)" style="flex:1;padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"></div><textarea id="sch-draft" rows="5" placeholder="Draft post or action…" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13px/1.45 inherit">${esc(draft || '')}</textarea><div class="acts"><button type="button" class="btn primary" onclick="submitSchedule(this)">Queue on Cloud VM</button><button type="button" class="btn" onclick="toggleSchedule()">Cancel</button></div></div></div>`;
 }
 
 export function managerBtnHtml(health) {

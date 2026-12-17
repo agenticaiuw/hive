@@ -38,7 +38,6 @@ final class IdeStore: ObservableObject {
     var suppressNoteAutosave = false
     var lastCalendarSync: Date = .distantPast
     @Published var calendarConnected = false
-    @Published var objectKinds: [ObjectKindCount] = []
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
     @Published var harnesses: [HarnessItem] = []
@@ -127,7 +126,6 @@ final class IdeStore: ObservableObject {
     @Published var auditPlan: CodebaseAuditPlan? = nil
     @Published var loadingAuditPlan = false
     @Published var knowledgeHealth: KnowledgeHealth? = nil
-    @Published var runningConsolidation = false
     @Published var usageCache: [String: [UsageEvent]] = [:]
     @Published var usageLoading: Set<String> = []
     // Whether Hive Server answers (from /api/state and the daemon's ~/.config/hive/status.json), and macOS permission resets.
@@ -447,10 +445,6 @@ final class IdeStore: ObservableObject {
                 if let rows = v["nudges"] as? [[String: Any]] {
                     let next = rows.map(ObjectItem.init).filter { !busyNudgeIds.contains($0.id) }
                     if next != nudges { nudges = next }
-                }
-                if let rows = v["object_kinds"] as? [[String: Any]] {
-                    let next = rows.map { ObjectKindCount(kind: $0["kind"] as? String ?? "", count: ($0["count"] as? NSNumber)?.intValue ?? 0) }.filter { !$0.kind.isEmpty }
-                    if next != objectKinds { objectKinds = next }
                 }
                 if let rows = v["apps"] as? [[String: Any]] {
                     let next = rows.map(AppItem.init)

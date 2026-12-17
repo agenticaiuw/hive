@@ -46,8 +46,6 @@ pub mod hook_state {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 
-    const CUES: &[&str] = &["never ", "always ", "don't ", "must ", "instead of"];
-
     pub fn default_path() -> PathBuf { hive_protocol::conf_path("hook-state") }
     fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "local" } else { s } }
     fn read_doc(p: &Path) -> Value { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
@@ -93,17 +91,7 @@ pub mod hook_state {
         mutate(p, session, |s, _| {
             let mut prompts = str_list(s.get("prompts").unwrap_or(&Value::Null));
             push_capped(&mut prompts, clean, 6, 200, None);
-            let mut constraints = str_list(s.get("constraints").unwrap_or(&Value::Null));
-            for line in prompt.lines() {
-                for seg in line.split(". ").flat_map(|x| x.split("! ")).flat_map(|x| x.split("? ")).flat_map(|x| x.split("; ")) {
-                    let low = seg.replace('’', "'").to_ascii_lowercase();
-                    if CUES.iter().any(|c| low.contains(c)) {
-                        push_capped(&mut constraints, seg.trim().into(), 8, 200, Some(800));
-                    }
-                }
-            }
             s.insert("prompts".into(), json!(prompts));
-            s.insert("constraints".into(), json!(constraints));
         });
     }
 
@@ -745,13 +733,14 @@ pub mod hook {
     }
     fn append_bullets(out: &mut String, header: &str, items: &[String]) { if !items.is_empty() { *out += &format!("{header}:\n{}\n", items.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")); } }
     fn recall_memory(hive: Hive, seen: &mut SeenCache, session: &str, prompt: &str) -> String {
-        let q: String = prompt.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|w| w.len() >= 2).take(10).collect::<Vec<_>>().join(" ");
-        if q.len() < 3 { return String::new(); }
-        let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=4", urlencode(&q)), None) else { return String::new() };
+        if !is_substantive_prompt(prompt) { return String::new(); }
+        let q: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        if q.len() < 4 { return String::new(); }
+        let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=2&mode=jit", urlencode(&q)), None) else { return String::new() };
         let (mut lines, mut used, mut mids) = (Vec::new(), 0usize, Vec::new());
-        for m in res["results"].as_array().into_iter().flatten().take(4) {
+        for m in res["results"].as_array().into_iter().flatten().take(2) {
             let tier = m["tier"].as_str().unwrap_or("");
-            if tier == "playbook" && m["stale"].as_bool() == Some(true) { continue; }
+            if tier == "playbook" { continue; }
             let mid = m["id"].as_i64().unwrap_or(0);
             let mp = if mid > 0 { format!("[M{mid}] ") } else { String::new() };
             let (tag, line) = match tier {
@@ -1017,7 +1006,8 @@ pub mod hook {
                 if !keys.is_empty() { out += &format!("Hive profile keys via `memory`: {}.\n", keys.join(", ")); }
             }
             if let Ok(o) = hive("GET", "/api/objects", None) {
-                let mut kinds: Vec<&str> = o["objects"].as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str()).collect();
+                let mut kinds: Vec<&str> = o["objects"].as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str())
+                    .filter(|k| !matches!(*k, "hive_event" | "manager_status" | "life_pulse" | "approval_allow" | "index_life_config" | "calendar_sync" | "clarification_trajectory")).collect();
                 kinds.sort_unstable(); kinds.dedup();
                 if !kinds.is_empty() { out += &format!("Hive Data collections via `objects`: {}.\n", kinds.join(", ")); }
             }
@@ -1303,18 +1293,16 @@ pub mod hook {
             let summary = format!("<CONTEXT_SUMMARY>\n{}", "summary ".repeat(400));
             let rec = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":summary,"invocationNum":3}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let rs = rec["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(rs.contains("R1 Answer first") && rs.contains("#55 [working] Ship auth fix") && rs.contains("Fix auth in src/auth.rs") && rs.contains("Never use mocks") && rs.contains("Always run cargo test"), "unexpected recovery: {rs}");
-            // Clearing all open tasks prunes unfinished prompts while preserving standing constraints.
+            assert!(rs.contains("R1 Answer first") && rs.contains("#55 [working] Ship auth fix") && rs.contains("Fix auth in src/auth.rs") && rs.contains("Always run cargo test"), "unexpected recovery: {rs}");
             let state_p = seen.with_file_name("hook-state.json");
             hook_state::prune_prompts(&state_p, "conv-c");
             let (ps, cs) = hook_state::session_state(&state_p, "conv-c");
-            assert!(ps.is_empty() && cs.len() == 2);
+            assert!(ps.is_empty() && cs.is_empty());
             for i in 0..10 {
                 hook_state::record_prompt(&state_p, "conv-cap", &format!("Prompt {i} {} Always keep rule {i} {}", "x".repeat(220), "y".repeat(120)));
             }
-            let (cp, cc) = hook_state::session_state(&state_p, "conv-cap");
+            let (cp, _) = hook_state::session_state(&state_p, "conv-cap");
             assert!(cp.len() == 6 && cp.iter().all(|p| p.chars().count() <= 200));
-            assert!(cc.len() <= 8 && cc.iter().map(|c| c.chars().count() + 3).sum::<usize>() <= 800);
             let triggers: Vec<String> = telem.borrow().iter().filter_map(|v| v["trigger"].as_str().map(String::from)).collect();
             assert!(triggers.contains(&"after_compact".into()) && triggers.contains(&"before_edit".into()));
             assert!(telem.borrow().iter().all(|v| v["rule_ids"].is_array() && v["passed"] == true));

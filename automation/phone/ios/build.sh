@@ -195,6 +195,9 @@ ditto target/HivePhone/HiveSafari.appex $app/PlugIns/HiveSafari.appex
 plutil -replace UIFileSharingEnabled -bool true $app/Info.plist
 plutil -replace NSLocalNetworkUsageDescription -string "Hive connects to this iPhone's developer services and offers pairing in Developer Mode." $app/Info.plist
 plutil -replace NSBonjourServices -json '["_remotepairing._tcp","_remotepairing-pairable-host._tcp"]' $app/Info.plist
+plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact wake word 'hive' when hands-free voice control is enabled." $app/Info.plist
+plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
+plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist
 rm -rf $app/Frameworks; ditto $out/derived/Build/Products/Debug-iphoneos/HiveApp.framework $app/Frameworks/HiveApp.framework
 dress $app; echo "From DDI:" $(missing $app) | tee $out/disk-image.txt
 sign_and_pack "$app" "$version" "$build"

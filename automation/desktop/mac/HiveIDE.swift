@@ -16,9 +16,6 @@ func hiveEventCalendar(in store: EKEventStore, preferred: String = "") -> EKCale
         c.title = "Hive"; c.source = src
         if (try? store.saveCalendar(c, commit: true)) != nil { return c }
     }
-    for name in ["Personal", "Home", "Calendar", "Life"] {
-        if let hit = all.first(where: { $0.title.caseInsensitiveCompare(name) == .orderedSame }) { return hit }
-    }
     return store.defaultCalendarForNewEvents
 }
 

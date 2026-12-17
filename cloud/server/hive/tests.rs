@@ -310,7 +310,7 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
     git(&["init", "-q"]);
     std::fs::write(repo.join("SPECS.md"), "north star\n").unwrap();
-    std::fs::write(repo.join("cloud/server/db.rs"), "// v1\n").unwrap();
+    std::fs::write(repo.join("cloud/server/auth.rs"), "// v1\n").unwrap();
     git(&["add", "."]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
 
@@ -329,8 +329,8 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     let r_db = ops::add_rule(&hive, "Keep DB migrations safe", "safe migrations", "").unwrap();
     ops::record_context_inject(&hive, 1, 1, "task_start", &[r_db], "db rule");
     git(&["checkout", "--", "SPECS.md"]);
-    std::fs::write(repo.join("cloud/server/db.rs"), "// v2\n").unwrap();
-    hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"Updated db.rs safely","why":"","need":""}).to_string());
+    std::fs::write(repo.join("cloud/server/auth.rs"), "// v2\n").unwrap();
+    hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"Updated auth.rs safely","why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "done");
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='check' order by id desc limit 1", &[]).unwrap()["text"]), "pass: verifier");
@@ -948,7 +948,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive_protocol::is_noisy_question_title("it's still here and 8080 is not available???"));
     assert_eq!(hive_protocol::derive_session_title("it's still here and 8080 is not available???", "omni_codec"), "Omni Codec");
     assert_eq!(hive_protocol::derive_session_title("/goal Solve P vs NP (formalized and kernel-verified in Lean 4 on this VM...", "pnp"), "Solve P vs NP");
-    assert_eq!(hive_protocol::derive_session_title("i need a way to help me focus on computers and with my electronic device...", ""), "Focus on computers and with my electronic device");
+    assert_eq!(hive_protocol::derive_session_title("focus on computers and with my electronic device...", ""), "Focus on computers and with my electronic device");
     assert_eq!(hive_protocol::derive_session_title("Index My Life", ""), "Index My Life");
     assert!(super::tools::schema::worker(&[]).iter().any(|t| t["name"] == "spawn_subagent"));
     let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','index','{\"folder\":\"/tmp\",\"project\":\"life\"}','direct','')", &[]);

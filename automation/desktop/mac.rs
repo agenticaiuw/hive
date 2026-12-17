@@ -79,7 +79,9 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: Ref);
+    #[cfg(not(test))]
     fn CFNotificationCenterGetDistributedCenter() -> Ref;
+    #[cfg(not(test))]
     fn CFNotificationCenterPostNotification(center: Ref, name: Ref, object: Ref, info: Ref, immediately: bool);
 }
 
@@ -116,12 +118,14 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn revoke_file() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-revoke")
+fn control_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    { std::env::temp_dir().join(format!("hive-control-test-{}", std::process::id())) }
+    #[cfg(not(test))]
+    { std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive") }
 }
-fn control_active_file() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-active")
-}
+fn revoke_file() -> std::path::PathBuf { control_dir().join("control-revoke") }
+fn control_active_file() -> std::path::PathBuf { control_dir().join("control-active") }
 fn revoked_since(granted_at_ms: u64) -> bool {
     std::fs::read_to_string(revoke_file())
         .ok()
@@ -176,16 +180,21 @@ fn control_indicator_mode(until: Option<std::time::Duration>, quiet: bool) {
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         let _ = std::fs::write(&path, &deadline);
     }
-    let object = NSString::from_str(&deadline);
-    unsafe {
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDistributedCenter(),
-            &*name as *const NSString as Ref,
-            &*object as *const NSString as Ref,
-            std::ptr::null(),
-            true,
-        );
+    #[cfg(not(test))]
+    {
+        let object = NSString::from_str(&deadline);
+        unsafe {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDistributedCenter(),
+                &*name as *const NSString as Ref,
+                &*object as *const NSString as Ref,
+                std::ptr::null(),
+                true,
+            );
+        }
     }
+    #[cfg(test)]
+    let _ = (&name, &deadline);
 }
 static LAST_BANNER_PULSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn pulse_native_banner(t: Target) -> Result<(), String> {
