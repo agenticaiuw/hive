@@ -514,6 +514,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             Res::json(&json!({
                 "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "locks": hive.locks(), "now": now(),
+                "always_on_agents": crate::db::manager::always_on_agents(hive),
                 "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
                 "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),
@@ -770,6 +771,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); crate::db::manager::emit_event(hive, "rule_added", &s(&b["scope"]), rid, &s(&b["text"])); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) }), 400),
         ("POST", ["api", "rules", "consolidate"]) => Res::json(&crate::db::consolidate_rules(hive, &b)),
         ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
+        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(&crate::db::kb_view::render_html(&crate::db::kb_view::snapshot(hive)), json!({"home":"/api/knowledge"})))
+            .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
+        ("POST", ["api", "knowledge", "action"]) => ok_or(crate::db::kb_view::handle_action(hive, &b), 400),
+        ("POST", ["api", "knowledge", "state"]) => Res::json(&json!({"ok": true})),
         ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::db::manager::run_hygiene(hive) } else { crate::db::manager::run_manager_cycle(hive) }),
         ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::db::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
         ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::db::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),

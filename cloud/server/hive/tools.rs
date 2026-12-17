@@ -542,7 +542,9 @@ impl Hive {
                 if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
                 let active_kids = self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?", args!(task)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 if active_kids >= 6 { return Err("Max 6 concurrent active subagents per session; wait for one to finish first.".into()); }
-                let started = self.start_direct_session(&json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task}))?;
+                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task});
+                if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
+                let started = self.start_direct_session(&req)?;
                 return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
             }
             "handoff" => {
@@ -900,7 +902,7 @@ pub mod schema {
         let has = |k: &str| nodes.iter().any(|n| n == k);
         let mut t = vec![
             tool("report_progress", "Report milestone or blocker to owner & orchestrator.", json!({"phase":s("plan|working|verifying|blocked"),"summary":s("progress & next step"),"blocker":s("optional blocker")}), &["phase", "summary"]),
-            tool("spawn_subagent", "Spawn a parallel specialist Hive subagent under this session (inherits provider, model, effort, devices, folder & project; visible live in Hive's Subagents sidebar; auto-reports outcome back when done).", json!({"title":s("Concise 2-5 word subagent role/mission"),"prompt":s("Focused task brief and what to save/return")}), &["title", "prompt"]),
+            tool("spawn_subagent", "Spawn a parallel or dependent specialist Hive subagent under this session (inherits provider, model, effort, devices, folder & project; optional depends_on=[task_id,...] queues it until prerequisites finish; visible live in Hive's Subagents sidebar; auto-reports outcome back when done).", json!({"title":s("Concise 2-5 word subagent role/mission"),"prompt":s("Focused task brief and what to save/return"),"depends_on":{"type":"array","items":{"type":"integer"},"description":"Optional prerequisite task IDs that must finish before this subagent runs"}}), &["title", "prompt"]),
             tool("handoff", "Agent-to-agent bus: list live sessions (action='list') or send typed message/handoff to another active session/task (max 2 hops).", json!({"action":s("send|list"),"task":n("target task/session id"),"kind":s("artifact|fact|lock_release|question"),"text":s("payload")}), &[]),
             tool("request_help", "Escalate to orchestrator or pop up a clickable Touch ID / CAPTCHA rescue HUD on Mac (kind='rescue', target_app, target_url).", json!({"kind":s("orchestrator|capability|propose_task|rescue"),"text":s("details"),"node":s("node kind"),"target_app":s("app to jump to on rescue"),"target_url":s("tab URL to focus on rescue")}), &["kind", "text"]),
             history_tool(), memory_tool(), objects_tool(),

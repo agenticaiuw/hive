@@ -869,92 +869,15 @@ public sealed partial class MainWindow {
             var kbBody = new StackPanel();
             void renderKbBody() {
                 kbBody.Children.Clear();
-                void addFactRows(List<Fact> facts) {
-                    var rows = new StackPanel();
-                    foreach (var f in facts) {
-                        if (rows.Children.Count > 0) rows.Children.Add(Hair());
-                        var fid = $"f:{f.Section}:{f.Key}"; var open = _kbOpenId == fid;
-                        var col = new StackPanel { Margin = new(14, 10, 14, 10) };
-                        var key = new TextBlock { Text = f.Key, Width = 170, FontSize = 14, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 14, 0) };
-                        var row = new DockPanel(); row.Children.Add(Docked(key, Dock.Left));
-                        var uKey = f.MemId > 0 ? $"memory:{f.MemId}" : ""; var uOpen = uKey.Length > 0 && _usageKey == uKey;
-                        if (f.Acks > 0 || f.Exposures > 0) {
-                            var lbl = f.Acks > 0 ? $"{f.Acks} ack{(f.Acks == 1 ? "" : "s")} · {f.Exposures} shown" : $"{f.Exposures} shown";
-                            var ub = Plain(Lbl(lbl + (uOpen ? " ▴" : " ▾"), uOpen ? Fg : (f.Acks > 0 ? Muted : Faint), 11.5, uOpen), () => ToggleUsageAsync("memory", f.MemId), () => uOpen, new(8, 2, 8, 2), 9);
-                            ub.Margin = new(10, 0, 0, 0); ub.VerticalAlignment = VerticalAlignment.Top; ub.ToolTip = "Inspect sessions where this knowledge entry was shown or acknowledged";
-                            row.Children.Add(Docked(ub, Dock.Right));
-                        }
-                        row.Children.Add(new TextBlock { Text = f.Value, FontSize = 14, Foreground = Muted, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
-                        col.Children.Add(row);
-                        if (f.Origin is { IsEmpty: false } o && o.Label.Length > 0) col.Children.Add(Lbl($"From: {o.Label}", Faint, 11.5, m: new(0, 4, 0, 0)));
-                        if (uOpen) col.Children.Add(UsageDrawer(uKey));
-                        if (open) col.Children.Add(OriginDrawer(f.Origin));
-                        var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
-                        btn.Click += (_, _) => { _kbOpenId = open ? "" : fid; renderKbBody(); };
-                        rows.Children.Add(btn);
-                    }
-                    kbBody.Children.Add(CardBox(rows));
-                }
-                var q = _kbQuery.Trim();
-                if (q.Length > 0) {
-                    var mf = _facts.Where(f => f.Key.Contains(q, StringComparison.OrdinalIgnoreCase) || f.Value.Contains(q, StringComparison.OrdinalIgnoreCase) || (f.Origin?.Source.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)).ToList();
-                    var mo = _objects.Where(o => o.Title.Contains(q, StringComparison.OrdinalIgnoreCase) || o.Summary.Contains(q, StringComparison.OrdinalIgnoreCase) || o.Text.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
-                    if (mf.Count > 0) { kbBody.Children.Add(Section("Memory matches", mf.Count)); addFactRows(mf); }
-                    if (mo.Count > 0) {
-                        kbBody.Children.Add(Section("Captured data matches", mo.Count));
-                        var orows = new StackPanel();
-                        foreach (var o in mo) {
-                            if (orows.Children.Count > 0) orows.Children.Add(Hair());
-                            var oid = $"o:{o.Id}"; var open = _kbOpenId == oid;
-                            var col = new StackPanel { Margin = new(14, 10, 14, 10) };
-                            col.Children.Add(Lbl(o.Title.Length > 0 ? o.Title : $"#{o.Id}", Fg, 13.5, true));
-                            if (o.Summary.Length > 0) col.Children.Add(Lbl(o.Summary, Muted, 12.5, m: new(0, 2, 0, 0)));
-                            if (open) col.Children.Add(OriginDrawer(o.Origin));
-                            var btn = Hand(new Button { Content = col, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
-                            btn.Click += (_, _) => { _kbOpenId = open ? "" : oid; renderKbBody(); };
-                            orows.Children.Add(btn);
-                        }
-                        kbBody.Children.Add(CardBox(orows));
-                    }
-                    if (mf.Count == 0 && mo.Count == 0) kbBody.Children.Add(Lbl("No matching entries in your Knowledge Base.", Faint, 13.5, m: new(4, 16, 0, 0)));
-                } else if (_dataTab == "all") {
-                    kbBody.Children.Add(Section("Personal Knowledge"));
-                    var grid = new WrapPanel { Margin = new(0, 4, 0, 8) };
-                    foreach (var (did, title) in domains) {
-                        var cnt = did == "vault" ? _creds.Count : _facts.Count(f => FactDomain(f) == did);
-                        var inner = new StackPanel { Margin = new(14, 11, 14, 11), Width = 290 };
-                        inner.Children.Add(DockPair(Chip(cnt.ToString(), Muted, HoverBg), Dock.Right, Lbl(title, Fg, 14, true)));
-                        var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
-                        b.Click += (_, _) => { _dataTab = did; _kbOpenId = ""; RenderPage(); };
-                        grid.Children.Add(b);
-                    }
-                    kbBody.Children.Add(grid);
-                    if (_objectKinds.Count > 0) {
-                        kbBody.Children.Add(Section("Captured Data"));
-                        var kgrid = new WrapPanel { Margin = new(0, 4, 0, 8) };
-                        foreach (var kc in _objectKinds) {
-                            var inner = new StackPanel { Margin = new(14, 10, 14, 10), Width = 290 };
-                            inner.Children.Add(DockPair(Chip(kc.Count.ToString(), Muted, HoverBg), Dock.Right, Lbl(kc.Kind == "action_default" ? "Action Defaults" : kc.Kind.Replace('_', ' '), Fg, 13.5, true)));
-                            var first = _objects.FirstOrDefault(o => o.Kind == kc.Kind);
-                            var prev = first == null ? "" : (first.Kind == "transcript" ? first.Text : (first.Title.Length > 0 ? first.Title : first.Summary)).Trim();
-                            if (prev.Length > 0) inner.Children.Add(new TextBlock { Text = prev.Length > 90 ? prev[..90] + "…" : prev, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 0) });
-                            var b = Hand(new Button { Content = inner, Background = Card, BorderBrush = Line, BorderThickness = new(1), Margin = new(0, 0, 10, 10), Template = Tpl(12), HorizontalContentAlignment = HorizontalAlignment.Stretch });
-                            b.Click += (_, _) => { _dataTab = $"obj:{kc.Kind}"; _kbOpenId = ""; RenderPage(); };
-                            kgrid.Children.Add(b);
-                        }
-                        kbBody.Children.Add(kgrid);
-                    }
-                } else if (_dataTab == "life_os") {
-                    var loHead = new DockPanel { Margin = new(0, 8, 0, 8) };
-                    AddDock(loHead, Dock.Right, Pill("Open interactive Life OS", () => { OpenAuthed("/api/life/view"); return Task.CompletedTask; }, primary: true));
-                    loHead.Children.Add(Section("Life OS")); kbBody.Children.Add(loHead);
-                    foreach (var (lk, lbl) in new[] { ("life_goal", "Goals"), ("life_signal", "Signal Lenses"), ("knowledge_node", "Knowledge Tree"), ("opportunity", "Action Queue") }) {
-                        var items = _objects.Where(o => o.Kind == lk).Take(12).ToList();
-                        kbBody.Children.Add(Section(lbl, items.Count));
-                        if (items.Count == 0) { kbBody.Children.Add(Lbl("Run Index My Life to populate this section.", Faint, 12.5, m: new(4, 2, 0, 8))); continue; }
-                        var lrows = new StackPanel();
-                        foreach (var o in items) { if (lrows.Children.Count > 0) lrows.Children.Add(Hair()); var col = new StackPanel { Margin = new(14, 9, 14, 9) }; col.Children.Add(Lbl(o.Title.Length > 0 ? o.Title : $"#{o.Id}", Fg, 13.5, true)); if (o.Summary.Length > 0) col.Children.Add(Lbl(o.Summary, Muted, 12, m: new(0, 2, 0, 0))); lrows.Children.Add(col); }
-                        kbBody.Children.Add(CardBox(lrows));
+                if (_dataTab == "all" || _dataTab == "life_os") {
+                    var isLo = _dataTab == "life_os";
+                    var head = new DockPanel { Margin = new(0, 8, 0, 8) };
+                    AddDock(head, Dock.Right, Pill(isLo ? "Open interactive Life OS" : "Open interactive Knowledge Base", () => { OpenAuthed(isLo ? "/api/life/view" : "/api/knowledge/view"); return Task.CompletedTask; }, primary: true));
+                    head.Children.Add(Section(isLo ? "Life OS" : "Knowledge Base")); kbBody.Children.Add(head);
+                    kbBody.Children.Add(Lbl(isLo ? "Interactive Goal Graph, Prerequisite Knowledge Tree & Quizzes, and Weekly Calendar/Action Queue." : "Tiered Core vs Long-Tail Knowledge Base with inline editing, pinning, contact merging, and live Always-On Agents.", Muted, 13, m: new(4, 2, 0, 10)));
+                    if (!isLo) {
+                        var vbtn = Pill($"Saved Logins ({_creds.Count})", () => { _dataTab = "vault"; RenderPage(); return Task.CompletedTask; });
+                        kbBody.Children.Add(vbtn);
                     }
                 } else if (_dataTab == "vault") {
                     var vh = new DockPanel { Margin = new(0, 8, 0, 4) };
@@ -1002,36 +925,8 @@ public sealed partial class MainWindow {
                         vrows.Children.Add(fb); fillCreds(); vrows.Children.Add(listPanel);
                     }
                     kbBody.Children.Add(CardBox(vrows));
-                } else if (_dataTab.StartsWith("obj:", StringComparison.Ordinal)) {
-                    var kind = _dataTab[4..];
-                    var list = _objects.Where(o => o.Kind == kind).ToList();
-                    kbBody.Children.Add(Section(kind.Replace('_', ' '), list.Count));
-                    var rows = new StackPanel();
-                    foreach (var o in list) {
-                        if (rows.Children.Count > 0) rows.Children.Add(Hair());
-                        var sure = _confirmObj == o.Id; var oid = $"o:{o.Id}"; var open = _kbOpenId == oid;
-                        var acts = Row(0, 0, 0, 0);
-                        var isTranscript = o.Kind == "transcript";
-                        var body = isTranscript && o.Text.Length > 0 ? o.Text : o.Summary;
-                        if (isTranscript && body.Length > 0) { var copy = Pill("Copy", () => { Clipboard.SetText(body); SetStatus("Copied"); return Task.CompletedTask; }); copy.Margin = new(0, 0, 8, 0); acts.Children.Add(copy); }
-                        if (o.HasView) acts.Children.Add(Pill("Open view", () => { OpenAuthed($"/api/objects/{o.Id}/view"); return Task.CompletedTask; }));
-                        var del = Remove(sure, "Delete object", async () => { if (sure) { _confirmObj = 0; await ApiAsync("DELETE", $"/api/objects/{o.Id}"); await RefreshStateAsync(); } else { _confirmObj = o.Id; renderKbBody(); } });
-                        del.Margin = new(8, 0, 0, 0); acts.Children.Add(del);
-                        var wrap = new StackPanel();
-                        wrap.Children.Add(isTranscript ? Listing(body.Length > 0 ? body : o.Title, o.Updated > 0 ? Ago(_now, o.Updated) : "", acts, 76) : Listing(o.Title.Length > 0 ? o.Title : $"#{o.Id}", o.Summary, acts, 34));
-                        if (o.Origin is { IsEmpty: false } og && og.Label.Length > 0) wrap.Children.Add(Lbl($"From: {og.Label}", Faint, 11.5, m: new(14, 0, 14, 6)));
-                        if (open) { var dr = OriginDrawer(o.Origin); dr.Margin = new(14, 0, 14, 10); wrap.Children.Add(dr); }
-                        var btn = Hand(new Button { Content = wrap, Background = Brushes.Transparent, BorderThickness = new(0), Padding = new(0), HorizontalContentAlignment = HorizontalAlignment.Stretch, Template = Tpl(0) });
-                        btn.Click += (_, _) => { _kbOpenId = open ? "" : oid; renderKbBody(); };
-                        rows.Children.Add(btn);
-                    }
-                    kbBody.Children.Add(CardBox(rows));
                 } else {
-                    var dom = domains.FirstOrDefault(d => d.Item1 == _dataTab);
-                    var facts = _facts.Where(f => FactDomain(f) == _dataTab).ToList();
-                    kbBody.Children.Add(Section(dom.Item2 ?? _dataTab, facts.Count));
-                    if (facts.Count == 0) kbBody.Children.Add(Lbl("No entries in this category yet. Click Index My Life to populate it.", Faint, 13, m: new(4, 12, 0, 0)));
-                    else addFactRows(facts);
+                    _dataTab = "all"; renderKbBody(); return;
                 }
             }
             kbSearch.TextChanged += (_, _) => { _kbQuery = kbSearch.Text; renderKbBody(); };

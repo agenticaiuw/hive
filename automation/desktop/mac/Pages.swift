@@ -547,9 +547,6 @@ struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
     @State private var category: String?
     init(s: IdeStore) { self.s = s; _category = State(initialValue: s.searchResult.isEmpty ? nil : s.searchResult) }
-    @State private var query = ""
-    @State private var expandedOrigin: String? = nil
-    @State private var confirmObj: Int? = nil
     @State private var confirmCred: String? = nil
     @State private var showLearn = false
     @State private var learnDepth = "thorough"
@@ -586,88 +583,15 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
-    @State private var expandedUsage: Int? = nil
     @State private var showManager = false
-    @ViewBuilder private func originDrawer(_ o: DataOrigin) -> some View {
-        let row = { (k: String, v: String, col: Color) in HStack(alignment: .firstTextBaseline, spacing: 8) { Text(k).font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).frame(width: 60, alignment: .leading); Text(v).font(inter(12)).foregroundStyle(col).textSelection(.enabled) } }
-        VStack(alignment: .leading, spacing: 6) {
-            if !o.source.isEmpty { row("Source", o.source, Ink.text) }
-            if !o.sessionTitle.isEmpty { row("Session", o.sessionTitle + (o.recordedAt > 0 ? " · \(IdeStore.ago(s.now, o.recordedAt))" : ""), Ink.muted) }
-            if !o.context.isEmpty { row("Context", o.context, Ink.muted) }
-            if o.taskId > 0 { Button("Open source session ›") { s.open(task: o.taskId) }.buttonStyle(Pill()).padding(.top, 2) }
-        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-    }
-    @ViewBuilder private func factRow(_ f: Fact) -> some View {
-        let oid = "fact:\(f.id)"
-        let open = expandedOrigin == oid
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text(f.key).font(inter(14, .medium)).frame(width: 170, alignment: .leading)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(f.value).font(inter(14)).foregroundStyle(Ink.muted).lineSpacing(3).lineLimit(open ? 20 : 4).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if !f.origin.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.turn.down.right").font(.system(size: 10)).foregroundStyle(Ink.faint)
-                            Text(f.origin.label.isEmpty ? f.origin.context : f.origin.label).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
-                            if f.origin.recordedAt > 0 { Text("· \(IdeStore.ago(s.now, f.origin.recordedAt))").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                            Spacer(minLength: 4)
-                            Text(open ? "Hide origin" : "Origin ›").font(inter(11.5, .medium)).foregroundStyle(Ink.honey)
-                        }
-                    }
-                }
-                if f.acks > 0 || f.exposures > 0 {
-                    let uOpen = f.memId > 0 && expandedUsage == f.memId
-                    let lbl = f.acks > 0 ? "\(f.acks) ack\(f.acks == 1 ? "" : "s") · \(f.exposures) shown" : "\(f.exposures) shown"
-                    Button { guard f.memId > 0 else { return }; if uOpen { expandedUsage = nil } else { expandedUsage = f.memId; s.loadUsage(kind: "memory", id: f.memId) } } label: {
-                        Tag(text: lbl + (uOpen ? " ▴" : " ▾"), color: uOpen ? Ink.text : (f.acks > 0 ? Ink.muted : Ink.faint), fill: uOpen ? Ink.on : Ink.hover).fixedSize()
-                    }.buttonStyle(HandPlain()).help("Inspect sessions where this knowledge entry was shown or acknowledged")
-                }
-            }
-            if f.memId > 0 && expandedUsage == f.memId { UsageHistoryDrawer(s: s, kind: "memory", id: f.memId) }
-            if open { originDrawer(f.origin) }
-        }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { expandedOrigin = open ? nil : oid }
-    }
-    private func categoryCard(id: String, icon: String, title: String, count: Int, preview: String = "") -> some View {
-        Button { category = id; expandedOrigin = nil } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.honey)
-                    Text(title).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
-                    Spacer()
-                    Text("\(count)").font(inter(11.5, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
-                }
-                if !preview.isEmpty {
-                    Text(preview).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
-        }.buttonStyle(HandPlain()).handCursor()
-    }
     var body: some View {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let doms: [(id: String, icon: String, title: String, rows: [Fact])] = [
-            ("operating_style", "slider.horizontal.3", "Working Style & Guardrails", s.facts.filter { $0.domain == "operating_style" }),
-            ("commitments", "calendar.badge.clock", "Commitments & Schedules", s.facts.filter { $0.domain == "commitments" }),
-            ("environment", "wrench.and.screwdriver", "Projects, Tools & Environment", s.facts.filter { $0.domain == "environment" }),
-            ("people_orgs", "building.2", "People & Organizations", s.facts.filter { $0.domain == "people_orgs" }),
-            ("biography", "book.closed", "Background & Life History", s.facts.filter { $0.domain == "biography" }),
-            ("habits_prefs", "sparkles", "Habits, Places & Preferences", s.facts.filter { $0.domain == "habits_prefs" }),
-            ("contacts", "person.2", "People & Contacts", s.facts.filter { $0.section == "Contacts" }),
-            ("playbooks", "globe", "Site Playbooks", s.facts.filter { $0.section == "Playbooks" }),
-        ]
-        PageColumn(maxWidth: 1040) {
-            HStack(spacing: 10) {
-                if category != nil {
-                    Button { category = nil; expandedOrigin = nil } label: {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Knowledge Base").font(inter(13, .medium)) }
-                    }.buttonStyle(Pill())
-                }
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Ink.faint)
-                    TextField("Search Knowledge Base…", text: $query).textFieldStyle(.plain).font(inter(13))
-                    if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
-                }.padding(.horizontal, 10).frame(height: 30).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
+        PageColumn(maxWidth: 1080) {
+            HStack(spacing: 8) {
+                Button("Knowledge") { category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
+                Button("Life OS") { category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
+                Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
+                Spacer()
                 let decCount = s.knowledgeHealth?.decisions.count ?? 0
-                Button("Life OS") { category = category == "life_os" ? nil : "life_os"; if category == "life_os" { s.lifeViewRev += 1 } }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button(decCount > 0 ? "Manager · \(decCount)" : "Manager") { showManager.toggle() }.buttonStyle(Pill(primary: decCount > 0))
                 Button { showLearn.toggle() } label: {
                     HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Index My Life") }
@@ -750,44 +674,7 @@ struct KnowledgePage: View {
                     }.padding(14)
                 }.padding(.bottom, 8)
             }
-            if !q.isEmpty {
-                let mf = s.facts.filter { "\($0.key) \($0.value) \($0.origin.source) \($0.origin.sessionTitle)".lowercased().contains(q) }
-                let mo = s.objects.filter { "\($0.kind) \($0.title) \($0.summary) \($0.text) \($0.origin.source)".lowercased().contains(q) }
-                if !mf.isEmpty {
-                    SectionLabel(text: "Matching Knowledge", count: mf.count).padding(.leading, -6)
-                    Card { ForEach(Array(mf.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } }
-                }
-                if !mo.isEmpty {
-                    SectionLabel(text: "Matching Captured Data", count: mo.count).padding(.leading, -6)
-                    Card { ForEach(Array(mo.prefix(40).enumerated()), id: \.element.id) { i, o in if i > 0 { Hair() }; objectRow(o) } }
-                }
-                if mf.isEmpty && mo.isEmpty {
-                    Text("No entries match “\(query)”.").font(inter(13)).foregroundStyle(Ink.faint).padding(.top, 20)
-                }
-            } else if category == nil {
-                SectionLabel(text: "Your Knowledge").padding(.leading, -6)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
-                    ForEach(doms, id: \.id) { d in
-                        categoryCard(id: d.id, icon: d.icon, title: d.title, count: d.rows.count)
-                    }
-                    categoryCard(id: "vault", icon: "key.fill", title: "Saved Logins & Keychain", count: s.credentials.count)
-                }.padding(.bottom, 10)
-                if !s.objectKinds.isEmpty {
-                    SectionLabel(text: "Captured Data").padding(.leading, -6)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 10)], spacing: 10) {
-                        ForEach(s.objectKinds) { kc in
-                            let first = s.objects.first { $0.kind == kc.kind }
-                            let prev = first.map { $0.kind == "transcript" ? String($0.text.prefix(90)) : ($0.title.isEmpty ? $0.summary : $0.title) } ?? ""
-                            categoryCard(id: "obj:\(kc.kind)", icon: kc.kind == "transcript" ? "waveform" : (kc.kind == "action_default" ? "bolt.fill" : "doc.text"), title: kc.kind == "action_default" ? "Action Defaults" : kc.kind.replacingOccurrences(of: "_", with: " ").capitalized, count: kc.count, preview: prev)
-                        }
-                    }
-                }
-            } else if category == "life_os" {
-                ZStack {
-                    TaskDashboard(id: 0, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 620)
-                    if lifeLoading { Spinner() }
-                }.background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
-            } else if category == "vault" {
+            if category == "vault" {
                 HStack {
                     SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
                     Spacer()
@@ -853,56 +740,13 @@ struct KnowledgePage: View {
                         }
                     }
                 }
-            } else if let cat = category, let dom = doms.first(where: { $0.id == cat }) {
-                if cat == "contacts" {
-                    let grouped = Dictionary(grouping: dom.rows, by: { $0.group.isEmpty ? "Other" : $0.group }).sorted { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }
-                    ForEach(grouped, id: \.key) { grp, rows in
-                        SectionLabel(text: grp, count: rows.count).padding(.leading, -6)
-                        Card { ForEach(Array(rows.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } }
-                    }
-                } else {
-                    SectionLabel(text: dom.title, count: dom.rows.count).padding(.leading, -6)
-                    if dom.rows.isEmpty { Text("No entries in \(dom.title) yet.").font(inter(13)).foregroundStyle(Ink.faint).padding(.top, 12) }
-                    else { Card { ForEach(Array(dom.rows.enumerated()), id: \.element.id) { i, f in if i > 0 { Hair() }; factRow(f) } } }
-                }
-            } else if let cat = category, cat.hasPrefix("obj:") {
-                let kind = String(cat.dropFirst(4))
-                let rows = s.objects.filter { $0.kind == kind }
-                SectionLabel(text: kind.replacingOccurrences(of: "_", with: " ").capitalized, count: rows.count).padding(.leading, -6)
-                Card { ForEach(Array(rows.enumerated()), id: \.element.id) { i, o in if i > 0 { Hair() }; objectRow(o) } }
+            } else {
+                ZStack {
+                    TaskDashboard(id: category == "life_os" ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 680)
+                    if lifeLoading { Spinner() }
+                }.background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
             }
         }
-    }
-    @ViewBuilder private func objectRow(_ o: ObjectItem) -> some View {
-        let oid = "obj:\(o.id)"
-        let open = expandedOrigin == oid
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if o.kind == "transcript" {
-                        Text(o.text.isEmpty ? o.title : o.text).font(inter(14)).foregroundStyle(Ink.text).lineSpacing(2).lineLimit(4).textSelection(.enabled)
-                    } else {
-                        HStack(spacing: 6) {
-                            Text(o.title.isEmpty ? "#\(o.id)" : o.title).font(inter(14, .medium)).lineLimit(1)
-                            if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
-                            if o.status != "open" { Tag(text: o.status) }
-                        }
-                        if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
-                    }
-                    HStack(spacing: 6) {
-                        if !o.origin.isEmpty { Text(o.origin.label.isEmpty ? o.origin.context : o.origin.label).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) }
-                        let when = IdeStore.ago(s.now, o.updated)
-                        if !when.isEmpty { Text("· \(when)").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                        if !o.origin.isEmpty { Text(open ? "Hide origin" : "Origin ›").font(inter(11.5, .medium)).foregroundStyle(Ink.honey) }
-                    }
-                }
-                Spacer()
-                if o.kind == "transcript" { Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(o.text, forType: .string) }.buttonStyle(Pill()) }
-                if o.hasView { Button("Open view") { s.openObjectView(o.id) }.buttonStyle(Pill()) }
-                DeleteButton(armed: confirmObj == o.id) { if confirmObj == o.id { s.deleteObject(o.id); confirmObj = nil } else { confirmObj = o.id } }
-            }
-            if open { originDrawer(o.origin) }
-        }.padding(.horizontal, 14).padding(.vertical, 11).contentShape(Rectangle()).onTapGesture { if !o.origin.isEmpty { expandedOrigin = open ? nil : oid } }
     }
 }
 
@@ -1066,25 +910,28 @@ struct DevicesPage: View {
             }
             SectionLabel(text: "Permissions & Developer Mode").padding(.leading, -6)
             Card {
-                devRow("wrench.and.screwdriver", "Developer / Full-Autonomy Mode", "Optional power-user toggle: skips takeover confirmation popups (⌃⌥⎋ always reclaims control). Off by default.") {
-                    Button(s.developerMode ? "On" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill(primary: s.developerMode))
+                devRow("wrench.and.screwdriver", "Developer / Full-Autonomy Mode", s.developerMode ? "On: agents control apps & local tools without confirmation popups (⌃⌥⎋ always reclaims control)." : "Off by default. Optional power-user mode to skip takeover confirmation popups.") {
+                    Tag(text: s.developerMode ? "On" : "Off", color: s.developerMode ? Ink.good : Ink.faint, fill: s.developerMode ? Ink.goodBg : Ink.hover)
+                    Button(s.developerMode ? "Turn Off" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill(primary: !s.developerMode))
                 }
-                ForEach([
-                    ("hand.raised", "Accessibility", "Universal app UI control across all Mac apps (zero per-app popups).", s.tccAx, "Privacy_Accessibility"),
-                    ("rectangle.dashed.badge.record", "Screen Recording", "Background window capture without stealing focus.", s.tccScreen, "Privacy_ScreenCapture"),
-                    ("externaldrive", "Full Disk Access", "Silent local reading of Mail, Messages, Notes, Photos, and Safari.", s.tccFda, "Privacy_AllFiles"),
-                    ("terminal", "Developer Tools", "Allows unsigned local builds without Gatekeeper prompts.", true, "Privacy_DevTools"),
-                ], id: \.1) { icon, title, desc, ok, pane in
-                    Hair()
-                    devRow(icon, title, desc) {
-                        if pane != "Privacy_DevTools" { Tag(text: ok ? "Granted" : "Off", color: ok ? Ink.good : Ink.honey, fill: ok ? Ink.goodBg : Ink.hover) }
-                        Button("Open Settings") { s.openPrivacyPane(pane) }.buttonStyle(Pill())
+                Hair()
+                let missing: [(String, String)] = [(!s.tccAx ? ("Accessibility", "Privacy_Accessibility") : nil), (!s.tccScreen ? ("Screen Recording", "Privacy_ScreenCapture") : nil), (!s.tccFda ? ("Full Disk Access", "Privacy_AllFiles") : nil)].compactMap { $0 }
+                devRow("checkmark.shield", "Mac Permissions", missing.isEmpty ? "Accessibility, Screen Recording, and Full Disk Access are all granted." : "Missing: \(missing.map(\.0).joined(separator: ", ")). macOS requires toggling each switch once in System Settings.") {
+                    if let first = missing.first {
+                        Tag(text: "\(3 - missing.count)/3", color: Ink.honey, fill: Ink.hover)
+                        Button("Enable \(first.0)") { s.openPrivacyPane(first.1) }.buttonStyle(Pill(primary: true))
+                    } else {
+                        Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg)
                     }
                 }
             }
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
-                devRow("safari", "Safari", "Built into Hive — turn on once; connects automatically.") { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }
+                let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.seen > s.now - 90_000 && (n.name.localizedCaseInsensitiveContains("safari") || !n.name.localizedCaseInsensitiveContains("chrome")) }
+                devRow("safari", "Safari", safariConnected ? "Connected and ready for background agent browsing." : "Built into Hive — turn on once in Safari Settings; connects automatically.") {
+                    if safariConnected { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
+                    else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill(primary: true)) }
+                }
                 Hair()
                 devRow("globe", "Chrome, Edge, or Brave", "Bundled inside Hive — click Set Up, then Load unpacked (connects automatically).") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
             }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const PROTECTED_OBJECT_KINDS: &[&str] = &[
     "note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event",
-    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity",
+    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "manager_status",
 ];
 
 pub fn index_life_config(hive: &Hive) -> Value {
@@ -75,6 +75,41 @@ pub fn archived_items(hive: &Hive) -> Value {
     })
 }
 
+fn record_manager_status(hive: &Hive, status: &str, summary: Option<&Value>) {
+    let cur = hive.db.get("select id, data_json from objects where kind='manager_status' and status!='deleted' order by id desc limit 1", &[]);
+    let mut data = cur.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    let ts = now();
+    data["status"] = json!(status);
+    if status == "running" { data["started_at"] = json!(ts); }
+    else {
+        data["last_run_at"] = json!(ts);
+        if let Some(sum) = summary {
+            data["last_summary"] = sum.clone();
+            let mut hist = data["history"].as_array().cloned().unwrap_or_default();
+            hist.insert(0, json!({"at": ts, "summary": sum}));
+            hist.truncate(12);
+            data["history"] = Value::Array(hist);
+        }
+    }
+    let pay = json!({"kind":"manager_status","scope":"","status":"open","title":"Consolidation Manager","data":data});
+    let _ = match cur.and_then(|r| r["id"].as_i64()) {
+        Some(id) => ops::update_object(hive, id, &pay),
+        None => ops::put_object(hive, &pay),
+    };
+}
+pub fn always_on_agents(hive: &Hive) -> Value {
+    let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let ms = hive.db.get("select data_json from objects where kind='manager_status' and status!='deleted' order by id desc limit 1", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    let il = index_life_config(hive);
+    let pending = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'");
+    let gaps = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap'");
+    json!([
+        {"id":"consolidation_manager","name":"Consolidation Manager","status":if s(&ms["status"]).is_empty() { "idle".into() } else { s(&ms["status"]) },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"last_summary":ms["last_summary"],"history":ms["history"].as_array().cloned().unwrap_or_default()},
+        {"id":"continuous_indexer","name":"Index My Life (Continuous)","status":if il["enabled"] == true { "active" } else { "paused" },"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"interval_hours":il["interval_hours"].as_i64().unwrap_or(24),"open_gaps":gaps}
+    ])
+}
+
 pub fn health_report(hive: &Hive) -> Value {
     let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     json!({
@@ -86,12 +121,14 @@ pub fn health_report(hive: &Hive) -> Value {
         },
         "memories": {
             "active": cnt("select count(*) as n from memory where tier='profile' and coalesce(archived_at,0)=0"),
+            "contacts": cnt("select count(*) as n from memory where tier='contact' and coalesce(archived_at,0)=0"),
             "archived": cnt("select count(*) as n from memory where coalesce(archived_at,0)>0"),
         },
         "pending_events": cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'"),
         "open_decisions": open_decisions(hive, ""),
         "archived": archived_items(hive),
         "index_life": index_life_config(hive),
+        "always_on_agents": always_on_agents(hive),
         "research_backing": research_backing(),
     })
 }
@@ -99,6 +136,7 @@ pub fn health_report(hive: &Hive) -> Value {
 pub fn run_hygiene(hive: &Hive) -> Value {
     let rc = crate::db::consolidate_rules(hive, &json!({}));
     let bf = crate::memory::backfill_origins(&hive.db);
+    let (contacts_merged, orgs_unified) = crate::memory::dedup_contacts_and_orgs(&hive.db);
     let mut mem_deduped = 0usize;
     let rows = hive.db.all("select id, value, coalesce(acks,0) as acks from memory where tier='profile' and coalesce(archived_at,0)=0 order by id asc", &[]);
     let mut seen: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
@@ -112,8 +150,8 @@ pub fn run_hygiene(hive: &Hive) -> Value {
             mem_deduped += 1;
         } else { seen.insert(val, (id, acks)); }
     }
-    if mem_deduped > 0 { hive.bump(); }
-    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped})
+    if mem_deduped + contacts_merged + orgs_unified > 0 { hive.bump(); }
+    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified})
 }
 
 fn upsert_decision(hive: &Hive, d: &Value) -> bool {
@@ -229,15 +267,18 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
 }
 
 pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
+    record_manager_status(hive, "running", None);
     let hygiene = run_hygiene(hive);
     let open_ev = hive.db.all("select id, scope, title from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap' order by id desc limit 25", &[]);
-    if hive.is_stub() { return json!({"ok": true, "mode": "hygiene_only", "hygiene": hygiene, "decisions_created": 0}); }
-    let eng = match hive.resolve_engine("") { Ok(e) => e, Err(_) => return json!({"ok": true, "mode": "hygiene_only", "hygiene": hygiene, "decisions_created": 0}) };
-    let sel = match crate::hive::chat_selection_with_models(&eng, &json!({"effort":"low"}), &hive.raw_provider_models(Hive::engine_id(&eng))) { Ok(s) => s, Err(_) => return json!({"ok": true, "hygiene": hygiene}) };
+    if hive.is_stub() { let r = json!({"ok": true, "mode": "hygiene_only", "hygiene": hygiene, "decisions_created": 0}); record_manager_status(hive, "idle", Some(&r)); return r; }
+    let eng = match hive.resolve_engine("") { Ok(e) => e, Err(_) => { let r = json!({"ok": true, "mode": "hygiene_only", "hygiene": hygiene, "decisions_created": 0}); record_manager_status(hive, "idle", Some(&r)); return r; } };
+    let sel = match crate::hive::chat_selection_with_models(&eng, &json!({"effort":"low"}), &hive.raw_provider_models(Hive::engine_id(&eng))) { Ok(s) => s, Err(_) => { let r = json!({"ok": true, "hygiene": hygiene}); record_manager_status(hive, "idle", Some(&r)); return r; } };
     let rules = hive.db.all("select id, scope, text, coalesce(acks,0) as acks, coalesce(exposures,hits,0) as exposures from rules where active=1 and (code is null or code='') order by scope, id desc limit 90", &[]);
     let mems = hive.db.all("select id, coalesce(json_extract(meta,'$.category'),'habits_prefs') as category, key, substr(value,1,150) as value, coalesce(acks,0) as acks from memory where tier='profile' and coalesce(archived_at,0)=0 order by updated desc limit 240", &[]);
-    let objs = hive.db.all("select id, kind, title, substr(data_json,1,160) as preview from objects where status not in ('deleted','archived') and kind not in ('note','transcript','calendar_sync','life_pulse','nudge','code_audit','manager_decision','hive_event','approval_allow','clarification_trajectory','action_default','index_life_config','life_goal','life_signal','knowledge_node','opportunity') order by updated desc limit 60", &[]);
+    let objs = hive.db.all("select id, kind, title, substr(data_json,1,160) as preview from objects where status not in ('deleted','archived') and kind not in ('note','transcript','calendar_sync','life_pulse','nudge','code_audit','manager_decision','hive_event','approval_allow','clarification_trajectory','action_default','index_life_config','life_goal','life_signal','knowledge_node','opportunity','manager_status') order by updated desc limit 60", &[]);
     let life_ctx = crate::db::life_os::snapshot(hive);
+    let hive_notes = hive.db.all("select id, scope, title, substr(data_json,1,240) as preview, updated from objects where kind='note' and status='open' order by updated desc limit 20", &[]);
+    let cal_sync = hive.db.get("select substr(data_json,1,2400) as preview, updated from objects where kind='calendar_sync' order by updated desc limit 1", &[]).unwrap_or_else(|| json!({}));
     let clarifs = hive.db.all("select id, title, substr(data_json,1,220) as preview from objects where kind='clarification_trajectory' order by id desc limit 8", &[]);
     let done_tasks = hive.db.all("select id, project, title, substr(coalesce(outcome,''),1,160) as outcome from tasks where status='done' order by updated desc limit 8", &[]);
     let active_tasks = hive.db.all("select id, project, title from tasks where status in ('working','open','idle') order by updated desc limit 12", &[]);
@@ -252,8 +293,8 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
         "index_gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","focus"],"properties":{"domain":{"type":"string"},"focus":{"type":"string"}}}},
         "propose_opportunities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","title","action_kind","priority","rationale","why_now","draft","confidence"],"properties":{"domain":{"type":"string"},"title":{"type":"string"},"action_kind":{"type":"string"},"priority":{"type":"integer"},"rationale":{"type":"string"},"why_now":{"type":"string"},"draft":{"type":"object"},"confidence":{"type":"number"}}}}
     }});
-    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented/wave-stamped micro-rows into ONE durable snake_case key with category (operating_style|commitments|environment|people_orgs|biography|habits_prefs); (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds (e.g. atlas_*) into canonical dossiers without touching notes/transcripts/action_defaults/life_os; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains for delta sync; (9) propose_opportunities: compare life_goal horizons, life_signal obligations/time/taste, and knowledge_node gaps to propose concrete high-signal actions (email/outreach/reminder/calendar/study/content) with pre-filled drafts strictly derived from THIS owner's goals.";
-    let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
+    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented/wave-stamped micro-rows into ONE durable snake_case key with category (operating_style|commitments|environment|people_orgs|biography|habits_prefs); (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: read `hive_notes` (owner's raw Ideas/Notes — NEVER modify them), `calendar_sync` (Apple Calendar free slots & overdue Reminders), `goals`, and `signals` to propose concrete Apple Calendar time blocks (`action_kind:'calendar'`, draft `{start,end,calendar,notes}`), Apple Reminders (`action_kind:'reminder'`, draft `{due,list,notes}`), and outreach/scheduled posts (`action_kind:'email'|'post'|'outreach'`).";
+    let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "hive_notes": hive_notes, "calendar_sync": cal_sync, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
     let mut out = json!({"ok": true, "hygiene": hygiene, "synthesized_memories": 0, "archived_memories": 0, "consolidated_objects": 0, "retired_rules": 0, "decisions_created": 0, "advisories_sent": 0, "upserted_defaults": 0, "index_gaps": 0});
     if let Ok((plan, _)) = runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
@@ -261,6 +302,7 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
         for k in ["synthesized_memories", "archived_memories", "consolidated_objects", "retired_rules", "decisions_created", "advisories_sent", "upserted_defaults", "index_gaps"] { out[k] = applied[k].clone(); }
     }
     hive.db.run("update objects set status='done', updated=? where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", args!(now()));
+    record_manager_status(hive, "idle", Some(&out));
     hive.bump();
     out
 }

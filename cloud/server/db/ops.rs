@@ -1211,7 +1211,7 @@ pub fn is_needs_error(status: &str, why: &str, need: &str) -> bool {
     let (w, n) = (why.trim(), need.trim());
     if status == "queued" && !w.is_empty() { return true; }
     let low = format!("{w} {n}").to_ascii_lowercase();
-    ["turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "sign in to this provider", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider", "conflicts with --effort"].iter().any(|k| low.contains(k))
+    ["turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "sign in to this provider", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider", "conflicts with --effort", "completion gate", "token limit"].iter().any(|k| low.contains(k))
 }
 
 fn parse_clarify_options(raw: &Value, need: &str) -> Vec<Value> {

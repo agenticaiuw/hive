@@ -983,4 +983,17 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let vm_s = hive.start_direct_session(&json!({"prompt":"Download APNs cert","nodes":["vm"]})).unwrap();
     let vm_nodes = s(&hive.db.get("select nodes from tasks where id=?", args!(vm_s["id"].clone())).unwrap()["nodes"]);
     assert!(vm_nodes.contains("browser") && vm_nodes.contains("mac"), "direct vm session must keep browser+mac nodes: {vm_nodes}");
+    // Scheduled & write-only delegated tasks (#886) + dependent subagent chaining (depends_on).
+    let base_now = 1_800_000_000_000i64;
+    assert_eq!(Hive::parse_schedule_ms(&json!("+2h"), base_now), base_now + 7_200_000);
+    assert!(Hive::parse_schedule_ms(&json!("2026-12-17T10:00Z"), base_now) > 1_790_000_000_000);
+    let sch = hive.start_direct_session(&json!({"title":"Publish club post","prompt":"Post approved club announcement on X","run_at":"+30m","repeat_every_mins":1440,"approved_draft":true})).unwrap();
+    let sch_id = sch["id"].as_i64().unwrap();
+    assert_eq!((&sch["status"], &sch["approved_draft"], &sch["repeat_every_mins"]), (&json!("queued"), &json!(true), &json!(1440)));
+    let sch_row = hive.db.get("select * from tasks where id=?", args!(sch_id)).unwrap();
+    assert!(hive.instructions(&sch_row).contains("Write-only delegated execution"));
+    hive.db.run("update requests set context=json_set(context,'$.run_at',?) where id=?", args!(crate::db::now() - 1000, sch_row["request_id"].clone()));
+    assert_eq!(hive.dispatch_due_scheduled(), 1);
+    let dep_sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Wave 4 Verifier","prompt":"Verify","depends_on":[sch_id]}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!(hive.db.get("select depends_on from tasks where id=?", args!(dep_sub["task_id"].clone())).unwrap()["depends_on"], json!(sch_id));
 }

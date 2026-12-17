@@ -57,6 +57,7 @@ impl Hive {
                         let _ = crate::db::manager::run_manager_cycle(&me);
                         last_run = std::time::Instant::now();
                     }
+                    let _ = me.dispatch_due_scheduled();
                     let _ = me.maybe_run_continuous_index();
                 }
             });
@@ -280,14 +281,15 @@ impl Hive {
             }
         }
         for t in self.db.all(
-            "select id, every from tasks where every>0 and status='done' and updated<=?-every*3600000",
+            "select t.id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
             args!(now()),
         ) {
-            let (id, every) = (t["id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0));
+            let (id, every, rm) = (t["id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
+            let cad = if rm > 0 { format!("{rm}m") } else { format!("{every}h") };
             if let Err(e) = self.message_task(
                 id,
                 0,
-                &format!("Time for this task's next run (repeats every {every}h): do it again."),
+                &format!("Time for this task's next run (repeats every {cad}): do it again."),
                 "hive",
             ) {
                 eprintln!("couldn't repeat task {id}: {e}");
@@ -597,12 +599,24 @@ impl Hive {
             raw_effort = if pa_depth == "total" { "max".into() } else { "high".into() };
         }
         let effort = if raw_effort.trim().is_empty() { String::new() } else if let Ok(eng) = self.resolve_engine(&provider) { super::normalize_effort(&eng, &raw_effort, "") } else { raw_effort };
-        let is_goal = b["goal"].as_bool() == Some(true) || pa_plan.is_some() || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
-        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_depth": pa_depth, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"])});
-        let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now(), if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
-        let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 1440);
-        let delay_msg = (delay_mins > 0).then(|| format!("[queued] Scheduled on always-on server (starts in {delay_mins}m)"));
-        let tid = self.add_task(rid, &json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": if delay_mins > 0 { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()}));
+        let is_goal = b["goal"].as_bool() == Some(true) || parent_ctx["goal"] == true || pa_plan.is_some() || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
+        let now_ms = now();
+        let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 525_600);
+        let run_at = { let p = Self::parse_schedule_ms(&b["run_at"], now_ms); if p > now_ms { p } else if delay_mins > 0 { now_ms + delay_mins * 60_000 } else { 0 } };
+        let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
+        let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
+        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_depth": pa_depth, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
+        let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now_ms, if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
+        let wait_mins = if run_at > now_ms { ((run_at - now_ms) / 60_000).max(1) } else { 0 };
+        let blocked_by = self.unresolved_deps(&Self::parse_depends_on(&b["depends_on"]));
+        let delay_msg = if run_at > now_ms {
+            Some(format!("[scheduled] Queued on always-on server (in {wait_mins}m{}{})", if repeat_mins > 0 { format!(", repeats every {repeat_mins}m") } else { String::new() }, if approved_draft { " · draft approved upfront" } else { "" }))
+        } else if !blocked_by.is_empty() {
+            Some(format!("Waiting on {}", blocked_by.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ")))
+        } else { None };
+        let mut tspec = json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": if delay_msg.is_some() { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()});
+        if !b["depends_on"].is_null() { tspec["depends_on"] = b["depends_on"].clone(); }
+        let tid = self.add_task(rid, &tspec);
         if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
         else if let Some(ref pa) = pa_plan {
             let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa);
@@ -618,21 +632,57 @@ impl Hive {
         }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(msg) = delay_msg {
-            self.log(0, tid, 0, "hive", &msg);
-            self.bump();
-            let me = self.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs((delay_mins as u64) * 60));
-                if me.db.get("select status from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["status"]) == "queued") {
-                    me.start_agent(tid);
-                }
-            });
-            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "queued", "delay_minutes": delay_mins}));
+            self.log(0, tid, 0, "hive", &msg); self.bump();
+            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "queued", "run_at": run_at, "delay_minutes": wait_mins, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}));
         }
         self.bump();
         let me = self.clone();
         std::thread::spawn(move || me.start_agent(tid));
-        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "delay_minutes": 0}))
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "run_at": 0, "delay_minutes": 0, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}))
+    }
+    pub fn parse_schedule_ms(v: &Value, now_ms: i64) -> i64 {
+        if let Some(n) = v.as_i64() { return if n > 1_000_000_000_000 { n } else if n > 1_000_000_000 { n * 1000 } else { 0 }; }
+        let raw = v.as_str().unwrap_or("").trim();
+        if let Some(rest) = raw.strip_prefix('+') {
+            let (num, unit) = rest.split_at(rest.bytes().take_while(|b| b.is_ascii_digit()).count());
+            if let Ok(n) = num.parse::<i64>() {
+                let m = match unit.trim().to_ascii_lowercase().as_str() { "s" | "sec" => 1_000, "m" | "min" | "" => 60_000, "h" | "hr" => 3_600_000, "d" | "day" => 86_400_000, _ => 0 };
+                if m > 0 { return now_ms + n.clamp(1, 525_600) * m; }
+            }
+        }
+        let b = raw.as_bytes();
+        if b.len() >= 16 && b[4] == b'-' && b[7] == b'-' && matches!(b[10], b'T' | b't' | b' ') && b[13] == b':' {
+            let p = |r: std::ops::Range<usize>| raw.get(r).and_then(|s| s.parse::<i64>().ok());
+            if let (Some(yr), Some(mo), Some(dy), Some(hr), Some(mn)) = (p(0..4), p(5..7), p(8..10), p(11..13), p(14..16)) {
+                let sc = if b.len() >= 19 && b[16] == b':' { p(17..19).unwrap_or(0) } else { 0 };
+                let (y, m) = if mo <= 2 { (yr - 1, mo + 9) } else { (yr, mo - 3) };
+                let mut secs = (365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + dy - 719_469) * 86_400 + hr * 3600 + mn * 60 + sc;
+                if let Some(tz) = raw.get(16..).and_then(|t| t.find(['+', '-']).map(|i| &t[i..])) {
+                    if tz.len() >= 6 && tz.as_bytes()[3] == b':' {
+                        let sgn = if tz.starts_with('-') { -1 } else { 1 };
+                        secs -= sgn * (tz[1..3].parse::<i64>().unwrap_or(0) * 60 + tz[4..6].parse::<i64>().unwrap_or(0)) * 60;
+                    }
+                }
+                return secs * 1000;
+            }
+        }
+        0
+    }
+    pub fn dispatch_due_scheduled(self: &Arc<Self>) -> usize {
+        let ts = now();
+        let due = self.db.all("select t.id from tasks t join requests r on r.id=t.request_id where t.status='queued' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) between 1 and ? order by t.id limit 8", args!(ts));
+        let mut fired = 0usize;
+        for row in due {
+            let tid = row["id"].as_i64().unwrap_or(0);
+            let deps = self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| self.task_deps(&r)).unwrap_or_default();
+            if tid <= 0 || !self.unresolved_deps(&deps).is_empty() { continue; }
+            self.db.run("update tasks set status='open', progress='Scheduled time arrived — starting…', updated=? where id=? and status='queued'", args!(ts, tid));
+            self.log(0, tid, 0, "hive", "Scheduled time arrived — starting task on always-on server.");
+            let me = self.clone(); std::thread::spawn(move || me.start_agent(tid));
+            fired += 1;
+        }
+        if fired > 0 { self.bump(); }
+        fired
     }
 
     /// Loop 2 of the always-on engine: quietly launch a rate-limited incremental `Index My Life`
@@ -906,7 +956,7 @@ impl Hive {
 
     pub(super) fn trigger_dependents(self: &Arc<Self>, done_id: i64, done_title: &str, outcome: &str) {
         let rows = self.db.all(
-            "select id, agent_id, title, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where status in ('open','queued','idle','working') and (depends_on>0 or coalesce(depends_on_json,'')!='')",
+            "select t.id, t.agent_id, t.title, t.status, t.mode, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','idle','working') and (t.depends_on>0 or coalesce(t.depends_on_json,'')!='')",
             &[],
         );
         for row in rows {
@@ -925,10 +975,13 @@ impl Hive {
                 self.db.run("update tasks set status='working', progress=?, updated=? where id=?", args!(format!("[unblocked] #{done_id} done"), now(), dep_tid));
                 let _ = self.message_task(dep_tid, 0, &note, "hive-dependency");
             } else {
-                let next_st = if aid > 0 { "queued" } else { "open" };
+                let run_at = row["run_at"].as_i64().unwrap_or(0);
+                let direct_ready = s(&row["mode"]) == "direct" && aid == 0 && (run_at <= 0 || run_at <= now());
+                let next_st = if aid > 0 || (run_at > now()) { "queued" } else { "open" };
                 self.db.run("update tasks set status=?, progress=?, updated=? where id=? and status in ('open','queued')", args!(next_st, format!("[unblocked] #{done_id} done"), now(), dep_tid));
                 self.log(aid, dep_tid, 0, "hive", &note);
                 self.bump();
+                if direct_ready { let me = self.clone(); std::thread::spawn(move || me.start_agent(dep_tid)); }
             }
         }
     }

@@ -1073,7 +1073,7 @@ pub mod hook {
                 if need_full {
                     out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; before committing ambiguous multi-file/architectural work, ground in repo/KB first and if high-impact ambiguity remains pause via `end_task(done=false, why, need, options=[...])` with 1–3 crisp options (one `recommended: true`) rather than guessing; for substantive/multi-step work, publish a project-native interactive visual Workspace via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives); save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
                 } else {
-                    out += &format!("Hive: log asks via `add_task{scope_arg}`; ground-then-ask via `end_task(done=false, why, need, options=[...])` when genuinely ambiguous; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
+                    out += &format!("Hive: log asks via `add_task{scope_arg}` (use `depends_on=[...]` when a task waits on prerequisites); ground-then-ask via `end_task(done=false, why, need, options=[...])` when genuinely ambiguous; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
                 }
             } else {
                 hook_state::record_offline(&state_path, session, prompt);

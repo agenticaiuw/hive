@@ -258,6 +258,7 @@ final class IdeStore: ObservableObject {
 
     private nonisolated static let configLock = NSLock()
     private nonisolated(unsafe) static var configCache: [String: (mtime: Date, size: Int, json: [String: Any])] = [:]
+    nonisolated static func invalidateConfig(_ name: String) { configLock.lock(); configCache.removeValue(forKey: name); configLock.unlock() }
 
     // One of Hive's small JSON files in ~/.config/hive (node, status, …), cached by mtime/size; empty when missing.
     nonisolated static func config(_ name: String) -> [String: Any] {

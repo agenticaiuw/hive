@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'all', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', dataTab = 'kb_view', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -1146,10 +1146,11 @@ addEventListener('message', e => {
   const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
   if (!['action', 'state', 'openNative'].includes(type)) return;
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
-  const lf = $('#life-frame');
-  if (lf && e.source === lf.contentWindow) {
+  const lf = $('#life-frame'), kf = $('#kb-frame');
+  if ((lf && e.source === lf.contentWindow) || (kf && e.source === kf.contentWindow)) {
     if (type !== 'action') return;
-    api('/api/life/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else { lf.src = `/api/life/view?tab=${encodeURIComponent(body?.state?.tab || '')}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
+    const isKb = kf && e.source === kf.contentWindow;
+    api(isKb ? '/api/knowledge/action' : '/api/life/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else { (isKb ? kf : lf).src = isKb ? `/api/knowledge/view?v=${Date.now()}` : `/api/life/view?tab=${encodeURIComponent(body?.state?.tab || '')}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
     return;
   }
   if (e.source !== $('#dash').contentWindow || !chat) return;

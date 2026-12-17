@@ -153,7 +153,8 @@ import WebKit
     private func refresh() {
         let link = Link.shared
         status.text = link.connected ? link.pairing?.label : link.summary; status.textColor = link.connected ? Dashboard.faint : Dashboard.muted
-        connectBtn.isHidden = link.pairing != nil && !link.refused
+        connectBtn.isHidden = link.connected
+        connectBtn.configuration?.title = link.pairing == nil ? "Connect to Hive" : "Switch Server"
         install.isHidden = link.update == nil; actions.isHidden = connectBtn.isHidden && install.isHidden
         control.text = link.control; card.isHidden = link.calls != nil || link.control.isEmpty
         guard let p = link.pairing, let dash = link.dashboardURL, shown != dash else { return }
@@ -195,10 +196,22 @@ import WebKit
     @objc public func start() {
         pairing = Pairing.load()
         connect()
+        checkPublishedUpdate()
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let ws = self?.socket else { return }
             ws.sendPing { err in DispatchQueue.main.async { guard let self else { return }; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
         }
+    }
+
+    private func checkPublishedUpdate() {
+        guard let url = URL(string: "https://agenticaiuw.github.io/hive/phone.json") else { return }
+        let cur = Int((Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "") ?? 0
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let bld = obj["build"] as? Int, bld > cur,
+                  let raw = obj["install"] as? String, let u = URL(string: raw), u.scheme == "itms-services" else { return }
+            DispatchQueue.main.async { self?.update = u; self?.changed() }
+        }.resume()
     }
 
     func retryNow() {

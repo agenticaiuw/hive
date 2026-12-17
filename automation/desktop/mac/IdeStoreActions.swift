@@ -540,11 +540,14 @@ extension IdeStore {
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
         }
-        if task == 0 {
-            if let st = body["state"] as? [String: Any], let t = st["tab"] as? String, !t.isEmpty { lifeViewTab = t }
-            else if type == "state", let t = body["tab"] as? String, !t.isEmpty { lifeViewTab = t; return }
+        if task == -1 || task == 0 {
+            let ep = task == -1 ? "/api/knowledge/action" : "/api/life/action"
+            if task == 0 {
+                if let st = body["state"] as? [String: Any], let t = st["tab"] as? String, !t.isEmpty { lifeViewTab = t }
+                else if type == "state", let t = body["tab"] as? String, !t.isEmpty { lifeViewTab = t; return }
+            } else if type == "state" { return }
             Task {
-                if let r = await api("POST", "/api/life/action", body: body) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
+                if let r = await api("POST", ep, body: body) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
                     open(task: tid); refreshState()
                 } else { lifeViewRev += 1; refreshState() }
             }
@@ -592,8 +595,9 @@ extension IdeStore {
         let p = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/developer.json")
         try? FileManager.default.createDirectory(at: p.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? Data("{\"enabled\":\(on ? "true" : "false")}".utf8).write(to: p, options: .atomic)
+        Self.invalidateConfig("developer")
         Task { _ = await api("POST", "/api/dev-mode", body: ["enabled": on]); refreshState() }
-        flash(on ? "Developer Mode enabled — agents can control apps automatically (⌃⌥⎋ always takes back control)." : "Developer Mode disabled.")
+        flash(on ? "Developer Mode ON — agents can control apps automatically (⌃⌥⎋ always reclaims control)." : "Developer Mode OFF.")
     }
     // Start Hive Server on this Mac (no VM); `hive local-start` rewrites the node config the app reads on every call.
     func runLocally() {

@@ -717,8 +717,8 @@ pub mod mcp {
             }
             "resources/read" if !resources.is_empty() => {
                 let uri = m["params"]["uri"].as_str().unwrap_or("");
-                match resources.iter().find(|r| r.uri == uri) {
-                    Some(r) => ok(json!({"contents":[{"uri":r.uri,"mimeType":r.mime,"text":r.text,"_meta":r.meta}]})),
+                match resources.iter().find(|r| r.uri == uri).or_else(|| uri.starts_with("ui://hive/tasks").then(|| resources.iter().find(|r| r.uri == "ui://hive/tasks.html")).flatten()) {
+                    Some(r) => ok(json!({"contents":[{"uri":uri,"mimeType":r.mime,"text":r.text,"_meta":r.meta}]})),
                     None => err(-32602, format!("Unknown resource: {uri}"), Value::Null),
                 }
             }

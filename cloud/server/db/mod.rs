@@ -324,6 +324,7 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
     json!({"ok": true, "rescoped": rescoped, "deduped": deduped, "projects_cleaned": projects_cleaned})
 }
 
+pub mod kb_view;
 pub mod life_os;
 pub mod manager;
 pub mod memory;

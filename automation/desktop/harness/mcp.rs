@@ -3,7 +3,7 @@ use hive_protocol::{mcp::{CallResult, Resource}, n, s, tool, tool_with_meta};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-const MCP_TASKS_URI_LEGACY: &str = "ui://hive/tasks.html";
+const MCP_TASKS_URI: &str = "ui://hive/tasks.html";
 const MCP_TASKS_HTML: &str = include_str!("../../../product-design/web/mcp-tasks.html");
 const HIVE_KIT_HTML: &str = include_str!("../../../product-design/web/hive-kit.html");
 const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../product-design/icon.png");
@@ -19,10 +19,7 @@ fn ui_rev() -> &'static str {
     }).as_str()
 }
 
-fn mcp_tasks_uri() -> &'static str {
-    static URI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URI.get_or_init(|| format!("ui://hive/tasks-{}.html", ui_rev())).as_str()
-}
+fn mcp_tasks_uri() -> &'static str { MCP_TASKS_URI }
 
 fn mcp_tasks_html() -> &'static str {
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -55,7 +52,7 @@ fn tools() -> Vec<Value> {
     vec![
         tool("device", "Control the owner's live connected devices & apps directly from this session — browser tabs/pages (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), desktop apps & Calendar/Reminders (mac_input/windows_input action='list_apps'|'open'|'read'|'press'|'set_value'|'click'|'scroll'|'type'|'key' with any app discovered via list_apps, mac_screenshot, mac_apple, mac_shell, mac_take_over), phone (phone_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_input, mac_screenshot, mac_apple, phone_open_app"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
         tool("add_task", "Save one or more context-aware Tasks for this session (pass {title, quote} for one task, or tasks: [{title, quote}, ...] for multi-task prompts; ALWAYS pass session and folder from your Hive hook context so parallel conversations stay isolated; pass optional replaces=<task_id> to supersede an outdated task, and optional depends_on=[task_id, ...] so Hive auto-triggers this task into your context/inbox the moment all prerequisites complete).", json!({"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"replaces":n("Optional task id superseded by this new task"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs that must finish before this task auto-triggers","items":{"type":"integer"}},"tasks":{"type":"array","description":"Batch list of {title, quote} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"replaces":n("Optional task id superseded by this task"),"depends_on":{"type":"array","items":{"type":"integer"}}},"required":["title"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &[]),
-        tool("hand_off", "Hand work to another AI agent (set optional provider/model/effort/folder to spawn a live agent visible on Hive's Board; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional delay_minutes schedules the start on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target provider id (omit for server default)"),"model":s("Optional model id (omit for provider default)"),"effort":s("Optional reasoning effort supported by the provider"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server (e.g. wait for quota reset while laptop sleeps)"),"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
+        tool("hand_off", "Hand work to another AI agent (set optional provider/model/effort/folder to spawn a live agent visible on Hive's Board; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional run_at/delay_minutes/repeat_every_mins/approved_draft schedules write-only or recurring execution on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target provider id (omit for server default)"),"model":s("Optional model id (omit for provider default)"),"effort":s("Optional reasoning effort supported by the provider"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server"),"run_at":s("Optional schedule time: ISO-8601 (e.g. 2026-12-17T09:00-06:00) or relative (+2h, +1d)"),"repeat_every_mins":n("Optional recurring interval in minutes"),"approved_draft":{"type":"boolean","description":"True when owner already reviewed & approved the exact draft/action upfront for write-only headless execution"},"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
         tool("end_task", &format!("Finish one or more Hive tasks (single {{task, done, outcome}} or batch tasks:[{{task, done, outcome, why?, need?}}, ...]; cite [R<id>] or [M<id>] in outcome ONLY for rules/memories that genuinely guided your decision). {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable that already happened (rendered, built, tested, or live)"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"options":{"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, why?, need?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable"),"why":s("Why stopped"),"need":s("Owner need")},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool_with_meta("task_status", "Inspect a task, request reply, or this session's active tasks (renders live Hive Tasks & Workspace panel).", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(tasks_ui)),
@@ -255,6 +252,9 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 } else { 0 };
                 let mut s_body = json!({"prompt":full_prompt,"title":title,"folder":target_folder,"project":project,"provider":prov,"model":model,"effort":effort,"node":crate::os::KIND,"edit_on_device":on_device,"workspace_transferred":transfer,"parent_task":parent_tid,"handoff_from":me.name,"nodes":if on_device { json!(["vm", crate::os::KIND]) } else { json!(["vm"]) }});
                 if delay_mins > 0 { s_body["delay_minutes"] = json!(delay_mins); }
+                if !text("run_at").trim().is_empty() { s_body["run_at"] = json!(text("run_at").trim()); }
+                if let Some(rm) = a["repeat_every_mins"].as_i64().filter(|&n| n > 0) { s_body["repeat_every_mins"] = json!(rm); }
+                if a["approved_draft"] == true { s_body["approved_draft"] = json!(true); }
                 let s_res = hive("POST", "/api/sessions", Some(&s_body))?;
                 mark_recorded(&sess_id, true);
                 let tid = s_res["id"].as_i64().unwrap_or(0);
@@ -310,21 +310,22 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             let r = hive("GET", &format!("/api/tasks/{task}"), None)?;
             let t = &r["task"];
             if t.is_null() { return Err(format!("There's no task #{task}.")); }
-            let eff_sess = if !text("session").trim().is_empty() { sess_id.clone() } else {
-                t["agent_name"].as_str().filter(|s| !s.is_empty()).map(|an| an.split_once(':').map(|(_, b)| b).unwrap_or(an).to_string()).unwrap_or_else(|| sess_id.clone())
-            };
+            let task_bare = t["agent_name"].as_str().filter(|s| !s.is_empty()).map(|an| an.split_once(':').map(|(_, b)| b).unwrap_or(an)).unwrap_or("");
+            let known_sess = !text("session").trim().is_empty() || me.pinned;
+            let eff_sess = if known_sess { sess_id.clone() } else if !task_bare.is_empty() { task_bare.to_string() } else { sess_id.clone() };
             let eff_proj = if !text("project").trim().is_empty() { project.clone() } else {
                 t["project"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| project.clone())
             };
-            let panel = panel_state(&folder, &eff_proj, &eff_sess);
-            mark_recorded(&eff_sess, false);
+            let is_worker = !t["agent_role"].is_null() && t["agent_role"] != "" && t["agent_role"] != "external";
+            let same_sess = !is_worker && (!known_sess || task_bare.is_empty() || task_bare == sess_id);
+            if same_sess { mark_recorded(&eff_sess, false); }
             let mut out = line(t);
             for (k, lbl) in [("outcome", "Outcome"), ("why", "Why it stopped"), ("need", "Needs from the owner")] {
                 if let Some(v) = t[k].as_str().filter(|v| !v.is_empty()) { out += &format!("\n{lbl}: {v}"); }
             }
             let log = r["log"].as_array().cloned().unwrap_or_default();
             for l in &log[log.len().saturating_sub(10)..] { out += &format!("\n{}: {}", l["who"].as_str().unwrap_or(""), l["text"].as_str().unwrap_or("").chars().take(500).collect::<String>()); }
-            ok_panel(out, panel)
+            if same_sess { ok_panel(out, panel_state(&folder, &eff_proj, &eff_sess)) } else { ok(out) }
         }
         "tasks_panel_action" => {
             let (folder, project, sess_id, agent_name) = resolve_ctx();
@@ -616,7 +617,6 @@ pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> 
     }
     let resources = [
         Resource { uri: mcp_tasks_uri(), name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) },
-        Resource { uri: MCP_TASKS_URI_LEGACY, name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) },
     ];
     hive_protocol::mcp::answer_with_apps(m, INSTRUCTIONS, tools, &resources, |name, a| match run(name, a, me.as_ref().expect("named"), hive) {
         Ok((text, images, structured)) => CallResult { ok: true, text, images, structured },
@@ -810,9 +810,9 @@ mod tests {
         assert_eq!(ui_open["result"]["structuredContent"]["defaultPane"], "ws");
         assert_eq!(Session::new("antigravity", "/work/my app".into()).name, Session::new("antigravity", "/work/my app".into()).name);
         let rlist = send(json!({"id":20,"method":"resources/list"}));
-        assert_eq!(rlist["result"]["resources"][0]["uri"], mcp_tasks_uri());
+        assert_eq!(rlist["result"]["resources"][0]["uri"], "ui://hive/tasks.html");
         assert!(rlist["result"]["resources"][0]["icons"].as_array().is_some_and(|ic| !ic.is_empty()));
-        let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":mcp_tasks_uri()}}));
+        let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":"ui://hive/tasks-deadbeef1234.html"}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\"") && !rhtml.contains("sess-pick") && rhtml.contains(ui_rev()));
@@ -945,6 +945,9 @@ mod tests {
         let (_, _, tp) = run("task_status", &json!({"task": 50}), &Session::new("antigravity", String::new()), &hive_task).unwrap();
         let tp = tp.unwrap();
         assert_eq!((&tp["session"], &tp["project"], tp["tasks"].as_array().unwrap().len()), (&json!("conv-hive"), &json!("hive"), 1));
+        // Inspecting another session's task must NOT hijack the current sidebar session!
+        let (_, _, other_tp) = run("task_status", &json!({"task": 50, "session": "my-other-sess"}), &me, &hive_task).unwrap();
+        assert!(other_tp.is_none());
         let (msg, _, _) = run("tasks_panel_action", &json!({"action": "resume", "task": 12, "payload": {"text": "Use option A"}}), &me, &hive).unwrap();
         assert!(msg.contains("Unblocked") && calls.borrow().iter().any(|(c, b)| c == "POST /api/tasks/12/message" && b["text"] == "Use option A"));
         let (_, _, up) = run("tasks_panel_action", &json!({"action": "ui_html"}), &me, &hive).unwrap();
