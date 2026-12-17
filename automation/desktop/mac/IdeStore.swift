@@ -289,7 +289,13 @@ final class IdeStore: ObservableObject {
         guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return nil }
         if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
         let data: Data, resp: URLResponse
-        do { (data, resp) = try await URLSession.shared.data(for: req) } catch { lastFailure = error.localizedDescription; return nil }
+        do { (data, resp) = try await URLSession.shared.data(for: req) } catch {
+            let code = (error as NSError).code
+            if method == "GET" && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost].contains(code) {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                do { (data, resp) = try await URLSession.shared.data(for: req) } catch { lastFailure = error.localizedDescription; return nil }
+            } else { lastFailure = error.localizedDescription; return nil }
+        }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 200 { return data }
         let obj = try? JSONSerialization.jsonObject(with: data)
@@ -403,7 +409,8 @@ final class IdeStore: ObservableObject {
                             contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
                             clarifyOptions: ((r["clarify"] as? [String: Any])?["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in
                                 let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
-                            }
+                            },
+                            needsIsError: r["needs_is_error"] as? Bool
                         )
                     }
                     if next != tasks { tasks = next }
@@ -489,7 +496,7 @@ final class IdeStore: ObservableObject {
     private func noteConnection(_ ok: Bool) {
         let st = Self.config("status")
         stateFailures = ok ? 0 : stateFailures + 1
-        if (stateFailures < 2) != serverOnline { serverOnline = stateFailures < 2 }
+        if (stateFailures < 3) != serverOnline { serverOnline = stateFailures < 3 }
         let address = (st["server"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Self.config("node")["server"] as? String ?? ""
         if address != serverAddress { serverAddress = address }
         let daemonError = (st["online"] as? Bool) == false ? st["error"] as? String ?? "" : ""

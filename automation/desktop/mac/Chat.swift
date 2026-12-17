@@ -392,7 +392,7 @@ struct MessageView: View, Equatable {
                         if e.task > 0 {
                             Button { openTask(e.task) } label: { Text(e.text.hasPrefix("New task #") ? "Open worker #\(e.task) · \(e.tag)" : e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(HandPlain())
                         } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
-                        else if e.who == "needs you" { Text("Needs you").font(inter(13, .semibold)).foregroundStyle(Ink.alert) }
+                        else if e.who == "needs you" { Text("Needs your input").font(inter(13, .semibold)).foregroundStyle(Ink.honey) }
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }

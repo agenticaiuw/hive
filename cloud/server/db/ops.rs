@@ -80,35 +80,15 @@ pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &
         args!(slug, slug, short(&parts.join(" | "), 480), now()));
 }
 
-fn scope_rank(scope: &str) -> u8 {
-    ["site:", "app:", "folder:", "project:", "node:"].iter().position(|p| scope.trim().starts_with(p)).unwrap_or(5)
-        as u8
-}
+fn scope_rank(scope: &str) -> u8 { ["site:", "app:", "folder:", "project:", "node:"].iter().position(|p| scope.trim().starts_with(p)).unwrap_or(5) as u8 }
 
 pub fn is_duplicate_rule(a: &str, b: &str) -> bool {
-    const STOP: &[&str] = &[
-        "the", "a", "an", "to", "for", "of", "in", "on", "is", "are", "be", "and", "or", "with", "that", "this",
-        "it",
-    ];
-    let norm = |t: &str| {
-        t.to_lowercase()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    const STOP: &[&str] = &["the", "a", "an", "to", "for", "of", "in", "on", "is", "are", "be", "and", "or", "with", "that", "this", "it"];
+    let norm = |t: &str| t.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     let (na, nb) = (norm(a), norm(b));
-    if na.is_empty() || nb.is_empty() {
-        return false;
-    }
-    if na == nb {
-        return true;
-    }
-    let toks = |t: &str| -> HashSet<String> {
-        t.split_whitespace().filter(|w| w.len() > 1 && !STOP.contains(w)).map(String::from).collect()
-    };
+    if na.is_empty() || nb.is_empty() { return false; }
+    if na == nb { return true; }
+    let toks = |t: &str| -> HashSet<String> { t.split_whitespace().filter(|w| w.len() > 1 && !STOP.contains(w)).map(String::from).collect() };
     let (ta, tb) = (toks(&na), toks(&nb));
     ta.len() >= 4 && tb.len() >= 4 && (ta.intersection(&tb).count() as f64 / ta.union(&tb).count() as f64) >= 0.78
 }
@@ -709,7 +689,14 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
         let deps = hive.task_deps(row); row["blocked_by"] = json!(hive.unresolved_deps(&deps)); row["depends_on_ids"] = json!(deps);
-        if s(&row["status"]) == "needs" { row["clarify"] = open_clarify_for(hive, row["id"].as_i64().unwrap_or(0)); }
+        if s(&row["status"]) == "needs" {
+            let is_err = is_needs_error("needs", &s(&row["why"]), &s(&row["need"]));
+            row["needs_is_error"] = json!(is_err);
+            row["clarify"] = open_clarify_for(hive, row["id"].as_i64().unwrap_or(0));
+            if !is_err { row["has_view"] = json!(1); }
+        } else {
+            row["needs_is_error"] = json!(is_needs_error(&s(&row["status"]), &s(&row["why"]), &s(&row["need"])));
+        }
     }
     rows
 }
@@ -725,7 +712,7 @@ Visualizers (zero-dependency interactive SVG/HTML):
 - hive.viz.timeline(el, { items: [{id, label, track, start, end, status, detail}], onSelect })
 - hive.viz.chart(el, { type: 'bar'|'line', data: [{label, value, display, status, detail}], onSelect })
 Custom visuals: inline <svg>, <canvas>, draggable .hive-clip timelines, <video>/<audio> from /api/files/<id>.
-Steering: local view filters/tabs use local JS + hive.setState(patch); controls calling hive.action({ kind, label, ...values }) prompt the agent (style as .primary with an explicit verb; Hive shows a confirmation before prompting)."#;
+Steering: local view filters/tabs use local JS + hive.setState(patch); controls calling hive.action({ kind, label, ...values }) prompt the agent (style as .primary with an explicit verb). For owner decisions/choices, build visual comparison cards + inline SVG diagrams directly inside the Workspace wired to hive.action({ kind: 'clarify', direct: true, option_index, choice, detail }) so the owner chooses in 1 click without leaving the Workspace."#;
 
 /// Deterministic structural gate for agent-authored task workspaces (blocks broken external CDNs, malformed tags, and flat static text/table dumps).
 pub fn validate_task_view(html: &str) -> Result<(), String> {
@@ -1210,23 +1197,38 @@ pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
     )
 }
 
+pub fn is_needs_error(status: &str, why: &str, need: &str) -> bool {
+    let (w, n) = (why.trim(), need.trim());
+    if status == "queued" && !w.is_empty() { return true; }
+    let low = format!("{w} {n}").to_ascii_lowercase();
+    ["turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "sign in to this provider", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider", "conflicts with --effort"].iter().any(|k| low.contains(k))
+}
+
 fn parse_clarify_options(raw: &Value, need: &str) -> Vec<Value> {
+    let push_opt = |out: &mut Vec<Value>, raw_item: &str| {
+        let low = raw_item.to_ascii_lowercase();
+        let rec = low.contains("(recommended)") || low.contains("[recommended]");
+        let clean = raw_item.replace("(Recommended)", "").replace("(recommended)", "").replace("[Recommended]", "").replace("[recommended]", "");
+        let (lbl, det) = clean.split_once(" — ").or_else(|| clean.split_once(" - ")).unwrap_or((&clean, ""));
+        if !lbl.trim().is_empty() { out.push(json!({"label": short(lbl.trim(), 120), "detail": short(det.trim(), 220), "recommended": rec})); }
+    };
     let mut out: Vec<Value> = raw.as_array().into_iter().flatten().filter_map(|o| {
-        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) {
-            return Some(json!({"label": short(txt, 120), "detail": "", "recommended": false}));
-        }
+        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) { return Some(json!({"label": short(txt, 120), "detail": "", "recommended": false})); }
         let lbl = s(&o["label"]);
-        if lbl.trim().is_empty() { return None; }
-        Some(json!({"label": short(lbl.trim(), 120), "detail": short(s(&o["detail"]).trim(), 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
+        (!lbl.trim().is_empty()).then(|| json!({"label": short(lbl.trim(), 120), "detail": short(s(&o["detail"]).trim(), 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
     }).take(5).collect();
     if out.is_empty() {
         for line in need.lines().map(str::trim) {
-            let rest = line.strip_prefix("1.").or_else(|| line.strip_prefix("2.")).or_else(|| line.strip_prefix("3.")).or_else(|| line.strip_prefix("4.")).or_else(|| line.strip_prefix("A)")).or_else(|| line.strip_prefix("B)")).or_else(|| line.strip_prefix("C)"));
-            let Some(item) = rest.map(str::trim).filter(|t| !t.is_empty()) else { continue };
-            let rec = item.to_ascii_lowercase().contains("(recommended)");
-            let clean = item.replace("(Recommended)", "").replace("(recommended)", "");
-            let (lbl, det) = clean.split_once(" — ").or_else(|| clean.split_once(" - ")).unwrap_or((&clean, ""));
-            if !lbl.trim().is_empty() { out.push(json!({"label": short(lbl.trim(), 120), "detail": short(det.trim(), 220), "recommended": rec})); }
+            if let Some(item) = ["1.", "2.", "3.", "4.", "A)", "B)", "C)"].iter().find_map(|p| line.strip_prefix(p)).map(str::trim).filter(|t| !t.is_empty()) { push_opt(&mut out, item); }
+        }
+    }
+    if out.is_empty() {
+        let pos: Vec<usize> = need.match_indices("Option ").filter(|&(i, _)| need[i + 7..].as_bytes().first().is_some_and(u8::is_ascii_digit)).map(|(i, _)| i).collect();
+        for (idx, &st) in pos.iter().enumerate() {
+            let end = pos.get(idx + 1).copied().unwrap_or(need.len());
+            let mut body = need[st..end].trim().trim_end_matches(|c: char| matches!(c, ';' | ',' | ' '));
+            if let Some(p) = body.find("), ") { body = &body[..p]; }
+            push_opt(&mut out, body.trim_end_matches(')'));
         }
     }
     out
@@ -1235,10 +1237,17 @@ fn parse_clarify_options(raw: &Value, need: &str) -> Vec<Value> {
 pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
     if task_id <= 0 { return Value::Null; }
     let scope = format!("task:{task_id}");
-    let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) else { return Value::Null };
-    let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
-    if d["options"].as_array().is_none_or(|a| a.is_empty()) { return Value::Null; }
-    json!({"id": row["id"], "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]})
+    if let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) {
+        let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
+        if d["options"].as_array().is_some_and(|a| !a.is_empty()) {
+            return json!({"id": row["id"], "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]});
+        }
+    }
+    let Some(t) = hive.db.get("select status, why, need from tasks where id=?", args!(task_id)) else { return Value::Null };
+    let (st, why, need) = (s(&t["status"]), s(&t["why"]), s(&t["need"]));
+    if st != "needs" || is_needs_error(&st, &why, &need) { return Value::Null; }
+    let opts = parse_clarify_options(&Value::Null, &need);
+    if opts.is_empty() { Value::Null } else { json!({"id": 0, "question": short(need.trim(), 240), "why": short(why.trim(), 240), "options": opts}) }
 }
 
 pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, options: &Value) {
@@ -1273,7 +1282,9 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     let resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
     if let Some(oid) = open.and_then(|r| r["id"].as_i64()) { let _ = update_object(hive, oid, &json!({"status": "resolved", "data": resolved})); }
     else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
-    let reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
+    let note = s(&b["note"]);
+    let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
+    if !note.trim().is_empty() { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
     hive.message_task(task_id, 0, &reply, "owner")?;
     Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))
 }

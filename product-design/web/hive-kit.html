@@ -6,7 +6,7 @@
   --honey:#ebb852; --honey-surface:rgb(235 184 82 / .13); --ink:#1d1404; --good:#86c79b; --alert:#ec8a70; --radius:14px;
   --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
 * { box-sizing:border-box; scrollbar-width:none; } ::-webkit-scrollbar { display:none; } [hidden] { display:none !important; }
-:where(body) { margin:0; padding:20px; background:var(--bg); color:var(--fg); font:14.5px/1.55 var(--sans); -webkit-font-smoothing:antialiased; overflow-wrap:anywhere; }
+:where(body) { margin:0; padding:20px; background:var(--bg); color:var(--fg); font:14.5px/1.55 var(--sans); -webkit-font-smoothing:antialiased; overflow-wrap:break-word; }
 :where(h1,h2,h3) { margin:0 0 6px; font-weight:620; letter-spacing:-.012em; line-height:1.25; text-wrap:balance; } :where(h1) { font-size:21px; } :where(h2) { font-size:16.5px; } :where(h3) { font-size:14.5px; }
 :where(p) { margin:0 0 12px; color:var(--muted); text-wrap:pretty; } :where(small,figcaption,caption) { color:var(--muted); font-size:12.5px; text-wrap:balance; }
 :where(a) { color:var(--honey); text-decoration:underline 1px rgb(235 184 82 / .35); text-underline-offset:3px; }
@@ -184,7 +184,8 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     state: about.state || {},
     action: payload => new Promise(res => {
       const p = payload || {};
-      confirmAct(p, () => { const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer); res(send('action', Object.keys(state).length ? { ...p, state } : p)); });
+      const run = () => { const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer); res(send('action', Object.keys(state).length ? { ...p, state } : p)); };
+      if (p.direct === true || p.kind === 'clarify') { run(); } else { confirmAct(p, run); }
     }),
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
     openNative: target => send('openNative', { kind: 'open_native', target }),

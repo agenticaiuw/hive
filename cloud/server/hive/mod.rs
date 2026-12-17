@@ -332,7 +332,8 @@ pub(super) fn end_schema() -> Value {
         "type": "object", "additionalProperties": false, "required": ["done", "outcome", "why", "need"],
         "properties": {
             "done": { "type": "boolean", "description": "True ONLY after every requested observable deliverable has already happened, been delivered/rendered, and been verified." },
-            "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Why you stopped."), "need": st("What you need from owner.")
+            "reply": st("Direct plain-English answer or explanation shown to the owner in chat (ALWAYS put your full spoken answer to owner questions here)."),
+            "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Concise reason you stopped."), "need": st("Concise 1-sentence question/action needed from owner.")
         }
     })
 }

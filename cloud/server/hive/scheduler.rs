@@ -945,6 +945,11 @@ impl Hive {
         let info =
             self.db.get("select request_id, project, title from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]));
+        let reply_txt = s(&e["reply"]);
+        if !reply_txt.trim().is_empty() {
+            let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
+            if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
+        }
         if e["done"] == true {
             let out = s(&e["outcome"]);
             let prog = format!("[done] {}", short(&out, 240));
@@ -980,6 +985,7 @@ impl Hive {
                 args!(why, need, prog, now(), task),
             );
             ops::save_clarification(self, task, &why, &need, &e["options"]);
+            self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
             self.advance_or_set_agent_status(agent, "idle");
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
@@ -1019,6 +1025,11 @@ impl Hive {
     /// The owner worked a control in a task's live view: save the state they changed, then steer the task's agent with the exact action.
     pub fn view_action(self: &Arc<Self>, task_id: i64, action: &Value) -> Result<Value, String> {
         let state = ops::task_state(self, task_id, &action["state"])?;
+        if s(&action["kind"]) == "clarify" || !s(&action["choice"]).trim().is_empty() {
+            let mut res = ops::answer_clarification(self, task_id, action)?;
+            res["state"] = state;
+            return Ok(res);
+        }
         self.message_task(task_id, 0, &ops::action_text("this task's live view", action, &state), "owner")?;
         Ok(json!({"ok": true, "state": state}))
     }

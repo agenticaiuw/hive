@@ -371,13 +371,12 @@ impl StreamParser {
                             }
                         }
                         _ => {
-                            let thought = ["thinking", "thought"]
-                                .into_iter()
-                                .map(|k| text_of(&su[k]))
-                                .find(|v| !v.trim().is_empty())
-                                .unwrap_or_default();
-                            if !thought.is_empty() {
-                                out.push(Ev::Log("thinking", thought));
+                            let thought = ["thinking", "thought"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                            if !thought.is_empty() { out.push(Ev::Log("thinking", thought)); }
+                            let stype = su["step_type"].as_str().unwrap_or("").to_ascii_lowercase();
+                            if !stype.contains("tool") && !stype.contains("command") && !stype.contains("file") {
+                                let resp = ["response", "assistant_response", "message", "text"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                if !resp.is_empty() && ended(&resp).is_none() { out.push(Ev::Text(resp)); }
                             }
                         }
                     }
@@ -396,10 +395,11 @@ impl StreamParser {
                     if !st.is_empty() && st != "SUCCESS" {
                         let err = s(&r["error"]);
                         out.push(Ev::Error(if err.is_empty() { st } else { err }));
-                    } else if r["structured_output"].is_object() {
-                        out.push(Ev::Text(r["structured_output"].to_string()));
-                    } else if !text_of(&r["response"]).trim().is_empty() {
-                        out.push(Ev::Text(text_of(&r["response"])));
+                    } else {
+                        let resp = text_of(&r["response"]);
+                        if !resp.trim().is_empty() && ended(&resp).is_none() { out.push(Ev::Text(resp)); }
+                        if r["structured_output"].is_object() { out.push(Ev::Text(r["structured_output"].to_string())); }
+                        else if !text_of(&r["response"]).trim().is_empty() && ended(&text_of(&r["response"])).is_some() { out.push(Ev::Text(text_of(&r["response"]))); }
                     }
                 }
                 _ => {}
@@ -804,7 +804,8 @@ impl Hive {
                         if ended(&t).is_some() {
                             self.last.lock().unwrap().insert(agent, t);
                         } else if !t.trim().is_empty() {
-                            self.log(agent, tid, 0, "agent", &t);
+                            let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(tid)).map(|r| s(&r["text"])).unwrap_or_default();
+                            if prev.trim() != t.trim() { self.log(agent, tid, 0, "agent", &t); }
                         }
                     }
                     Ev::Command { text, failed } => {

@@ -226,7 +226,7 @@ mod runtime {
     use super::{clean_addrs, hints_path_for, is_global_ip, load_hints, ALPN};
     use iroh::{
         address_lookup::AddrFilter,
-        endpoint::{presets, Connection, RecvStream, SendStream},
+        endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
         protocol::{AcceptError, ProtocolHandler, Router},
         Endpoint, EndpointAddr, EndpointId, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, Signature,
     };
@@ -237,11 +237,12 @@ mod runtime {
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
     use std::path::{Path, PathBuf};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::{oneshot, Mutex};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinSet;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
@@ -250,164 +251,71 @@ mod runtime {
     fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(body.len() + 4);
         out.push(tag);
-        if body.len() < 128 {
-            out.push(body.len() as u8);
-        } else if body.len() < 256 {
-            out.push(0x81);
-            out.push(body.len() as u8);
-        } else {
-            out.push(0x82);
-            out.push((body.len() >> 8) as u8);
-            out.push((body.len() & 0xff) as u8);
-        }
-        out.extend_from_slice(body);
-        out
+        if body.len() < 128 { out.push(body.len() as u8); }
+        else if body.len() < 256 { out.extend_from_slice(&[0x81, body.len() as u8]); }
+        else { out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, (body.len() & 0xff) as u8]); }
+        out.extend_from_slice(body); out
     }
-
-    fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for p in parts {
-            body.extend_from_slice(p);
-        }
-        der_tlv(0x30, &body)
-    }
-
-    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(bytes.len() + 1);
-        body.push(0);
-        body.extend_from_slice(bytes);
-        der_tlv(0x03, &body)
-    }
-
+    fn der_seq(parts: &[&[u8]]) -> Vec<u8> { let mut b = Vec::new(); for p in parts { b.extend_from_slice(p); } der_tlv(0x30, &b) }
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> { let mut b = Vec::with_capacity(bytes.len() + 1); b.push(0); b.extend_from_slice(bytes); der_tlv(0x03, &b) }
     fn ed25519_cert_and_key(key: &SecretKey) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let oid_ed25519 = [0x06u8, 0x03, 0x2b, 0x65, 0x70];
-        let alg = der_seq(&[&oid_ed25519]);
-        let mut spki = Vec::with_capacity(44);
-        spki.extend_from_slice(&ED25519_SPKI_PREFIX);
-        spki.extend_from_slice(key.public().as_bytes());
+        let alg = der_seq(&[&[0x06u8, 0x03, 0x2b, 0x65, 0x70]]);
+        let spki = [&ED25519_SPKI_PREFIX[..], key.public().as_bytes()].concat();
         let cn = der_seq(&[&der_tlv(0x31, &der_seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0c, b"hive")]))]);
         let validity = der_seq(&[&der_tlv(0x18, b"20200101000000Z"), &der_tlv(0x18, b"20991231235959Z")]);
-        let ver = der_tlv(0xa0, &der_tlv(0x02, &[2]));
-        let serial = der_tlv(0x02, &[1]);
-        let tbs = der_seq(&[&ver, &serial, &alg, &cn, &validity, &cn, &spki]);
-        let sig = key.sign(&tbs).to_bytes();
-        let cert = der_seq(&[&tbs, &alg, &der_bit_string(&sig)]);
-        let mut pkcs8 = Vec::with_capacity(48);
-        pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
-        pkcs8.extend_from_slice(&key.to_bytes());
+        let tbs = der_seq(&[&der_tlv(0xa0, &der_tlv(0x02, &[2])), &der_tlv(0x02, &[1]), &alg, &cn, &validity, &cn, &spki]);
+        let cert = der_seq(&[&tbs, &alg, &der_bit_string(&key.sign(&tbs).to_bytes())]);
+        let pkcs8 = [&ED25519_PKCS8_PREFIX[..], &key.to_bytes()].concat();
         (CertificateDer::from(cert), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)))
     }
-
     fn extract_ed25519_pubkey(der: &[u8]) -> Option<[u8; 32]> {
-        let pos = der.windows(ED25519_SPKI_PREFIX.len()).position(|w| w == ED25519_SPKI_PREFIX)?;
-        let start = pos + ED25519_SPKI_PREFIX.len();
+        let start = der.windows(ED25519_SPKI_PREFIX.len()).position(|w| w == ED25519_SPKI_PREFIX)? + ED25519_SPKI_PREFIX.len();
         der.get(start..start + 32)?.try_into().ok()
     }
-
-    fn verify_ed25519_tls13(
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-        pinned: Option<[u8; 32]>,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        if dss.scheme != SignatureScheme::ED25519 {
-            return Err(TlsError::InvalidCertificate(CertificateError::BadSignature));
-        }
-        let pk_bytes = extract_ed25519_pubkey(cert.as_ref())
-            .ok_or_else(|| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        if let Some(want) = pinned {
-            if pk_bytes != want {
-                return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName));
-            }
-        }
-        let pk = PublicKey::from_bytes(&pk_bytes)
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        let sig_bytes: [u8; 64] = dss
-            .signature()
-            .try_into()
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-        pk.verify(message, &Signature::from_bytes(&sig_bytes))
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
+    fn verify_ed25519_tls13(message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct, pinned: Option<[u8; 32]>) -> Result<HandshakeSignatureValid, TlsError> {
+        if dss.scheme != SignatureScheme::ED25519 { return Err(TlsError::InvalidCertificate(CertificateError::BadSignature)); }
+        let pk_bytes = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        if pinned.is_some_and(|want| pk_bytes != want) { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }
+        let pk = PublicKey::from_bytes(&pk_bytes).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        let sig: [u8; 64] = dss.signature().try_into().map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
+        pk.verify(message, &Signature::from_bytes(&sig)).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
         Ok(HandshakeSignatureValid::assertion())
     }
-
-    #[derive(Debug)]
-    struct Ed25519ServerPin([u8; 32]);
-
+    #[derive(Debug)] struct Ed25519ServerPin([u8; 32]);
     impl ServerCertVerifier for Ed25519ServerPin {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, TlsError> {
-            let pk = extract_ed25519_pubkey(end_entity.as_ref())
-                .ok_or_else(|| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-            if pk != self.0 {
-                return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName));
-            }
+        fn verify_server_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
+            let pk = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+            if pk != self.0 { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }
             Ok(ServerCertVerified::assertion())
         }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-            Err(TlsError::InvalidCertificate(CertificateError::BadSignature))
-        }
-        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-            verify_ed25519_tls13(msg, cert, dss, Some(self.0))
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ED25519]
-        }
+        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::InvalidCertificate(CertificateError::BadSignature)) }
+        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_ed25519_tls13(msg, cert, dss, Some(self.0)) }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { vec![SignatureScheme::ED25519] }
     }
-
-    #[derive(Debug)]
-    struct Ed25519ClientAuth;
-
+    #[derive(Debug)] struct Ed25519ClientAuth;
     impl ClientCertVerifier for Ed25519ClientAuth {
-        fn root_hint_subjects(&self) -> &[DistinguishedName] {
-            &[]
-        }
-        fn verify_client_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> {
-            let pk = extract_ed25519_pubkey(end_entity.as_ref())
-                .ok_or_else(|| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] }
+        fn verify_client_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> {
+            let pk = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
             PublicKey::from_bytes(&pk).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
             Ok(ClientCertVerified::assertion())
         }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-            Err(TlsError::InvalidCertificate(CertificateError::BadSignature))
-        }
-        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> {
-            verify_ed25519_tls13(msg, cert, dss, None)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ED25519]
-        }
+        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::InvalidCertificate(CertificateError::BadSignature)) }
+        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_ed25519_tls13(msg, cert, dss, None) }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { vec![SignatureScheme::ED25519] }
     }
-
     fn tls_server_config(key: &SecretKey) -> Result<Arc<ServerConfig>, String> {
         let (cert, pk) = ed25519_cert_and_key(key);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| e.to_string())?
-            .with_client_cert_verifier(Arc::new(Ed25519ClientAuth))
-            .with_single_cert(vec![cert], pk)
-            .map(Arc::new)
-            .map_err(|e| e.to_string())
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?
+            .with_client_cert_verifier(Arc::new(Ed25519ClientAuth)).with_single_cert(vec![cert], pk).map(Arc::new).map_err(|e| e.to_string())
     }
-
     fn tls_client_config(key: &SecretKey, expected_server: EndpointId) -> Result<Arc<ClientConfig>, String> {
         let (cert, pk) = ed25519_cert_and_key(key);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| e.to_string())?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Ed25519ServerPin(*expected_server.as_bytes())))
-            .with_client_auth_cert(vec![cert], pk)
-            .map(Arc::new)
-            .map_err(|e| e.to_string())
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?
+            .dangerous().with_custom_certificate_verifier(Arc::new(Ed25519ServerPin(*expected_server.as_bytes())))
+            .with_client_auth_cert(vec![cert], pk).map(Arc::new).map_err(|e| e.to_string())
     }
 
     async fn inspect_pair_prefix(local: &mut TcpStream) -> Vec<u8> {
@@ -551,7 +459,9 @@ mod runtime {
     }
 
     fn endpoint_builder(publish_direct: bool) -> iroh::endpoint::Builder {
-        let mut b = Endpoint::builder(presets::N0);
+        let mut tcfg = QuicTransportConfig::builder().keep_alive_interval(Duration::from_secs(5));
+        if let Ok(idle) = Duration::from_secs(15).try_into() { tcfg = tcfg.max_idle_timeout(Some(idle)); }
+        let mut b = Endpoint::builder(presets::N0).transport_config(tcfg.build());
         if !cfg!(test) {
             let dht = if publish_direct {
                 DhtAddressLookup::builder().addr_filter(AddrFilter::unfiltered())
@@ -709,68 +619,71 @@ mod runtime {
         }
     }
 
-    async fn open_iroh_stream(
-        ep: &Endpoint,
-        remote: &EndpointAddr,
-        slot: &Mutex<Option<Connection>>,
-        connect_timeout: Option<Duration>,
-    ) -> Result<(SendStream, RecvStream), String> {
+    #[derive(Default)]
+    struct ProxyState { conn: Option<Connection>, prefer_tls: bool, iroh_cooldown_until: Option<Instant>, good_tls: Option<SocketAddr> }
+
+    async fn open_iroh_stream(ep: &Endpoint, remote: &EndpointAddr, st: &StdMutex<ProxyState>, connect_timeout: Option<Duration>) -> Result<(SendStream, RecvStream), String> {
         for attempt in 0..2 {
-            let (conn, reused) = {
-                let mut guard = slot.lock().await;
-                let reuse = guard.as_ref().filter(|c| c.close_reason().is_none()).cloned();
-                if let Some(c) = reuse {
-                    (c, true)
-                } else {
-                    let dial = ep.connect(remote.clone(), ALPN);
-                    let c = match connect_timeout {
-                        Some(limit) => tokio::time::timeout(limit, dial)
-                            .await
-                            .map_err(|_| "Iroh P2P timed out (Wi-Fi may be blocking *.iroh.link relays or UDP)".to_string())?
-                            .map_err(|e| format!("P2P connect failed: {e}"))?,
-                        None => dial.await.map_err(|e| format!("P2P connect failed: {e}"))?,
-                    };
-                    *guard = Some(c.clone());
-                    (c, false)
+            let (cached, cooled) = {
+                let g = st.lock().unwrap();
+                (g.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned(), g.iroh_cooldown_until.is_some_and(|t| Instant::now() < t))
+            };
+            let (conn, reused) = if let Some(c) = cached {
+                (c, true)
+            } else if cooled && connect_timeout.is_some() {
+                return Err("Iroh in cooldown after recent failure".into());
+            } else {
+                let dial = ep.connect(remote.clone(), ALPN);
+                let res = match connect_timeout {
+                    Some(limit) => tokio::time::timeout(limit, dial).await.map_err(|_| "Iroh P2P timed out (UDP/relay blocked)".to_string()).and_then(|r| r.map_err(|e| format!("P2P connect failed: {e}"))),
+                    None => dial.await.map_err(|e| format!("P2P connect failed: {e}")),
+                };
+                match res {
+                    Ok(c) => { let mut g = st.lock().unwrap(); g.conn = Some(c.clone()); g.iroh_cooldown_until = None; (c, false) }
+                    Err(e) => { st.lock().unwrap().iroh_cooldown_until = Some(Instant::now() + Duration::from_secs(20)); return Err(e); }
                 }
             };
             let open = if reused {
-                match tokio::time::timeout(Duration::from_secs(2), conn.open_bi()).await {
-                    Ok(r) => r.map_err(|e| e.to_string()),
-                    Err(_) => Err("stale connection timed out".into()),
-                }
+                tokio::time::timeout(Duration::from_secs(2), conn.open_bi()).await.map_err(|_| "stale QUIC timed out".to_string()).and_then(|r| r.map_err(|e| e.to_string()))
             } else {
                 conn.open_bi().await.map_err(|e| e.to_string())
             };
             match open {
                 Ok(pair) => return Ok(pair),
                 Err(e) => {
-                    *slot.lock().await = None;
-                    if attempt == 1 {
-                        return Err(format!("P2P stream failed: {e}"));
-                    }
+                    st.lock().unwrap().conn = None;
+                    if attempt == 1 { return Err(format!("P2P stream failed: {e}")); }
                 }
             }
         }
         Err("P2P stream failed".into())
     }
 
-    async fn connect_direct_tls(
-        cfg: &Arc<ClientConfig>,
-        addrs: &[SocketAddr],
-    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-        let connector = TlsConnector::from(cfg.clone());
-        let mut last_err = String::from("no direct TLS addresses cached");
-        for &addr in addrs {
-            let sni = ServerName::try_from("hive.internal").map_err(|e| e.to_string())?;
-            let step = async {
-                let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
-                connector.connect(sni, tcp).await.map_err(|e| e.to_string())
-            };
-            match tokio::time::timeout(Duration::from_secs(4), step).await {
-                Ok(Ok(tls)) => return Ok(tls),
-                Ok(Err(e)) => last_err = format!("{addr}: {e}"),
-                Err(_) => last_err = format!("{addr}: timed out"),
+    async fn dial_one_tls(cfg: Arc<ClientConfig>, addr: SocketAddr) -> Result<(SocketAddr, tokio_rustls::client::TlsStream<TcpStream>), String> {
+        let sni = ServerName::try_from("hive.internal").map_err(|e| e.to_string())?;
+        let step = async {
+            let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            TlsConnector::from(cfg).connect(sni, tcp).await.map_err(|e| e.to_string())
+        };
+        tokio::time::timeout(Duration::from_secs(3), step).await.map_err(|_| format!("{addr}: timed out"))?.map(|t| (addr, t))
+    }
+
+    async fn connect_direct_tls(cfg: &Arc<ClientConfig>, addrs: &[SocketAddr], st: &StdMutex<ProxyState>) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+        if addrs.is_empty() { return Err("no direct TLS addresses cached".into()); }
+        let good = st.lock().unwrap().good_tls.filter(|a| addrs.contains(a));
+        if let Some(a) = good {
+            if let Ok((_, tls)) = dial_one_tls(cfg.clone(), a).await { return Ok(tls); }
+            st.lock().unwrap().good_tls = None;
+        }
+        let mut js = JoinSet::new();
+        for &a in addrs { if good != Some(a) { js.spawn(dial_one_tls(cfg.clone(), a)); } }
+        let mut last_err = String::from("direct TLS failed");
+        while let Some(res) = js.join_next().await {
+            match res {
+                Ok(Ok((a, tls))) => { st.lock().unwrap().good_tls = Some(a); js.abort_all(); return Ok(tls); }
+                Ok(Err(e)) => last_err = e,
+                Err(_) => {}
             }
         }
         Err(format!("Direct TLS-443 fallback failed ({last_err})"))
@@ -850,60 +763,69 @@ mod runtime {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    let slot = Arc::new(Mutex::new(None::<Connection>));
-                    let prefer_tls_until = Arc::new(Mutex::new(None::<Instant>));
+                    let pstate = Arc::new(StdMutex::new(ProxyState::default()));
                     let remote_id_str = remote.id.to_string();
                     loop {
                         tokio::select! {
                             _ = &mut stop_rx => break,
                             accepted = listener.accept() => {
                                 let Ok((mut local, peer)) = accepted else { break };
-                                let ep = ep.clone();
-                                let slot = slot.clone();
-                                let prefer_tls = prefer_tls_until.clone();
-                                let tls_cfg = tls_cfg.clone();
-                                let mut target = remote.clone();
-                                let mut tls_addrs = extra_tls.clone();
+                                let _ = local.set_nodelay(true);
+                                let (ep, pstate, tls_cfg) = (ep.clone(), pstate.clone(), tls_cfg.clone());
+                                let (mut target, mut tls_addrs) = (remote.clone(), extra_tls.clone());
                                 if let Some(ref hf) = hints_file {
                                     let (udp_h, tls_h) = load_hints(hf, &remote_id_str);
-                                    for sa in udp_h {
-                                        target = target.with_ip_addr(sa);
-                                    }
-                                    for sa in tls_h {
-                                        if !tls_addrs.contains(&sa) {
-                                            tls_addrs.push(sa);
-                                        }
-                                    }
+                                    for sa in udp_h { target = target.with_ip_addr(sa); }
+                                    for sa in tls_h { if !tls_addrs.contains(&sa) { tls_addrs.push(sa); } }
                                 }
                                 tokio::spawn(async move {
                                     let prefix = if peer.ip().is_loopback() { inspect_pair_prefix(&mut local).await } else { Vec::new() };
-                                    let use_tls_first = !tls_addrs.is_empty()
-                                        && tls_cfg.is_some()
-                                        && prefer_tls.lock().await.is_some_and(|t| Instant::now() < t);
-                                    if use_tls_first {
-                                        if let Some(ref cfg) = tls_cfg {
-                                            if let Ok(tls) = connect_direct_tls(cfg, &tls_addrs).await {
-                                                pump_duplex(local, &prefix, tls).await;
-                                                return;
+                                    let has_tls = !tls_addrs.is_empty() && tls_cfg.is_some();
+                                    let (prefer_tls, has_live_quic) = {
+                                        let g = pstate.lock().unwrap();
+                                        (g.prefer_tls, g.conn.as_ref().is_some_and(|c| c.close_reason().is_none()))
+                                    };
+                                    // Sticky Ed25519-pinned direct TLS-443: stays active without arbitrary 60s expiry until TLS actually fails.
+                                    if has_tls && prefer_tls {
+                                        if let Ok(tls) = connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
+                                            pump_duplex(local, &prefix, tls).await;
+                                            return;
+                                        }
+                                        let mut g = pstate.lock().unwrap();
+                                        g.prefer_tls = false; g.iroh_cooldown_until = None;
+                                    }
+                                    // Happy Eyeballs (RFC 8305): race direct TLS-443 and Iroh QUIC in parallel so blocked UDP never serializes or stalls requests.
+                                    if has_tls && !has_live_quic {
+                                        let cfg = tls_cfg.as_ref().unwrap();
+                                        let iroh_f = open_iroh_stream(&ep, &target, &pstate, Some(Duration::from_secs(3)));
+                                        let tls_f = connect_direct_tls(cfg, &tls_addrs, &pstate);
+                                        tokio::pin!(iroh_f);
+                                        tokio::pin!(tls_f);
+                                        tokio::select! {
+                                            r = &mut tls_f => match r {
+                                                Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
+                                                Err(te) => match iroh_f.await {
+                                                    Ok((s, rv)) => { pump(local, &prefix, s, rv).await; return; }
+                                                    Err(ie) => { eprintln!("hive-p2p: {ie}; {te}"); return; }
+                                                }
+                                            },
+                                            r = &mut iroh_f => match r {
+                                                Ok((s, rv)) => { pump(local, &prefix, s, rv).await; return; }
+                                                Err(ie) => match tls_f.await {
+                                                    Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
+                                                    Err(te) => { eprintln!("hive-p2p: {ie}; {te}"); return; }
+                                                }
                                             }
-                                            *prefer_tls.lock().await = None;
                                         }
                                     }
-                                    let timeout = (!tls_addrs.is_empty() && tls_cfg.is_some()).then(|| Duration::from_secs(3));
-                                    match open_iroh_stream(&ep, &target, &slot, timeout).await {
+                                    let timeout = has_tls.then(|| Duration::from_secs(3));
+                                    match open_iroh_stream(&ep, &target, &pstate, timeout).await {
                                         Ok((send, recv)) => pump(local, &prefix, send, recv).await,
                                         Err(iroh_err) => {
                                             if let (Some(ref cfg), false) = (&tls_cfg, tls_addrs.is_empty()) {
-                                                match connect_direct_tls(cfg, &tls_addrs).await {
-                                                    Ok(tls) => {
-                                                        *prefer_tls.lock().await = Some(Instant::now() + Duration::from_secs(60));
-                                                        pump_duplex(local, &prefix, tls).await;
-                                                        return;
-                                                    }
-                                                    Err(tls_err) => {
-                                                        eprintln!("hive-p2p: {iroh_err}; {tls_err}");
-                                                        return;
-                                                    }
+                                                match connect_direct_tls(cfg, &tls_addrs, &pstate).await {
+                                                    Ok(tls) => { pstate.lock().unwrap().prefer_tls = true; pump_duplex(local, &prefix, tls).await; return; }
+                                                    Err(tls_err) => { eprintln!("hive-p2p: {iroh_err}; {tls_err}"); return; }
                                                 }
                                             }
                                             eprintln!("hive-p2p: {iroh_err}");
@@ -1066,6 +988,36 @@ mod tests {
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("tls:") && resp.len() == 4 + 64, "unexpected tls fallback resp: {resp}");
         srv_thread.join().unwrap();
+
+        // Concurrent Happy Eyeballs regression: 4 parallel clients over sticky direct TLS never serialize behind dead Iroh dials.
+        let bridge2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b2_addr = bridge2.local_addr().unwrap();
+        let b2_t = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut s, _)) = bridge2.accept() {
+                    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                    let mut h = String::new(); let _ = std::io::BufRead::read_line(&mut r, &mut h);
+                    let mut b = [0u8; 2]; let _ = r.read_exact(&mut b);
+                    let _ = s.write_all(b"ok");
+                }
+            }
+        });
+        let srv2 = start_server_with_tls(tmp.join("server2.key"), b2_addr, "sec2".into(), Some("127.0.0.1:0")).unwrap();
+        let tls2: SocketAddr = format!("127.0.0.1:{}", srv2.tls_port.unwrap()).parse().unwrap();
+        let proxy2 = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(srv2.addr.id), None, vec![tls2], "127.0.0.1:0").unwrap();
+        let t0 = std::time::Instant::now();
+        let hs: Vec<_> = (0..4).map(|_| {
+            let p = proxy2.port;
+            std::thread::spawn(move || {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+                c.write_all(b"hi").unwrap(); let _ = c.shutdown(std::net::Shutdown::Write);
+                let mut out = String::new(); c.read_to_string(&mut out).unwrap();
+                assert_eq!(out, "ok");
+            })
+        }).collect();
+        for h in hs { h.join().unwrap(); }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "concurrent Happy Eyeballs took too long: {:?}", t0.elapsed());
+        b2_t.join().unwrap(); drop((proxy2, srv2));
 
         // Wrong pinned EndpointId MUST be rejected by Ed25519 TLS pinning!
         let wrong_id = load_or_create_key(&tmp.join("wrong.key")).unwrap().public();

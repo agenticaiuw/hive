@@ -30,7 +30,7 @@ impl Hive {
                 p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
             }
             es["additionalProperties"] = json!(true);
-            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with why, need, and optional options[] for proactive clarification).","inputSchema":es}));
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with concise 1-sentence why/need and structured options[] after wiring interactive visual option diagrams/buttons via ui(action='task_view') calling hive.action({kind:'clarify',direct:true,option_index,choice,detail})).","inputSchema":es}));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
@@ -42,7 +42,7 @@ impl Hive {
             }
             self.last.lock().unwrap().insert(
                 agent,
-                json!({"done":a["done"],"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"]})
+                json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"]})
                     .to_string(),
             );
             (true, "Recorded. End your turn now.".into(), vec![])

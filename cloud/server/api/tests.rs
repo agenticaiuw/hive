@@ -785,20 +785,28 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     assert_eq!(r_use["events"].as_array().unwrap().len(), 2);
     assert_eq!((&r_use["events"][0]["kind"], &r_use["events"][0]["task_id"], &r_use["events"][0]["session_title"], &r_use["events"][0]["note"]), (&json!("ack"), &json!(tel_tid), &json!("Verify proof"), &json!("guided fix")));
     assert_eq!((&m_use["events"][0]["kind"], &m_use["events"][0]["task_id"], &m_use["events"][0]["trigger"]), (&json!("ack"), &json!(tel_tid), &json!("end_turn")));
-    // Proactive clarification workflow: end(done=false, options) exposes 1-click clarify cards, POST /api/tasks/:id/clarify logs trajectory, compounds preference memory, and resumes the task.
-    let cl_end = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/end"), &[], &[("authorization", &auth)], &json!({"done":false,"why":"Two valid UI layouts","need":"Where should the drawer live?","options":[{"label":"Collapsible pill","detail":"Quiet until opened","recommended":true,"preference_key":"drawer_layout","preference_value":"Prefer quiet collapsible pills over persistent sidebars"},{"label":"Always-open banner","detail":"Visible immediately","recommended":false}]}).to_string().into_bytes(), "127.0.0.1"));
+    // Proactive clarification workflow: end(done=false, reply, options) logs spoken reply, renders interactive Workspace Decision UI, distinguishes choices from errors, and routes Workspace hive.action(kind='clarify') directly into answer_clarification.
+    let cl_end = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/end"), &[], &[("authorization", &auth)], &json!({"done":false,"reply":"Here is why collapsible pills keep the screen clean.","why":"Two valid UI layouts","need":"Where should the drawer live?","options":[{"label":"Collapsible pill","detail":"Quiet until opened","recommended":true,"preference_key":"drawer_layout","preference_value":"Prefer quiet collapsible pills over persistent sidebars"},{"label":"Always-open banner","detail":"Visible immediately","recommended":false}]}).to_string().into_bytes(), "127.0.0.1"));
     assert_eq!(cl_end.status, 200);
+    assert!(hive.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(tel_tid)).is_some_and(|r| s(&r["text"]).contains("collapsible pills keep the screen clean")));
     let cl_state: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
     let cl_task = cl_state["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tel_tid).unwrap();
-    assert_eq!(cl_task["clarify"]["options"].as_array().unwrap().len(), 2);
-    assert_eq!(cl_task["clarify"]["options"][0]["recommended"], true);
-    let cl_ans = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/clarify"), &[], &[("authorization", &auth)], &json!({"option_index":0,"choice":"Collapsible pill"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!((&cl_task["needs_is_error"], &cl_task["has_view"], cl_task["clarify"]["options"].as_array().unwrap().len(), &cl_task["clarify"]["options"][0]["recommended"]), (&json!(false), &json!(1), 2, &json!(true)));
+    let cl_view = String::from_utf8(handle(&hive, req("GET", &format!("/api/tasks/{tel_tid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert!(cl_view.contains("id=\"hive-decision\"") && cl_view.contains("Collapsible pill") && cl_view.contains("kind:'clarify'"));
+    let cl_ans = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/action"), &[], &[("authorization", &auth)], &json!({"kind":"clarify","option_index":0,"choice":"Collapsible pill","note":"keep compact"}).to_string().into_bytes(), "127.0.0.1"));
     assert_eq!(cl_ans.status, 200);
     let cl_ans_v: Value = serde_json::from_slice(&cl_ans.body).unwrap();
     assert_eq!((&cl_ans_v["ok"], &cl_ans_v["saved_preference"]), (&json!(true), &json!(true)));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tel_tid)).unwrap()["status"]), "working");
     assert!(hive.db.get("select value from memory where tier='profile' and key='drawer_layout'", &[]).is_some_and(|r| s(&r["value"]).contains("collapsible pills")));
     assert!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{tel_tid}"))).is_some_and(|r| s(&r["status"]) == "resolved"));
+    // Inline Option 1:/Option 2: fallback parser + error vs choice classification.
+    let inline_tid = hive.add_task(0, &json!({"title":"Pick stack","nodes":["vm"]}));
+    hive.db.run("update tasks set status='needs', why='Owner choice', need='Pick one (Option 1: Fast [Recommended]; Option 2: Cheap), plus note' where id=?", args!(inline_tid));
+    let ic = ops::open_clarify_for(&hive, inline_tid);
+    assert_eq!((ic["options"].as_array().unwrap().len(), &ic["options"][0]["recommended"]), (2, &json!(true)));
+    assert!(!ops::is_needs_error("needs", "Owner choice", "Pick Option 1 or Option 2") && ops::is_needs_error("needs", "Quota limit reached", "Switch provider") && ops::is_needs_error("queued", "Rate limit", ""));
     let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
     assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
     // Reactive A2A long-poll inbox (?task=<id>&wait=5) wakes immediately when another session calls POST /api/tasks/:id/message.

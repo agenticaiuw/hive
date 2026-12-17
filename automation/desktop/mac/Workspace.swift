@@ -633,41 +633,50 @@ struct Composer: View {
             // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
             if home && !s.dashboard {
                 ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" }.prefix(2)) { t in
+                    let isErr = t.effectiveNeedsIsError
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack { Tag(text: t.harness); Text(t.title).font(inter(13.5, .semibold)).lineLimit(1) }
-                            Text(t.needsSummary.isEmpty ? "Needs you" : t.needsSummary).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(3).multilineTextAlignment(.leading)
+                            Text(t.needsSummary.isEmpty ? "Needs your choice" : t.needsSummary).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine)).contentShape(Rectangle())
+                        .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.42))).contentShape(Rectangle())
                     }.buttonStyle(HandPlain())
                 }
-            } else if let t = s.task, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !t.needsSummary.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
-                    if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
-                        Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
-                    }
-                    if !t.clarifyOptions.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(t.clarifyOptions) { opt in
-                                Button(opt.recommended ? "★ \(opt.label)" : opt.label) { s.answerClarification(task: t.id, option: opt) }
-                                    .buttonStyle(Pill(primary: opt.recommended)).help(opt.detail.isEmpty ? opt.label : opt.detail)
+            } else if let t = s.task, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError) {
+                let isErr = t.effectiveNeedsIsError
+                VStack(alignment: .leading, spacing: 6) {
+                    if isErr {
+                        if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
+                        if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
+                            Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
+                        }
+                        if t.agentRole != "external" {
+                            let alts = s.providers.filter { $0.signedIn && $0.id != shownProviderId }
+                            if !alts.isEmpty {
+                                HStack(spacing: 6) {
+                                    ForEach(alts) { alt in
+                                        Button("Switch to \(alt.label) & retry") { s.updateTaskConfig(provider: alt.id, resume: true) }
+                                            .buttonStyle(Pill(primary: alt.isDefault))
+                                    }
+                                }.padding(.top, 2)
                             }
-                        }.padding(.top, 4)
-                    } else if t.agentRole != "external" {
-                        let alts = s.providers.filter { $0.signedIn && $0.id != shownProviderId }
-                        if !alts.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(alts) { alt in
-                                    Button("Switch to \(alt.label) & retry") { s.updateTaskConfig(provider: alt.id, resume: true) }
-                                        .buttonStyle(Pill(primary: alt.isDefault))
-                                }
-                            }.padding(.top, 4)
+                        }
+                    } else {
+                        let brief = t.need.isEmpty ? t.why : t.need
+                        Text(brief).font(inter(13)).foregroundStyle(Ink.text).lineLimit(2).lineSpacing(3)
+                        HStack(spacing: 6) {
+                            if !s.dashboard && t.hasView {
+                                Button("Choose in Workspace ›") { s.dashboard = true }.buttonStyle(Pill(primary: true))
+                            }
+                            ForEach(t.clarifyOptions.prefix(3)) { opt in
+                                Button(opt.recommended ? "★ \(opt.label)" : opt.label) { s.answerClarification(task: t.id, option: opt) }
+                                    .buttonStyle(Pill(primary: opt.recommended && (s.dashboard || !t.hasView))).help(opt.detail.isEmpty ? opt.label : opt.detail)
+                            }
                         }
                     }
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.alertLine))
+                    .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.42)))
             }
             VoiceStatus(target: .composer)
             VStack(spacing: 4) {

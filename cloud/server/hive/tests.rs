@@ -464,11 +464,14 @@ fn unified_stream_and_planner_parsers_handle_codex_and_claude() {
     let agy_evs: Vec<_> = [
         json!({"event":"init","conversation_id":"c1"}),
         json!({"event":"step_update","step_update":{"state":"DONE","step_type":"thinking","thought":"Verifying menu bar"}}),
-        json!({"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","structured_output":{"done":true,"outcome":"ok","why":"","need":""},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}}),
+        json!({"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Santa replaces Cold Turkey Pro for $0.","structured_output":{"done":false,"reply":"Santa replaces Cold Turkey Pro for $0.","outcome":"","why":"Need option pick","need":"Choose stack"},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}}),
     ].iter().flat_map(|v| p.parse(v)).collect();
     assert!(
         agy_evs.contains(&runner::Ev::Session("c1".into()))
             && agy_evs.contains(&runner::Ev::Log("thinking", "Verifying menu bar".into()))
+            && agy_evs.contains(&runner::Ev::Text("Santa replaces Cold Turkey Pro for $0.".into()))
+            && agy_evs.iter().any(|e| matches!(e, runner::Ev::Text(t) if t.contains("\"done\":false"))),
+        "Antigravity spoken response MUST NOT be swallowed when structured_output is present: {agy_evs:?}"
     );
     let (ap, au) = runner::parse_agy_plan(r#"{"conversation_id":"c1","status":"SUCCESS","structured_output":{"reply":"ok"},"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50}}"#).unwrap();
     assert_eq!((ap, au.unwrap()["totalTokens"].as_i64()), (json!({"reply":"ok"}), Some(50)));

@@ -39,7 +39,8 @@ button:disabled{opacity:.45;cursor:default}
 .add input::placeholder{color:var(--faint)}
 .list{display:flex;flex-direction:column;gap:6px}
 .item{display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border-radius:11px;background:var(--card);border:1px solid var(--line);transition:border-color .12s,background .12s}
-.item.needs{border-color:rgba(240,107,101,.45);background:rgba(240,107,101,.08)}
+.item.needs{border-color:rgba(240,180,58,.45);background:rgba(240,180,58,.08)}
+.item.needs.err{border-color:rgba(240,107,101,.45);background:rgba(240,107,101,.08)}
 .item.done{opacity:.68}
 .chk{width:17px;height:17px;margin-top:1px;border-radius:5px;border:1.5px solid var(--faint);flex:none;display:grid;place-items:center;color:transparent;transition:all .12s}
 .chk:hover:not(:disabled){border-color:var(--honey)}
@@ -51,10 +52,12 @@ button:disabled{opacity:.45;cursor:default}
 .item.done .title{text-decoration:line-through;color:var(--muted)}
 .dot{width:7px;height:7px;border-radius:50%;flex:none;margin-top:5px}
 .dot.working{background:var(--warn);box-shadow:0 0 0 3px rgba(240,180,58,.18)}
-.dot.needs{background:var(--alert)}
+.dot.needs{background:var(--warn)}
+.item.needs.err .dot.needs{background:var(--alert)}
 .dot.idle,.dot.open,.dot.queued{background:var(--faint)}
 .meta{font-size:11.5px;color:var(--muted);margin-top:4px;overflow-wrap:break-word;word-break:normal}
-.item.needs .meta{color:var(--alert)}
+.item.needs .meta{color:var(--fg)}
+.item.needs.err .meta{color:var(--alert)}
 .id{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{padding:26px 10px;text-align:center;color:var(--muted);font-size:12.5px;text-wrap:balance}
 .toggle{display:flex;align-items:center;gap:6px;margin-top:12px;padding:6px 4px;font-size:12px;font-weight:500;color:var(--muted);width:100%}
@@ -79,6 +82,7 @@ button:disabled{opacity:.45;cursor:default}
 .ws-confirm button{padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--line)}
 .ws-confirm button.go{background:var(--honey);color:#14110f;border-color:transparent}
 .err{margin-top:8px;font-size:11.5px;color:var(--alert)}
+.upd{margin-bottom:8px;padding:6px 9px;border-radius:9px;background:rgba(240,180,58,.12);border:1px solid rgba(240,180,58,.35);color:var(--honey);font-size:11.5px}
 </style>
 </head>
 <body>
@@ -95,6 +99,7 @@ button:disabled{opacity:.45;cursor:default}
   <button id="open-app" class="ibtn" title="Open in Hive app" aria-label="Open in Hive app">↗</button>
   <button id="ref" class="ibtn" title="Refresh" aria-label="Refresh">↻</button>
 </div>
+<div id="upd" class="upd" hidden>Hive MCP updated — close &amp; reopen this tab to load the new panel UI.</div>
 <div id="tasks-pane">
   <form id="add" class="add">
     <input id="inp" type="text" placeholder="Add a task for this agent…" autocomplete="off">
@@ -110,32 +115,35 @@ button:disabled{opacity:.45;cursor:default}
 </div>
 <div id="err" class="err" hidden></div>
 <script>
-const $=id=>document.getElementById(id);
-let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,listBusy=0,pane='tasks',userPickedPane=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},viewReqKey='',viewLoadedKey='',tasksSig='',wsUnsaved=null,wsTimer=0,openClarifyId=0;
+const $=id=>document.getElementById(id),UI_REV='/*HIVE_UI_REV*/';
+let seq=1,pending=new Map(),state={session:'',project:'',folder:'',tasks:[]},showDone=false,listBusy=0,pane='tasks',userPickedPane=false,gotToolCtx=false,hostCaps={},activeView={task:0,rev:-1,html:'',state:{}},viewReqKey='',viewLoadedKey='',tasksSig='',wsUnsaved=null,wsTimer=0,openClarifyId=0;
 /*HIVE_KIT_VIZ*/
 const flushWsState=()=>{clearTimeout(wsTimer);if(wsUnsaved&&activeView.task){const p=wsUnsaved;wsUnsaved=null;callPanel({action:'view_state',task:activeView.task,payload:p},true);}};
+async function sendWsAction(p){
+  const st=Object.assign({},wsUnsaved||{},p.state||{});wsUnsaved=null;clearTimeout(wsTimer);
+  const body=Object.keys(st).length?Object.assign({},p,{state:st}):p;
+  $('ws-toast').textContent='Sending…';
+  await callPanel({action:'view_action',task:activeView.task,payload:body},true);
+  if(hostCaps&&hostCaps.message){
+    const txt=p.kind==='clarify'
+      ?`Owner selected option in Hive Workspace: ${p.choice||p.label||''}${p.detail?` — ${p.detail}`:''}. Proceed now.`
+      :`The owner used a control in this task's Hive Workspace. Apply this action and refresh the Workspace if state changed.\nAction: ${JSON.stringify(body)}`;
+    rpc('ui/message',{role:'user',content:[{type:'text',text:txt}]}).catch(()=>{});
+  }
+  $('ws-toast').textContent=p.kind==='clarify'?'Selected':'Sent';setTimeout(()=>{if($('ws-toast').textContent==='Sent'||$('ws-toast').textContent==='Selected')$('ws-toast').textContent='';},1800);
+}
 window.hive={
   get taskId(){return activeView.task||0;},
   state:{},
   action:payload=>new Promise(res=>{
     if(!activeView.task)return res();
-    const p=payload||{},lbl=String(p.label||p.title||p.kind||'run action').replace(/[_-]+/g,' ').trim(),bar=$('ws-confirm');
+    const p=payload||{};
+    if(p.direct===true||p.kind==='clarify')return sendWsAction(p).finally(res);
+    const lbl=String(p.label||p.title||p.kind||'run action').replace(/[_-]+/g,' ').trim(),bar=$('ws-confirm');
     bar.hidden=false;
     bar.innerHTML=`<span>Send prompt to agent: <b>${esc(lbl)}</b>?<small>Clicking Send prompts your active agent.</small></span><button type="button" class="go" id="wsc-go">Send to agent</button><button type="button" id="wsc-no">Cancel</button>`;
     $('wsc-no').onclick=()=>{bar.hidden=true;bar.innerHTML='';notifySize();res();};
-    $('wsc-go').onclick=async()=>{
-      bar.hidden=true;bar.innerHTML='';
-      const st=Object.assign({},wsUnsaved||{},p.state||{});wsUnsaved=null;clearTimeout(wsTimer);
-      const body=Object.keys(st).length?Object.assign({},p,{state:st}):p;
-      $('ws-toast').textContent='Sending…';
-      await callPanel({action:'view_action',task:activeView.task,payload:body},true);
-      if(hostCaps&&hostCaps.message){
-        const txt=`The owner used a control in this task's Hive Workspace. Apply this action and refresh the Workspace if state changed.\nAction: ${JSON.stringify(body)}`;
-        rpc('ui/message',{role:'user',content:[{type:'text',text:txt}]}).catch(()=>{});
-      }
-      $('ws-toast').textContent='Sent';setTimeout(()=>{if($('ws-toast').textContent==='Sent')$('ws-toast').textContent='';},1800);
-      res();
-    };
+    $('wsc-go').onclick=async()=>{bar.hidden=true;bar.innerHTML='';await sendWsAction(p);res();};
     notifySize();
   }),
   setState:patch=>{Object.assign(window.hive.state,patch||{});wsUnsaved=Object.assign({},wsUnsaved,patch||{});clearTimeout(wsTimer);wsTimer=setTimeout(flushWsState,300);},
@@ -183,10 +191,10 @@ function detailOf(t){
   return t.progress||'';
 }
 function rowHtml(t){
-  const done=t.status==='done',needs=t.status==='needs',clarifyOpen=needs&&openClarifyId===t.id;
+  const done=t.status==='done',needs=t.status==='needs',isErr=needs&&t.needs_is_error===true,clarifyOpen=needs&&openClarifyId===t.id;
   const det=detailOf(t),opts=needs&&t.clarify&&Array.isArray(t.clarify.options)?t.clarify.options:[];
   const optHtml=opts.length?`<div class="clarify-acts" style="margin-top:6px;flex-wrap:wrap">${opts.map((o,i)=>`<button type="button" class="${o.recommended?'go':''}" data-copt="${t.id}:${i}" title="${esc(o.detail||o.label)}">${o.recommended?'★ ':''}${esc(o.label)}</button>`).join('')}</div>`:'';
-  return `<div class="item ${esc(t.status)}">
+  return `<div class="item ${esc(t.status)}${isErr?' err':''}">
     <button class="chk" data-done="${t.id}" ${done?'disabled':''} aria-label="${done?'Completed':'Mark done'}" title="${done?'Completed':'Mark done'}">${done?'✓':''}</button>
     <div class="body">
       <div class="top"><span class="title">${esc(t.title)}</span>${!done?`<span class="dot ${esc(t.status)}" title="${esc(t.status)}"></span>`:''}</div>
@@ -223,12 +231,21 @@ async function ensureView(viewTask){
   }catch(_){viewLoadedKey=key;}
   finally{if(viewReqKey===key)viewReqKey='';}
 }
-function render(next){
+function bareSess(s){const v=String(s||'').trim();const i=v.indexOf(':');return i>=0?v.slice(i+1):v;}
+function render(next,authoritative=false){
   if(next&&typeof next==='object'){
-    if(next.session&&(!state.session||next.session===state.session))state.session=next.session;
+    if(next.ui_rev&&UI_REV&&next.ui_rev!==UI_REV)$('upd').hidden=false;
+    const ns=bareSess(next.session);
+    if(!authoritative&&state.session&&ns&&ns!==state.session)return;
+    if(ns){
+      if(state.session&&state.session!==ns){activeView={task:0,rev:-1,html:'',state:{}};viewLoadedKey='';viewReqKey='';tasksSig='';}
+      state.session=ns;
+    }
     if(next.project!==undefined)state.project=next.project;
     if(next.folder)state.folder=next.folder;
-    if(Array.isArray(next.tasks))state.tasks=next.tasks;
+    if(Array.isArray(next.tasks)){
+      state.tasks=state.session?next.tasks.filter(t=>!t.agent_name||bareSess(t.agent_name)===state.session):next.tasks;
+    }
     if(next.defaultPane&&!userPickedPane)setPane(next.defaultPane,false);
     if(next.view&&next.view.html)mountView(next.view,`${next.view.task||0}:${next.view.rev||0}`);
   }
@@ -299,11 +316,16 @@ window.addEventListener('message',ev=>{
   }
   if(m.method==='ping'&&m.id!==undefined){post({jsonrpc:'2.0',id:m.id,result:{}});return;}
   if(m.method==='ui/notifications/host-context-changed'){applyContext(m.params);return;}
+  if(m.method==='ui/notifications/tool-input'&&m.params&&m.params.arguments){
+    const args=m.params.arguments;
+    const sid=bareSess(args.session);
+    if(sid){gotToolCtx=true;state.session=sid;}
+    if(args.folder)state.folder=String(args.folder);
+    return;
+  }
   if(m.method==='ui/notifications/tool-result'&&m.params&&m.params.structuredContent){
-    const sc=m.params.structuredContent;
-    if(sc.session)state.session=sc.session;
-    if(sc.folder)state.folder=sc.folder;
-    render(sc);return;
+    gotToolCtx=true;
+    render(m.params.structuredContent,true);return;
   }
 });
 $('open').onclick=ev=>{
@@ -347,7 +369,7 @@ new ResizeObserver(notifySize).observe(document.body);
     applyContext(init&&init.hostContext);
     post({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}});
     render();
-    callPanel({action:'list'});
+    setTimeout(()=>{if(!gotToolCtx)callPanel({action:'list'});},150);
     setInterval(()=>{if(!document.hidden)callPanel({action:'list'},true);},3000);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)callPanel({action:'list'},true);});
     window.addEventListener('focus',()=>callPanel({action:'list'},true));

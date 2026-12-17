@@ -31,6 +31,13 @@ struct TaskItem: Identifiable, Equatable {
     var toolCalls = 0, toolErrors = 0, tokens = 0
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
     var clarifyOptions: [ClarifyOption] = []
+    var needsIsError: Bool? = nil
+    var effectiveNeedsIsError: Bool {
+        if let v = needsIsError { return v }
+        if status == "queued" && !why.isEmpty { return true }
+        let low = "\(why) \(need)".lowercased()
+        return ["turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "sign in to this provider", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider", "conflicts with --effort"].contains { low.contains($0) }
+    }
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = parts.first else { return "" }

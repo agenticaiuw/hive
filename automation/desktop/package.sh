@@ -44,7 +44,15 @@ if [ "$1" = "mac-install" ]; then
     /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
   fi
   open -g -n "$dest" --args --replace --background
-  [ -x "$dest/Contents/MacOS/hive" ] && "$dest/Contents/MacOS/hive" daemon --background >/dev/null 2>&1 || true
+  if launchctl list app.hive.daemon >/dev/null 2>&1; then
+    launchctl kickstart -k "gui/$(id -u)/app.hive.daemon" >/dev/null 2>&1 || true
+  elif [ -x "$dest/Contents/MacOS/hive" ]; then
+    nohup "$dest/Contents/MacOS/hive" daemon --background >/dev/null 2>&1 &
+  fi
+  for _ in 1 2 3 4 5 6; do curl -sf --max-time 1 http://127.0.0.1:8793/health >/dev/null 2>&1 && break; sleep 0.5; done
+  if [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
+    curl -sf --max-time 3 -H "Content-Type: application/json" -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" -d '{"serverName":"hive_hive"}' "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
+  fi
   echo "Installed notarized $dest"
   exit 0
 fi

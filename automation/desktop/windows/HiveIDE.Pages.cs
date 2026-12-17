@@ -136,8 +136,8 @@ public sealed partial class MainWindow {
             _showLearn = false; _learnFocus = ""; SetStatus("Started Index My Life"); await RefreshStateAsync(); await OpenTaskAsync(tid);
         }
     }
-    private static Border StatusChip(string status) => status switch {
-        "needs" => Chip("Needs You", Alert, AlertBg), "working" => Chip("Working", Honey, HoneyBg),
+    private static Border StatusChip(string status, bool isErr = false) => status switch {
+        "needs" => isErr ? Chip("Needs attention", Alert, AlertBg) : Chip("Choose", Honey, HoneyBg), "working" => Chip("Working", Honey, HoneyBg),
         "done" => Chip("Done", Good, GoodBg), _ => Chip(status, Muted, HoverBg)
     };
 
@@ -156,7 +156,7 @@ public sealed partial class MainWindow {
             AddDock(_headLeft, Dock.Left, Pill("← Agents", () => ShowPageAsync("agents")));
             var status = task?.Status ?? (_selectedChat < 0 ? Waiting ? "working" : "local" : "loading");
             if (task != null) AddDock(_headLeft, Dock.Right, Chip(task.Badge, Fg, HoverBg));
-            if (_selectedChat != null) { var chip = StatusChip(status); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip); }
+            if (_selectedChat != null) { var chip = StatusChip(status, task?.EffectiveNeedsIsError == true); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip); }
             _headLeft.Children.Add(Lbl(HeaderTitle(), Fg, 14, true, new(10, 0, 8, 0)));
         } else {
             AddDock(_headLeft, Dock.Left, nav("Ideas", IcoBoard, OpenHiveAsync, OnBoard));
@@ -202,43 +202,53 @@ public sealed partial class MainWindow {
         if (_page != "chat") return;   // a task's state never shows over the other pages
         if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
             foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) _needsStack.Children.Add(NeedsCard(nt));
-        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur && (cur.Status == "needs" || (cur.Status == "queued" && cur.Why.Length > 0)) && cur.NeedsSummary.Length > 0) {
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur && (cur.Status == "needs" || (cur.Status == "queued" && cur.Why.Length > 0)) && cur.NeedsSummary.Length > 0 && !(_dashboard && cur.HasView && !cur.EffectiveNeedsIsError)) {
+            var isErr = cur.EffectiveNeedsIsError;
             var box = new StackPanel();
-            box.Children.Add(new TextBlock { Text = cur.NeedsSummary, FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 });
-            if (cur.Clarify is { Count: > 0 } opts) {
-                var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
-                foreach (var o in opts) {
-                    var btn = Pill(o.Recommended ? $"★ {o.Label}" : o.Label, async () => {
-                        await ApiAsync("POST", $"/api/tasks/{cur.Id}/clarify", new JsonObject { ["option_index"] = o.Index, ["choice"] = o.Label, ["detail"] = o.Detail });
-                        await RefreshStateAsync(); await RefreshChatAsync();
-                    }, primary: o.Recommended);
-                    if (o.Detail.Length > 0) btn.ToolTip = o.Detail;
-                    btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
+            box.Children.Add(new TextBlock { Text = isErr ? cur.NeedsSummary : (cur.Need.Length > 0 ? cur.Need : cur.Why), FontSize = 13, TextWrapping = TextWrapping.Wrap, LineHeight = 19, MaxHeight = isErr ? 240 : 42, TextTrimming = TextTrimming.CharacterEllipsis });
+            if (isErr) {
+                if (cur.AgentRole != "external") {
+                    var curProv = cur.Provider is "agy" ? "antigravity" : cur.Provider is "claude-agent" ? "claude" : cur.Provider;
+                    var alts = _providers.Where(p => p.SignedIn && !string.Equals(p.Id, curProv, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (alts.Count > 0) {
+                        var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
+                        foreach (var alt in alts) {
+                            var btn = Pill($"Switch to {alt.Label} & retry", () => UpdateTaskConfigAsync(cur.Id, provider: alt.Id, resume: true), primary: alt.IsDefault);
+                            btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
+                        }
+                        box.Children.Add(row);
+                    }
                 }
-                box.Children.Add(row);
-            } else if (cur.AgentRole != "external") {
-                var curProv = cur.Provider is "agy" ? "antigravity" : cur.Provider is "claude-agent" ? "claude" : cur.Provider;
-                var alts = _providers.Where(p => p.SignedIn && !string.Equals(p.Id, curProv, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (alts.Count > 0) {
-                    var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
-                    foreach (var alt in alts) {
-                        var btn = Pill($"Switch to {alt.Label} & retry", () => UpdateTaskConfigAsync(cur.Id, provider: alt.Id, resume: true), primary: alt.IsDefault);
+            } else {
+                var row = new WrapPanel { Margin = new(0, 8, 0, 0) };
+                if (!_dashboard && cur.HasView) {
+                    var wb = Pill("Choose in Workspace ›", () => { RenderWorkspace(); return Task.CompletedTask; }, primary: true);
+                    wb.Margin = new(0, 0, 6, 4); row.Children.Add(wb);
+                }
+                if (cur.Clarify is { Count: > 0 } opts) {
+                    foreach (var o in opts.Take(3)) {
+                        var btn = Pill(o.Recommended ? $"★ {o.Label}" : o.Label, async () => {
+                            await ApiAsync("POST", $"/api/tasks/{cur.Id}/clarify", new JsonObject { ["option_index"] = o.Index, ["choice"] = o.Label, ["detail"] = o.Detail });
+                            await RefreshStateAsync(); await RefreshChatAsync();
+                        }, primary: o.Recommended && (_dashboard || !cur.HasView));
+                        if (o.Detail.Length > 0) btn.ToolTip = o.Detail;
                         btn.Margin = new(0, 0, 6, 4); row.Children.Add(btn);
                     }
-                    box.Children.Add(row);
                 }
+                if (row.Children.Count > 0) box.Children.Add(row);
             }
-            _needsStack.Children.Add(new Border { Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = box });
+            _needsStack.Children.Add(new Border { Background = isErr ? AlertBg : Card, BorderBrush = isErr ? AlertLine : Honey, BorderThickness = new(1), CornerRadius = new(16), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Child = box });
         }
     }
 
     // A task waiting on you: its title, and why it stopped with what it needs. One click opens it.
     private Button NeedsCard(TaskItem nt) {
+        var isErr = nt.EffectiveNeedsIsError;
         var badge = Chip(nt.Badge, Fg, HoverBg); badge.HorizontalAlignment = HorizontalAlignment.Left;
         var s = new StackPanel(); AddChildren(s, badge, new TextBlock { Text = nt.Title, Foreground = Fg, FontSize = 13.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, MaxHeight = 40, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 6, 0, 0) });
-        s.Children.Add(new TextBlock { Text = nt.NeedsSummary.Length == 0 ? "Needs you" : nt.NeedsSummary, Foreground = Muted, FontSize = 13, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 56, Margin = new(0, 2, 0, 0) });
+        s.Children.Add(new TextBlock { Text = nt.NeedsSummary.Length == 0 ? "Needs your choice" : nt.NeedsSummary, Foreground = Muted, FontSize = 13, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 42, Margin = new(0, 2, 0, 0) });
         if (nt.ProofStrip is { Line.Length: > 0 } proof) { var p = Lbl(proof.Line, proof.Warn ? Alert : Faint, 11.5, m: new(0, 4, 0, 0)); p.ToolTip = proof.Help; s.Children.Add(p); }
-        var b = Hand(new Button { Content = s, Background = AlertBg, BorderBrush = AlertLine, BorderThickness = new(1), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Template = Tpl(16), HorizontalContentAlignment = HorizontalAlignment.Stretch });
+        var b = Hand(new Button { Content = s, Background = isErr ? AlertBg : Card, BorderBrush = isErr ? AlertLine : Honey, BorderThickness = new(1), Padding = new(14, 10, 14, 10), Margin = new(0, 0, 0, 8), Template = Tpl(16), HorizontalContentAlignment = HorizontalAlignment.Stretch });
         b.Click += async (_, _) => await OpenTaskAsync(nt.Id); AutomationProperties.SetName(b, nt.Title); return b;
     }
 

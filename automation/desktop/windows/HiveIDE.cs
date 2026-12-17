@@ -40,7 +40,8 @@ sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommende
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null) {
+    public bool EffectiveNeedsIsError => NeedsIsError ?? ((Status == "queued" && Why.Length > 0) || new[] { "turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider" }.Any(k => $"{Why} {Need}".Contains(k, StringComparison.OrdinalIgnoreCase)));
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
@@ -496,7 +497,7 @@ public sealed partial class MainWindow : Window {
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
             string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
-            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify);
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null);
     }
 
     private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;
@@ -1203,7 +1204,7 @@ public sealed partial class MainWindow : Window {
         s.Children.Add(Lbl(Speaker(e), Muted, 12));
         if (e.Task > 0) { var open = Plain(Lbl(e.Tag, e.Who == "done" ? Good : Muted, 13, true), () => OpenTaskAsync(e.Task), pad: new(0, 0, 0, 5)); open.HorizontalAlignment = HorizontalAlignment.Left; open.Background = Brushes.Transparent; s.Children.Add(open); }
         else if (e.Who == "done") s.Children.Add(Lbl("Done", Good, 13, true, new(0, 0, 0, 5)));
-        else if (e.Who == "needs you") s.Children.Add(Lbl("Needs you", Alert, 13, true, new(0, 0, 0, 5)));
+        else if (e.Who == "needs you") s.Children.Add(Lbl("Needs your input", Honey, 13, true, new(0, 0, 0, 5)));
         foreach (var (code, text) in Blocks(e.Text)) {
             if (!code) { s.Children.Add(Prose(text, 6)); continue; }
             var view = new TextBox { Text = text, IsReadOnly = true, BorderThickness = new(0), Background = Brushes.Transparent, Foreground = Muted, FontFamily = Mono, FontSize = 12.5, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };

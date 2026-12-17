@@ -515,7 +515,8 @@ struct AgentsPage: View {
         let sub = t.title != t.displayTitle ? t.title : ""
         let line = [sub, t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
         let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24)))
-        return Button { s.open(task: t.id) } label: {
+            let errCard = warn && t.effectiveNeedsIsError
+            return Button { s.open(task: t.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if t.status == "working" { Spinner() }
@@ -524,8 +525,8 @@ struct AgentsPage: View {
                     Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint)
                 }
                 if warn {
-                    if !t.why.isEmpty { Text(t.why).font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(3) }
-                    if showNeed { Text(t.need).font(inter(12.5)).foregroundStyle(Ink.honey).lineLimit(3) }
+                    if !t.why.isEmpty { Text(t.why).font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(2) }
+                    if showNeed { Text(t.need).font(inter(12.5)).foregroundStyle(Ink.honey).lineLimit(2) }
                     if t.why.isEmpty && t.need.isEmpty { Text("Needs your confirmation").font(inter(12.5)).foregroundStyle(Ink.honey) }
                 } else if !line.isEmpty {
                     Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
@@ -537,8 +538,8 @@ struct AgentsPage: View {
                 }
             }
             .multilineTextAlignment(.leading).padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(warn ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(warn ? Ink.alertLine : Ink.line)).contentShape(Rectangle())
+            .background(errCard ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(errCard ? Ink.alertLine : warn ? Ink.honey.opacity(0.42) : Ink.line)).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).help(t.title)
     }
 }

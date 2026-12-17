@@ -157,18 +157,34 @@ function originDrawerHtml(o, esc) {
   return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits.join('')}${jump}</div>`;
 }
 
-export function clarifyNeedsHtml(task, summary, esc, altProviders = []) {
+export function isNeedsError(task) {
+  if (typeof task?.needs_is_error === 'boolean') return task.needs_is_error;
+  if (task?.status === 'queued' && task?.why) return true;
+  const low = `${task?.why || ''} ${task?.need || ''}`.toLowerCase();
+  return ['turn failed', 'invalid model', 'quota', 'usage limit', 'rate_limit', '429', '401', 'unauthenticated', 'safety filter', 'exited 3 times', 'stopped 3 times', 'reply to retry, switch model/provider'].some(k => low.includes(k));
+}
+
+export function clarifyNeedsHtml(task, summary, esc, altProviders = [], inActivity = false) {
+  const isErr = isNeedsError(task);
+  if (isErr) {
+    const body = `<div>${esc(summary)}</div>`;
+    if (task?.agent_role !== 'external' && Array.isArray(altProviders) && altProviders.length) {
+      const btns = altProviders.map(p => `<button type="button" class="btn${p.default ? ' primary' : ''}" onclick="switchTaskProvider(${task.id},${JSON.stringify(p.id).replace(/"/g, '&quot;')})">Switch to ${esc(p.label || p.id)} &amp; retry</button>`).join('');
+      return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+    }
+    return body;
+  }
   const opts = task?.clarify?.options;
-  const body = `<div>${esc(summary)}</div>`;
+  const brief = String(task?.need || summary || '').trim();
+  const body = `<div style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(brief)}</div>`;
+  const acts = [];
+  if (inActivity && task?.has_view) acts.push(`<button type="button" class="btn primary" onclick="setPane('dashboard')">Choose in Workspace ›</button>`);
   if (Array.isArray(opts) && opts.length) {
-    const btns = opts.map((o, i) => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`).join('');
-    return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
+    for (const [i, o] of opts.slice(0, 3).entries()) {
+      acts.push(`<button type="button" class="btn${o.recommended && !inActivity ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`);
+    }
   }
-  if (task?.agent_role !== 'external' && Array.isArray(altProviders) && altProviders.length) {
-    const btns = altProviders.map(p => `<button type="button" class="btn${p.default ? ' primary' : ''}" onclick="switchTaskProvider(${task.id},${JSON.stringify(p.id).replace(/"/g, '&quot;')})">Switch to ${esc(p.label || p.id)} &amp; retry</button>`).join('');
-    return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
-  }
-  return body;
+  return acts.length ? `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${acts.join('')}</div>` : body;
 }
 
 export function usageHistoryHtml(events, loading, now, ago, esc) {

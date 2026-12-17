@@ -498,7 +498,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     }
                 }
                 task["device"] = json!(task_device_label(task, &nodes));
-                if s(&task["status"]) == "needs" { task["clarify"] = ops::open_clarify_for(hive, task["id"].as_i64().unwrap_or(0)); }
+                let st = s(&task["status"]);
+                let is_err = ops::is_needs_error(&st, &s(&task["why"]), &s(&task["need"]));
+                task["needs_is_error"] = json!(is_err);
+                if st == "needs" {
+                    task["clarify"] = ops::open_clarify_for(hive, task["id"].as_i64().unwrap_or(0));
+                    if !is_err { task["has_view"] = json!(1); }
+                }
                 task["context_inject"] = task["context_inject"]
                     .as_str()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -631,9 +637,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
-        // The agent's own page (plus automatic Session Summary for finished tasks), locked down to Hive's files, font, and task state.
-        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
-            Some(r) if !s(&r["view_html"]).trim().is_empty() || s(&r["status"]) == "done" => {
+        // The agent's own page (plus automatic Session Summary / Decision Panel), locked down to Hive's files, font, and task state.
+        ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, why, need, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
+            Some(r) if !s(&r["view_html"]).trim().is_empty() || s(&r["status"]) == "done" || (s(&r["status"]) == "needs" && !ops::is_needs_error(&s(&r["status"]), &s(&r["why"]), &s(&r["need"]))) => {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                 let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
                 let raw_html = task_view_with_summary(hive, &r);
@@ -1314,8 +1320,53 @@ fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
 
 fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
 
+fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarify: &Value, has_custom: bool) -> String {
+    let opts = clarify["options"].as_array().cloned().unwrap_or_default();
+    let prompt = { let n = need.trim(); if !n.is_empty() { n } else { why.trim() } };
+    let why_clean = if !why.trim().is_empty() && !prompt.to_ascii_lowercase().contains(&why.trim().chars().take(24).collect::<String>().to_ascii_lowercase()) { why.trim() } else { "" };
+    let init = serde_json::to_string(&json!({"tid":tid,"title":title,"why":why_clean,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    format!(
+        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><p id="hd-why" style="margin:0 0 12px;font-size:13px;color:var(--muted)"></p><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
+<script>(()=>{{const D={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),qEl=document.getElementById('hd-q'),wEl=document.getElementById('hd-why'),vEl=document.getElementById('hd-viz'),oEl=document.getElementById('hd-opts'),nEl=document.getElementById('hd-note'),gEl=document.getElementById('hd-go'),mEl=document.getElementById('hd-msg');
+let sel=Math.max(0,D.options.findIndex(o=>o.recommended));
+const head=D.prompt.split(/\(Option\s+\d|Option\s+1:/i)[0].trim().replace(/[:;,\s]+$/,'');
+qEl.textContent=head||D.title||'Choose how to proceed';
+if(D.why){{wEl.textContent=D.why;}}else{{wEl.style.display='none';}}
+if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{
+  const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];
+  const edges=D.options.map((_,i)=>['ask','o'+i,'']);
+  window.hive.viz.graph(vEl,{{nodes,edges,selected:'o'+sel,onSelect:n=>{{const m=/^o(\d+)$/.exec(n.id);if(m){{sel=+m[1];paint();}}}}}});
+}}else{{vEl.style.display='none';}}
+function paint(){{
+  if(!D.options.length){{oEl.style.display='none';gEl.textContent='Send reply';return;}}
+  oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');
+}}
+oEl.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;sel=+b.dataset.i;paint();}};
+gEl.onclick=()=>{{
+  const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;
+  if(!choice){{nEl.focus();return;}}
+  gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';
+  window.hive?.action?.({{kind:'clarify',direct:true,option_index:o?sel:null,choice,detail:o?.detail||'',note}});
+}};
+const tg=document.getElementById('hd-tg');
+if(tg)tg.onclick=()=>{{const body=[wEl,vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&!D.why)wEl.style.display='none';if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};
+paint();}})();</script>"#,
+        toggle = if has_custom { r#"<button type="button" id="hd-tg" style="min-height:26px;padding:0 10px;font-size:12px">Hide</button>"# } else { "" }
+    )
+}
+
 fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
     let (tid, aid, status, custom) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]), s(&r["view_html"]));
+    if status == "needs" {
+        let (why, need) = (s(&r["why"]), s(&r["need"]));
+        if ops::is_needs_error(&status, &why, &need) { return custom; }
+        let low = custom.to_ascii_lowercase();
+        let has_native_clarify = low.contains("kind:'clarify'") || low.contains("kind:\"clarify\"") || low.contains("kind: 'clarify'") || low.contains("kind: \"clarify\"");
+        if has_native_clarify { return custom; }
+        let clarify = ops::open_clarify_for(hive, tid);
+        let panel = render_decision_view(tid, &s(&r["title"]), &why, &need, &clarify, !custom.trim().is_empty());
+        return if custom.trim().is_empty() { panel } else { format!("{panel}\n{custom}") };
+    }
     if status != "done" { return custom; }
     let outcome = { let o = s(&r["outcome"]); if !o.trim().is_empty() { o } else { s(&r["progress"]) } };
     let siblings = if aid > 0 {

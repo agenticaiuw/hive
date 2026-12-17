@@ -175,8 +175,10 @@ struct Field: View {
 struct TaskStatus: View {
     let t: TaskItem
     var body: some View {
-        Tag(text: t.status == "needs" ? "Needs you" : t.status.capitalized,
-            color: t.status == "working" ? Ink.honey : t.status == "needs" ? Ink.alert : Ink.muted).fixedSize()
+        let isErr = t.status == "needs" && t.effectiveNeedsIsError
+        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : "Choose") : t.status.capitalized,
+            color: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honey : isErr ? Ink.alert : Ink.muted,
+            fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
     }
 }
 struct PageColumn<Content: View>: View {

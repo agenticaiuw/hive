@@ -10,12 +10,21 @@ const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../product-design/icon.png");
 pub const HTTP_MCP_ADDR: &str = "127.0.0.1:8793";
 pub const HTTP_MCP_URL: &str = "http://127.0.0.1:8793/mcp";
 
+fn ui_rev() -> &'static str {
+    static REV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REV.get_or_init(|| {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in MCP_TASKS_HTML.bytes().chain(HIVE_KIT_HTML.bytes()) { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+        format!("{h:012x}")
+    }).as_str()
+}
+
 fn mcp_tasks_html() -> &'static str {
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HTML.get_or_init(|| {
         let style = HIVE_KIT_HTML.split("</style>").next().map(|s| format!("{s}</style>")).unwrap_or_default();
         let viz = HIVE_KIT_HTML.split("/*hive-viz-start*/").nth(1).and_then(|s| s.split("/*hive-viz-end*/").next()).unwrap_or("");
-        MCP_TASKS_HTML.replace("<!--HIVE_KIT_STYLE-->", &style).replace("/*HIVE_KIT_VIZ*/", viz)
+        MCP_TASKS_HTML.replace("<!--HIVE_KIT_STYLE-->", &style).replace("/*HIVE_KIT_VIZ*/", viz).replace("/*HIVE_UI_REV*/", ui_rev())
     }).as_str()
 }
 
@@ -36,7 +45,7 @@ pub fn rules(rows: &Value) -> String {
 }
 
 fn tools() -> Vec<Value> {
-    let tasks_ui = json!({"ui":{"resourceUri":MCP_TASKS_URI},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Tasks"},{"type":"global","title":"Hive"}]}});
+    let tasks_ui = json!({"ui":{"resourceUri":MCP_TASKS_URI},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Hive Tasks"}]}});
     let app_only = json!({ "ui": { "visibility": ["app"] } });
     vec![
         tool("device", "Control the owner's live connected devices & apps directly from this session — browser tabs/pages (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), desktop apps & Calendar/Reminders (mac_input/windows_input action='list_apps'|'open'|'read'|'press'|'set_value'|'click'|'scroll'|'type'|'key' with any app discovered via list_apps, mac_screenshot, mac_apple, mac_shell, mac_take_over), phone (phone_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_input, mac_screenshot, mac_apple, phone_open_app"),"args":{"type":"object","description":"Tool arguments object when action='call'"}}), &["action"]),
@@ -118,22 +127,11 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         }
     };
     let panel_state = |folder: &str, project: &str, sess_id: &str| -> Value {
-        let mut eff_sess = sess_id.to_string();
-        let mut rows = if !eff_sess.is_empty() {
-            hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        let eff_sess = sess_id.trim();
+        let rows = if !eff_sess.is_empty() {
+            hive("GET", &format!("/api/tasks?session={}", urlencode(eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
         } else { Vec::new() };
-        // Strict per-session isolation: NEVER hijack another agent's tasks when this session is known.
-        // Only on a completely cold unpinned open (empty sess_id) match strictly by the same project.
-        if eff_sess.is_empty() && rows.is_empty() && !project.is_empty() {
-            let sessions = hive("GET", "/api/sessions", None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-            if let Some(p) = sessions.iter().find(|s| s["project"].as_str().is_some_and(|pr| pr.eq_ignore_ascii_case(project))) {
-                if let Some(an) = p["agent_name"].as_str().filter(|a| !a.is_empty()) {
-                    eff_sess = an.split_once(':').map(|(_, r)| r).unwrap_or(an).to_string();
-                    rows = hive("GET", &format!("/api/tasks?session={}", urlencode(&eff_sess)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                }
-            }
-        }
-        json!({"session": eff_sess, "project": project, "folder": folder, "tasks": rows})
+        json!({"session": eff_sess, "project": project, "folder": folder, "ui_rev": ui_rev(), "tasks": rows})
     };
     match name {
         "device" => match text("action").trim() {
@@ -282,9 +280,9 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
         }
         "task_status" => {
             let (folder, project, sess_id, _) = resolve_ctx();
-            let panel = panel_state(&folder, &project, &sess_id);
             let line = |t: &Value| format!("#{} [{}] {}", t["id"], t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""));
             let Some(task) = a["task"].as_i64() else {
+                let panel = panel_state(&folder, &project, &sess_id);
                 if let Some(req) = a["request"].as_i64() { return ok_panel(hive("GET", &format!("/api/requests/{req}"), None)?.to_string(), panel); }
                 let sess_lines: Vec<String> = panel["tasks"].as_array().into_iter().flatten().map(line).collect();
                 if !sess_lines.is_empty() { return ok_panel(sess_lines.join("\n"), panel); }
@@ -295,7 +293,14 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             let r = hive("GET", &format!("/api/tasks/{task}"), None)?;
             let t = &r["task"];
             if t.is_null() { return Err(format!("There's no task #{task}.")); }
-            mark_recorded(&sess_id, false);
+            let eff_sess = if !text("session").trim().is_empty() { sess_id.clone() } else {
+                t["agent_name"].as_str().filter(|s| !s.is_empty()).map(|an| an.split_once(':').map(|(_, b)| b).unwrap_or(an).to_string()).unwrap_or_else(|| sess_id.clone())
+            };
+            let eff_proj = if !text("project").trim().is_empty() { project.clone() } else {
+                t["project"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| project.clone())
+            };
+            let panel = panel_state(&folder, &eff_proj, &eff_sess);
+            mark_recorded(&eff_sess, false);
             let mut out = line(t);
             for (k, lbl) in [("outcome", "Outcome"), ("why", "Why it stopped"), ("need", "Needs from the owner")] {
                 if let Some(v) = t[k].as_str().filter(|v| !v.is_empty()) { out += &format!("\n{lbl}: {v}"); }
@@ -689,10 +694,15 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
             }
             body.truncate(clen);
             let mut me = if !req_sid.is_empty() {
-                http_sessions().lock().unwrap().get(&req_sid).cloned()
+                http_sessions().lock().unwrap().get(&req_sid).cloned().or_else(|| {
+                    let last = http_last_client().lock().unwrap().clone();
+                    let client = if !last.is_empty() { last } else if req_sid.starts_with("hs-") { "antigravity".into() } else { String::new() };
+                    (!client.is_empty()).then(|| Session::new(&client, String::new()))
+                })
             } else {
                 let last = http_last_client().lock().unwrap().clone();
-                (!last.is_empty()).then(|| Session::new(&last, String::new()))
+                let client = if !last.is_empty() { last } else { "antigravity".into() };
+                Some(Session::new(&client, String::new()))
             };
             let mut extra_hdr = String::new();
             let reply = match serde_json::from_slice::<Value>(&body) {
@@ -774,8 +784,9 @@ mod tests {
         assert!(tlist.iter().all(|t| t["icons"].as_array().is_some_and(|ic| !ic.is_empty())), "every MCP tool must carry Hive icons");
         let status_meta = &tlist.iter().find(|t| t["name"] == "task_status").unwrap()["_meta"];
         assert_eq!(status_meta["ui"]["resourceUri"], MCP_TASKS_URI);
-        assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"], "aux_pane");
-        assert_eq!(status_meta["com.google.antigravity/ui"]["entrypoints"][1]["type"], "global");
+        let eps = status_meta["com.google.antigravity/ui"]["entrypoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 1, "only one per-conversation aux_pane entrypoint should exist: {eps:?}");
+        assert_eq!(eps[0]["type"], "aux_pane");
         assert!(tlist.iter().find(|t| t["name"] == "ui").unwrap().get("_meta").is_none());
         assert!(tlist.iter().find(|t| t["name"] == "add_task").unwrap().get("_meta").is_none());
         assert!(tlist.iter().find(|t| t["name"] == "end_task").unwrap().get("_meta").is_none());
@@ -789,7 +800,7 @@ mod tests {
         let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":MCP_TASKS_URI}}));
         assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\""));
+        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("paintDoneList") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\"") && !rhtml.contains("sess-pick") && rhtml.contains(ui_rev()));
         let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix","quote":"fix"}}}));
         assert!(add_raw["result"]["isError"] == false && add_raw["result"]["structuredContent"]["tasks"].is_array());
         let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));
@@ -906,7 +917,19 @@ mod tests {
         let (_, _, panel) = run("tasks_panel_action", &json!({"action": "list"}), &me, &hive).unwrap();
         let p = panel.unwrap();
         assert_eq!(p["session"], json!("sess-empty"));
+        assert_eq!(p["ui_rev"], json!(ui_rev()));
         assert_eq!(p["tasks"].as_array().unwrap().len(), 0, "empty known session must never hijack another agent's tasks");
+        // task_status(task=N) without explicit session binds panel strictly to task N's own session, never another project's session.
+        let hive_task = |_: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+            Ok(match p {
+                "/api/tasks/50" => json!({"task":{"id":50,"status":"working","project":"hive","title":"Own","agent_name":"antigravity:conv-hive"},"log":[]}),
+                "/api/tasks?session=conv-hive" => json!([{"id":50,"status":"working","project":"hive","title":"Own","agent_name":"antigravity:conv-hive"}]),
+                _ => json!([]),
+            })
+        };
+        let (_, _, tp) = run("task_status", &json!({"task": 50}), &Session::new("antigravity", String::new()), &hive_task).unwrap();
+        let tp = tp.unwrap();
+        assert_eq!((&tp["session"], &tp["project"], tp["tasks"].as_array().unwrap().len()), (&json!("conv-hive"), &json!("hive"), 1));
         let (msg, _, _) = run("tasks_panel_action", &json!({"action": "resume", "task": 12, "payload": {"text": "Use option A"}}), &me, &hive).unwrap();
         assert!(msg.contains("Unblocked"));
         assert!(calls.borrow().iter().any(|(c, b)| c == "POST /api/tasks/12/message" && b["text"] == "Use option A"));

@@ -56,7 +56,7 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; }
 #choices { margin:0 0 8px; } #choices > :is(select,input) { min-width:0; height:32px; border-radius:16px; border:1px solid var(--line-strong); background:var(--surface); font:500 13px var(--sans); color:var(--muted); padding:0 9px; text-overflow:ellipsis; }
 #s-folder { width:88px; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex:1; } #model { max-width:36%; }
 .pill { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; background:var(--surface-2); color:var(--muted); }
-.pill.needs { background:var(--alert-surface); color:var(--alert); } .pill.working { background:var(--honey-surface); color:var(--honey); } .pill.done { background:var(--good-surface); color:var(--good); }
+.pill.needs { background:var(--honey-surface); color:var(--honey); } .pill.needs.err { background:var(--alert-surface); color:var(--alert); } .pill.working { background:var(--honey-surface); color:var(--honey); } .pill.done { background:var(--good-surface); color:var(--good); }
 .pill:empty { display:none; } i.pill { font-style:normal; }
 .btn { display:inline-flex; align-items:center; justify-content:center; min-height:32px; padding:0 14px; border-radius:999px; border:1px solid transparent; font-size:14px; font-weight:550; color:var(--muted); white-space:nowrap; transition:background-color .12s, color .12s; }
 .btn:hover { color:var(--fg); background:var(--surface-2); }
@@ -98,7 +98,7 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .typing i:nth-child(2) { animation-delay:.2s; } .typing i:nth-child(3) { animation-delay:.4s; }
 
 #ask { flex:none; width:100%; max-width:780px; margin:0 auto; padding:10px 24px max(18px,env(safe-area-inset-bottom)); }
-#need { display:block; width:100%; min-width:0; max-width:100%; margin:0 0 8px; padding:12px 16px; border-radius:16px; font-size:14.5px; text-align:left; background:var(--alert-surface); border:1px solid var(--alert-border); overflow:hidden; }
+#need { display:block; width:100%; min-width:0; max-width:100%; margin:0 0 8px; padding:12px 16px; border-radius:16px; font-size:13.5px; text-align:left; background:var(--surface); border:1px solid rgb(235 184 82 / .38); overflow:hidden; } #need.err { background:var(--alert-surface); border-color:var(--alert-border); }
 #need { max-height:24vh; overflow-y:auto; overflow-wrap:anywhere; }
 .box { display:flex; align-items:flex-end; gap:6px; padding:10px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
 .box textarea { flex:1; min-width:0; height:28px; max-height:200px; padding:2px 0; margin:4px 0; border:0; resize:none; background:none; font-size:16px; line-height:24px; }
@@ -223,7 +223,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
 #view > .acts { padding-top:18px; } #nav .count { background:var(--surface-3); color:var(--muted); }
 .agent { display:flex; flex-direction:column; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
-.agent:hover { background:var(--surface-2); border-color:var(--line-strong); } .agent.needs { background:var(--alert-surface); border-color:var(--alert-border); }
+.agent:hover { background:var(--surface-2); border-color:var(--line-strong); } .agent.needs { background:var(--surface); border-color:rgb(235 184 82 / .38); } .agent.needs.err { background:var(--alert-surface); border-color:var(--alert-border); }
 .agent > span { display:flex; align-items:center; gap:6px; min-width:0; } .agent b { flex:1; min-width:0; font-size:13.5px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .agent time { font-size:11.5px; color:var(--faint); } .agent small { font-size:12.5px; line-height:1.45; color:var(--muted); } .agent small.need { color:var(--honey); } .agent.working small { -webkit-line-clamp:1; }
 .digest { margin:24px 0 32px; border-top:1px solid var(--line); }
@@ -319,7 +319,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </main>
 <script>
 'use strict';
-import('./chat.js').then(({ attachments, sendsOnEnter, voiceWav, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml }) => {
+import('./chat.js').then(({ attachments, sendsOnEnter, voiceWav, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
@@ -398,10 +398,11 @@ function renderTop() {
   const folder = t && state.projects?.find(x => x.slug === t.project)?.path;
   $('#open-folder').hidden = !folder;
   $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('chat'); };
-  $('#status').textContent = t ? STATUS[t.status] || '' : ''; $('#status').className = `pill ${t?.status || ''}`;
+  const nt = needsText(t), isErr = isNeedsError(t), curP = (t?.provider || t?.agent_kind || '').replace('agy', 'antigravity').replace('claude-agent', 'claude'), alts = accountList.filter(a => a.signed_in && a.id !== curP);
+  $('#status').textContent = t ? (t.status === 'needs' ? (isErr ? 'Needs attention' : 'Choose') : STATUS[t.status] || '') : ''; $('#status').className = `pill ${t?.status || ''}${isErr ? ' err' : ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
-  const nt = needsText(t), curP = (t?.provider || t?.agent_kind || '').replace('agy', 'antigravity').replace('claude-agent', 'claude'), alts = accountList.filter(a => a.signed_in && a.id !== curP);
-  $('#need').hidden = !nt || !(t?.status === 'needs' || (t?.status === 'queued' && t?.why)); if (!$('#need').hidden) $('#need').innerHTML = clarifyNeedsHtml(t, nt, esc, alts);
+  const hideInWs = p === 'dashboard' && !!t?.has_view && !isErr;
+  $('#need').hidden = hideInWs || !nt || !(t?.status === 'needs' || (t?.status === 'queued' && t?.why)); $('#need').classList.toggle('err', isErr); if (!$('#need').hidden) $('#need').innerHTML = clarifyNeedsHtml(t, nt, esc, alts, p !== 'dashboard');
   $('#ask').hidden = view !== 'chat' || onHome(); $('#choices').hidden = !(isHome || chat); $('#s-folder').hidden = $('#audit-btn').hidden = !!chat; $('#notes-app').hidden = !onHome(); $('#view').hidden = onHome();
   if (chat && t) syncTaskPickers(t);
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
@@ -1005,7 +1006,7 @@ function renderHome() {
     const showNeed = need && (!why || !need.toLowerCase().includes(why.slice(0, 24).toLowerCase()));
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
-    return `<button class="agent ${t.status}" onclick="openChat(${t.id})" title="${esc(title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
+    return `<button class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" onclick="openChat(${t.id})" title="${esc(title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${when(recent(t))}</span>${body}<span>${badge(t)}</span></button>`;
   };
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span>${badge(t)}${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';

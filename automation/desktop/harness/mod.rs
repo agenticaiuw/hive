@@ -341,6 +341,13 @@ pub mod connect {
                             if let Some(m) = doc.as_object_mut() { m.remove("hive"); }
                         });
                     }
+                    #[cfg(not(test))]
+                    if let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) {
+                        if !addr.is_empty() && !tok.is_empty() {
+                            let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"))
+                                .timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#);
+                        }
+                    }
                     lines.push("Antigravity: installed Hive plugin (logo + MCP + SessionStart/PreInvocation/PreToolUse/Stop hooks)".into());
                 }
                 "cursor" => {
