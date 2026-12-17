@@ -965,6 +965,7 @@ impl Hive {
             self.log(agent, task, 0, "done", &out);
             ops::record_project_outcome(self, &proj, task, &title, &out);
             self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
+            crate::db::life_os::complete_linked_opportunity(self, task, &out);
             self.trigger_dependents(task, &title, &out);
             if !self.local.is_empty() && req_id > 0 {
                 let total = self
@@ -1026,8 +1027,15 @@ impl Hive {
     /// The owner worked a control in a task's live view: save the state they changed, then steer the task's agent with the exact action.
     pub fn view_action(self: &Arc<Self>, task_id: i64, action: &Value) -> Result<Value, String> {
         let state = ops::task_state(self, task_id, &action["state"])?;
-        if s(&action["kind"]) == "clarify" || !s(&action["choice"]).trim().is_empty() {
+        let kind = s(&action["kind"]);
+        if kind == "clarify" || !s(&action["choice"]).trim().is_empty() {
             let mut res = ops::answer_clarification(self, task_id, action)?;
+            res["state"] = state;
+            return Ok(res);
+        }
+        if kind == "life_quiz" || kind == "life_act" {
+            let mut res = if kind == "life_quiz" { crate::db::life_os::record_quiz_attempt(self, action)? } else { crate::db::life_os::execute_opportunity(self, action)? };
+            let _ = ops::set_task_view(self, task_id, &crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(self)), &state);
             res["state"] = state;
             return Ok(res);
         }

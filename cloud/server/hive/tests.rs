@@ -863,7 +863,8 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad depth must also run in /goal mode");
     // Continuous Loop 2: blocked while an Index My Life session is active, and runs a delta sweep once idle + gap/interval due.
     assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
-    hive.db.run("update tasks set status='done' where id in (?,?)", args!(pa["id"].clone(), pa_broad["id"].clone()));
+    hive.drop_task(pa["id"].as_i64().unwrap());
+    hive.drop_task(pa_broad["id"].as_i64().unwrap());
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 3_600_000})).unwrap();
     assert!(hive.maybe_run_continuous_index().is_none(), "must wait for 24h interval when no gap");
     crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");

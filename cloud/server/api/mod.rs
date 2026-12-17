@@ -802,6 +802,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "memory", "backfill"]) => { let r = crate::memory::backfill_origins(&hive.db); hive.bump(); Res::json(&r) }
         ("GET", ["api", "index-life", "config"]) => Res::json(&crate::db::manager::index_life_config(hive)),
         ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
+        ("GET", ["api", "life", "os"]) => Res::json(&crate::db::life_os::snapshot(hive)),
+        ("POST", ["api", "life", "quiz"]) => ok_or(crate::db::life_os::record_quiz_attempt(hive, &b), 400),
+        ("POST", ["api", "life", "opportunity"]) => ok_or(crate::db::life_os::execute_opportunity(hive, &b), 400),
+        ("POST", ["api", "life", "workspace"]) => ok_or(crate::db::life_os::open_workspace(hive), 400),
         ("POST", ["api", "life", "sync"]) => {
             let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
             if kind == "calendar_sync" {

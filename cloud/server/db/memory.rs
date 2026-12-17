@@ -667,17 +667,24 @@ pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
             Some((bm25 - row["utility"].as_f64().unwrap_or(0.2) * 1.2 - row["retrievability"].as_f64().unwrap_or(0.5) * 0.4, row))
         }).collect()
     };
-    if tier.is_empty() || tier == "action_default" {
+    if tier.is_empty() || matches!(tier.as_str(), "action_default" | "life_goal" | "knowledge_node" | "opportunity") {
         let ofq = fts_query(query, true);
         if !ofq.is_empty() {
-            for o in db.all("select o.id, o.scope, o.title, o.data_json, o.updated, bm25(objects_fts) as score from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and o.kind='action_default' and o.status not in ('deleted','archived') order by score, o.updated desc limit ?2", args!(ofq, scan)) {
+            for o in db.all("select o.id, o.kind, o.scope, o.title, o.data_json, o.updated, bm25(objects_fts) as score from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and o.kind in ('action_default','life_goal','knowledge_node','opportunity') and o.status not in ('deleted','archived','done','dismissed') order by score, o.updated desc limit ?2", args!(ofq, scan)) {
+                let kind = s(&o["kind"]);
+                if !tier.is_empty() && kind != tier { continue; }
                 let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or_else(|_| json!({}));
-                let (sc, title, sum) = (s(&o["scope"]), s(&o["title"]), action_default_summary(&data));
+                let (sc, title) = (s(&o["scope"]), s(&o["title"]));
                 let tag = if sc.is_empty() { "general" } else { sc.as_str() };
-                let ev_boost = (data["evidence_count"].as_i64().unwrap_or(1).clamp(1, 20) as f64) * 0.05 + 0.35;
-                scored.push((o["score"].as_f64().unwrap_or(0.0) - ev_boost, json!({
-                    "tier": "action_default", "object_id": o["id"], "scope": sc, "title": title, "value": sum,
-                    "text": format!("[default:{tag}] {title}: {sum}"), "data": data, "updated": o["updated"],
+                let (pfx, sum, boost) = match kind.as_str() {
+                    "life_goal" => ("goal", format!("{} · {}", s(&data["horizon"]), action_default_summary(&data)), 0.30),
+                    "knowledge_node" => ("knowledge", format!("{}% mastery · prereqs: {}", (data["mastery"].as_f64().unwrap_or(0.0) * 100.0).round(), action_default_summary(&data)), 0.25),
+                    "opportunity" => ("opportunity", format!("{} · {}", s(&data["action_kind"]), s(&data["rationale"])), 0.25),
+                    _ => ("default", action_default_summary(&data), (data["evidence_count"].as_i64().unwrap_or(1).clamp(1, 20) as f64) * 0.05 + 0.35),
+                };
+                scored.push((o["score"].as_f64().unwrap_or(0.0) - boost, json!({
+                    "tier": kind, "object_id": o["id"], "scope": sc, "title": title, "value": sum,
+                    "text": format!("[{pfx}:{tag}] {title}: {sum}"), "data": data, "updated": o["updated"],
                     "origin": data.get("_origin").cloned().unwrap_or(Value::Null)
                 })));
             }

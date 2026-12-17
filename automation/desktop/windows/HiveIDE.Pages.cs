@@ -810,6 +810,7 @@ public sealed partial class MainWindow {
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
             var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
+            var lob = Pill("Life OS", async () => { if (await ApiAsync("POST", "/api/life/workspace", new JsonObject(), 15) is JsonObject r && (int)Num(r, "task_id") is var tid and > 0) { await RefreshStateAsync(); await OpenTaskAsync(tid); } }); lob.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, lob);
             if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
             var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
             bar.Children.Add(kbSearch);

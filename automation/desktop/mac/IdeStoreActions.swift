@@ -357,6 +357,9 @@ extension IdeStore {
     func setIndexLifeContinuous(_ enabled: Bool) {
         Task { _ = await api("POST", "/api/index-life/config", body: ["enabled": enabled]); refreshState() }
     }
+    func openLifeOS() {
+        Task { if let d = await api("POST", "/api/life/workspace", body: [:]) as? [String: Any], let tid = (d["task_id"] as? NSNumber)?.intValue, tid > 0 { open(task: tid); refreshState() } }
+    }
     func refreshMacPasswordStatus() {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
