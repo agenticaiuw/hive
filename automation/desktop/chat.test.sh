@@ -251,6 +251,24 @@ struct ChatTests {
         precondition(first.isDoneReviewed(doneTask), "Opening or dismissing a finished session must mark it reviewed")
         let deskBeh = AppDelegate.desktopCollectionBehavior(from: [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace])
         precondition(deskBeh.contains(.managed) && deskBeh.contains(.fullScreenPrimary) && !deskBeh.contains(.fullScreenAuxiliary) && !deskBeh.contains(.canJoinAllSpaces) && !deskBeh.contains(.moveToActiveSpace), "Main Hive window must stay on normal Desktop Spaces, never floating over fullscreen apps")
+        // Clipboard image paste: screenshots & browser Copy Image attach as PNG, while rich-text/Excel/plain URLs stay text.
+        let pb = NSPasteboard.withUniqueName()
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let pngData = rep.representation(using: .png, properties: [:])!
+        pb.clearContents(); pb.setData(pngData, forType: .png)
+        var pastedFiles: [URL] = []
+        let pasteBox = ChatTextView()
+        pasteBox.attach = { pastedFiles.append($0) }
+        precondition(pasteBox.accepts(pb) && ChatTextView.shouldAttachImage(from: pb, forPaste: true), "Raw PNG screenshot on clipboard must be accepted for Cmd+V paste")
+        precondition(pasteBox.attachFromPasteboard(pb, forPaste: true) && pastedFiles.count == 1 && pastedFiles[0].pathExtension == "png", "Pasting PNG screenshot must attach saved PNG file")
+        try? FileManager.default.removeItem(at: pastedFiles[0])
+        pb.clearContents(); pb.setData(pngData, forType: .png); pb.setString("https://example.com/pic.png", forType: .string)
+        precondition(ChatTextView.shouldAttachImage(from: pb, forPaste: true), "Browser Copy Image (PNG + URL string) must attach image")
+        pb.clearContents(); pb.setData(pngData, forType: .tiff); pb.setString("Cell A1", forType: .string); pb.setString("{\\rtf1 Cell A1}", forType: .rtf)
+        precondition(!ChatTextView.shouldAttachImage(from: pb, forPaste: true), "Rich text / spreadsheet copy with TIFF preview must paste text, not hijack as image")
+        pb.clearContents(); pb.setString("https://example.com", forType: .string)
+        precondition(!pasteBox.accepts(pb), "Plain web URL without file/image must not be intercepted as attachment")
+        pb.releaseGlobally()
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")
     }
 }

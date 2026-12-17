@@ -285,7 +285,20 @@ public sealed partial class MainWindow : Window {
         // The message box: one calm frame, one options menu, and a send button that turns honey only when there is something to send.
         _composer.MinHeight = 24; _composer.MaxHeight = 190;
         _composer.TextChanged += (_, _) => UpdateSend();
-        _composer.PreviewKeyDown += async (_, a) => { if (a.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None) { a.Handled = true; await SendAsync(); } };
+        _composer.PreviewKeyDown += async (_, a) => {
+            if (a.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None) { a.Handled = true; await SendAsync(); return; }
+            if (a.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control) {
+                if (Clipboard.ContainsFileDropList()) { AttachFiles(Clipboard.GetFileDropList().Cast<string>()); a.Handled = true; return; }
+                if (Clipboard.ContainsImage() && (!Clipboard.ContainsText() || string.IsNullOrWhiteSpace(Clipboard.GetText()))) {
+                    try {
+                        var img = Clipboard.GetImage(); var enc = new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(img));
+                        var path = Path.Combine(Path.GetTempPath(), $"hive-paste-{Guid.NewGuid():N}.png");
+                        using (var fs = File.Create(path)) enc.Save(fs);
+                        AttachFiles([path]); a.Handled = true;
+                    } catch { SetStatus("Couldn't read pasted picture"); }
+                }
+            }
+        };
         _send = Hand(new Button { Width = 30, Height = 30, BorderThickness = new(0), Template = Tpl(15), HorizontalContentAlignment = HorizontalAlignment.Center });
         _send.Click += async (_, _) => await SendAsync(); AutomationProperties.SetName(_send, "Send");
         var optBody = Row(0, 0, 0, 0); AddChildren(optBody, Glyph(IcoOptions, Muted, 15), _optSummary);

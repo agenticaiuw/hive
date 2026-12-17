@@ -69,7 +69,11 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
   picker.onchange = () => { add(picker.files); picker.value = ''; };
   root.addEventListener('dragover', e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   root.addEventListener('drop', e => { if (e.dataTransfer?.files.length) { e.preventDefault(); add(e.dataTransfer.files); } });
-  root.addEventListener('paste', e => { if (e.clipboardData?.files.length) { e.preventDefault(); add(e.clipboardData.files); } });
+  root.addEventListener('paste', e => {
+    const cd = e.clipboardData;
+    const files = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean);
+    if (files.length) { e.preventDefault(); add(files); }
+  });
   return {
     get count() { return items.length; },
     snapshot: () => [...items],

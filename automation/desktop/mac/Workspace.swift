@@ -547,10 +547,58 @@ final class ChatTextView: NSTextView {
             setSelectedRange(NSRange(location: loc + insert.length, length: 0))
         }
     }
-    override func paste(_ sender: Any?) { pasteAsPlainText(sender) }
-
-    private func accepts(_ pasteboard: NSPasteboard) -> Bool {
-        pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSURL.self, NSImage.self], options: nil)
+    private static let imagePasteTypes: [NSPasteboard.PasteboardType] = [
+        .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")
+    ]
+    static func shouldAttachImage(from board: NSPasteboard, forPaste: Bool) -> Bool {
+        let hasImage = board.availableType(from: imagePasteTypes) != nil
+            || board.canReadObject(forClasses: [NSImage.self], options: nil)
+        guard hasImage else { return false }
+        guard forPaste else { return true }
+        let text = (board.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return true }
+        if board.availableType(from: [.rtf, .rtfd, .tabularText]) != nil { return false }
+        return text.hasPrefix("http://") || text.hasPrefix("https://")
+    }
+    func accepts(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.availableType(from: Self.imagePasteTypes) != nil
+            || pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSImage.self], options: nil)
+            || pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    }
+    @discardableResult
+    func attachFromPasteboard(_ board: NSPasteboard, forPaste: Bool) -> Bool {
+        do {
+            if ChatAttachments.receivePromises(board, attach: { [weak self] in self?.attach($0) }, failed: { [weak self] in self?.attachmentError() }) {
+                return true
+            }
+            if let urls = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.filter({ !$0.hasDirectoryPath }), !urls.isEmpty {
+                for url in urls { attach(try ChatAttachments.copy(url)) }
+                return true
+            }
+            guard Self.shouldAttachImage(from: board, forPaste: forPaste) else { return false }
+            if let png = board.data(forType: .png), !png.isEmpty {
+                attach(try ChatAttachments.save(png, extension: "png"))
+                return true
+            }
+            if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty {
+                attach(try ChatAttachments.save(jpg, extension: "jpg"))
+                return true
+            }
+            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
+               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                attach(try ChatAttachments.save(png, extension: "png"))
+                return true
+            }
+        } catch { attachmentError(); return true }
+        return false
+    }
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)) && accepts(.general) { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+    override func paste(_ sender: Any?) {
+        if attachFromPasteboard(.general, forPaste: true) { return }
+        pasteAsPlainText(sender)
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
@@ -562,22 +610,7 @@ final class ChatTextView: NSTextView {
         accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let board = sender.draggingPasteboard
-        do {
-            if ChatAttachments.receivePromises(board, attach: { [weak self] in self?.attach($0) }, failed: { [weak self] in self?.attachmentError() }) {
-                return true
-            }
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-                for url in urls { attach(try ChatAttachments.copy(url)) }
-                return true
-            }
-            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
-               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                attach(try ChatAttachments.save(png, extension: "png"))
-                return true
-            }
-        } catch { attachmentError(); return false }
-        return super.performDragOperation(sender)
+        attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender)
     }
     override func becomeFirstResponder() -> Bool {
         ReplyTextView.active?.clearSelection()
@@ -816,7 +849,7 @@ struct Composer: View {
                         HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(HandPlain()).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach pictures or files")
                     VoiceMic(target: .composer)
