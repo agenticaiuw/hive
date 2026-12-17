@@ -243,6 +243,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <nav class="end" id="actions">
       <button id="pause-btn" class="btn" hidden onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="btn primary" hidden onclick="resumeTask()">Resume</button>
+      <button id="review-btn" class="btn" hidden onclick="dismissReviewed(chat);go('agents')">Mark reviewed ✓</button>
       <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
         <button id="drop" class="tab" hidden>Drop</button>
         <button id="open-folder" class="tab" hidden>Open Folder</button>
@@ -305,7 +306,7 @@ const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
-const revDone = reviewedDoneStore(), task = () => byId.get(chat), openChat = id => { revDone.mark(byId.get(id)); return go('chat', id); }, dismissReviewed = id => { revDone.mark(byId.get(id)); renderHome(); };
+const revDone = reviewedDoneStore(), task = () => byId.get(chat), openChat = id => go('chat', id), dismissReviewed = async id => { revDone.mark(byId.get(id)); renderHome(); await api(`/api/tasks/${id}/review`, { reviewed: true }).catch(() => {}); tick(); };
 const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\[working\]\s*/i, '');
 function indexTasks() {
   for (const t of state.tasks) {
@@ -353,6 +354,7 @@ function renderTop() {
   $('#nav').hidden = !!chat; $('#objective').hidden = $('#panes').hidden = !chat;
   $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
   $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
+  $('#review-btn').hidden = !(chat && t && t.status === 'done' && !revDone.isReviewed(t));
   $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
   $('#harness').textContent = t ? harness(t) : '';
   $('#history').hidden = !!chat;
@@ -858,10 +860,10 @@ function renderHome() {
   let planCard = '';
   if (lp.mode !== 'off' && (lp.running || lpPend.length || lpShowApp)) {
     const calN = lpPend.filter(i => i.kind === 'calendar').length, remN = lpPend.filter(i => i.kind !== 'calendar').length;
-    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Synthesizing Calendar blocks &amp; Reminders from your Knowledge Base…</span></div>'
-      : lpPend.length ? `${lp.plan?.summary ? `<div class="row"><small>${esc(lp.plan.summary)}</small></div>` : ''}<div class="row"><span><i class="pill">${calN} calendar block${calN === 1 ? '' : 's'}</i> <i class="pill">${remN} reminder${remN === 1 ? '' : 's'}</i></span><button class="btn primary" onclick="openLifePlanner()">Review &amp; Edit in Calendar ›</button><button class="btn" onclick="dismissPlan()">Dismiss</button></div>`
-      : `<div class="row"><span>Synced ${lpApp.filter(i => i.kind === 'calendar').length} blocks (Hive calendar) &amp; ${lpApp.filter(i => i.kind !== 'calendar').length} reminders.</span><button class="btn" onclick="openLifePlanner()">Open Planner ›</button><button class="btn" onclick="undoPlan()">Undo</button><button class="btn" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">×</button></div>`;
-    planCard = `<div class="label">${lp.plan?.horizon === 'week' ? 'Weekly Life Plan' : 'Life Plan'} <button class="btn" style="height:22px;padding:0 8px;margin-left:auto" onclick="go('devices')">Settings ›</button></div><div class="card">${body}</div>`;
+    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Preparing tomorrow &amp; upcoming focus…</span></div>'
+      : lpPend.length ? `<div class="row"><span>Tomorrow ready · ${calN} block${calN === 1 ? '' : 's'}, ${remN} reminder${remN === 1 ? '' : 's'}</span><button class="btn primary" onclick="openLifePlanner()">Review ›</button><button class="btn" onclick="dismissPlan()">Dismiss</button></div>`
+      : `<div class="row"><span>Synced ${lpApp.filter(i => i.kind === 'calendar').length} blocks &amp; ${lpApp.filter(i => i.kind !== 'calendar').length} reminders</span><button class="btn" onclick="openLifePlanner()">Check-In ›</button><button class="btn" onclick="undoPlan()">Undo</button><button class="btn" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">×</button></div>`;
+    planCard = `<div class="label">Life Planner</div><div class="card">${body}</div>`;
   }
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>' + planCard
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')

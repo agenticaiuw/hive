@@ -399,10 +399,10 @@ struct AgentsPage: View {
         .sheet(isPresented: $showPlanner) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("Life Planner · Apple Calendar & Reminders").font(inter(14, .semibold))
+                    Text("Life Planner").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
                     Spacer()
                     Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill())
-                }.padding(.horizontal, 16).padding(.vertical, 10)
+                }.padding(.horizontal, 14).frame(height: 38)
                 Hair()
                 ZStack {
                     TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading)
@@ -416,39 +416,29 @@ struct AgentsPage: View {
         let lp = s.lifePlanner, pending = lp.pendingItems, applied = lp.appliedItems
         let showApplied = !applied.isEmpty && lp.appliedAt > hidReceiptAt && (s.now - lp.appliedAt) < 86_400_000
         if lp.mode != "off" && (lp.running || !pending.isEmpty || showApplied) {
-            SectionLabel(text: lp.horizon == "week" ? "Weekly Life Plan" : "Life Plan")
+            SectionLabel(text: "Life Planner")
             Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "calendar.badge.clock").font(.system(size: 14)).foregroundStyle(Ink.honey)
-                        Text("Apple Calendar & Reminders").font(inter(13.5, .semibold))
-                        Tag(text: lp.running ? "Planning…" : !pending.isEmpty ? "Ready to review" : "Synced", color: lp.running || !pending.isEmpty ? Ink.honey : Ink.good, fill: lp.running || !pending.isEmpty ? Ink.honeyBg : Ink.goodBg).fixedSize()
-                        Spacer()
-                        Button("Settings ›") { s.show(.devices) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.muted)
-                    }
+                HStack(spacing: 10) {
+                    Image(systemName: "calendar").font(.system(size: 13.5)).foregroundStyle(Ink.honey)
                     if lp.running {
-                        HStack(spacing: 8) { Spinner(); Text("Synthesizing Calendar blocks & Reminders from your Knowledge Base…").font(inter(12.5)).foregroundStyle(Ink.muted) }
+                        Spinner()
+                        Text("Preparing tomorrow & upcoming focus…").font(inter(12.5)).foregroundStyle(Ink.muted)
+                        Spacer()
                     } else if !pending.isEmpty {
-                        if !lp.summary.isEmpty { Text(lp.summary).font(inter(12.5)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true) }
                         let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
-                        HStack(spacing: 8) {
-                            Tag(text: "\(calN) calendar block\(calN == 1 ? "" : "s")", color: Ink.honey, fill: Ink.hover).fixedSize()
-                            Tag(text: "\(remN) reminder\(remN == 1 ? "" : "s")", color: Ink.text, fill: Ink.hover).fixedSize()
-                            Spacer()
-                            Button("Review & Edit in Calendar ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill(primary: true))
-                            Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
-                        }
+                        Text("Tomorrow ready · \(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).lineLimit(1)
+                        Spacer()
+                        Button("Review ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill(primary: true))
+                        Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
                     } else if showApplied {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
-                        HStack(spacing: 8) {
-                            Text("Synced \(calN) block\(calN == 1 ? "" : "s") (Hive calendar) & \(remN) reminder\(remN == 1 ? "" : "s").").font(inter(12.5)).foregroundStyle(Ink.muted)
-                            Spacer()
-                            Button("Open Planner ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
-                            Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
-                            Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
-                        }
+                        Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                        Spacer()
+                        Button("Check-In ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
+                        Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
+                        Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
                     }
-                }.padding(14)
+                }.padding(.horizontal, 14).padding(.vertical, 10)
             }
         }
     }
