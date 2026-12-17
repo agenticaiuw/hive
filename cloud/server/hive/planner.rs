@@ -85,7 +85,7 @@ impl Hive {
         };
         let matching =
             ops::rules_for(self, &rns, &site_ctx, &s(&ctx["app"]), &s(&ctx["folder"]), &s(&ctx["project"]));
-        let (fmt, _) = hive_protocol::rules::select_context_rules(&matching, "session_start", &s(&ctx["folder"]), &s(&req["text"]), true, 900);
+        let (fmt, _) = hive_protocol::rules::select_context_rules(&matching, "session_start", &s(&ctx["folder"]), &s(&req["text"]), true, 1400);
         let hidden = total.saturating_sub(
             matching.iter().filter(|r| r["code"].is_null() || s(&r["code"]).trim().is_empty()).count(),
         );
@@ -192,12 +192,10 @@ impl Hive {
         if ss_count > 0 {
             t += &format!("\nAnchored session constraints (`session_state`):\n{ss_text}");
         }
-        let p_mem = crate::memory::search_jit(&self.db, &format!("{} {}", s(&req["text"]), s(&ctx["project"])), "", 3);
-        if !p_mem.is_empty() {
-            t += "\nRelevant memory:\n";
-            for m in &p_mem {
-                t += &gates::format_memory_hit(m);
-            }
+        let p_brief = crate::db::brief::compile_context_brief(self, &s(&ctx["folder"]), &s(&ctx["project"]), Some(1200));
+        let pb_txt = s(&p_brief["brief_text"]);
+        if !pb_txt.is_empty() {
+            t += &format!("\n{pb_txt}\n");
         }
         let recent = self.db.all(
             "select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6",

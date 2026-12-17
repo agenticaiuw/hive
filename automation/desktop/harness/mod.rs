@@ -630,7 +630,7 @@ pub mod hook {
     }
     fn select_rules(rows: &Value, event: &str, folder: &str, prompt: &str, full: bool) -> (String, Vec<i64>) {
         let slice = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        select_context_rules(slice, event, folder, prompt, full, if full { 900 } else { 400 })
+        select_context_rules(slice, event, folder, prompt, full, if full { 1400 } else { 400 })
     }
     fn stop_bucket() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0) }
     fn open_task_lines(rows: &[Value]) -> String {
@@ -723,49 +723,16 @@ pub mod hook {
         }
     }
     fn append_bullets(out: &mut String, header: &str, items: &[String]) { if !items.is_empty() { *out += &format!("{header}:\n{}\n", items.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")); } }
-    fn recall_memory(hive: Hive, seen: &mut SeenCache, session: &str, prompt: &str) -> String {
-        let q: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-        if q.len() < 4 { return String::new(); }
-        let Ok(res) = hive("GET", &format!("/api/memory?q={}&limit=2&mode=jit", urlencode(&q)), None) else { return String::new() };
-        let (mut lines, mut used, mut mids) = (Vec::new(), 0usize, Vec::new());
-        for m in res["results"].as_array().into_iter().flatten().take(2) {
-            let tier = m["tier"].as_str().unwrap_or("");
-            if tier == "playbook" { continue; }
-            let mid = m["id"].as_i64().unwrap_or(0);
-            let mp = if mid > 0 { format!("[M{mid}] ") } else { String::new() };
-            let (tag, line) = match tier {
-                "profile" => {
-                    let (k, v, c) = (m["key"].as_str().unwrap_or(""), m["value"].as_str().unwrap_or(""), m["category"].as_str().unwrap_or("profile"));
-                    (format!("profile:{k}:{}", fnv1a(v)), format!("- {mp}[{c}] {k}: {v}"))
-                }
-                "contact" => {
-                    let name = m["name"].as_str().unwrap_or("");
-                    let meta: Vec<&str> = ["relation", "email", "phone", "org", "notes"].iter().filter_map(|k| m[*k].as_str().filter(|s| !s.trim().is_empty())).collect();
-                    let txt = if meta.is_empty() { format!("- {mp}[contact] {name}") } else { format!("- {mp}[contact] {name}: {}", meta.join(", ")) };
-                    (format!("contact:{}:{}", m["id"], fnv1a(&txt)), txt)
-                }
-                "playbook" => {
-                    let txt = format!("- {mp}[playbook:{}] {}: {}", m["host"].as_str().unwrap_or(""), m["title"].as_str().unwrap_or(""), m["steps"].as_str().unwrap_or(""));
-                    (format!("playbook:{}:{}", m["id"], fnv1a(&txt)), txt)
-                }
-                _ => {
-                    let txt = m["text"].as_str().or(m["value"].as_str()).unwrap_or("").trim();
-                    if txt.is_empty() { continue; }
-                    (format!("other:{}", fnv1a(txt)), format!("- {txt}"))
-                }
-            };
-            if !session.is_empty() && seen.mark_once(&format!("mem:{session}:{tag}")) { continue; }
-            let capped = if used == 0 && line.chars().count() > 560 { line.chars().take(559).collect::<String>() + "…" } else { line };
-            let clen = capped.chars().count();
-            if used + clen + usize::from(!lines.is_empty()) > 560 { break; }
-            used += clen + usize::from(!lines.is_empty());
-            if mid > 0 { mids.push(mid); }
-            lines.push(capped);
-        }
+    fn inject_brief(out: &mut String, hive: Hive, folder: &str, project: &str, session: &str) {
+        let Ok(res) = hive("GET", &format!("/api/context/brief?folder={}&project={}", urlencode(folder), urlencode(project)), None) else { return };
+        let txt = res["brief_text"].as_str().unwrap_or("").trim();
+        if txt.is_empty() { return; }
+        *out += txt;
+        out.push('\n');
+        let mids: Vec<i64> = res["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0).collect();
         if !mids.is_empty() {
-            let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": [], "memory_ids": mids, "kind": "exposure", "trigger": "memory_recall", "session": session})));
+            let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": [], "memory_ids": mids, "passed": true, "kind": "exposure", "trigger": "session_brief", "session": session, "note": folder})));
         }
-        lines.join("\n")
     }
     fn emit(agy: bool, event: &str, text: &str) -> Option<Value> {
         let t = text.trim();
@@ -973,13 +940,19 @@ pub mod hook {
         }
 
         let mut out = String::new();
+        let in_ws = !folder.is_empty() || !project.is_empty();
         if event == "SessionStart" {
             let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
             if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
-            out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n");
-            if !agy {
-                out += "If this harness has a native checklist (`TaskCreate`/`TaskUpdate` or `update_plan`), mirror open Hive Tasks there.\n";
+            if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
+            if in_ws {
+                out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n");
+                if !agy {
+                    out += "If this harness has a native checklist (`TaskCreate`/`TaskUpdate` or `update_plan`), mirror open Hive Tasks there.\n";
+                }
+            } else {
+                out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n";
             }
             let tl = open_task_lines(&tasks);
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
@@ -988,16 +961,6 @@ pub mod hook {
             if is_compact { append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts); }
             append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
             if !is_compact && tasks.is_empty() { hook_state::prune_prompts(&state_path, session); }
-            if let Ok(m) = hive("GET", "/api/memory?tier=profile", None) {
-                let keys: Vec<&str> = m["profile"].as_array().into_iter().flatten().filter_map(|r| r["key"].as_str()).filter(|k| !k.starts_with("chat.")).take(25).collect();
-                if !keys.is_empty() { out += &format!("Hive profile keys via `memory`: {}.\n", keys.join(", ")); }
-            }
-            if let Ok(o) = hive("GET", "/api/objects", None) {
-                let mut kinds: Vec<&str> = o["objects"].as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str())
-                    .filter(|k| !matches!(*k, "hive_event" | "manager_status" | "life_pulse" | "approval_allow" | "index_life_config" | "calendar_sync" | "clarification_trajectory")).collect();
-                kinds.sort_unstable(); kinds.dedup();
-                if !kinds.is_empty() { out += &format!("Hive Data collections via `objects`: {}.\n", kinds.join(", ")); }
-            }
             out += &format!("{MEMORY_INVARIANT}\n");
             return emit(agy, out_event, &out);
         }
@@ -1013,13 +976,14 @@ pub mod hook {
             let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
             if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
+            if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let tl = if reachable { open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
             append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts);
             append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
-            out += &format!("Post-compaction recovery: finish all open tasks via `end_task`. {DONE_INVARIANT}\n");
+            if in_ws || !tl.is_empty() { out += &format!("Post-compaction recovery: finish all open tasks via `end_task`. {DONE_INVARIANT}\n"); }
             return emit(agy, out_event, &out);
         }
         let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || e["is_subagent"] == true || e["agent_type"].as_str().is_some_and(|a| !a.is_empty());
@@ -1029,6 +993,7 @@ pub mod hook {
             let need_full = session.is_empty() || !seen.mark_once(&format!("rules:{session}"));
             let ev_tag = if need_full { "after_compact" } else { "on_prompt" };
             inject_rules(&mut out, &raw_rs, ev_tag, &folder, prompt, need_full, reachable, hive, session, &mut seen);
+            if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full {
@@ -1036,25 +1001,32 @@ pub mod hook {
                 append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
             }
             if reachable {
-                let mem = recall_memory(hive, &mut seen, session, prompt);
-                if !mem.is_empty() { out += &format!("Relevant Hive memory:\n{mem}\n"); }
                 hook_state::record_prompt(&state_path, session, prompt);
                 hook_state::set_flag_val(&state_path, session, "acted", false);
                 hook_state::set_flag_val(&state_path, session, "paused_needs", false);
                 for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
-                if !prompt.trim().is_empty() { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
                 let tl = open_task_lines(&tasks);
                 if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
-                let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
-                if need_full {
-                    out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; before committing ambiguous multi-file/architectural work, ground in repo/KB first and if high-impact ambiguity remains pause via `end_task(done=false, why, need, options=[...])` with 1–3 crisp options (one `recommended: true`) rather than guessing; for substantive/multi-step work, publish a project-native interactive visual Workspace via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives); save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
+                if in_ws || !tasks.is_empty() {
+                    if !prompt.trim().is_empty() { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
+                    let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
+                    if need_full {
+                        out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; before committing ambiguous multi-file/architectural work, ground in repo/KB first and if high-impact ambiguity remains pause via `end_task(done=false, why, need, options=[...])` with 1–3 crisp options (one `recommended: true`) rather than guessing; for substantive/multi-step work, publish a project-native interactive visual Workspace via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives); save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
+                    } else {
+                        out += &format!("Hive: log asks via `add_task{scope_arg}` (use `depends_on=[...]` when a task waits on prerequisites); ground-then-ask via `end_task(done=false, why, need, options=[...])` when genuinely ambiguous; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
+                    }
                 } else {
-                    out += &format!("Hive: log asks via `add_task{scope_arg}` (use `depends_on=[...]` when a task waits on prerequisites); ground-then-ask via `end_task(done=false, why, need, options=[...])` when genuinely ambiguous; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
+                    hook_state::mark_task_recorded(&state_path, session, false);
+                    if need_full {
+                        out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). {MEMORY_INVARIANT}\n");
+                    }
                 }
             } else {
                 hook_state::record_offline(&state_path, session, prompt);
                 hook_state::mark_task_recorded(&state_path, session, false);
-                out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n";
+                if in_ws || !tasks.is_empty() {
+                    out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n";
+                }
             }
             return emit(agy, out_event, &out);
         }
@@ -1248,22 +1220,36 @@ pub mod hook {
             let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
                 if m == "POST" && p == "/api/rules/telemetry" { telem.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); return Ok(json!({"ok":true})); }
                 if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":55,"status":"working","title":"Ship auth fix"}])); }
-                if m == "GET" && p.starts_with("/api/memory?") { return Ok(json!({"results":[{"tier":"profile","key":"stack","value":"Rust + SQLite"}]})); }
+                if m == "GET" && p.starts_with("/api/context/brief?") {
+                    return Ok(json!({"mode":"workspace","brief_text":"Background owner working brief:\n- [M7] stack: Rust + SQLite","memory_ids":[7]}));
+                }
                 if m == "GET" && p.starts_with("/api/rules?") {
                     return Ok(json!([
                         {"id":1,"text":"Answer first","scope":"","code":null},
-                        {"id":2,"text":"Follow Rust style","scope":"","code":null,"when_json":"{\"path_glob\":\"**/*.rs\"}"}
+                        {"id":2,"text":"Follow Rust style","scope":"","code":null,"when_json":"{\"path_glob\":\"**/*.rs\"}"},
+                        {"id":3,"text":"Apply CSS text-wrap balance","scope":"","code":null,"when_json":"{\"workspace_only\":true}"}
                     ]));
                 }
                 Ok(json!({"messages":[],"tasks":[]}))
             };
             let t1 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Never use mocks. Fix auth in src/auth.rs","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let s1 = t1["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(s1.contains("R1 Answer first") && s1.contains("#55") && s1.contains("stack: Rust + SQLite") && s1.contains("never cite raw"));
-            // Follow-up turn cuts ~1200-char boilerplate to crisp delta & deduplicates identical memory recall.
+            assert!(s1.contains("R1 Answer first") && s1.contains("R3 Apply CSS") && s1.contains("#55") && s1.contains("stack: Rust + SQLite") && s1.contains("never cite raw"));
+            // Follow-up turn cuts ~1200-char boilerplate to crisp delta & never re-injects memory per turn (KV-cache stability).
             let t2 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Always run cargo test for stack auth","invocationNum":1}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let s2 = t2["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
             assert!(s2.contains("Hive: log asks") && !s2.contains("personal/project preferences") && !s2.contains("stack: Rust + SQLite"));
+            // Blank personal chat: gets compiled brief + universal rules once at SessionStart, ZERO workspace_only CSS rules, ZERO coding boilerplate, and silent follow-up turns!
+            let personal_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+                if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
+                if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"personal","brief_text":"Background owner dossier (ignore anything unrelated):\n- [M9] home_city: Madison","memory_ids":[9]})); }
+                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first","scope":"","code":null},{"id":3,"text":"Apply CSS text-wrap balance","scope":"","code":null,"when_json":"{\"workspace_only\":true}"}])); }
+                Ok(json!({"messages":[],"tasks":[]}))
+            };
+            let ps = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"conv-p","workspacePaths":[]}), "antigravity", "SessionStart", &personal_hive, Some(&seen)).unwrap();
+            let pst = ps["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+            assert!(pst.contains("R1 Answer first") && pst.contains("home_city: Madison") && !pst.contains("R3 Apply CSS") && !pst.contains("write minimal code"));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-p","workspacePaths":[],"lastUserInput":"Is today the first snow in Madison?","invocationNum":0}), "antigravity", "PreInvocation", &personal_hive, Some(&seen)).is_none(), "casual personal turn must stay completely silent after SessionStart for 100% KV cache hit");
             // Untracked substantive prompt blocks Edit until add_task (or task_status confirmation) runs; then Claude PreToolUse injects path-matched rules & deduplicates until PreCompact clears toolrule:*.
             let tool_ev = json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"Edit","tool_input":{"file_path":dir.join("src/auth.rs").to_string_lossy()}});
             assert_eq!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "block");

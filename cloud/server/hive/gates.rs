@@ -36,17 +36,6 @@ pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'stati
     None
 }
 
-pub(super) fn format_memory_hit(m: &Value) -> String {
-    let mid = m["id"].as_i64().map(|n| if n > 0 { format!("[M{n}] ") } else { String::new() }).unwrap_or_default();
-    match s(&m["tier"]).as_str() {
-        "profile" => format!("- {mid}[{}] {}: {}\n", { let c = s(&m["category"]); if c.is_empty() { "profile".into() } else { c } }, s(&m["key"]), short(&s(&m["value"]), 200)),
-        "contact" => format!("- {mid}[contact] {} ({}, {}): {}\n", s(&m["name"]), s(&m["relation"]), s(&m["email"]), short(&s(&m["notes"]), 160)),
-        "playbook" => format!("- {mid}[playbook] {} ({}): {}\n", s(&m["host"]), s(&m["title"]), short(&s(&m["steps"]), 200)),
-        "action_default" => format!("- [default:{}] {}: {}\n", { let sc = s(&m["scope"]); if sc.is_empty() { "general".into() } else { sc } }, s(&m["title"]), short(&s(&m["value"]), 220)),
-        _ => String::new(),
-    }
-}
-
 pub(super) fn active_session_state(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, proj: &str) -> (usize, String) {
     let eff_proj = ops::resolve_project(hive, folder, proj);
     let objs: Vec<Value> = ops::list_objects(hive, "session_state", "", "", "", 20)
@@ -140,25 +129,25 @@ impl Hive {
             String::new()
         };
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
-        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 900);
+        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 1400);
         if !rule_ids.is_empty() {
             ops::record_rule_exposures(self, &rule_ids);
         }
         if !rules.is_empty() {
             t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
-        let mem_hits = crate::memory::search_jit(&self.db, &format!("{} {} {}", s(&task["title"]), s(&task["quote"]), proj), "", 3);
-        let mids: Vec<i64> = mem_hits.iter().filter_map(|m| m["id"].as_i64()).collect();
-        if !mem_hits.is_empty() {
-            crate::memory::record_exposures(&self.db, &mids);
-            t += "\nRelevant memory (cite `[M<id>]` or call `memory(action='ack')` ONLY when it genuinely guided your decision):\n";
-            for m in &mem_hits { t += &format_memory_hit(m); }
+        let brief = crate::db::brief::compile_context_brief(self, &target_path, &proj, None);
+        let mids: Vec<i64> = brief["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        let brief_txt = s(&brief["brief_text"]);
+        if !brief_txt.is_empty() {
+            if !mids.is_empty() { crate::memory::record_exposures(&self.db, &mids); }
+            t += &format!("\n{brief_txt}\n");
         }
         let (ss_count, ss_text) = active_session_state(self, &nodes, &site, &app, &folder, &proj);
         if ss_count > 0 { t += &format!("\nActive session constraints (`session_state`):\n{ss_text}"); }
         let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
         if tid > 0 || !rule_ids.is_empty() || !mids.is_empty() {
-            let note = format!("rules:{}, memory:{}, session_state:{ss_count}", rule_ids.len(), mem_hits.len());
+            let note = format!("rules:{}, brief_mems:{}, brief_tok:{}, session_state:{ss_count}", rule_ids.len(), mids.len(), brief["token_estimate"].as_i64().unwrap_or(0));
             ops::record_telemetry_event(self, tid, aid, "task_start", "shown", &rule_ids, &mids, &note);
         }
         if nodes.iter().any(|n| n == "browser") {

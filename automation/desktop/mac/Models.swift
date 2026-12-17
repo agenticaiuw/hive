@@ -269,6 +269,7 @@ struct RuleItem: Identifiable, Equatable {
         if !raw.isEmpty {
             let before = out.count
             if let data = raw.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if (obj["workspace_only"] as? Bool) == true { add("workspace") }
                 if let ev = obj["event"] as? String {
                     for p in ev.split(separator: "|") {
                         let t = p.trimmingCharacters(in: .whitespacesAndNewlines)

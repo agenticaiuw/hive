@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const PROTECTED_OBJECT_KINDS: &[&str] = &[
     "note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event",
-    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "manager_status",
+    "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "manager_status", "compiled_brief", "hive_config",
 ];
 
 pub fn index_life_config(hive: &Hive) -> Value {
@@ -156,8 +156,9 @@ pub fn run_hygiene(hive: &Hive) -> Value {
             mem_deduped += 1;
         } else { seen.insert(val, (id, acks)); }
     }
+    let b = crate::db::brief::compile_context_brief(hive, "", "", None);
     if mem_deduped + contacts_merged + orgs_unified > 0 { hive.bump(); }
-    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified})
+    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
 }
 
 fn upsert_decision(hive: &Hive, d: &Value) -> bool {
@@ -268,8 +269,17 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
         let payload = json!({"kind":"opportunity","scope":scope,"status":"open","title":short(title.trim(),120),"source":"Proposed by Ambient Manager","context":short(&s(&p["rationale"]),200),"data":{"action_kind":s(&p["action_kind"]),"priority":p["priority"].as_i64().unwrap_or(60),"rationale":s(&p["rationale"]),"why_now":s(&p["why_now"]),"draft":p["draft"]}});
         if hive.db.get("select id from objects where kind='opportunity' and status not in ('deleted','dismissed') and lower(title)=lower(?) limit 1", args!(title.trim())).is_none() && ops::put_object(hive, &payload).is_ok() { op += 1; }
     }
-    if sm + am + co + rr + dc + ad + ud + ig + op > 0 { hive.bump(); }
-    json!({"synthesized_memories": sm, "archived_memories": am, "consolidated_objects": co, "retired_rules": rr, "decisions_created": dc, "advisories_sent": ad, "upserted_defaults": ud, "index_gaps": ig, "opportunities_proposed": op})
+    let mut brief_updated = false;
+    let syn_brief = s(&plan["compiled_personal_brief"]);
+    if syn_brief.trim().len() >= 120 {
+        let cur = crate::db::brief::compile_context_brief(hive, "", "", None);
+        if cur["manual_override"] != true {
+            let mids: Vec<i64> = cur["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+            brief_updated = crate::db::brief::save_compiled_brief(hive, "personal", &syn_brief, &s(&cur["rev"]), &mids, false).is_ok();
+        }
+    }
+    if sm + am + co + rr + dc + ad + ud + ig + op > 0 || brief_updated { hive.bump(); }
+    json!({"synthesized_memories": sm, "archived_memories": am, "consolidated_objects": co, "retired_rules": rr, "decisions_created": dc, "advisories_sent": ad, "upserted_defaults": ud, "index_gaps": ig, "opportunities_proposed": op, "brief_compiled": brief_updated})
 }
 
 pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
@@ -281,7 +291,7 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
     let sel = match crate::hive::chat_selection_with_models(&eng, &json!({"effort":"low"}), &hive.raw_provider_models(Hive::engine_id(&eng))) { Ok(s) => s, Err(_) => { let r = json!({"ok": true, "hygiene": hygiene}); record_manager_status(hive, "idle", Some(&r)); return r; } };
     let rules = hive.db.all("select id, scope, text, coalesce(acks,0) as acks, coalesce(exposures,hits,0) as exposures from rules where active=1 and (code is null or code='') order by scope, id desc limit 90", &[]);
     let mems = hive.db.all("select id, coalesce(json_extract(meta,'$.category'),'general') as category, key, substr(value,1,150) as value, coalesce(acks,0) as acks from memory where tier='profile' and coalesce(archived_at,0)=0 order by updated desc limit 240", &[]);
-    let objs = hive.db.all("select id, kind, title, substr(data_json,1,160) as preview from objects where status not in ('deleted','archived') and kind not in ('note','transcript','calendar_sync','life_pulse','nudge','code_audit','manager_decision','hive_event','approval_allow','clarification_trajectory','action_default','index_life_config','life_goal','life_signal','knowledge_node','opportunity','manager_status') order by updated desc limit 60", &[]);
+    let objs = hive.db.all("select id, kind, title, substr(data_json,1,160) as preview from objects where status not in ('deleted','archived') and kind not in ('note','transcript','calendar_sync','life_pulse','nudge','code_audit','manager_decision','hive_event','approval_allow','clarification_trajectory','action_default','index_life_config','life_goal','life_signal','knowledge_node','opportunity','manager_status','compiled_brief','hive_config') order by updated desc limit 60", &[]);
     let life_ctx = crate::db::life_os::snapshot(hive);
     let hive_notes = hive.db.all("select id, scope, title, substr(data_json,1,240) as preview, updated from objects where kind='note' and status='open' order by updated desc limit 20", &[]);
     let cal_sync = hive.db.get("select substr(data_json,1,2400) as preview, updated from objects where kind='calendar_sync' order by updated desc limit 1", &[]).unwrap_or_else(|| json!({}));
@@ -297,9 +307,10 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
         "advisories":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["task_id","text"],"properties":{"task_id":{"type":"integer"},"text":{"type":"string"}}}},
         "upsert_action_defaults":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","title","data","reason","confidence"],"properties":{"domain":{"type":"string"},"title":{"type":"string"},"data":{"type":"object"},"reason":{"type":"string"},"confidence":{"type":"number"}}}},
         "index_gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","focus"],"properties":{"domain":{"type":"string"},"focus":{"type":"string"}}}},
-        "propose_opportunities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","title","action_kind","priority","rationale","why_now","draft","confidence"],"properties":{"domain":{"type":"string"},"title":{"type":"string"},"action_kind":{"type":"string"},"priority":{"type":"integer"},"rationale":{"type":"string"},"why_now":{"type":"string"},"draft":{"type":"object"},"confidence":{"type":"number"}}}}
+        "propose_opportunities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","title","action_kind","priority","rationale","why_now","draft","confidence"],"properties":{"domain":{"type":"string"},"title":{"type":"string"},"action_kind":{"type":"string"},"priority":{"type":"integer"},"rationale":{"type":"string"},"why_now":{"type":"string"},"draft":{"type":"object"},"confidence":{"type":"number"}}}},
+        "compiled_personal_brief":{"type":"string"}
     }});
-    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented micro-rows into ONE durable snake_case key with a concise topic category; (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: read `hive_notes` (owner's raw Ideas/Notes — NEVER modify them), `calendar_sync` (Apple Calendar free slots & overdue Reminders), `goals`, and `signals` to propose concrete Apple Calendar time blocks (`action_kind:'calendar'`, draft `{start,end,calendar,notes}`), Apple Reminders (`action_kind:'reminder'`, draft `{due,list,notes}`), and outreach/scheduled posts (`action_kind:'email'|'post'|'outreach'`).";
+    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented micro-rows into ONE durable snake_case key with a concise topic category; (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: read `hive_notes` (owner's raw Ideas/Notes — NEVER modify them), `calendar_sync` (Apple Calendar free slots & overdue Reminders), `goals`, and `signals` to propose concrete Apple Calendar time blocks (`action_kind:'calendar'`, draft `{start,end,calendar,notes}`), Apple Reminders (`action_kind:'reminder'`, draft `{due,list,notes}`), and outreach/scheduled posts (`action_kind:'email'|'post'|'outreach'`); (10) compiled_personal_brief: optionally synthesize a crisp, passively-framed, deduplicated personal Session Brief (~1500-3000 tokens, citing `[M<id>]`, prioritizing high-ack facts, active goals, key people, and actionable usuals) or return \"\" to keep the deterministic compiler.";
     let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "hive_notes": hive_notes, "calendar_sync": cal_sync, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
     let mut out = json!({"ok": true, "hygiene": hygiene, "synthesized_memories": 0, "archived_memories": 0, "consolidated_objects": 0, "retired_rules": 0, "decisions_created": 0, "advisories_sent": 0, "upserted_defaults": 0, "index_gaps": 0});

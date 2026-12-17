@@ -159,6 +159,9 @@ pub fn is_jit_rule(r: &Value) -> bool {
 
 pub fn when_matches(r: &Value, event: &str, target_path: &str, prompt_low: &str) -> bool {
     let Some(obj) = rule_when_obj(r) else { return true };
+    if obj.get("workspace_only").and_then(Value::as_bool) == Some(true) && target_path.trim().is_empty() {
+        return false;
+    }
     if let Some(ev) = obj.get("event").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != "*") {
         if !ev.split('|').any(|e| norm_event_eq(e, event)) { return false; }
     }
@@ -251,17 +254,18 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
     scoped.sort_by_key(|r| rank_key(r));
     global.sort_by_key(|r| rank_key(r));
     let (mut lines, mut ids, mut omitted) = (Vec::new(), Vec::new(), jit_hidden);
-    let (sc_cap, gl_cap) = (max_chars * 3 / 5, max_chars - max_chars * 3 / 5);
-    let mut pack = |items: Vec<&Value>, max_n: usize, cap: usize| {
+    let sc_cap = max_chars * 3 / 5;
+    let mut pack = |items: Vec<&Value>, max_n: usize, cap: usize| -> usize {
         let (mut used, mut n) = (0usize, 0usize);
         for r in items {
             let line = fmt(r);
             if n >= max_n || (used + line.len() + 1 > cap && used > 0) { omitted += 1; continue; }
             used += line.len() + 1; n += 1; if rid(r) > 0 { ids.push(rid(r)); } lines.push(line);
         }
+        used
     };
-    pack(scoped, 5, sc_cap);
-    pack(global, 4, gl_cap);
+    let sc_used = pack(scoped, 6, sc_cap);
+    let _ = pack(global, 8, max_chars.saturating_sub(sc_used));
     if omitted > 0 { lines.push(format!("(+{omitted} JIT/extra rules fire on matching files/tools or via get_rules)")); }
     (lines.join("\n"), ids)
 }
@@ -1090,10 +1094,13 @@ mod tests {
             json!({"id":4,"scope":"","text":"Attribute agent on outreach emails","when_json":r#"{"tool_glob":"*send_email*|*reply*"}"#}),
             json!({"id":5,"scope":"","text":"Block reels on instagram","when_json":r#"{"domain":"instagram.com|tiktok.com"}"#}),
             json!({"id":6,"scope":"","text":"Build exactly what owner said (hey hive wake word)"}),
+            json!({"id":7,"scope":"","text":"Use CSS text-wrap balance","when_json":r#"{"workspace_only":true}"#}),
         ];
         let (s_out, s_ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 900);
-        assert!(s_ids.contains(&1) && !s_ids.contains(&2) && !s_ids.contains(&3) && !s_ids.contains(&4) && !s_ids.contains(&5));
+        assert!(s_ids.contains(&1) && s_ids.contains(&7) && !s_ids.contains(&2) && !s_ids.contains(&3) && !s_ids.contains(&4) && !s_ids.contains(&5));
         assert!(s_out.contains("JIT/extra rules"));
+        let (_, blank_ids) = select_context_rules(&rules, "session_start", "", "", true, 900);
+        assert!(blank_ids.contains(&1) && !blank_ids.contains(&7), "workspace_only rule leaked into blank personal chat: {blank_ids:?}");
 
         let (_, junk_ids) = select_context_rules(&rules, "on_prompt", "/repo", "what is this hive task rule?", false, 400);
         assert!(junk_ids.is_empty(), "generic prompt falsely matched rules: {junk_ids:?}");

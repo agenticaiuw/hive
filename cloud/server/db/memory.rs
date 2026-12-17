@@ -726,136 +726,10 @@ pub fn action_default_summary(d: &Value) -> String {
     if parts.is_empty() { short(&d.to_string(), 200) } else { short(&parts.join(" · "), 220) }
 }
 
-fn tok_set(raw: &str, min_len: usize, cap: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for t in raw.split(|c: char| !c.is_alphanumeric()).map(|s| s.trim().to_ascii_lowercase()) {
-        if t.chars().count() >= min_len && !out.contains(&t) {
-            out.push(t);
-            if out.len() >= cap { break; }
-        }
-    }
-    out
-}
-
 fn is_visible_meta(m: &Value, ts: i64) -> bool {
     if m["hidden"] == true || m["_hidden"] == true { return false; }
     let vu = m["valid_until"].as_i64().unwrap_or(0);
     vu <= 0 || vu > ts
-}
-
-/// Relevance-gated FTS5 BM25F retrieval with usage-based rerank.
-/// Returns [] (clean abstention) whenever no candidate clears calibrated BM25F relevance thresholds.
-pub fn search_jit(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
-    let (limit, tier, ts) = (limit.clamp(1, 6), tier.trim().to_ascii_lowercase(), now());
-    let qtoks = tok_set(query, 3, 24);
-    if qtoks.is_empty() || tier == "playbook" { return vec![]; }
-    let fq = qtoks.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" OR ");
-    let n_mem = db.get("select count(*) as n from memory where coalesce(archived_at,0)=0", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-    let n_obj = db.get("select count(*) as n from objects where kind in ('action_default','life_goal','knowledge_node','opportunity') and status not in ('deleted','archived','done','dismissed')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-    let real_docs = (n_mem + n_obj) as f64;
-    let n_docs = real_docs.max(20.0);
-    let idf_df1 = (1.0 + (n_docs - 0.5).max(0.5) / 1.5).ln();
-    let idf_rare = (1.0 + (n_docs - 1.5).max(0.5) / 2.5).ln();
-    let mut idf_map = std::collections::HashMap::with_capacity(qtoks.len());
-    let mut df_map = std::collections::HashMap::with_capacity(qtoks.len());
-    for t in &qtoks {
-        let m_q = format!("\"{}\"", t.replace('"', ""));
-        let df_m = db.get("select count(*) as n from memory_fts where memory_fts match ?", args!(m_q.clone())).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-        let df_o = db.get("select count(*) as n from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ? and o.kind in ('action_default','life_goal','knowledge_node','opportunity') and o.status not in ('deleted','archived','done','dismissed')", args!(m_q)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-        let df = ((df_m + df_o) as f64).min(n_docs);
-        df_map.insert(t.as_str(), df);
-        idf_map.insert(t.as_str(), (1.0 + (n_docs - df + 0.5).max(0.5) / (df + 0.5)).ln());
-    }
-    // Corpus-level Zipf filter: drop high-DF glue tokens automatically (zero hardcoded stopword list).
-    let active_toks: Vec<&String> = qtoks.iter().filter(|t| real_docs < 25.0 || df_map[t.as_str()] / real_docs <= 0.12).collect();
-    if active_toks.is_empty() { return vec![]; }
-    let cm: f64 = active_toks.iter().map(|t| idf_map[t.as_str()].min(idf_df1)).sum::<f64>().max(1.0);
-    let q_low = query.to_ascii_lowercase();
-    struct Cand { tier: String, key_txt: String, body_txt: String, email: String, phone: String, pinned: bool, util: f64, reb: f64, row: Value }
-    let mut cands: Vec<Cand> = Vec::new();
-    if tier != "action_default" {
-        let hits = if tier.is_empty() {
-            db.all("select tier, ref_id, key_or_host, body from memory_fts where memory_fts match ? and tier!='playbook' order by bm25(memory_fts) limit 32", args!(fq.clone()))
-        } else {
-            db.all("select tier, ref_id, key_or_host, body from memory_fts where memory_fts match ? and tier=? order by bm25(memory_fts) limit 32", args!(fq.clone(), tier.clone()))
-        };
-        for h in hits {
-            let (ht, rid) = (s(&h["tier"]), s(&h["ref_id"]));
-            let raw = match ht.as_str() {
-                "profile" => db.get("select * from memory where tier='profile' and key=? and coalesce(archived_at,0)=0", args!(rid)),
-                "contact" => db.get("select * from memory where id=? and tier='contact' and coalesce(archived_at,0)=0", args!(rid.parse::<i64>().unwrap_or(0))),
-                _ => None,
-            };
-            let Some(r) = raw else { continue };
-            let m = meta_obj(&r);
-            if !is_visible_meta(&m, ts) { continue; }
-            let mut row = if ht == "contact" { contact_json(&r) } else { profile_json(&r) };
-            row["tier"] = json!(ht);
-            cands.push(Cand {
-                tier: ht, key_txt: s(&h["key_or_host"]), body_txt: s(&h["body"]),
-                email: s(&m["email"]).to_ascii_lowercase(), phone: s(&m["phone"]),
-                pinned: m["pinned"] == true, util: row["utility"].as_f64().unwrap_or(0.2), reb: row["retrievability"].as_f64().unwrap_or(0.5), row,
-            });
-        }
-    }
-    if tier.is_empty() || matches!(tier.as_str(), "action_default" | "life_goal" | "knowledge_node" | "opportunity") {
-        for o in db.all("select o.id, o.kind, o.scope, o.title, o.data_json, o.updated from objects_fts f join objects o on o.id=cast(f.ref_id as integer) where objects_fts match ?1 and o.kind in ('action_default','life_goal','knowledge_node','opportunity') and o.status not in ('deleted','archived','done','dismissed') order by bm25(objects_fts), o.updated desc limit 16", args!(fq)) {
-            let kind = s(&o["kind"]);
-            if !tier.is_empty() && kind != tier { continue; }
-            let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or_else(|_| json!({}));
-            if !is_visible_meta(&data, ts) { continue; }
-            let (sc, title) = (s(&o["scope"]), s(&o["title"]));
-            let tag = if sc.is_empty() { "general" } else { sc.as_str() };
-            let (pfx, sum) = match kind.as_str() {
-                "life_goal" => ("goal", format!("{} · {}", s(&data["horizon"]), action_default_summary(&data))),
-                "knowledge_node" => ("knowledge", format!("{}% mastery · prereqs: {}", (data["mastery"].as_f64().unwrap_or(0.0) * 100.0).round(), action_default_summary(&data))),
-                "opportunity" => ("opportunity", format!("{} · {}", s(&data["action_kind"]), s(&data["rationale"]))),
-                _ => ("default", action_default_summary(&data)),
-            };
-            let row = json!({"tier": kind, "object_id": o["id"], "scope": sc, "title": title, "value": sum, "text": format!("[{pfx}:{tag}] {title}: {sum}"), "data": data, "updated": o["updated"], "origin": data.get("_origin").cloned().unwrap_or(Value::Null)});
-            cands.push(Cand { tier: kind, key_txt: format!("{sc} {title}"), body_txt: sum, email: String::new(), phone: String::new(), pinned: data["_pinned"] == true, util: 0.35, reb: 0.7, row });
-        }
-    }
-    if cands.is_empty() { return vec![]; }
-    let avgdl: f64 = (cands.iter().map(|c| c.key_txt.split_whitespace().count() + c.body_txt.split_whitespace().count()).sum::<usize>() as f64 / cands.len() as f64).max(12.0);
-    let mut survivors: Vec<(f64, f64, Value)> = Vec::new();
-    for mut c in cands {
-        let ktoks = tok_set(&c.key_txt, 2, 32);
-        let btoks = tok_set(&c.body_txt, 2, 160);
-        let dl = (ktoks.len() + btoks.len()).max(1) as f64;
-        let norm_dl = 1.0 - 0.75 + 0.75 * (dl / avgdl);
-        let (mut bm25f, mut m_cnt, mut k_hits, mut max_k_idf, mut max_b_idf, mut has_rare) = (0.0f64, 0usize, 0usize, 0.0f64, 0.0f64, false);
-        for qt in &active_toks {
-            let fk = if ktoks.iter().any(|k| k == *qt) { 1.0 } else { 0.0 };
-            let fb = if btoks.iter().any(|b| b == *qt) { 1.0 } else { 0.0 };
-            if fk == 0.0 && fb == 0.0 { continue; }
-            let tf = 3.0 * fk + 1.0 * fb;
-            let t_idf = idf_map[qt.as_str()];
-            bm25f += t_idf * (tf * 2.2) / (tf + 1.2 * norm_dl);
-            m_cnt += 1;
-            if real_docs < 25.0 || df_map[qt.as_str()] <= 4.0 || df_map[qt.as_str()] / real_docs <= 0.05 { has_rare = true; }
-            if fk > 0.0 { k_hits += 1; if t_idf > max_k_idf { max_k_idf = t_idf; } }
-            if fb > 0.0 && t_idf > max_b_idf { max_b_idf = t_idf; }
-        }
-        let k_sat = if c.tier == "contact" { 8.0 } else { 4.0 };
-        let rel = ((bm25f / cm).min(1.0) * (bm25f / (bm25f + k_sat))).sqrt();
-        let cov_k = (k_hits as f64) / (ktoks.len().max(1) as f64);
-        let passed = if c.tier == "contact" {
-            let exact_handle = (!c.email.is_empty() && q_low.contains(&c.email)) || (c.phone.len() >= 7 && q_low.contains(&c.phone));
-            let entity_ok = exact_handle || (ktoks.len() >= 2 && k_hits == ktoks.len()) || (k_hits >= 1 && m_cnt >= 2);
-            (rel >= 0.50 && entity_ok && has_rare) || exact_handle
-        } else {
-            let support_ok = has_rare && (m_cnt >= 2 || (k_hits >= 1 && cov_k >= 0.35 && max_k_idf >= idf_rare) || (m_cnt == 1 && (1.0 / dl) >= 0.25 && max_b_idf >= idf_rare));
-            rel >= 0.45 && support_ok
-        };
-        if !passed { continue; }
-        let final_s = rel * (1.0 + 0.30 * (c.util - 0.20) + 0.15 * (c.reb - 0.50) + if c.pinned { 0.10 } else { 0.0 });
-        c.row["relevance"] = json!((rel * 1000.0).round() / 1000.0);
-        survivors.push((final_s, rel, c.row));
-    }
-    survivors.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let best_rel = survivors.first().map(|x| x.1).unwrap_or(0.0);
-    survivors.into_iter().filter(|(_, r, _)| *r >= 0.70 * best_rel).take(limit as usize).map(|(_, _, v)| v).collect()
 }
 
 pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
@@ -921,12 +795,7 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
     let kind_arg = { let k = s(&a["kind"]); if !k.trim().is_empty() { k } else { s(&a["tier"]) } };
     match s(&a["action"]).trim().to_ascii_lowercase().as_str() {
         "" | "search" if !s(&a["query"]).trim().is_empty() => {
-            let res = if s(&a["mode"]).eq_ignore_ascii_case("jit") {
-                search_jit(db, &s(&a["query"]), &kind_arg, a["limit"].as_i64().unwrap_or(3))
-            } else {
-                search(db, &s(&a["query"]), &kind_arg, a["limit"].as_i64().unwrap_or(10))
-            };
-            Ok(json!({"results": res}))
+            Ok(json!({"results": search(db, &s(&a["query"]), &kind_arg, a["limit"].as_i64().unwrap_or(10))}))
         }
         "" | "search" | "get" | "list" => {
             get(db, &kind_arg, &s(&a["key"]), &s(&a["host"]), a["id"].as_i64().unwrap_or(0))
@@ -1112,45 +981,7 @@ mod tests {
         assert!(search(&db, "recipient approval", "profile", 5).is_empty());
         exec(&db, &json!({"action":"restore","id":mid})).unwrap();
         assert_eq!(search(&db, "recipient approval", "profile", 5).len(), 1);
-    }
-
-    #[test]
-    fn jit_memory_abstains_on_distractors_and_recalls_precise_entities() {
-        let db = Db::open(":memory:");
-        exec(&db, &json!({"action":"save_contact","name":"Alex Chen","relation":"Teammate","email":"alex@example.com","notes":"Works on Rust memory pool debugging"})).unwrap();
-        exec(&db, &json!({"action":"save_contact","name":"Mark Jones","relation":"Advisor","notes":"Faculty advisor"})).unwrap();
-        exec(&db, &json!({"action":"save_contact","name":"Sarah Chen","relation":"Grant Lead","email":"sarah@grants.org","org":"Campus Grants","notes":"Handles grant budget approvals"})).unwrap();
-        exec(&db, &json!({"action":"save_profile","key":"mac_safari_notarization","value":"Package Hive Mac app and Safari extension notarization with Developer ID","category":"environment"})).unwrap();
-        exec(&db, &json!({"action":"save_playbook","host":"example.com","title":"Profile settings","steps":"Click profile tab"})).unwrap();
-        // Coding distractors must cleanly abstain (0 contacts, 0 playbooks, 0 unrelated profiles) even if utility/pinned is inflated.
-        db.run("update memory set acks=50, exposures=50, meta=json_set(meta,'$.pinned',json('true')) where key='Mark Jones'", &[]);
-        assert!(search_jit(&db, "Fix memory leak in rusqlite connection pool", "", 3).is_empty(), "coding prompt leaked contact");
-        assert!(search_jit(&db, "open a PR for profile page layout", "", 3).is_empty(), "PR/profile metadata leaked rows");
-        assert!(search_jit(&db, "mark task as done and cap max_chars at 400", "", 3).is_empty(), "single-token first name collided");
-        // High-precision entity & domain hits pass cleanly.
-        let sarah = search_jit(&db, "Draft email to Sarah Chen about the grant budget", "", 3);
-        assert!(sarah.iter().any(|x| x["name"] == "Sarah Chen" && x["relevance"].as_f64().unwrap_or(0.0) >= 0.50), "expected Sarah Chen: {sarah:?}");
-        let mac = search_jit(&db, "Package Hive Mac app and fix Safari extension notarization", "", 3);
-        assert!(mac.iter().any(|x| x["key"] == "mac_safari_notarization"), "expected mac_safari_notarization: {mac:?}");
-        // Hidden rows never appear in interactive or JIT search.
-        let sid = sarah[0]["id"].as_i64().unwrap();
-        update_entry(&db, sid, &json!({"hidden": true})).unwrap();
-        assert!(search_jit(&db, "Draft email to Sarah Chen about the grant budget", "", 3).is_empty());
-        assert!(!search(&db, "Sarah Chen", "contact", 5).iter().any(|x| x["name"] == "Sarah Chen"));
-        // Long prompts sharing common corpus glue words must never leak unrelated biographies.
-        for i in 0..30 { exec(&db, &json!({"action":"save_profile","key":format!("note_{i}"),"value":format!("This project also built tool {i} with custom rules into page layout")})).unwrap(); }
-        exec(&db, &json!({"action":"save_profile","key":"music_bio","value":"Played drums and guitar in concert and also built a custom piano pitch tool with this page","category":"biography"})).unwrap();
-        assert!(search_jit(&db, "Why is this global rule built into this page and also cluttered with so many elements", "", 3).is_empty(), "long prompt glue words leaked biography");
-        assert!(search_jit(&db, "What drums and guitar concert experience do I have", "", 3).iter().any(|x| x["key"] == "music_bio"));
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn prop_jit_utility_never_bypasses_relevance_abstention(acks in 0i64..500, exps in 0i64..500, pinned in proptest::bool::ANY) {
-            let db = Db::open(":memory:");
-            exec(&db, &json!({"action":"save_contact","name":"Mark Jones","relation":"Advisor","notes":"Faculty advisor on robotics"})).unwrap();
-            db.run("update memory set acks=?, exposures=?, meta=json_set(meta,'$.pinned',json(?)) where key='Mark Jones'", args!(acks, exps, if pinned { "true" } else { "false" }));
-            proptest::prop_assert!(search_jit(&db, "mark task done and cap max_chars at 400", "", 3).is_empty());
-        }
+        update_entry(&db, mid, &json!({"hidden": true})).unwrap();
+        assert!(search(&db, "recipient approval", "profile", 5).is_empty());
     }
 }

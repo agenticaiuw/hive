@@ -696,6 +696,7 @@ function ruleTriggers(r) {
   if (raw) {
     const before = out.length, w = parseObj(raw);
     if (w) {
+      if (w.workspace_only === true) add('workspace');
       if (typeof w.event === 'string') w.event.split('|').forEach(p => { const t = p.trim(); if (t && t !== '*') add(trigLabel(t)); });
       if (typeof w.path_glob === 'string' && w.path_glob.trim() && w.path_glob.trim() !== '*') add(`path: ${w.path_glob.trim()}`);
       if (Array.isArray(w.keywords)) {
