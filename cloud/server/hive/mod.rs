@@ -778,6 +778,7 @@ impl Hive {
     }
 
     pub fn release_all(self: &Arc<Self>, agent: i64) {
+        crate::ops::expire_takeover_approvals(self, agent);
         let (t0, mut macs) = (now(), vec![]);
         self.locks.lock().unwrap().retain(|lock, v| {
             if v.0 != agent {

@@ -172,7 +172,11 @@ fn control_indicator(until: Option<std::time::Duration>) {
         );
     }
 }
+static PROMPT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
 pub fn give_back() {
+    let pid = PROMPT_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid > 1 { unsafe { kill(pid as i32, 15); } }
     if HANDED.lock().unwrap().take().is_some() {
         control_indicator(None);
     }
@@ -299,10 +303,32 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
     let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
-    let ok = Command::new("/usr/bin/osascript")
-        .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\"", "-e", "end run", &prompt])
-        .output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Approve"));
-    if !ok { return Err("The owner didn't hand the Mac over.".into()); }
+    let child = Command::new("/usr/bin/osascript")
+        .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\" giving up after 45", "-e", "end run", &prompt])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let (ok, gave_up) = match child {
+        Ok(ch) => {
+            PROMPT_PID.store(ch.id(), std::sync::atomic::Ordering::SeqCst);
+            let res = ch.wait_with_output();
+            PROMPT_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+            match res {
+                Ok(o) => {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    let gu = out.contains("gave up:true");
+                    (o.status.success() && out.contains("Approve") && !gu, gu)
+                }
+                Err(_) => (false, false),
+            }
+        }
+        Err(_) => (false, false),
+    };
+    if !ok {
+        return Err(if gave_up {
+            "Owner didn't respond within 45s (away from Mac) — native control prompt auto-dismissed. Continue without takeover.".into()
+        } else {
+            "The owner didn't hand the Mac over.".into()
+        });
+    }
     let duration = std::time::Duration::from_secs(minutes * 60);
     let now_inst = Instant::now();
     let _ = std::fs::remove_file(revoke_file());
@@ -314,7 +340,10 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
         let mut held = HANDED.lock().unwrap();
         let Some(cur) = *held else { break };
         if cur.granted_at_ms != granted_at_ms { break; }
-        if revoked_since(granted_at_ms) || cur.expired(Instant::now()) {
+        if revoked_since(granted_at_ms) {
+            *held = None; break;
+        }
+        if cur.expired(Instant::now()) {
             *held = None; drop(held); control_indicator(None); break;
         }
     });

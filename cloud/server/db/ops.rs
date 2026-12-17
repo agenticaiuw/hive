@@ -256,7 +256,17 @@ pub fn is_always_allowed(hive: &Hive, tool: &str, action: &str) -> bool {
     ).is_some()
 }
 
+pub fn expire_takeover_approvals(hive: &Hive, agent: i64) {
+    let ts = now();
+    if agent > 0 {
+        hive.db.run("update approvals set status='expired', decided_at=? where status='pending' and agent_id=? and (action='take_over' or tool='mac_take_over')", args!(ts, agent));
+    } else {
+        hive.db.run("update approvals set status='expired', decided_at=?1 where status='pending' and (action='take_over' or tool='mac_take_over') and (at < ?1 - 90000 or (task_id > 0 and exists (select 1 from tasks t where t.id=approvals.task_id and t.status not in ('working','open'))))", args!(ts));
+    }
+}
+
 pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
+    expire_takeover_approvals(hive, 0);
     hive.db.all(
         "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id
          where ?1 in ('','all') or a.status=?1 order by a.status='pending' desc, a.at desc limit 50",

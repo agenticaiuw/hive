@@ -936,4 +936,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.db.run("update calls set status='done', result='{}' where id=?", args!(hb["id"].clone()));
     hive.bump();
     assert!(hive.wait_until(3000, || (!hive.locks.lock().unwrap().contains_key("mac-bg input")).then_some(())).is_some(), "external_idle must release Mac input lock after hand_back");
+    // Pending mac_take_over approvals must auto-expire when owner is away (>90s) or when agent goes idle/releases control.
+    let stale_apr = ops::create_approval(&hive, (ext_tid, ext_aid), ("mac_take_over", "take_over"), ("Need mouse", "5m", "ph-stale"), ("", ""));
+    hive.db.run("update approvals set at=? where id=?", args!(now() - 120_000, stale_apr["id"]));
+    assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["id"] != stale_apr["id"]), "unanswered >90s mac_take_over approval must auto-expire");
+    let away_apr = ops::create_approval(&hive, (ext_tid, ext_aid), ("mac_take_over", "take_over"), ("Need mouse again", "5m", "ph-away"), ("", ""));
+    hive.external_idle(ext_aid);
+    assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["id"] != away_apr["id"]), "agent going idle/moving on must expire pending mac_take_over approval");
 }

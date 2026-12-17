@@ -985,6 +985,7 @@ impl Hive {
                 args!(why, need, prog, now(), task),
             );
             ops::save_clarification(self, task, &why, &need, &e["options"]);
+            ops::expire_takeover_approvals(self, agent);
             self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
             self.advance_or_set_agent_status(agent, "idle");
             self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));

@@ -217,6 +217,14 @@ struct ChatTests {
         let contactFact = Fact(id: 3, section: "Contacts", key: "Alex", value: "teammate", group: "Club", origin: .empty, category: "people_orgs", exposures: 3, acks: 1)
         precondition(opFact.domain == "operating_style" && opFact.acks == 4 && opFact.exposures == 12, "Fact must honor explicit operational category and utility counters")
         precondition(bioFact.domain == "biography" && fallbackFact.domain == "habits_prefs" && contactFact.domain == "contacts", "Fact must trust server categories without keyword guessing and preserve Contacts section")
+        let tIdle = MacControlIndicator.transition(wasActive: false, deadline: nil, now: 1000)
+        precondition(!tIdle.active && !tIdle.showToast, "Never show 'You can use your Mac again' toast when Mac was never taken over")
+        let tExpiredIdle = MacControlIndicator.transition(wasActive: false, deadline: 900, now: 1000)
+        precondition(!tExpiredIdle.active && !tExpiredIdle.showToast, "Expired deadline while inactive must stay silent")
+        let tStart = MacControlIndicator.transition(wasActive: false, deadline: 1100, now: 1000)
+        precondition(tStart.active && tStart.showToast, "Future deadline must activate takeover indicator")
+        let tRelease = MacControlIndicator.transition(wasActive: true, deadline: nil, now: 1000)
+        precondition(!tRelease.active && tRelease.showToast, "Real active->inactive release must show 'You can use your Mac again' once")
         print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")
     }
 }

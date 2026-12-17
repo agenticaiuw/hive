@@ -406,7 +406,7 @@ mod common {
         if cfg!(target_os = "macos") {
             let mut t = tool(
                 "mac_take_over",
-                "Last resort: ask for native mouse/keyboard only when necessary. Finish shell preparation first; after approval use native input immediately, then hand_back before any commands.",
+                "Last resort: ask for native mouse/keyboard only when necessary (auto-dismisses after 45s if owner is away). Finish shell preparation first; after approval use native input immediately, then call mac_input(action=\"hand_back\") as soon as done or if no longer needed.",
                 json!({"why":s("One short plain-language reason, max 160 characters"),"minutes":n("Minutes")}),
                 &["why", "minutes"],
             );

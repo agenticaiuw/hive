@@ -130,6 +130,7 @@ impl Hive {
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
         let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
         let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
+        if hand_back { ops::expire_takeover_approvals(self, aid); }
         if hand_back || (!had_dev_lock && name != "mac_take_over") {
             self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
             self.bump();

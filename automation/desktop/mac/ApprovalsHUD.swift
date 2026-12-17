@@ -151,6 +151,11 @@ final class MacControlIndicator {
         try? "\(nowMs)\n".write(to: url, atomically: true, encoding: .utf8)
     }
 
+    nonisolated static func transition(wasActive: Bool, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
+        let active = deadline.map { $0 > now } ?? false
+        return (active, active || wasActive)
+    }
+
     func start() {
         observer = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("app.hive.mac.control"), object: nil, queue: .main
@@ -167,6 +172,7 @@ final class MacControlIndicator {
 
     func takeBackControl() {
         Self.writeRevokeMarker()
+        guard isActive else { panel?.orderOut(nil); return }
         lastStatusText = "You took back control"
         update(nil, statusText: "You took back control")
     }
@@ -259,21 +265,22 @@ final class MacControlIndicator {
 
     private func update(_ deadline: TimeInterval?, statusText: String = "You can use your Mac again") {
         expiry?.invalidate(); dismissal?.invalidate()
-        let active = deadline.map { $0 > Date().timeIntervalSince1970 } ?? false
-        isActive = active
-        if active {
+        let t = Self.transition(wasActive: isActive, deadline: deadline, now: Date().timeIntervalSince1970)
+        isActive = t.active
+        if t.active {
             lastStatusText = "You can use your Mac again"
             startMonitors()
         } else {
             stopMonitors()
+            guard t.showToast else { panel?.orderOut(nil); return }
         }
-        render(active: active, statusText: statusText)
-        if let deadline, active {
+        render(active: t.active, statusText: statusText)
+        if let deadline, t.active {
             expiry = Timer.scheduledTimer(withTimeInterval: max(0.1, deadline - Date().timeIntervalSince1970), repeats: false) { _ in
                 Task { @MainActor in self.update(nil) }
             }
         } else {
-            dismissal = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { _ in
+            dismissal = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { _ in
                 Task { @MainActor in self.panel?.orderOut(nil) }
             }
         }
@@ -307,6 +314,11 @@ final class AppUpdateIndicator {
 
     nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool) -> Bool {
         !appActive && !hasKeyWindow && !voiceBusy
+    }
+
+    nonisolated static func transition(wasActive: Bool, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
+        let active = deadline.map { $0 > now } ?? false
+        return (active, active || wasActive)
     }
 
     func start() {
