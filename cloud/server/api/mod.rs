@@ -511,6 +511,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let st = s(&task["status"]);
                 let is_err = ops::is_needs_error_row(task);
                 task["needs_is_error"] = json!(is_err);
+                task["is_system_service"] = json!(s(&task["title"]).starts_with("Index My Life (Incremental"));
                 if st == "needs" {
                     task["clarify"] = ops::open_clarify_for(hive, task["id"].as_i64().unwrap_or(0));
                     if !is_err { task["has_view"] = json!(1); }
@@ -651,6 +652,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "tasks", _, "end"]) => ok_or(hive.end_task(id(2), &b).map(|()| json!({"ok":true})), 400),
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
+        ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
+        ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),

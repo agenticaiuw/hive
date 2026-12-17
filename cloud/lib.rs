@@ -151,7 +151,7 @@ pub fn hive_icons() -> Value {
 }
 
 pub fn hive_tool_icons() -> Value {
-    json!([{"src": "https://raw.githubusercontent.com/agenticaiuw/hive/main/product-design/icon.png", "mimeType": "image/png", "sizes": ["180x180"]}])
+    hive_icons()
 }
 
 pub fn tool_with_meta(name: &str, description: &str, props: Value, required: &[&str], meta: Option<Value>) -> Value {

@@ -182,9 +182,8 @@ struct TopBar: View {
                 Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : s.direct ? "New agent" : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
             } else {
-                tabButton("Ideas", on: s.onHome) { s.openHive() }
                 let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
-                let activeCnt = needsCnt + s.sessions.filter { $0.focus.status == "working" }.count
+                let activeCnt = needsCnt + s.sessions.filter { !$0.focus.isBackgroundService && $0.focus.status == "working" }.count
                 tabButton("Agents", on: s.page == .agents, count: activeCnt, urgent: needsCnt > 0) { s.show(.agents) }
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
                 tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
@@ -192,6 +191,15 @@ struct TopBar: View {
             }
             Spacer(minLength: 8)
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
+            if let t, t.status == "working" || t.status == "open" {
+                Button { s.pauseTask(t.id) } label: {
+                    HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
+                }.buttonStyle(Pill()).help("Pause this agent (keep its progress to resume later)")
+            } else if let t, t.status == "idle" {
+                Button { s.resumeTask(t.id) } label: {
+                    HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
+                }.buttonStyle(Pill(primary: true)).help("Resume this paused agent")
+            }
             if t != nil && !s.inFolder {
                 HStack(spacing: 2) {
                     tabButton("Workspace", on: s.dashboard) { s.dashboard = true }
@@ -204,6 +212,11 @@ struct TopBar: View {
                 }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
             }
             Menu {
+                if let t, t.status == "working" || t.status == "open" {
+                    Button("Pause") { s.pauseTask(t.id) }
+                } else if let t, t.status == "idle" {
+                    Button("Resume") { s.resumeTask(t.id) }
+                }
                 if let t, t.status == "needs" || IdeStore.active.contains(t.status) {
                     Button("Drop") { s.dropSelectedTask() }
                 }
@@ -670,8 +683,10 @@ struct HiveIDEApp: App {
                     Button("Open Folder…") { IdeStore.shared.addProjectFolder() }.keyboardShortcut("o")
                 }
                 CommandGroup(after: .toolbar) {
-                    Button("Ideas") { IdeStore.shared.openHive() }.keyboardShortcut("1")
-                    Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("2")
+                    Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")
+                    Button("Rules") { IdeStore.shared.show(.rules) }.keyboardShortcut("2")
+                    Button("Knowledge Base") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("3")
+                    Button("Devices") { IdeStore.shared.show(.devices) }.keyboardShortcut("4")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
                     Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")
                 }

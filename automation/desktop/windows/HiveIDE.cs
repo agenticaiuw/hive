@@ -40,7 +40,8 @@ sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommende
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false) {
+    public bool IsBackgroundService => IsSystemService || Title.StartsWith("Index My Life (Incremental", StringComparison.OrdinalIgnoreCase);
     public bool EffectiveNeedsIsError => NeedsIsError ?? (Status == "queued" && Why.Length > 0);
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
@@ -214,7 +215,7 @@ public sealed partial class MainWindow : Window {
         _modelEfforts.TryGetValue(prov, out var m) ? (m.TryGetValue(model, out var l) && l.Count > 0 ? l : m.TryGetValue("*", out var d) && d.Count > 0 ? d : ["low", "medium", "high"]) : ["low", "medium", "high"];
     private List<ChatEntry> _log = [];
 
-    private string _page = "chat", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
+    private string _page = "agents", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "", _voiceRunOn = "auto", _voiceModel = "";
     private int? _selectedChat, _rawTarget, _selectedNoteId;
     private bool _suppressNoteSave, _creatingNote, _flushingNotes, _loadingAuditPlan, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving, _devMode;
@@ -238,7 +239,7 @@ public sealed partial class MainWindow : Window {
         _noteTimer.Tick += (_, _) => SetStatus("");
         _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
         _timer.Start();
-        if (!startInBackground) Loaded += async (_, _) => { (OnBoard ? _ideaIn : _composer).Focus(); await RefreshAllAsync(); };
+        if (!startInBackground) Loaded += async (_, _) => { if (_page == "chat") _composer.Focus(); await RefreshAllAsync(); };
     }
 
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -249,7 +250,7 @@ public sealed partial class MainWindow : Window {
         ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Running ?? false : _tasks.FirstOrDefault(x => x.Id == id)?.Status == "working")
         : !_direct && _runTarget == "all" && _planning;
     private bool OnBoard => _page == "chat" && _dashboard && _selectedChat == null;
-    private IEnumerable<TaskItem> BoardTasks => _tasks.Where(t => t.Status != "dropped");
+    private IEnumerable<TaskItem> BoardTasks => _tasks.Where(t => t.Status != "dropped" && !(t.IsBackgroundService && t.Status != "needs"));
     private ILookup<int, TaskItem> GroupedSessions() {
         var live = BoardTasks.ToList();
         var ids = live.Select(t => t.Id).ToHashSet();
@@ -344,7 +345,7 @@ public sealed partial class MainWindow : Window {
 
     // Where you are.
     private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _openSubId = null; _openSubLog = []; _direct = false; _auditPlan = null; }
-    private Task OpenHiveAsync() => OpenHomeAsync(true);
+    private Task OpenHiveAsync() => ShowPageAsync("agents");
     private Task OpenHomeAsync(bool board, bool direct = false) {
         _page = "chat"; _runTarget = "all"; _selectedProject = ""; _selectedChat = null; _dashboard = board;
         ResetRemoteChat(); _direct = direct; Render(); if (board) _chatScroll.ScrollToTop(); return direct ? Task.CompletedTask : RefreshChatAsync();
@@ -513,7 +514,7 @@ public sealed partial class MainWindow : Window {
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
             string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
-            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null);
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null, Flag(n, "is_system_service"));
     }
 
     private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;
@@ -1061,6 +1062,8 @@ public sealed partial class MainWindow : Window {
         if (await ApiAsync("POST", $"/api/tasks/{id}/end", new { done = true, manual = true, outcome = "Closed from Board" }) == null) SetStatus(_lastFailure);
         await RefreshStateAsync();
     }
+    private async Task PauseTaskAsync(int id) { if (await ApiAsync("POST", $"/api/tasks/{id}/pause") == null) SetStatus(_lastFailure); else SetStatus("Paused agent."); await RefreshStateAsync(); }
+    private async Task ResumeTaskAsync(int id) { if (await ApiAsync("POST", $"/api/tasks/{id}/resume") == null) SetStatus(_lastFailure); else SetStatus("Resumed agent."); await RefreshStateAsync(); }
 
     // Drawing the window.
     private void Render(bool toEnd = true) {

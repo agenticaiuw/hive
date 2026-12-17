@@ -63,7 +63,7 @@ final class IdeStore: ObservableObject {
     }
     @Published var direct = false      // writing the first message of a new Direct Session
     @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
-    @Published var page = Page.chat
+    @Published var page = Page.agents
     @Published var providers: [ProviderInfo] = [
         .init(id: "codex", label: "Codex", detail: "Checking…"),
         .init(id: "claude", label: "Claude Code", detail: "Checking…"),
@@ -424,7 +424,8 @@ final class IdeStore: ObservableObject {
                             clarifyOptions: ((r["clarify"] as? [String: Any])?["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in
                                 let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
                             },
-                            needsIsError: r["needs_is_error"] as? Bool
+                            needsIsError: r["needs_is_error"] as? Bool,
+                            isSystemService: (r["is_system_service"] as? Bool) ?? false
                         )
                     }
                     if next != tasks { tasks = next }

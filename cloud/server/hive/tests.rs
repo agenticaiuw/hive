@@ -887,13 +887,27 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
     hive.drop_task(pa["id"].as_i64().unwrap());
     hive.drop_task(pa_legacy["id"].as_i64().unwrap());
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 60_000})).unwrap();
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 20, "last_run_at": now() - 5 * 60_000})).unwrap();
     assert!(hive.maybe_run_continuous_index().is_none(), "must respect 20m anti-spam cooldown");
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 60_000})).unwrap();
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 20, "last_run_at": now() - 30 * 60_000})).unwrap();
     crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
     let delta_tid = hive.maybe_run_continuous_index().expect("gap/fresh activity past 20m cooldown must spawn incremental sync");
     assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Incremental sync"));
-    hive.db.run("update tasks set status='done' where id=?", args!(delta_tid));
+    hive.db.run("update tasks set status='done', updated=? where id=?", args!(now(), delta_tid));
+    // Completing an Index My Life sync itself must NEVER trigger another sync loop on the next tick.
+    assert!(hive.maybe_run_continuous_index().is_none(), "completed Index My Life sync must not self-trigger another sync");
+    // Pause & Resume: pausing a working task sets it idle without dropping or losing its agent, and resume returns it to working.
+    let pr = hive.start_direct_session(&json!({"prompt": "Long computation"})).unwrap();
+    let pr_id = pr["id"].as_i64().unwrap();
+    hive.db.run("update tasks set status='working' where id=?", args!(pr_id));
+    let pr_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','w','working',1,1)", args!(pr_id));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(pr_aid, pr_id));
+    hive.pause_task(pr_id).unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]), "idle");
+    assert_eq!(hive.db.get("select agent_id from tasks where id=?", args!(pr_id)).unwrap()["agent_id"].as_i64(), Some(pr_aid));
+    hive.resume_task(pr_id).unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]), "working");
+    hive.drop_task(pr_id);
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();
     hive.db.run("update nodes set seen=0", &[]);
     assert!(hive.maybe_run_continuous_index().is_none(), "must not spawn delta sync when all devices are offline");
@@ -1017,4 +1031,14 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(hive.dispatch_due_scheduled(), 1);
     let dep_sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Wave 4 Verifier","prompt":"Verify","depends_on":[sch_id]}), p_aid, p_tid).unwrap())).unwrap();
     assert_eq!(hive.db.get("select depends_on from tasks where id=?", args!(dep_sub["task_id"].clone())).unwrap()["depends_on"], json!(sch_id));
+    // Agent schedule_task tool (prompt-driven only, no hardcoded UI): rejects missing future time, queues standalone task when requested.
+    assert!(super::tools::schema::worker(&[]).iter().any(|t| t["name"] == "schedule_task"));
+    assert!(super::tools::schema::orchestrator().iter().any(|t| t["name"] == "schedule_task"));
+    assert!(hive.tool_inner("schedule_task", &json!({"title":"No time","prompt":"Do later"}), p_aid, p_tid).is_err());
+    let tool_sch: Value = serde_json::from_str(&s(&hive.tool_inner("schedule_task", &json!({"title":"Remind review","prompt":"Review draft","run_at":"+2h"}), p_aid, p_tid).unwrap())).unwrap();
+    let ts_id = tool_sch["task_id"].as_i64().unwrap();
+    assert_eq!(tool_sch["status"], json!("queued"));
+    assert!(tool_sch["run_at"].as_i64().unwrap_or(0) > crate::db::now());
+    let ts_parent = hive.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as p from tasks t join requests r on r.id=t.request_id where t.id=?", args!(ts_id)).unwrap()["p"].as_i64().unwrap();
+    assert_eq!(ts_parent, 0, "schedule_task must create a standalone scheduled task independent of parent session");
 }

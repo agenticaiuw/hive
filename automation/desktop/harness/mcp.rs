@@ -703,13 +703,20 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
         let hdr = format!("HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{extra}\r\n", body.len());
         let _ = s.write_all(hdr.as_bytes()).and_then(|_| s.write_all(body)).and_then(|_| s.flush());
     };
-    if !host_ok || !origin_ok { write_res(&mut stream, "403 Forbidden", "text/plain", "", b"loopback only"); return; }
+    if !host_ok { write_res(&mut stream, "403 Forbidden", "text/plain", "", b"loopback only"); return; }
     match (method, path) {
-        ("GET", "/favicon.ico" | "/icon.png") => write_res(&mut stream, "200 OK", "image/png", "", HIVE_ICON_PNG),
-        ("HEAD", "/favicon.ico" | "/icon.png") => {
-            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", HIVE_ICON_PNG.len());
+        ("GET", "/favicon.ico" | "/icon.png") => { write_res(&mut stream, "200 OK", "image/png", "Access-Control-Allow-Origin: *\r\n", HIVE_ICON_PNG); return; }
+        ("GET", "/favicon.svg") => { write_res(&mut stream, "200 OK", "image/svg+xml", "Access-Control-Allow-Origin: *\r\n", hive_protocol::HIVE_SVG); return; }
+        ("HEAD", "/favicon.ico" | "/icon.png" | "/favicon.svg") => {
+            let (ct, len) = if path == "/favicon.svg" { ("image/svg+xml", hive_protocol::HIVE_SVG.len()) } else { ("image/png", HIVE_ICON_PNG.len()) };
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {len}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n");
             let _ = stream.write_all(hdr.as_bytes()).and_then(|_| stream.flush());
+            return;
         }
+        _ => {}
+    }
+    if !origin_ok { write_res(&mut stream, "403 Forbidden", "text/plain", "", b"loopback only"); return; }
+    match (method, path) {
         ("GET", "/health") => write_res(&mut stream, "200 OK", "application/json", "", br#"{"ok":true,"transport":"streamable-http"}"#),
         ("OPTIONS", _) => write_res(&mut stream, "204 No Content", "text/plain", "", b""),
         ("DELETE", "/mcp") => {
@@ -988,8 +995,11 @@ mod tests {
             c.read_to_end(&mut out).unwrap();
             out
         };
-        let fav = round(format!("GET /favicon.ico HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes());
-        assert!(String::from_utf8_lossy(&fav).starts_with("HTTP/1.1 200 OK") && fav.windows(4).any(|w| w == b"\x89PNG"));
+        let fav = round(format!("GET /favicon.ico HTTP/1.1\r\nHost: {addr}\r\nOrigin: vscode-webview://test\r\n\r\n").as_bytes());
+        assert!(String::from_utf8_lossy(&fav).starts_with("HTTP/1.1 200 OK") && String::from_utf8_lossy(&fav).contains("Access-Control-Allow-Origin: *") && fav.windows(4).any(|w| w == b"\x89PNG"));
+        let svg = round(format!("GET /favicon.svg HTTP/1.1\r\nHost: {addr}\r\nOrigin: vscode-webview://test\r\n\r\n").as_bytes());
+        let svg_s = String::from_utf8_lossy(&svg);
+        assert!(svg_s.starts_with("HTTP/1.1 200 OK") && svg_s.contains("image/svg+xml") && svg_s.contains("Access-Control-Allow-Origin: *") && svg_s.contains("<svg"));
         let evil = round(format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes());
         assert!(String::from_utf8_lossy(&evil).starts_with("HTTP/1.1 403 Forbidden"));
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity"}}}"#;

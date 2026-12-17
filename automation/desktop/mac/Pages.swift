@@ -49,34 +49,6 @@ private struct RuleUsageSheet: View {
     }
 }
 
-private struct DelegatedActionSheet: View {
-    @ObservedObject var s: IdeStore
-    @State var target = "X"
-    @State var when = ""
-    @State var draft: String
-    let close: () -> Void
-    private let targets = ["X", "LinkedIn", "Instagram", "Email", "Custom"]
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack { Text("Schedule / Post via Cloud VM").font(inter(15, .semibold)); Spacer(); Button("Close", action: close).buttonStyle(Pill()) }
-            Text("Runs write-only on your Cloud VM so local site blockers stay locked.").font(inter(12)).foregroundStyle(Ink.faint)
-            HStack(spacing: 6) {
-                ForEach(targets, id: \.self) { t in
-                    Button(t) { target = t }.buttonStyle(Pill(primary: target == t))
-                }
-            }
-            Field(prompt: "When (blank = now, or e.g. +2h, tomorrow 9am, 2026-12-17T14:00)", text: $when) {}
-            TextEditor(text: $draft).font(inter(13.5)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
-                .padding(8).frame(height: 120).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
-            HStack {
-                Spacer()
-                Button("Queue on Cloud VM") { s.scheduleDelegatedAction(target: target, when: when, draft: draft); close() }
-                    .buttonStyle(Pill(primary: true)).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }.padding(18).frame(width: 500).background(Ink.bg)
-    }
-}
-
 private struct RuleNotUsefulButton: View {
     let tap: () -> Void; @State private var over = false
     var body: some View {
@@ -362,173 +334,19 @@ struct RulesPage: View {
     }
 }
 
-// Notes: plain Apple Notes-style two-pane workspace (single font/size, Return=newline, auto-save, zero formatting).
-struct HomeView: View {
-    @ObservedObject var s: IdeStore
-    @State private var filter = ""
-    @State private var armedDelete: Int? = nil
-    @State private var showSchedule = false
-    private var topOpportunity: ObjectItem? { s.objects.first { $0.kind == "opportunity" && $0.status == "open" } }
-
-    private var activeNote: ObjectItem? { s.selectedNoteId.flatMap { id in s.notes.first { $0.id == id } } }
-    private var visibleNotes: [ObjectItem] {
-        let q = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.notes.filter { ($0.status != "done" || $0.id == s.selectedNoteId) && (q.isEmpty || $0.text.localizedCaseInsensitiveContains(q) || $0.title.localizedCaseInsensitiveContains(q)) }
-    }
-    private func firstLine(_ text: String, fallback: String) -> String {
-        let line = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
-        return line.isEmpty ? fallback : line
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                        TextField("Search", text: $filter).textFieldStyle(.plain).font(inter(12.5))
-                        if !filter.isEmpty { Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
-                    }.padding(.horizontal, 8).frame(height: 28).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                    Button { s.newNote() } label: {
-                        Image(systemName: "square.and.pencil").font(.system(size: 13)).foregroundStyle(Ink.text)
-                            .frame(width: 28, height: 28).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                    }.buttonStyle(HandPlain()).keyboardShortcut("n", modifiers: .command).help("New note (⌘N)")
-                }.padding(10)
-                Hair()
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        if s.selectedNoteId == nil {
-                            Text(firstLine(s.idea, fallback: "New Note")).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8).background(Ink.on, in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        ForEach(visibleNotes) { n in
-                            let on = s.selectedNoteId == n.id
-                            HStack(spacing: 6) {
-                                Button { s.openNoteEditor(n.id) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(firstLine(n.text, fallback: "Untitled")).font(inter(13)).foregroundStyle(Ink.text).lineLimit(1)
-                                        Text(IdeStore.ago(s.now, n.updated) + (n.status == "handed" ? " · Handed" : "")).font(inter(11)).foregroundStyle(n.status == "handed" ? Ink.honey : Ink.faint)
-                                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                }.buttonStyle(HandPlain())
-                                if on || armedDelete == n.id {
-                                    DeleteButton(armed: armedDelete == n.id) {
-                                        if armedDelete == n.id { armedDelete = nil; s.deleteNoteEditor(n.id) }
-                                        else { armedDelete = n.id; Task { try? await Task.sleep(for: .seconds(3)); if armedDelete == n.id { armedDelete = nil } } }
-                                    }.help("Delete note")
-                                }
-                            }.padding(.horizontal, 10).padding(.vertical, 7).background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }.padding(6)
-                }.scrollIndicators(.never)
-            }.frame(width: 220).background(Ink.side)
-            Rectangle().fill(Ink.line).frame(width: 1)
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    VoiceMic(target: .idea)
-                    Spacer()
-                    if !s.calendarConnected {
-                        Button { s.connectAppleCalendar() } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "calendar").font(.system(size: 10.5))
-                                Text("Connect Calendar").font(inter(11.5, .medium))
-                            }
-                            .foregroundStyle(Ink.muted).padding(.horizontal, 9).frame(height: 24)
-                            .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                            .contentShape(Capsule())
-                        }.buttonStyle(HandPlain()).help("Grant Calendar & Reminders access for Reflect nudges")
-                    }
-                    if !s.notes.isEmpty {
-                        Button { s.planWeekFromNotes() } label: { Text("Plan Week").font(inter(12)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).help("Turn open notes and goals into Apple Calendar blocks and Reminders")
-                        Button { s.reflectOnNotes() } label: {
-                            HStack(spacing: 5) {
-                                if s.reflecting { Spinner() }
-                                Text(s.reflecting ? "Reflecting…" : "Reflect").font(inter(12))
-                            }.foregroundStyle(s.reflecting ? Ink.honey : Ink.muted)
-                        }.buttonStyle(HandPlain()).disabled(s.reflecting).help("Review your notes, calendar & sleep rhythm to suggest 1-tap next actions")
-                    }
-                    Button { showSchedule = true } label: { Text("Schedule / Post").font(inter(12)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).help("Queue a write-only post or action on Cloud VM")
-                    if let n = activeNote, n.status == "handed" {
-                        Button { s.openNote(n) } label: { Text(n.taskId > 0 ? "Agent #\(n.taskId) ›" : "Handed ›").font(inter(12)).foregroundStyle(Ink.link) }.buttonStyle(HandPlain())
-                    } else if !s.idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("→ Hand to Agent") { s.handActiveNote() }.buttonStyle(Pill())
-                    }
-                }.padding(.horizontal, 16).frame(height: 38)
-                Hair()
-                if s.reflecting || !s.reflectNote.isEmpty {
-                    HStack(spacing: 8) {
-                        if s.reflecting { Spinner() }
-                        Text(s.reflectNote.isEmpty ? "Reviewing your notes, calendar & sleep rhythm…" : s.reflectNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
-                        Spacer(minLength: 6)
-                        if !s.reflecting, s.reflectUndo != nil { Button("Undo") { s.undoLastReflectAction() }.buttonStyle(Pill()) }
-                        if !s.reflecting { Button { s.reflectNote = ""; s.reflectUndo = nil } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()) }
-                    }.padding(.horizontal, 16).padding(.vertical, 7).background(Ink.side)
-                    Hair()
-                }
-                if let nudge = s.nudges.first {
-                    let busy = s.busyNudgeIds.contains(nudge.id)
-                    let sub = [nudge.actionSummary, nudge.why].filter { !$0.isEmpty }.joined(separator: " · ")
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(nudge.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                if s.nudges.count > 1 { Text("1/\(s.nudges.count)").font(inter(11)).foregroundStyle(Ink.faint) }
-                            }
-                            if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
-                        }
-                        Spacer(minLength: 6)
-                        Button(busy ? "Working…" : (nudge.actionLabel.isEmpty ? "Apply" : nudge.actionLabel)) { s.actOnNudge(nudge, dismiss: false) }.buttonStyle(Pill(primary: true)).disabled(busy)
-                        Button("Skip") { s.actOnNudge(nudge, dismiss: true) }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint).disabled(busy)
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
-                    Hair()
-                } else if let opp = topOpportunity {
-                    let sub = (opp.dataDict["why_now"] as? String) ?? (opp.dataDict["rationale"] as? String) ?? ""
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(opp.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                            if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(2) }
-                        }
-                        Spacer(minLength: 6)
-                        Button("Apply / Schedule") { s.actOnOpportunity(opp, mode: "execute") }.buttonStyle(Pill(primary: true))
-                        Button("Skip") { s.actOnOpportunity(opp, mode: "dismiss") }.buttonStyle(HandPlain()).font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 8).background(Ink.side)
-                    Hair()
-                }
-                VoiceStatus(target: .idea).padding(.horizontal, 24)
-                TextEditor(text: $s.idea)
-                    .font(inter(15)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
-                    .padding(.horizontal, 24).padding(.vertical, 18)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onChange(of: s.idea) { _, next in s.scheduleNoteSave(next) }
-            }.background(Ink.bg)
-        }
-        .onAppear {
-            s.refreshCalendarStatus()
-            if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
-        }
-        .onChange(of: s.notes.count) { _, _ in
-            if s.selectedNoteId == nil && s.idea.isEmpty, let first = s.notes.first(where: { $0.status != "done" }) { s.openNoteEditor(first.id) }
-        }
-        .sheet(isPresented: $showSchedule) { DelegatedActionSheet(s: s, draft: s.idea) { showSchedule = false } }
-    }
-}
-
 // Agents: + New Agent, who needs you (why and what it needs), who is working, and finished work folded into one Digest line.
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
-    @State private var showSchedule = false
     var body: some View {
-        let sessions = s.sessions, needs = sessions.filter { $0.focus.status == "needs" }, working = sessions.filter { $0.focus.status == "working" }
-        let allDone = sessions.filter { $0.focus.status == "done" }
+        let sessions = s.sessions
+        let userSessions = sessions.filter { !$0.focus.isBackgroundService }
+        let needs = sessions.filter { $0.focus.status == "needs" }, working = userSessions.filter { $0.focus.status == "working" }
+        let allDone = userSessions.filter { $0.focus.status == "done" }
         let readyToReview = allDone.filter { !s.isDoneReviewed($0.focus) }, archivedDone = allDone.filter { s.isDoneReviewed($0.focus) }
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).help("Start a new agent")
-                    Button("Schedule / Post") { showSchedule = true }.buttonStyle(Pill()).help("Queue a write-only post or action on Cloud VM")
-                }.padding(.horizontal, 4)
+                Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).padding(.horizontal, 4).help("Start a new agent")
                 if !s.approvals.isEmpty || !needs.isEmpty {
                     SectionLabel(text: "Needs You")
                     ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
@@ -570,11 +388,10 @@ struct AgentsPage: View {
                 if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && readyToReview.isEmpty && s.alwaysOnAgents.isEmpty {
                     Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
-                digestFooter(paused: sessions.filter { IdeStore.pending.contains($0.focus.status) }, done: archivedDone)
+                digestFooter(paused: userSessions.filter { IdeStore.pending.contains($0.focus.status) }, done: archivedDone)
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
-        .sheet(isPresented: $showSchedule) { DelegatedActionSheet(s: s, draft: "") { showSchedule = false } }
     }
 
     @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession]) -> some View {
@@ -613,7 +430,10 @@ struct AgentsPage: View {
                     if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
-            if paused { Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Close task #\(t.id)") }
+            if paused {
+                Button("Resume") { s.resumeTask(t.id) }.buttonStyle(Pill(primary: true)).help("Resume agent")
+                Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Mark finished")
+            }
         }.padding(.horizontal, 10)
     }
 

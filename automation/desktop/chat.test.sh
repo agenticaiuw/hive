@@ -249,6 +249,9 @@ struct ChatTests {
         precondition(!first.isDoneReviewed(doneTask), "Newly completed session must surface in Ready to Review before opening")
         first.markReviewed(doneTask)
         precondition(first.isDoneReviewed(doneTask), "Opening or dismissing a finished session must mark it reviewed")
+        precondition(first.page == .agents, "Agents must be the default home tab without a standalone Ideas panel")
+        let bgSync = TaskItem(id: 902, title: "Index My Life (Incremental Sync)", status: "done", project: "", need: "", updated: 5000)
+        precondition(bgSync.isBackgroundService && !doneTask.isBackgroundService, "Incremental Index My Life sync runs must be flagged as background services so they stay out of Ready to Review")
         let deskBeh = AppDelegate.desktopCollectionBehavior(from: [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace])
         precondition(deskBeh.contains(.managed) && deskBeh.contains(.fullScreenPrimary) && !deskBeh.contains(.fullScreenAuxiliary) && !deskBeh.contains(.canJoinAllSpaces) && !deskBeh.contains(.moveToActiveSpace), "Main Hive window must stay on normal Desktop Spaces, never floating over fullscreen apps")
         // Clipboard image paste: screenshots & browser Copy Image attach as PNG, while rich-text/Excel/plain URLs stay text.

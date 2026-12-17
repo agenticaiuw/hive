@@ -112,13 +112,14 @@ public sealed partial class MainWindow {
             if (_selectedChat != null) { var chip = StatusChip(status, task?.EffectiveNeedsIsError == true); chip.Margin = new(0, 0, 6, 0); AddDock(_headLeft, Dock.Right, chip); }
             _headLeft.Children.Add(Lbl(HeaderTitle(), Fg, 14, true, new(10, 0, 8, 0)));
         } else {
-            AddDock(_headLeft, Dock.Left, nav("Ideas", IcoBoard, OpenHiveAsync, OnBoard));
             AddDock(_headLeft, Dock.Left, nav("Agents", IcoPerson, () => ShowPageAsync("agents"), _page == "agents", ActiveAgentsCount));
             foreach (var (id, label, glyph) in new[] { ("rules", "Rules", IcoRules), ("knowledge", "Knowledge Base", IcoBook), ("devices", "Devices", IcoDevices) })
                 AddDock(_headLeft, Dock.Left, nav(label, glyph, () => ShowPageAsync(id), _page == id));
         }
         var search = nav("Ctrl+K", IcoSearch, SearchAsync); search.ToolTip = "Search (Ctrl+K)"; AutomationProperties.SetName(search, "Search");
         if (task != null) {
+            if (task.Status is "working" or "open") { var pb = Pill("Pause", () => PauseTaskAsync(task.Id)); pb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(pb); }
+            else if (task.Status is "idle" or "queued") { var rb = Primary("Resume", () => ResumeTaskAsync(task.Id)); rb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(rb); }
             var panes = Row(2, 2, 2, 2);
             AddChildren(panes, Plain("Workspace", () => { RenderWorkspace(); return Task.CompletedTask; }, () => _dashboard, radius: 14),
                 Plain("Activity", ShowActivity, () => !_dashboard, radius: 14));
@@ -131,6 +132,8 @@ public sealed partial class MainWindow {
         var options = new StackPanel { Margin = new(6), MinWidth = 150 };
         var menu = new Popup { Child = CardBox(options), Placement = PlacementMode.Bottom, AllowsTransparency = true, StaysOpen = false };
         void item(string title, Func<Task> action) => options.Children.Add(Plain(Lbl(title, Fg, 13), () => { menu.IsOpen = false; return action(); }));
+        if (task != null && task.Status is "working" or "open") item("Pause", () => PauseTaskAsync(task.Id));
+        if (task != null && task.Status is "idle" or "queued") item("Resume", () => ResumeTaskAsync(task.Id));
         if (task != null && (task.Status is "needs" or "working" || Pending.Contains(task.Status)))
             item("Drop", async () => { await ApiAsync("POST", $"/api/tasks/{task.Id}/drop"); await RefreshStateAsync(); });
         if (!opened && !InFolder) item("Activity", () => OpenHomeAsync(false));
@@ -504,7 +507,7 @@ public sealed partial class MainWindow {
         toggle.HorizontalAlignment = HorizontalAlignment.Left; toggle.Margin = new(4, 24, 0, 6); _pageStack.Children.Add(toggle);
         if (!_digestOpen) return;
         var rows = new StackPanel { Margin = new(4) };
-        foreach (var t in paused) { var done = Pill("Done", () => SettleTaskAsync(t.Id)); done.Margin = new(6, 0, 4, 0); rows.Children.Add(DockPair(done, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " · " + Ago(_now, t.Updated) : "")))); }
+        foreach (var t in paused) { var acts = Row(6, 0, 4, 0); var res = Pill("Resume", () => ResumeTaskAsync(t.Id)); res.Margin = new(0, 0, 6, 0); AddChildren(acts, res, Pill("Done", () => SettleTaskAsync(t.Id))); rows.Children.Add(DockPair(acts, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " · " + Ago(_now, t.Updated) : "")))); }
         foreach (var t in finished) rows.Children.Add(taskRow(t, Ago(_now, t.Updated)));
         _pageStack.Children.Add(CardBox(rows));
     }

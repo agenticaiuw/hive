@@ -287,6 +287,7 @@ impl Hive {
             "reinstall" => {
                 ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
             }
+            "schedule_task" => self.schedule_task_tool(a, 0),
             "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
@@ -570,6 +571,7 @@ impl Hive {
                 let started = self.start_direct_session(&req)?;
                 return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
             }
+            "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
             "handoff" => {
                 if s(&a["action"]).trim() == "list" {
                     return Ok(json!(serde_json::to_string(&ops::list_sessions(self)).unwrap_or_default()));
@@ -904,6 +906,24 @@ impl Hive {
         }
     }
 
+    fn schedule_task_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
+        let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
+        if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for schedule_task.".into()); }
+        let now_ms = now();
+        let delay = a["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 525_600);
+        let run_at_ms = Self::parse_schedule_ms(&a["run_at"], now_ms);
+        if run_at_ms <= now_ms && delay <= 0 {
+            return Err("Give a future run_at (ISO-8601 with timezone or +30m/+2h/+1d) or delay_minutes > 0.".into());
+        }
+        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "run_at": a["run_at"], "delay_minutes": delay, "repeat_every_mins": a["repeat_every_mins"].as_i64().unwrap_or(0), "approved_draft": a["approved_draft"].as_bool().unwrap_or(false), "folder": s(&a["folder"]), "project": s(&a["project"])});
+        if origin_task > 0 {
+            if let Some(t) = self.db.get("select provider, model, effort from tasks where id=?", args!(origin_task)) {
+                for k in ["provider", "model", "effort"] { if !s(&t[k]).is_empty() { req[k] = json!(s(&t[k])); } }
+            }
+        }
+        let started = self.start_direct_session(&req)?;
+        Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "run_at": started["run_at"], "delay_minutes": started["delay_minutes"], "repeat_every_mins": started["repeat_every_mins"]}).to_string())
+    }
 }
 
 pub mod schema {
@@ -923,10 +943,13 @@ pub mod schema {
     fn history_tool() -> Value {
         tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])
     }
+    fn schedule_task_tool() -> Value {
+        tool("schedule_task", "Schedule a standalone task to run later (or recur) on the always-on Hive server — call ONLY when the owner explicitly asks in their prompt to run, check, post, or remind about something at a future time.", json!({"title":s("Concise task title"),"prompt":s("Exact instructions for the agent to run when the scheduled time arrives"),"run_at":s("Future time: ISO-8601 with timezone (e.g. 2026-12-18T09:00-06:00) or relative (+30m, +2h, +1d)"),"delay_minutes":n("Optional delay in minutes instead of run_at"),"repeat_every_mins":n("Optional recurring interval in minutes"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"approved_draft":{"type":"boolean","description":"True only if the owner already reviewed and approved the exact outbound text/action upfront"}}), &["title", "prompt"])
+    }
     pub fn orchestrator() -> Vec<Value> {
         vec![
             tool("inspect", "Inspect live project, task, request, rules, or workers (with elapsed/idle/last_event).", json!({"kind":s("project|task|request|rules|worker"),"id":n("id"),"name":s("slug/scope")}), &["kind", "id", "name"]),
-            history_tool(), memory_tool(), objects_tool(),
+            history_tool(), memory_tool(), objects_tool(), schedule_task_tool(),
             tool("manage_worker", "Supervise workers live: check_in, message, grant nodes, start queued, or drop.", json!({"action":s("check_in|message|grant|start|drop"),"task":n("task id"),"text":s("message"),"nodes":{"type":"array","items":{"type":"string"}}}), &["action", "task"]),
             tool("rule", "Add, update, replace, or delete scoped owner rules (optional `when` JSON trigger and executable `check_cmd`).", json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}), &["action"]),
             tool("lock", "Lock Hive repo files before direct self-editing until turn ends.", json!({"files":{"type":"array","items":{"type":"string"}}}), &["files"]),
@@ -939,6 +962,7 @@ pub mod schema {
         let mut t = vec![
             tool("report_progress", "Report milestone or blocker to owner & orchestrator.", json!({"phase":s("plan|working|verifying|blocked"),"summary":s("progress & next step"),"blocker":s("optional blocker")}), &["phase", "summary"]),
             tool("spawn_subagent", "Spawn a parallel or dependent specialist Hive subagent under this session (inherits provider, model, effort, devices, folder & project; optional depends_on=[task_id,...] queues it until prerequisites finish; visible live in Hive's Subagents sidebar; auto-reports outcome back when done).", json!({"title":s("Concise 2-5 word subagent role/mission"),"prompt":s("Focused task brief and what to save/return"),"depends_on":{"type":"array","items":{"type":"integer"},"description":"Optional prerequisite task IDs that must finish before this subagent runs"}}), &["title", "prompt"]),
+            schedule_task_tool(),
             tool("handoff", "Agent-to-agent bus: list live sessions (action='list') or send typed message/handoff to another active session/task (max 2 hops).", json!({"action":s("send|list"),"task":n("target task/session id"),"kind":s("artifact|fact|lock_release|question"),"text":s("payload")}), &[]),
             tool("request_help", "Escalate to orchestrator or pop up a clickable Touch ID / CAPTCHA rescue HUD on Mac (kind='rescue', target_app, target_url).", json!({"kind":s("orchestrator|capability|propose_task|rescue"),"text":s("details"),"node":s("node kind"),"target_app":s("app to jump to on rescue"),"target_url":s("tab URL to focus on rescue")}), &["kind", "text"]),
             history_tool(), memory_tool(), objects_tool(),

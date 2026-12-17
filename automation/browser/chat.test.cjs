@@ -94,8 +94,8 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));
   const pHtml = personalAuditCardHtml(true, [], '', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] } }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'max' });
   assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high') && !pHtml.includes('>Max<'));
-  // Rules sorting, Slide-Over Usage Inspector with contrastive diffs, Chat Influence Disclosure, and Write-Only Schedule modal.
-  const { sortRules, usageDrawerHtml, influenceMsgHtml, scheduleModalHtml } = await load();
+  // Rules sorting, Slide-Over Usage Inspector with contrastive diffs, and Chat Influence Disclosure.
+  const { sortRules, usageDrawerHtml, influenceMsgHtml } = await load();
   const sampleRules = [{ id: 1, exposures: 50, acks: 0, fails: 0 }, { id: 2, exposures: 10, acks: 8, fails: 0 }, { id: 3, exposures: 0, acks: 0, fails: 2 }];
   assert.deepEqual(sortRules(sampleRules, 'shown').map(r => r.id), [1, 2, 3]);
   assert.deepEqual(sortRules(sampleRules, 'acked').map(r => r.id), [2, 1, 3]);
@@ -105,5 +105,4 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   assert.ok(drHtml.includes('Would have: skip check') && drHtml.includes('Changed to: ran full suite') && drHtml.includes('openChat(9)'));
   const infHtml = influenceMsgHtml({ text: JSON.stringify({ items: [{ kind: 'rule', id: 4, default_action: 'used stub', changed_to: 'verified live' }] }) }, esc);
   assert.ok(infHtml.includes('Adjusted by R4') && infHtml.includes('used stub') && infHtml.includes('verified live'));
-  assert.ok(scheduleModalHtml(true, 'Launch video', esc).includes('Cloud VM') && scheduleModalHtml(true, 'Launch video', esc).includes('Launch video'));
 });

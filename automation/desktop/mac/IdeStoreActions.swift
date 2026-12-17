@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 // MARK: - Store Actions
 extension IdeStore {
     // Moving between chats and pages.
-    func openHive() { openSession(nil) }
+    func openHive() { show(.agents) }
     func open(task id: Int) {
         if let t = tasks.first(where: { $0.id == id && $0.status == "done" }) { markReviewed(t) }
         openSession(id)
@@ -28,7 +28,7 @@ extension IdeStore {
         statusNote = text
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
-    func newChat() { openHive() }
+    func newChat() { newAgent() }
     func show(_ p: Page, result: String = "") { searchResult = result; page = p; refreshState() }
     static func ago(_ now: Int64, _ at: Int64) -> String {
         let m = (now - at) / 60_000
@@ -472,6 +472,24 @@ extension IdeStore {
             refreshState()
         }
     }
+    func pauseTask(_ id: Int) {
+        if let local, local.task.id == id {
+            if let p = local.process, p.isRunning { p.terminate() }
+            local.task.status = "idle"; flash("Paused."); return
+        }
+        guard id > 0 else { return }
+        Task {
+            if await api("POST", "/api/tasks/\(id)/pause", body: [:]) != nil { flash("Paused.") }
+            refreshState(); refreshChat()
+        }
+    }
+    func resumeTask(_ id: Int) {
+        guard id > 0 else { return }
+        Task {
+            if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }
+            refreshState(); refreshChat()
+        }
+    }
     func dropSelectedTask() {
         if let local {
             local.task.status = "dropped"
@@ -668,7 +686,7 @@ extension IdeStore {
 }
 // Notes: plain auto-saving notes (objects of kind "note"); an agent steps in only when a note is handed over.
 extension IdeStore {
-    var onHome: Bool { page == .chat && dashboard && selectedChat == nil && !inFolder }
+    var onHome: Bool { page == .agents }
     private func switchNoteEditor(to id: Int?, text: String) {
         let prevId = selectedNoteId, prevText = idea
         noteSaveTask?.cancel(); noteSaveTask = nil
@@ -967,51 +985,12 @@ extension IdeStore {
         }
         return (false, "No writable calendar or reminders list found", nil)
     }
-    func handActiveNote() {
-        Task {
-            noteSaveTask?.cancel(); noteSaveTask = nil
-            await persistNote(id: selectedNoteId, text: idea, selectIfCreated: true)
-            if let id = selectedNoteId, let n = notes.first(where: { $0.id == id }) { handNote(n) }
-            else if let id = selectedNoteId, !idea.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if let r = await api("POST", "/api/requests", body: ["text": idea, "node": "mac", "context": ["project": selectedProject]]) as? [String: Any] {
-                    _ = await api("PATCH", "/api/objects/\(id)", body: ["status": "handed", "data": ["text": idea, "request_id": r["id"] ?? 0]])
-                    refreshState()
-                }
-            }
-        }
-    }
     func saveNote(_ draft: String) async -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return true }
         let title = Self.noteTitle(text)
         let saved = await api("POST", "/api/objects", body: ["kind": "note", "scope": selectedProject.isEmpty ? "" : "project:\(selectedProject)", "status": "open", "title": title, "data": ["text": text]]) != nil
         refreshState(); return saved
-    }
-    func handNote(_ n: ObjectItem) {
-        Task {
-            let project = n.scope.hasPrefix("project:") ? String(n.scope.dropFirst(8)) : ""
-            guard let r = await api("POST", "/api/requests", body: ["text": n.text, "node": "mac", "context": ["project": project]]) as? [String: Any] else { return }
-            _ = await api("PATCH", "/api/objects/\(n.id)", body: ["status": "handed", "data": ["text": n.text, "request_id": r["id"] ?? 0]]); refreshState()
-        }
-    }
-    func openNote(_ n: ObjectItem) {
-        Task {
-            var tid = n.taskId
-            if tid == 0, n.requestId > 0, let r = await api("GET", "/api/requests/\(n.requestId)") as? [String: Any],
-               let id = ((r["tasks"] as? [[String: Any]])?.first?["id"] as? NSNumber)?.intValue {
-                tid = id
-                _ = await api("PATCH", "/api/objects/\(n.id)", body: ["data": ["text": n.text, "request_id": n.requestId, "task_id": id]]); refreshState()
-            }
-            if tid > 0 { open(task: tid) } else { openHive(); dashboard = false }
-        }
-    }
-    func planWeekFromNotes() {
-        Task {
-            let prompt = "Read my Hive Ideas/Notes (objects kind=note), active Life Goals (life_goal), Apple Calendar free slots over the next 7 days, and open/overdue Apple Reminders via mac_apple. Propose concrete Apple Calendar time blocks and prioritized Apple Reminders as actionable objects(kind=opportunity, action_kind=calendar/reminder) with exact ISO start/end/due times."
-            if let r = await api("POST", "/api/life/action", body: ["kind": "plan_week", "prompt": prompt]) as? [String: Any], ((r["task_id"] as? NSNumber)?.intValue ?? 0) > 0 {
-                flash("Weekly planner started — proposals will appear here & in Life OS."); refreshState()
-            }
-        }
     }
     func actOnOpportunity(_ o: ObjectItem, mode: String) {
         Task {
@@ -1020,20 +999,6 @@ extension IdeStore {
             else if let ex = r?["executed"] as? String, !ex.isEmpty { flash("Scheduled & checked off.") }
             else if let tid = (r?["task_id"] as? NSNumber)?.intValue, tid > 0 { flash("Delegated to Hive agent."); open(task: tid) }
             refreshState()
-        }
-    }
-    func scheduleDelegatedAction(target: String, when: String, draft: String) {
-        let dest = target.trimmingCharacters(in: .whitespacesAndNewlines), body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return }
-        Task {
-            let prompt = "Execute this owner-approved write-only action headlessly from the always-on Cloud VM (using Saved Logins / headless browser or official API so the owner's Mac site blockers stay locked and feeds are never opened). Destination: \(dest.isEmpty ? "as specified" : dest).\n\nApproved draft:\n\(body)\n\nPublish/send it, verify live, and return the live receipt link."
-            var req: [String: Any] = ["title": dest.isEmpty ? "Scheduled Action" : "Post to \(dest)", "prompt": prompt, "node": "vm", "approved_draft": true]
-            let w = when.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !w.isEmpty && w.lowercased() != "now" { req["run_at"] = w }
-            if let r = await api("POST", "/api/sessions", body: req) as? [String: Any], let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 {
-                flash(w.isEmpty || w.lowercased() == "now" ? "Delegated to Cloud VM." : "Scheduled on Cloud VM (\(w)).")
-                refreshState(); open(task: tid)
-            }
         }
     }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).

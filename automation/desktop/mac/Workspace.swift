@@ -55,7 +55,7 @@ struct Workspace: View {
                         } else if s.selectedChat != nil {
                             VStack(spacing: 8) { Spinner(); Text("Starting agent…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            HomeView(s: s)
+                            AgentsPage(s: s)
                         }
                     } else {
                         ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
@@ -857,10 +857,17 @@ struct Composer: View {
                     modelMenu
                     effortMenu
                     Spacer()
-                    Button(action: send) {
-                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
-                            .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(HandPlain()).disabled(blank).help("Send")
+                    if let t = s.task, (t.status == "working" || t.status == "open") && blank {
+                        Button { s.pauseTask(t.id) } label: {
+                            Image(systemName: "pause.fill").font(.system(size: 11.5, weight: .bold)).foregroundStyle(Ink.text)
+                                .frame(width: 30, height: 30).background(Ink.hover, in: Circle()).overlay(Circle().strokeBorder(Ink.strong))
+                        }.buttonStyle(HandPlain()).help("Pause agent")
+                    } else {
+                        Button(action: send) {
+                            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
+                                .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
+                        }.buttonStyle(HandPlain()).disabled(blank).help("Send")
+                    }
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)

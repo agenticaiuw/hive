@@ -22,7 +22,7 @@ pub fn index_life_config(hive: &Hive) -> Value {
         "exclude": cur["exclude"].as_array().cloned().unwrap_or_default(),
         "provider": s(&cur["provider"]), "model": s(&cur["model"]), "effort": s(&cur["effort"]),
         "interval_hours": cur["interval_hours"].as_i64().unwrap_or(24).clamp(1, 168),
-        "cooldown_mins": cur["cooldown_mins"].as_i64().unwrap_or(20).clamp(10, 1440),
+        "cooldown_mins": cur["cooldown_mins"].as_i64().unwrap_or(120).clamp(10, 1440),
         "last_run_at": cur["last_run_at"].as_i64().unwrap_or(0),
     })
 }
@@ -33,6 +33,7 @@ pub fn save_index_life_config(hive: &Hive, patch: &Value) -> Result<Value, Strin
     if patch["exclude"].is_array() { cfg["exclude"] = patch["exclude"].clone(); }
     for k in ["provider", "model", "effort"] { if patch[k].is_string() { cfg[k] = patch[k].clone(); } }
     if let Some(h) = patch["interval_hours"].as_i64() { cfg["interval_hours"] = json!(h.clamp(4, 168)); }
+    if let Some(c) = patch["cooldown_mins"].as_i64() { cfg["cooldown_mins"] = json!(c.clamp(10, 1440)); }
     if let Some(t) = patch["last_run_at"].as_i64() { cfg["last_run_at"] = json!(t.max(0)); }
     let payload = json!({"kind": "index_life_config", "scope": "", "status": "open", "title": "Index My Life Continuous Sync", "data": cfg});
     if let Some(eid) = hive.db.get("select id from objects where kind='index_life_config' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64()) {

@@ -295,7 +295,6 @@ pub mod connect {
                     std::fs::write(pdir.join("assets/logo.svg"), hive_protocol::HIVE_SVG).map_err(|e| e.to_string())?;
                     edit_json(&pdir.join("plugin.json"), json!({}), |doc| {
                         *doc = json!({
-                            "$schema": "https://antigravity.google/schemas/v1/plugin.json",
                             "name": "hive",
                             "displayName": "Hive",
                             "version": "1.0.0",

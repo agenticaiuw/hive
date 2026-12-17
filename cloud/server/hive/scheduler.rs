@@ -693,13 +693,14 @@ impl Hive {
         if busy { return None; }
         let ts = now();
         if self.db.get("select 1 from nodes where kind in ('browser','mac','windows','phone') and seen>=? limit 1", args!(ts - 600_000)).is_none() { return None; }
-        let last = cfg["last_run_at"].as_i64().unwrap_or(0);
+        let last_done = self.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and coalesce(title,'') like 'Index My Life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
+        let last = cfg["last_run_at"].as_i64().unwrap_or(0).max(last_done);
         let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(1, 168) * 3_600_000;
-        let cooldown_ms = cfg["cooldown_mins"].as_i64().unwrap_or(20).clamp(10, 1440) * 60_000;
+        let cooldown_ms = cfg["cooldown_mins"].as_i64().unwrap_or(120).clamp(10, 1440) * 60_000;
         let elapsed = ts.saturating_sub(last);
         let gaps = self.db.all("select id, scope, json_extract(data_json,'$.summary') as summary from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' order by id desc limit 5", &[]);
-        let fresh_act = self.db.get("select 1 from objects where kind in ('note','hive_event') and updated>? limit 1", args!(last)).is_some()
-            || self.db.get("select 1 from tasks where status='done' and updated>? limit 1", args!(last)).is_some();
+        let fresh_act = self.db.get("select 1 from objects where kind='note' and updated>? limit 1", args!(last)).is_some()
+            || self.db.get("select 1 from tasks where status='done' and updated>? and coalesce(title,'') not like 'Index My Life%' limit 1", args!(last)).is_some();
         if elapsed < interval_ms && ((gaps.is_empty() && !fresh_act) || elapsed < cooldown_ms) { return None; }
         let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
         let started = self.start_direct_session(&json!({
@@ -932,6 +933,47 @@ impl Hive {
         }
         self.db.run("update tasks set agent_id=null, status='open', updated=? where id=?", args!(now(), task_id));
         self.bump();
+        Ok(())
+    }
+
+    pub fn pause_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
+        let task = self.db.get("select status, agent_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        if !matches!(s(&task["status"]).as_str(), "open" | "queued" | "working" | "needs") {
+            return Err(format!("task is {}, cannot pause", s(&task["status"])));
+        }
+        let ts = now();
+        self.db.run("update tasks set status='idle', progress='Paused by owner.', updated=? where id=?", args!(ts, task_id));
+        self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task_id));
+        for cid in self.db.all("select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','working','needs') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
+            let _ = self.pause_task(cid);
+        }
+        let mut aids: Vec<i64> = self.db.all("select id from agents where task_id=?", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
+        if let Some(aid) = task["agent_id"].as_i64().filter(|&id| id > 0 && !aids.contains(&id)) { aids.push(aid); }
+        for aid in aids {
+            self.kill_running(aid);
+            self.release_all(aid);
+            self.nudges.lock().unwrap().remove(&aid);
+            self.rechecked.lock().unwrap().remove(&aid);
+            self.db.run("update agents set status='idle', updated=? where id=? and task_id=?", args!(ts, aid, task_id));
+        }
+        self.log(0, task_id, 0, "hive", "Paused by owner.");
+        self.bump();
+        Ok(())
+    }
+
+    pub fn resume_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
+        let task = self.db.get("select status, agent_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        if !matches!(s(&task["status"]).as_str(), "idle" | "queued" | "needs") {
+            return Err(format!("task is {}, not paused", s(&task["status"])));
+        }
+        if task["agent_id"].as_i64().is_some_and(|id| id > 0) {
+            return self.message_task(task_id, 0, "Resume where you left off.", "owner");
+        }
+        self.db.run("update tasks set status='open', progress='Resuming…', why=null, need=null, updated=? where id=?", args!(now(), task_id));
+        self.log(0, task_id, 0, "hive", "Resumed by owner.");
+        self.bump();
+        let me = self.clone();
+        std::thread::spawn(move || me.start_agent(task_id));
         Ok(())
     }
 

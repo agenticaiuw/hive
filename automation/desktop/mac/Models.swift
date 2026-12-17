@@ -32,6 +32,8 @@ struct TaskItem: Identifiable, Equatable {
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
     var clarifyOptions: [ClarifyOption] = []
     var needsIsError: Bool? = nil
+    var isSystemService = false
+    var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }
     var effectiveNeedsIsError: Bool { needsIsError ?? (status == "queued" && !why.isEmpty) }
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
