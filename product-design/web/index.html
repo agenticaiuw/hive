@@ -416,7 +416,7 @@ function renderTop() {
 
 const later = new Set();
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
-const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon']);
+const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon', 'outbound_message', 'one_way_door']);
 const canAlwaysAllow = a => a?.can_always_allow != null ? Boolean(a.can_always_allow) : !ASK_FIRST.has(String(a?.action || '').trim().toLowerCase());
 function approvals(list, board = false) {
   return list.map(a => {
@@ -427,7 +427,7 @@ function approvals(list, board = false) {
       <div>${esc(a.summary)}</div>${detail ? `<div style="margin:6px 0"><small style="display:block;color:var(--faint);margin-bottom:3px">${esc(a.tool ? `Exact action (${a.tool})` : 'Exact action')}</small><pre class="step-detail" style="margin:0;max-height:110px;overflow:auto">${esc(detail)}</pre></div>` : ''}
       <div class="acts">${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
       <button class="btn primary" onclick="decide(this,'approve')">${rescue ? 'Done' : 'Approve once'}</button>${!rescue && canAlwaysAllow(a) ? `<button class="btn" onclick="decide(this,'approve',true)">Always allow</button>` : ''}
-      <button class="btn" onclick="decide(this,'deny')">Deny</button><button class="btn" onclick="decide(this,'later')">Later</button></div>
+      <button class="btn" onclick="decide(this,'deny')">Deny</button><button class="btn" onclick="decide(this,'later')">Later</button></div>${!rescue ? `<div style="margin-top:4px;font-size:11.5px;color:var(--faint)">${canAlwaysAllow(a) ? 'Pick Always allow to skip future prompts for this action · ' : 'Always asks before running (irreversible) · '}<a href="#rules" onclick="event.preventDefault();go('rules')" style="color:var(--accent)">Manage in Rules</a></div>` : ''}
       ${a.detail != null ? `<div class="acts"><input id="note-${esc(a.id)}" aria-label="Comment" placeholder="Steer this task…" onkeydown="if(event.key==='Enter' && !event.isComposing) decide(this,'comment')"><button class="btn" onclick="decide(this,'comment')">Send</button></div>` : ''}</div>`;
   }).join('');
 }
@@ -796,7 +796,7 @@ function renderExtra(force = false) {
     const addBox = rulesTab === 'agent' && rulesAddOpen ? `<div class="add" style="padding:10px;border-radius:10px;background:var(--surface);border:1px solid var(--line);margin-bottom:10px"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const rail = summary.length > 1 ? `<div style="display:flex;gap:16px;overflow-x:auto;border-bottom:1px solid var(--line);margin-bottom:10px;scrollbar-width:none"><button type="button" style="flex:none;background:none;border:0;padding:6px 0;font-size:12px;cursor:pointer;color:${rulesScope === null ? 'var(--honey)' : 'var(--faint)'};box-shadow:${rulesScope === null ? 'inset 0 -2px var(--honey)' : 'none'}" onclick="setRulesScope(null)">All <small style="opacity:.7">${list.length}</small></button>${summary.map(s => `<button type="button" style="flex:none;background:none;border:0;padding:6px 0;font-size:12px;cursor:pointer;color:${rulesScope === s ? 'var(--honey)' : 'var(--faint)'};box-shadow:${rulesScope === s ? 'inset 0 -2px var(--honey)' : 'none'}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))} <small style="opacity:.7">${rGroups[s].length}</small></button>`).join('')}</div>` : '';
     const inspRule = usageKey.startsWith('rule:') ? extra.find(r => r.id === +usageKey.slice(5)) : null;
-    html = bar + addBox + rail + `<div id="rules-list">${ruleListHtml()}</div>` + usageDrawerHtml(inspRule, usageCache[usageKey], usageLoading, state.now || Date.now(), ago, scopeName, esc);
+    html = bar + addBox + rail + (rulesTab === 'agent' ? autoAllowsHtml(state.auto_allows, esc) : '') + `<div id="rules-list">${ruleListHtml()}</div>` + usageDrawerHtml(inspRule, usageCache[usageKey], usageLoading, state.now || Date.now(), ago, scopeName, esc);
   } else {
     html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, kbSubTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
   }

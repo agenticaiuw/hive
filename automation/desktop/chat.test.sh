@@ -239,7 +239,7 @@ struct ChatTests {
         precondition(!tQuietRelease.active && !tQuietRelease.showToast, "Quiet app-targeted native input expiry must hide banner cleanly without spamming release toast")
         let sigFull = MacControlIndicator.parseSignal("1900000000.5|full|Focus Fortress — Install pkg"), sigApp = MacControlIndicator.parseSignal("1900000000.5|app|System Settings")
         precondition(sigFull.deadline == 1900000000.5 && !sigFull.quiet && sigFull.label == "Focus Fortress — Install pkg", "Control signal must preserve exact takeover task label")
-        precondition(sigApp.deadline == 1900000000.5 && sigApp.quiet && sigApp.label == "System Settings", "App-targeted control signal must parse quiet app mode and app name")
+        precondition(sigApp.deadline == nil && sigApp.quiet, "Background app control signal must never activate the floating mouse/keyboard takeover banner")
         let stripped = IdeStore.entries([
             ["id": 201, "who": "agent", "text": "Short answer first: done.\n{\"done\":false,\"need\":\"Pick A\",\"outcome\":\"ok\",\"reply\":\"Short answer first: done.\"}"],
             ["id": 202, "who": "agent", "text": "Short answer first: done."]

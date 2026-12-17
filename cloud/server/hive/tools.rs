@@ -417,6 +417,14 @@ impl Hive {
             let site = s(&a["site"]);
             return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));
         }
+        if name == "mac_input" && s(&a["action"]).trim() == "authenticate" {
+            let app = s(&a["app"]);
+            let dest = if app.is_empty() { "this macOS auth prompt".into() } else { app };
+            return Some((
+                "mac_authenticate",
+                format!("Enter your saved Mac admin password into {dest} (clicks 'Use Password...' if Touch ID is shown)."),
+            ));
+        }
         if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
             let act = s(&a["action"]);
             let kind = act.trim().trim_start_matches("delete_");

@@ -526,6 +526,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
                 "tasks": tasks,
                 "approvals": ops::list_approvals(hive, "pending"),
+                "auto_allows": ops::list_objects(hive, "approval_allow", "", "open", "", 40),
                 "rules": rules_payload(hive, all_active_rules(hive), "", "", refs),
                 "objects": ops::list_objects(hive, "", "", "", "", 60),
                 "notes": ops::list_objects(hive, "note", "", "", "", 120),

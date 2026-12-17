@@ -857,6 +857,18 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(ops::ASK_FIRST.contains(&"outbound_message"));
     assert!(Hive::classify_one_way_door("send_email", &json!({"to":"a@b.com"})).is_some_and(|(a, _)| a == "outbound_message"));
     assert_eq!(Hive::classify_one_way_door("type_password", &json!({"kind":"login","site":"apple.com","tool":"mac_input"})), None);
+    // mac_input(action="authenticate") asks by default (safe default), supports one-click Always allow, and revoking restores prompts.
+    let auth_call = json!({"action":"authenticate","app":"Installer","enter":true});
+    let auth_err = hive.tool_inner("mac_input", &auth_call, 9, 0).unwrap_err();
+    assert!(auth_err.contains("Blocked one-way door") && auth_err.contains("approval=apr-"), "got: {auth_err}");
+    let auth_aid = auth_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let auth_dec = ops::decide_approval(&hive, &auth_aid, &json!({"action":"approve","always_allow":true})).unwrap();
+    assert_eq!((auth_dec["can_always_allow"].clone(), auth_dec["always_allow_saved"].clone()), (json!(true), json!(true)));
+    assert!(ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    let allows = ops::list_objects(&hive, "approval_allow", "", "open", "", 20);
+    let allow_id = allows.iter().find(|o| o["title"] == "mac_authenticate").unwrap()["id"].as_i64().unwrap();
+    ops::delete_object(&hive, allow_id).unwrap();
+    assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
 
     // "Index My Life" auto-attaches paired browser/desktop/phone nodes, publishes an immediate Workspace, and configures continuous delta sync.
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {

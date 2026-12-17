@@ -264,6 +264,10 @@ extension IdeStore {
         Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
     }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
+    func revokeAutoAllow(_ id: Int) {
+        autoAllows.removeAll { $0.id == id }
+        Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() }
+    }
     func loadUsage(kind: String, id: Int) {
         guard id > 0 else { return }
         let key = "\(kind):\(id)"; guard !usageLoading.contains(key) else { return }

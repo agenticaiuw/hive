@@ -343,3 +343,8 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
   const rows = facts.filter(f => f.domain === tab || f.section === tab);
   return topBar + `<div class="label">${esc(labelFor(tab))}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
 }
+function autoAllowsHtml(list, esc) {
+  if (!Array.isArray(list) || !list.length) return '';
+  const lbl = t => ({ mac_authenticate: 'Mac admin password', delete_apple: 'Delete Apple Calendar / Reminder' })[String(t || '').trim().toLowerCase()] || String(t || '').replace(/_/g, ' ');
+  return `<div style="margin:6px 0 12px"><div class="label" style="margin-bottom:6px">Auto-approved permissions<span class="count">${list.length}</span></div><div style="display:flex;flex-wrap:wrap;gap:8px">${list.map(o => `<span style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12px"><b>${esc(lbl(o.title))}</b>${o.scope ? `<small style="color:var(--faint)">${esc(o.scope)}</small>` : ''}<button type="button" class="btn" style="padding:2px 7px;font-size:11px;cursor:pointer" onclick="delObj(this,${o.id})">Ask again ×</button></span>`).join('')}</div></div>`;
+}

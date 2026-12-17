@@ -46,6 +46,7 @@ final class IdeStore: ObservableObject {
     @Published var harnesses: [HarnessItem] = []
     @Published var deferredApprovals: Set<String> = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
+    @Published var autoAllows: [ObjectItem] = []
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
     var attachedPath = ""
@@ -439,6 +440,10 @@ final class IdeStore: ObservableObject {
                                             taskTitle: text(r, "task_title"), detail: r["detail"] as? String, canAlwaysAllow: canAlways)
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
+                }
+                if let rows = v["auto_allows"] as? [[String: Any]] {
+                    let next = rows.map(ObjectItem.init)
+                    if next != autoAllows { autoAllows = next }
                 }
                 if let rows = v["objects"] as? [[String: Any]] {
                     let next = rows.map(ObjectItem.init)

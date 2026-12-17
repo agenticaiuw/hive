@@ -211,8 +211,11 @@ fn control_indicator_mode(until: Option<std::time::Duration>, mode: &str, label:
 static LAST_BANNER_PULSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn pulse_native_banner(t: Target) -> Result<(), String> {
     let ts = now_ms();
-    if matches!(t, Target::App(_)) && revoked_since(ts.saturating_sub(15_000)) {
-        return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
+    if matches!(t, Target::App(_)) {
+        if revoked_since(ts.saturating_sub(15_000)) {
+            return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
+        }
+        return Ok(());
     }
     let prev = LAST_BANNER_PULSE_MS.load(std::sync::atomic::Ordering::Relaxed);
     if ts.saturating_sub(prev) < 1_000 && control_active_file().exists() { return Ok(()); }
@@ -220,10 +223,6 @@ fn pulse_native_banner(t: Target) -> Result<(), String> {
     if let Some(h) = *HANDED.lock().unwrap() {
         let rem = h.end.saturating_duration_since(Instant::now());
         if !rem.is_zero() { let lbl = CONTROL_LABEL.lock().unwrap().clone(); control_indicator_mode(Some(rem), "full", &lbl); }
-    } else if let Target::App(app) = t {
-        let nm = app_name_for_pid(app.pid);
-        let lbl = if nm.trim().is_empty() { "an app".into() } else { nm.trim().to_string() };
-        control_indicator_mode(Some(std::time::Duration::from_secs(4)), "app", &lbl);
     }
     Ok(())
 }
@@ -1329,6 +1328,10 @@ mod control_tests {
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("The owner took back Mac control"));
         assert!(!handed() && !control_active_file().exists());
+        // Background per-app control must NEVER show the floating mouse/keyboard takeover banner.
+        let bg = Target::App(AppTarget { pid: std::process::id() as i32, window: 1, at: Point { x: 0.0, y: 0.0 }, size: Point { x: 100.0, y: 100.0 } });
+        assert!(pulse_native_banner(bg).is_ok());
+        assert!(!control_active_file().exists(), "background app control must never write control-active");
     }
 
     #[test]

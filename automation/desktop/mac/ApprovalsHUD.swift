@@ -75,6 +75,14 @@ struct ApprovalCard: View {
                         HStack(spacing: 8) { secondary }
                     }
                 }
+                if !a.rescue {
+                    HStack(spacing: 4) {
+                        Text(a.canAlwaysAllow ? "Pick Always allow to skip future prompts ·" : "Always asks (irreversible) ·")
+                            .font(inter(11)).foregroundStyle(Ink.faint)
+                        Button("Manage in Rules ›") { NSApp.activate(); s.openHive(); s.page = .rules }
+                            .buttonStyle(HandPlain()).font(inter(11, .medium)).foregroundStyle(Ink.link)
+                    }
+                }
                 if a.detail != nil {
                     HStack {
                         Field(prompt: "Steer this task…", text: $comment) { send("comment") }
@@ -162,7 +170,8 @@ final class MacControlIndicator {
         let parts = s.split(separator: "|", maxSplits: 2)
         let mode = parts.count > 1 ? String(parts[1]) : ""
         let label = parts.count > 2 ? String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        return (TimeInterval(parts[0]), mode == "quiet" || mode == "app", label)
+        let quiet = mode == "quiet" || mode == "app"
+        return (quiet ? nil : TimeInterval(parts[0]), quiet, label)
     }
 
     nonisolated static func transition(wasActive: Bool, wasQuiet: Bool = false, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
@@ -248,13 +257,12 @@ final class MacControlIndicator {
         window.hasShadow = true; window.ignoresMouseEvents = !active
         window.setContentSize(NSSize(width: width, height: height))
         if active {
-            let heading = isQuiet ? "Hive is interacting with \(activeLabel.isEmpty ? "an app" : activeLabel)" : "Hive is using mouse & keyboard"
-            let line = isQuiet ? "Background app control (not taking over your cursor)" : (activeLabel.isEmpty ? "Controlling Mac…" : activeLabel)
+            let line = activeLabel.isEmpty ? "Controlling Mac…" : activeLabel
             window.contentView = NSHostingView(rootView:
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
                         Image(systemName: "cursorarrow").foregroundStyle(Ink.honey)
-                        Text(heading)
+                        Text("Hive is using mouse & keyboard")
                             .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1)
                         Spacer(minLength: 6)
                         Button { [weak self] in

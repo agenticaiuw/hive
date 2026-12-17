@@ -279,6 +279,13 @@ struct RulesPage: View {
     }
 
     private let gridColumns = [GridItem(.adaptive(minimum: 290, maximum: .infinity), spacing: 12, alignment: .top)]
+    private static func allowLabel(_ title: String) -> String {
+        switch title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "mac_authenticate": return "Mac admin password"
+        case "delete_apple": return "Delete Apple Calendar / Reminder"
+        default: return title.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
 
     var body: some View {
         PageColumn(maxWidth: 1120) {
@@ -318,6 +325,26 @@ struct RulesPage: View {
                         }
                     }
                     Hair()
+                }.padding(.bottom, 10)
+            }
+            if tab == 0 && !s.autoAllows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionLabel(text: "Auto-approved permissions", count: s.autoAllows.count).padding(.leading, -6)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(s.autoAllows) { item in
+                                HStack(spacing: 6) {
+                                    Text(Self.allowLabel(item.title)).font(inter(12, .medium)).foregroundStyle(Ink.text)
+                                    if !item.scope.isEmpty { Text(item.scope).font(mono(10.5)).foregroundStyle(Ink.faint) }
+                                    Button("Ask again ×") { s.revokeAutoAllow(item.id) }
+                                        .buttonStyle(HandPlain()).font(inter(11, .medium)).foregroundStyle(Ink.honey)
+                                        .padding(.horizontal, 6).padding(.vertical, 2).background(Ink.honeyBg, in: Capsule())
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                            }
+                        }
+                    }
                 }.padding(.bottom, 10)
             }
             if groups.isEmpty {
