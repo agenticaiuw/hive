@@ -302,7 +302,9 @@ async function loop() {
     let hello = 0;
     for (let c = await conf(); c; c = await conf()) {
       if (Date.now() - hello > 60_000) {
-        await api(c, '/api/node/hello', { id: c.id, kind: 'browser', name: c.name, version: chrome.runtime.getManifest().version, notes: c.name === 'Safari on iPhone' ? NOTES + ' This is iPhone Safari. Use phone_open_app to open Safari if iOS has suspended the extension. Coordinate with the phone agent before native touch; both share the phone.' : NOTES, tools: TOOLS });
+        const ios = c.platform === 'ios' || /iPhone|iPad/.test(navigator.userAgent);
+        const engine = c.engine || (!navigator.userAgentData?.brands?.length && /Safari/.test(navigator.userAgent) && !/Chrom/.test(navigator.userAgent) ? 'safari' : 'chromium');
+        await api(c, '/api/node/hello', { id: c.id, kind: 'browser', name: c.name, engine, platform: ios ? 'ios' : 'desktop', locks: ios ? ['phone:touch'] : [], version: chrome.runtime.getManifest().version, notes: ios ? NOTES + ' This is mobile Safari. Use phone_open_app to open Safari if iOS has suspended the extension. Coordinate with the phone agent before native touch; both share the phone.' : NOTES, tools: TOOLS });
         hello = Date.now();
       }
       offline = false;
@@ -443,11 +445,10 @@ async function pageCode(url) {
 }
 chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => {
   if (frameId) return; loop();
-  for (const { css, js } of await pageCode(url)) {
-    const red = js?.match(/^\/\/ hive-redirect: (\/\S*|\/) (\/\S*)$/m);
-    if (red && new URL(url).pathname === red[1]) {
+  for (const { css, js, redirect } of await pageCode(url)) {
+    if (redirect?.from && redirect?.to && new URL(url).pathname === redirect.from) {
       const cur = await chrome.tabs.get(tabId).catch(() => null);
-      await chrome.tabs.update(tabId, cur?.active ? { url: new URL(red[2], url).href } : { url: new URL(red[2], url).href, active: false }).catch(() => {});
+      await chrome.tabs.update(tabId, cur?.active ? { url: new URL(redirect.to, url).href } : { url: new URL(redirect.to, url).href, active: false }).catch(() => {});
       return;
     }
     if (css) chrome.scripting.insertCSS({ target: { tabId }, css }).catch(() => {});

@@ -44,7 +44,8 @@ private struct RuleUsageSheet: View {
                     }
                 }
             }
-        }.padding(18).frame(width: 560, height: 480).background(Ink.bg)
+            Spacer(minLength: 0)
+        }.padding(18).frame(width: 560, height: 480, alignment: .topLeading).background(Ink.bg)
     }
 }
 
@@ -527,7 +528,7 @@ struct AgentsPage: View {
                                     }
                                     Spacer(minLength: 6)
                                     if a.activeTaskId > 0 { Button("Open ›") { s.open(task: a.activeTaskId) }.buttonStyle(Pill()).fixedSize() }
-                                    else { Button("Activity ›") { s.show(.knowledge) }.buttonStyle(Pill()).fixedSize() }
+                                    else { Button("Activity ›") { s.kbViewTab = "agents"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill()).fixedSize() }
                                 }.padding(.horizontal, 12).padding(.vertical, 9)
                             }
                         }
@@ -660,7 +661,7 @@ struct KnowledgePage: View {
     var body: some View {
         PageColumn(maxWidth: 1080) {
             HStack(spacing: 8) {
-                Button("Knowledge") { category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
+                Button("Knowledge") { s.kbViewTab = "core"; category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
                 Button("Life OS") { category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
                 Spacer()
@@ -997,7 +998,7 @@ struct DevicesPage: View {
             }
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
-                let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.seen > s.now - 90_000 && (n.name.localizedCaseInsensitiveContains("safari") || !n.name.localizedCaseInsensitiveContains("chrome")) }
+                let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.seen > s.now - 90_000 && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
                 devRow("safari", "Safari", safariConnected ? "Connected and ready for background agent browsing." : "Built into Hive — turn on once in Safari Settings; connects automatically.") {
                     if safariConnected { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
                     else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill(primary: true)) }

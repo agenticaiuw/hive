@@ -342,7 +342,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, schedOpen = false, schedDraft = '', dataTab = 'kb_view', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'chat', chat = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, schedOpen = false, schedDraft = '', dataTab = 'kb_view', kbSubTab = 'core', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnDepth = 'thorough', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, lastUndo = null, pairTicket = '', pairNote = '', build = null, dashAt = 0, digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -794,12 +794,13 @@ function renderExtra(force = false) {
     const inspRule = usageKey.startsWith('rule:') ? extra.find(r => r.id === +usageKey.slice(5)) : null;
     html = bar + addBox + rail + `<div id="rules-list">${ruleListHtml()}</div>` + usageDrawerHtml(inspRule, usageCache[usageKey], usageLoading, state.now || Date.now(), ago, scopeName, esc);
   } else {
-    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
+    html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, kbSubTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnDepth, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
   }
   const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
 }
-function setDataTab(t) { dataTab = t; kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
+function setDataTab(t, sub) { dataTab = t; kbSubTab = sub || (t === 'kb_view' ? 'core' : kbSubTab); kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
+function openAlwaysOn() { dataTab = 'kb_view'; kbSubTab = 'agents'; viewSig = null; go('knowledge'); }
 function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
 async function toggleUsage(kind, id) {
@@ -1013,7 +1014,7 @@ function renderHome() {
     + (done.length ? `<div class="label">Finished</div><div class="card">${done.map(digestRow).join('')}</div>` : '') + '</details>';
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
-    const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="go('knowledge')">Activity ›</button>`;
+    const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
     return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
   }).join('');
   paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button><button class="btn" onclick="toggleSchedule()">Schedule / Post</button></div>'
@@ -1046,7 +1047,7 @@ const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(wai
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
 async function endTasks(btn, tasks, outcome) {
   btn.disabled = true; note('');
-  try { for (const t of tasks) await api(`/api/tasks/${t.id}/end`, {done:true, outcome}); }
+  try { for (const t of tasks) await api(`/api/tasks/${t.id}/end`, {done:true, manual:true, outcome}); }
   catch (e) { note(e.message); }
   finally { await tick(); btn.disabled = false; if (btn.type === 'checkbox') btn.checked = btn.defaultChecked; }
 }
@@ -1401,7 +1402,7 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, planWeekNotes, actOpportunity, toggleSchedule, submitSchedule, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
+Object.assign(window, { selectNote, createNewNote, deleteNoteItem, handActiveNote, reflectNotes, planWeekNotes, actOpportunity, toggleSchedule, submitSchedule, actNudge, undoNudge, handNote, openNote, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, setLearnDepth, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
   openChat, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });

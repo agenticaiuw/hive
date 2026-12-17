@@ -92,17 +92,6 @@ pub fn strip_effort_suffix(model: &str) -> &str {
 }
 pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model }
 
-const CODEX_EXTRA_MODELS: &[&str] = &["gpt-6.3-astra"];
-const CLAUDE_EXTRA_MODELS: &[&str] = &["claude-fable-5-1", "claude-fable-5-2"];
-const AGY_EXTRA_MODELS: &[&str] = &[
-    "gemini-4-carbon-medium",
-    "gemini-4-carbon-high",
-    "gemini-4-neon-low",
-    "gemini-4-hydrogen-low",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-xhigh",
-];
 type ModelCatalog = (Instant, Vec<String>, HashMap<String, Vec<String>>);
 
 fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
@@ -186,9 +175,9 @@ pub fn parse_codex_model_efforts(json_text: &str) -> HashMap<String, Vec<String>
 fn static_raw_models(provider: &str) -> Vec<String> {
     let mut out = Vec::new();
     match provider {
-        "codex" => { for (_, m, _) in LEVELS { push_unique(&mut out, m); } for &m in CODEX_EXTRA_MODELS { push_unique(&mut out, m); } }
-        "claude" => { for (_, m, _) in CLAUDE_LEVELS { push_unique(&mut out, m); } for &m in CLAUDE_EXTRA_MODELS { push_unique(&mut out, m); } }
-        "antigravity" => { for (_, m, _) in AGY_LEVELS { push_unique(&mut out, m); } for &m in AGY_EXTRA_MODELS { push_unique(&mut out, m); } }
+        "codex" => { for (_, m, _) in LEVELS { push_unique(&mut out, m); } }
+        "claude" => { for (_, m, _) in CLAUDE_LEVELS { push_unique(&mut out, m); } }
+        "antigravity" => { for (_, m, _) in AGY_LEVELS { push_unique(&mut out, m); } }
         _ => {}
     }
     out
@@ -394,7 +383,8 @@ impl Hive {
     fn probe_cli_help_efforts(&self, provider: &str) -> Vec<String> {
         if self.is_stub() { return vec![]; }
         let Some(bin) = crate::setup::find_bin(&self.state, provider) else { return vec![] };
-        let Ok(out) = Command::new(bin).arg("--help").envs(crate::setup::engine_env(&self.state, provider)).output() else { return vec![] };
+        if cfg!(test) && !bin.starts_with(&self.state) { return vec![]; }
+        let Ok(out) = Command::new(bin).arg("--help").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(&self.state, provider)).output() else { return vec![] };
         parse_help_efforts(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
@@ -407,8 +397,10 @@ impl Hive {
             "antigravity" => {
                 if !self.is_stub() {
                     if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
-                        if let Ok(res) = Command::new(bin).arg("models").envs(crate::setup::engine_env(&self.state, "antigravity")).output() {
-                            if res.status.success() { out = parse_agy_models(&String::from_utf8_lossy(&res.stdout)); }
+                        if !cfg!(test) || bin.starts_with(&self.state) {
+                            if let Ok(res) = Command::new(bin).arg("models").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(&self.state, "antigravity")).output() {
+                                if res.status.success() { out = parse_agy_models(&String::from_utf8_lossy(&res.stdout)); }
+                            }
                         }
                     }
                 }

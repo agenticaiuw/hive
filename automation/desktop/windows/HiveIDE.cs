@@ -41,7 +41,7 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
     int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null) {
-    public bool EffectiveNeedsIsError => NeedsIsError ?? ((Status == "queued" && Why.Length > 0) || new[] { "turn failed", "invalid model", "quota", "usage limit", "rate_limit", "429", "401", "unauthenticated", "safety filter", "exited 3 times", "stopped 3 times", "reply to retry, switch model/provider" }.Any(k => $"{Why} {Need}".Contains(k, StringComparison.OrdinalIgnoreCase)));
+    public bool EffectiveNeedsIsError => NeedsIsError ?? (Status == "queued" && Why.Length > 0);
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
@@ -912,11 +912,10 @@ public sealed partial class MainWindow : Window {
             var text = string.Join("\n\n", parts.Where(x => x.Length > 0));
             if (local) await SendLocalAsync(text);
             else {
-                var body = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{text}" : text;
                 var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
-                var ok = tid is > 0 ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text = body }, 30)
-                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = body, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "", node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" } }, 30)
-                    : await ApiAsync("POST", "/api/requests", new { text = body, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort == "default" ? "" : _effort, provider = _provider } }, 30);
+                var ok = tid is > 0 ? await ApiAsync("POST", $"/api/tasks/{tid}/message", new { text, mode = _mode }, 30)
+                    : fresh ? await ApiAsync("POST", "/api/sessions", new { prompt = text, mode = _mode, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = _runTarget == "local" ? ActiveCwd : "", project = _runTarget == "local" ? _selectedProject : "", node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" } }, 30)
+                    : await ApiAsync("POST", "/api/requests", new { text, node = "windows", context = new { project = _selectedProject, folder = ActiveCwd, mode = _mode, effort = _effort == "default" ? "" : _effort, provider = _provider } }, 30);
                 if (ok == null) throw new IOException("Can't reach Hive Server; your draft is saved.");
                 if (fresh && _direct && Num(ok, "id") is > 0 and var id) await OpenTaskAsync((int)id);
             }
@@ -1039,14 +1038,14 @@ public sealed partial class MainWindow : Window {
         if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt + "\n" + string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"))); return; }
         var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, dirs = p.Dirs.Select(d => new { dir = d.Dir, files = d.Files, loc = d.Loc }).ToArray(), hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
         var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
-        var res = await ApiAsync("POST", "/api/sessions", new { prompt = _mode == "plan" ? $"[PLAN MODE: outline a plan and wait before editing]\n{prompt}" : prompt, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);
+        var res = await ApiAsync("POST", "/api/sessions", new { prompt, mode = _mode, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);
         if (res == null) { SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Can't reach Hive Server."); return; }
         _auditPlan = null; await RefreshStateAsync();
         if (Num(res, "id") is > 0 and var id) await OpenTaskAsync((int)id); else Render(false);
     }
 
     private async Task SettleTaskAsync(int id) {
-        if (await ApiAsync("POST", $"/api/tasks/{id}/end", new { done = true, outcome = "Closed from Board" }) == null) SetStatus(_lastFailure);
+        if (await ApiAsync("POST", $"/api/tasks/{id}/end", new { done = true, manual = true, outcome = "Closed from Board" }) == null) SetStatus(_lastFailure);
         await RefreshStateAsync();
     }
 

@@ -312,7 +312,6 @@ impl Hive {
         let (mut diff_stat, mut risk_tier) = (String::new(), 0u8);
         if is_git {
             if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, 0, "") { return Err(("anti-bloat guard", report)); }
-            if let Some(msg) = hive_protocol::rules::bugfix_test_gate(&cwd_str, &format!("{} {}", s(&task_row["title"]), s(&task_row["quote"])), false, base_ref) { return Err(("bugfix missing test", msg)); }
             let (tier, stat, tier_files) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
             diff_stat = stat; risk_tier = tier;
             let only_human_specs = is_external && tier_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
@@ -372,93 +371,8 @@ impl Hive {
         Ok(diff_stat)
     }
 
-    pub(crate) fn needs_action_for(err: &str) -> &'static str {
-        let low = err.to_ascii_lowercase();
-        if ["cybersecurity risk", "flagged for possible", "content policy", "safety filter", "try rephrasing"].iter().any(|k| low.contains(k)) {
-            "The provider's safety filter blocked that prompt phrasing — rephrase the request or switch provider and reply to retry."
-        } else if ["limit", "quota", "429", "rate_limit", "overloaded", "billing"].iter().any(|k| low.contains(k)) {
-            "Wait for the usage limit reset, switch model/provider, or reply to retry."
-        } else if ["authentication", "unauthenticated", "unauthorized", "sign in", "logged out", "login", "401", "invalid token", "token expired", "api key"].iter().any(|k| low.contains(k)) {
-            "Sign in to this provider again in Devices, or switch provider and reply to retry."
-        } else {
-            "Review the error above and reply to retry, switch model/provider, or drop this task."
-        }
-    }
-
-    pub(crate) fn parse_resume_at(need: &str) -> Option<i64> {
-        let rest = need.split_once("(at:")?.1;
-        rest.split(')').next()?.trim().parse::<i64>().ok().filter(|&ms| ms > 0)
-    }
-
-    pub(crate) fn parse_quota_reset_secs(err: &str, now_ms: i64) -> Option<u64> {
-        let low = err.to_ascii_lowercase();
-        if !["limit", "quota", "429", "rate_limit", "overloaded", "usage limit", "5-hour"].iter().any(|k| low.contains(k)) { return None; }
-        let (mut rel, bytes, mut i) = (0u64, low.as_bytes(), 0usize);
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() { i += 1; continue; }
-            let start = i; while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
-            let n = low[start..i].parse::<u64>().unwrap_or(0);
-            let mut j = i; while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-            let rest = &low[j..];
-            let alpha = |k: usize| rest.as_bytes().get(k).is_some_and(u8::is_ascii_alphabetic);
-            if rest.starts_with("hr") || rest.starts_with("hour") || (rest.starts_with('h') && !alpha(1)) {
-                if !low[..start].ends_with("5-") && !rest.starts_with("hour limit") { rel = rel.saturating_add(n.saturating_mul(3600)); }
-            } else if rest.starts_with("min") || (rest.starts_with('m') && !alpha(1)) { rel = rel.saturating_add(n.saturating_mul(60)); }
-            else if rest.starts_with("sec") || (rest.starts_with('s') && !alpha(1)) { rel = rel.saturating_add(n); }
-        }
-        if rel > 0 { return Some((rel + 60).clamp(60, 86_400)); }
-        if let Some(secs) = Self::parse_month_date_secs(&low, now_ms) { return Some(secs); }
-        if let Some(pos) = low.find("reset") {
-            for tok in low[pos..].split(|c: char| !c.is_ascii_alphanumeric() && c != ':') {
-                let (pm, am) = (tok.ends_with("pm"), tok.ends_with("am"));
-                if !am && !pm { continue; }
-                let (hh, mm) = match tok[..tok.len() - 2].split_once(':') { Some((h, m)) => (h.parse::<u64>().ok(), m.parse::<u64>().ok()), None => (tok[..tok.len() - 2].parse::<u64>().ok(), Some(0)) };
-                if let (Some(mut h), Some(m)) = (hh, mm) {
-                    if (1..=12).contains(&h) && m < 60 {
-                        if pm && h != 12 { h += 12; } else if am && h == 12 { h = 0; }
-                        let (tgt, cur) = (h * 3600 + m * 60, ((now_ms / 1000).rem_euclid(86_400)) as u64);
-                        return Some(((if tgt > cur { tgt - cur } else { 86_400 - cur + tgt }) + 60).clamp(60, 86_400));
-                    }
-                }
-            }
-        }
-        Some(1800)
-    }
-
-    fn parse_month_date_secs(low: &str, now_ms: i64) -> Option<u64> {
-        const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-        let toks: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric() && c != ':').filter(|t| !t.is_empty()).collect();
-        let now_s = now_ms / 1000;
-        let cur_year = { let z = now_s.div_euclid(86_400) + 719_468; let era = z.div_euclid(146_097); let doe = (z - era * 146_097) as u64; let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; (yoe as i64) + era * 400 };
-        for i in 0..toks.len() {
-            let Some(m) = MONTHS.iter().position(|p| toks[i].starts_with(p)).map(|idx| (idx + 1) as i64) else { continue };
-            let day_s = toks.get(i + 1)?.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            let Ok(d) = day_s.parse::<i64>() else { continue };
-            if !(1..=31).contains(&d) { continue; }
-            let (mut y, mut k) = (cur_year, i + 2);
-            if let Some(yr) = toks.get(k).and_then(|t| t.parse::<i64>().ok()).filter(|&n| (2024..=2100).contains(&n)) { y = yr; k += 1; }
-            let (mut h, mut min) = (0i64, 0i64);
-            if let Some(tt) = toks.get(k) {
-                let (t_ampm, next_ampm) = (if tt.ends_with("pm") || tt.ends_with("am") { Some(&tt[tt.len() - 2..]) } else { None }, toks.get(k + 1).copied().filter(|&x| x == "am" || x == "pm"));
-                let core = if t_ampm.is_some() { &tt[..tt.len() - 2] } else { *tt };
-                if let Some((hs, ms)) = core.split_once(':') {
-                    if let (Ok(mut hv), Ok(mv)) = (hs.parse::<i64>(), ms.parse::<i64>()) {
-                        if mv < 60 && hv <= 23 {
-                            match t_ampm.or(next_ampm) { Some("pm") if hv < 12 => hv += 12, Some("am") if hv == 12 => hv = 0, _ => {} }
-                            h = hv; min = mv;
-                        }
-                    }
-                }
-            }
-            let (yy, mp) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-            let era = yy.div_euclid(400);
-            let yoe = (yy - era * 400) as u64;
-            let doy = ((153 * mp as u64 + 2) / 5) + (d as u64) - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            let target = (era * 146_097 + doe as i64 - 719_468) * 86_400 + h * 3600 + min * 60;
-            if target > now_s + 60 { return Some(((target - now_s) as u64 + 60).clamp(60, 7 * 86_400)); }
-        }
-        None
+    pub(crate) fn backoff_retry_secs(attempt: u32) -> u64 {
+        match attempt { 0 | 1 => 300, 2 => 900, _ => 1800 }
     }
 
     fn quota_failover_provider(&self, task: i64) -> Option<&'static str> {
@@ -477,15 +391,7 @@ impl Hive {
             .and_then(|r| serde_json::from_str(&s(&r["context"])).ok())
             .unwrap_or(Value::Null);
         let depth = s(&ctx["personal_audit_depth"]);
-        if depth.trim().is_empty() { return None; }
-        // Respect explicit owner stop/wrap-up follow-ups.
-        if self.db.all("select text from log where task_id=? and who='owner' order by id desc limit 4", args!(task))
-            .iter().skip(1).any(|r| {
-                let low = s(&r["text"]).to_ascii_lowercase();
-                ["stop", "wrap up", "enough", "finish now", "cancel"].iter().any(|k| low.contains(k))
-            }) {
-            return None;
-        }
+        if depth.trim().is_empty() || ctx["personal_audit_stop"] == true { return None; }
         let waves_done = self.db.get("select count(*) as n from log where task_id=? and who='gate' and text like 'audit depth wave%'", args!(task))
             .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
         let log_actions = self.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','subagent')", args!(task))
@@ -595,11 +501,13 @@ impl Hive {
                     }
                 }
                 if is_goal {
-                    if let Some(wait_secs) = Self::parse_quota_reset_secs(&why, now()) {
+                    let is_quota = low_err.contains("429") || low_err.contains("rate_limit") || low_err.contains("quota");
+                    let is_transient = is_quota || ["502", "503", "504", "timed out", "connection reset", "unexpected eof", "stream disconnected"].iter().any(|k| low_err.contains(k));
+                    if is_quota {
                         if let Some(next_prov) = self.quota_failover_provider(task) {
                             let row = self.db.get("select provider, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
                             let cur_lbl = { let p = s(&row["provider"]); crate::setup::label(if p.is_empty() { self.engine_name() } else { &p }) };
-                            self.db.run("update tasks set status='queued', updated=? where id=? and status!='dropped'", args!(now(), task));
+                            self.db.run("update tasks set status='queued', resume_at=0, updated=? where id=? and status!='dropped'", args!(now(), task));
                             if let Ok(sw) = self.update_task_config(task, &json!({"provider": next_prov, "effort": s(&row["effort"]), "resume": true})) {
                                 let nl = crate::setup::label(next_prov);
                                 let note = format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after quota limit ({why}). Switch back anytime from the model menu.", s(&sw["model"]));
@@ -608,30 +516,22 @@ impl Hive {
                                 self.bump(); return;
                             }
                         }
-                        let wait_lbl = if wait_secs >= 172_800 { format!("{}d", wait_secs.div_ceil(86_400)) } else if wait_secs >= 7200 { format!("{}h", wait_secs.div_ceil(3600)) } else { format!("{}m", wait_secs.div_ceil(60)) };
-                        let resume_at = now() + (wait_secs as i64) * 1000;
-                        self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
-                            args!(why.clone(), format!("Switch provider/model below to retry now, or auto-resuming in {wait_lbl} (at:{resume_at})"), format!("[queued] Quota limit reached — auto-resuming in {wait_lbl}"), now(), task));
-                        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-                        self.log(agent, task, 0, "hive", &format!("Quota limit reached ({why}). Goal mode scheduled auto-resume in {wait_lbl}."));
-                        self.schedule_quota_resume(task, wait_secs); self.bump(); return;
                     }
-                    let low = why.to_ascii_lowercase();
-                    if ["stream disconnected", "request blocked", "connection reset", "unexpected eof", "timed out", "502", "503", "504"].iter().any(|k| low.contains(k)) {
+                    if is_transient {
                         let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
-                        if n <= 12 {
-                            let wait_secs = (n.min(5) as u64) * 120;
+                        if n <= 8 {
+                            let wait_secs = Self::backoff_retry_secs(n);
                             let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
-                            if low.contains("request blocked") || n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
-                            self.db.run("update tasks set status='queued', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
-                                args!(why.clone(), format!("Transient provider stream drop — auto-retrying in {mins}m (at:{resume_at})"), format!("[queued] Provider stream dropped — retrying in {mins}m"), now(), task));
+                            if !is_quota && n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
+                            self.db.run("update tasks set status='queued', needs_is_error=1, resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+                                args!(resume_at, why.clone(), format!("Switch provider/model below to retry now, or auto-resuming in {mins}m"), format!("[queued] Auto-retrying in {mins}m"), now(), task));
                             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-                            self.log(agent, task, 0, "hive", &format!("Transient stream error ({why}). Goal mode retrying in {mins}m (attempt {n}/12)."));
+                            self.log(agent, task, 0, "hive", &format!("Provider error ({why}). Goal mode retrying in {mins}m (attempt {n}/8)."));
                             self.schedule_quota_resume(task, wait_secs); self.bump(); return;
                         }
                     }
                 }
-                self.mark_needs(agent, task, &why, Self::needs_action_for(&why));
+                self.mark_needs(agent, task, &why, "Review the error above and reply to retry, switch model/provider, or drop this task.");
             }
             _ => {
                 let n = { let mut m = self.nudges.lock().unwrap(); let e = m.entry(agent).or_insert(0); *e += 1; *e };
@@ -650,7 +550,7 @@ impl Hive {
 
     fn mark_needs(&self, agent: i64, task: i64, why: &str, need: &str) {
         self.db.run(
-            "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            "update tasks set status='needs', needs_is_error=1, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
             args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
         );
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));

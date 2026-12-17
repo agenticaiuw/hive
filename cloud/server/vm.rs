@@ -897,13 +897,19 @@ pub mod setup {
                 }
                 "antigravity" => {
                     let mut ok = false;
-                    for attempt in 0..2 {
-                        let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
-                        let t = o.as_ref().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase()).unwrap_or_default();
-                        let auth_err = t.contains("please sign in") || t.contains("authentication required") || t.contains("not signed in") || t.contains("unauthenticated");
-                        if o.as_ref().is_some_and(|o| o.status.success()) && !auth_err { ok = true; break; }
-                        if auth_err || attempt == 1 { break; }
-                        std::thread::sleep(Duration::from_millis(1200));
+                    #[cfg(test)]
+                    let skip_probe = !bin.starts_with(state);
+                    #[cfg(not(test))]
+                    let skip_probe = false;
+                    if !skip_probe {
+                        for attempt in 0..2 {
+                            let o = no_window(Command::new(&bin).arg("usage").env("BROWSER", "/usr/bin/false")).stdin(Stdio::null()).output().ok();
+                            let t = o.as_ref().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase()).unwrap_or_default();
+                            let auth_err = t.contains("please sign in") || t.contains("authentication required") || t.contains("not signed in") || t.contains("unauthenticated");
+                            if o.as_ref().is_some_and(|o| o.status.success()) && !auth_err { ok = true; break; }
+                            if auth_err || attempt == 1 { break; }
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }
                     }
                     (ok, if ok { "Signed in on server".into() } else { "Not signed in".into() })
                 }

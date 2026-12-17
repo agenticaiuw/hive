@@ -201,16 +201,18 @@ extension IdeStore {
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
                 return false
             }
-            let bodyText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(text)" : text
             statusNote = ""
             let reqEff = eff == "default" ? "" : eff
             let ok: Any?
-            if let tid { ok = await api("POST", "/api/tasks/\(tid)/message", body: ["text": bodyText], timeout: 30) }
-            else if fresh {
-                var sb: [String: Any] = ["prompt": bodyText, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": reqEff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"]]
+            if let tid {
+                var mb: [String: Any] = ["text": text]; if m == "plan" { mb["mode"] = "plan" }
+                ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30)
+            } else if fresh {
+                var sb: [String: Any] = ["prompt": text, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": reqEff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"]]
+                if m == "plan" { sb["mode"] = "plan" }
                 if let auditPlan { sb["audit_plan"] = auditPlan }
                 ok = await api("POST", "/api/sessions", body: sb, timeout: 30)
-            } else { ok = await api("POST", "/api/requests", body: ["text": bodyText, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30) }
+            } else { ok = await api("POST", "/api/requests", body: ["text": text, "node": "mac", "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30) }
             if ok == nil {
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
@@ -459,7 +461,7 @@ extension IdeStore {
     }
     func settleTask(_ id: Int) {
         Task {
-            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "outcome": "Closed from Board"])
+            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"])
             refreshState()
         }
     }
@@ -531,6 +533,9 @@ extension IdeStore {
             if task == 0 {
                 if let st = body["state"] as? [String: Any], let t = st["tab"] as? String, !t.isEmpty { lifeViewTab = t }
                 else if type == "state", let t = body["tab"] as? String, !t.isEmpty { lifeViewTab = t; return }
+            } else if task == -1, type == "state" {
+                if let t = body["tab"] as? String, !t.isEmpty { kbViewTab = t }
+                return
             } else if type == "state" { return }
             Task {
                 if let r = await api("POST", ep, body: body) as? [String: Any], let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {

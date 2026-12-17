@@ -213,20 +213,6 @@ fn playbook_json(r: &Value) -> Value {
     add_telemetry(json!({"id":r["id"],"host":r["key"],"title":r["title"],"steps":r["value"],"selectors":m["selectors"].as_str().unwrap_or(""),"verified_at":r["verified_at"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, "playbooks")
 }
 
-pub fn extract_source_hint(text: &str) -> String {
-    let t = text.trim();
-    if let Some(i) = t.to_ascii_lowercase().find("source:") {
-        let rest = t[i + 7..].trim();
-        let hit = rest[..rest.find(['.', '\n']).unwrap_or(rest.len())].trim();
-        if !hit.is_empty() { return short(hit, 120); }
-    }
-    for tok in t.split_whitespace() {
-        let c = tok.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | '.' | '"' | '\''));
-        if c.starts_with("~/") || c.starts_with("https://") || c.starts_with("http://") { return short(c, 120); }
-    }
-    String::new()
-}
-
 pub fn task_origin_info(db: &Db, task_id: i64) -> Option<(String, String, String)> {
     if task_id <= 0 { return None; }
     let r = db.get("select t.title, t.quote, t.project, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id))?;
@@ -237,7 +223,7 @@ pub fn task_origin_info(db: &Db, task_id: i64) -> Option<(String, String, String
     Some((short(st.trim(), 140), src, ctx))
 }
 
-pub fn build_origin(db: &Db, a: &Value, prev: &Value, fallback_text: &str) -> Value {
+pub fn build_origin(db: &Db, a: &Value, prev: &Value, _fallback_text: &str) -> Value {
     let prev_o = if prev.is_object() { prev } else { &Value::Null };
     let mut tid = a["_origin_task_id"].as_i64().unwrap_or(0);
     if tid <= 0 && !s(&a["_origin_session"]).trim().is_empty() {
@@ -247,7 +233,7 @@ pub fn build_origin(db: &Db, a: &Value, prev: &Value, fallback_text: &str) -> Va
     if tid <= 0 { tid = prev_o["task_id"].as_i64().unwrap_or(0); }
     let tinfo = task_origin_info(db, tid);
     let session_title = tinfo.as_ref().map(|x| x.0.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| s(&prev_o["session_title"]));
-    let source = [short(s(&a["source"]).trim(), 160), extract_source_hint(fallback_text), s(&prev_o["source"]), tinfo.as_ref().map(|x| x.1.clone()).unwrap_or_default()]
+    let source = [short(s(&a["source"]).trim(), 160), s(&prev_o["source"]), tinfo.as_ref().map(|x| x.1.clone()).unwrap_or_default()]
         .into_iter().find(|x| !x.is_empty()).unwrap_or_default();
     let context = [short(s(&a["context"]).trim(), 240), tinfo.as_ref().map(|x| x.2.clone()).unwrap_or_default(), s(&prev_o["context"])]
         .into_iter().find(|x| !x.is_empty()).unwrap_or_default();
@@ -299,7 +285,7 @@ pub fn backfill_origins(db: &Db) -> Value {
             dirty = true;
         }
         if !(cur["task_id"].as_i64().unwrap_or(0) > 0 && (!s(&cur["source"]).is_empty() || !s(&cur["session_title"]).is_empty())) {
-            let hint = extract_source_hint(&format!("{key} {title} {val} {} {}", s(&m["org"]), s(&m["email"])));
+            let hint = s(&m["email"]);
             let matched = if cur["task_id"].as_i64().unwrap_or(0) > 0 { task_origin_info(db, cur["task_id"].as_i64().unwrap_or(0)).map(|(st, sr, cx)| (cur["task_id"].as_i64().unwrap_or(0), st, sr, cx)) } else { match_task_for_timestamp(db, upd, &[key, title, val]) };
             let (tid, st, m_src, m_ctx) = matched.unwrap_or((0, String::new(), String::new(), String::new()));
             let src = [s(&cur["source"]), hint, m_src, st.clone(), "Saved owner memory".into()].into_iter().find(|x| !x.is_empty()).unwrap();
@@ -1096,7 +1082,7 @@ mod tests {
         let res = backfill_origins(&db);
         assert!(res["memory_updated"].as_i64().unwrap_or(0) >= 1 && res["objects_updated"].as_i64().unwrap_or(0) >= 1);
         let leg = exec(&db, &json!({"action":"get","tier":"profile","key":"legacy_note"})).unwrap();
-        assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Mac ~/omni_codec README")));
+        assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Project: omni")));
         let obj_d: Value = serde_json::from_str(&s(&db.get("select data_json from objects where kind='calendar_sync'", &[]).unwrap()["data_json"])).unwrap();
         assert_eq!(obj_d["_origin"]["source"].as_str(), Some("Apple Calendar & Reminders"));
     }

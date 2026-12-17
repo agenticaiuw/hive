@@ -120,6 +120,9 @@ impl Db {
             "alter table memory add column archived_at integer default 0",
             "alter table memory add column superseded_by integer default 0",
             "alter table tasks add column depends_on_json text default ''",
+            "alter table tasks add column needs_is_error integer default 0",
+            "alter table tasks add column resume_at integer default 0",
+            "alter table nodes add column meta text default '{}'",
         ] {
             c.execute_batch(sql).ok();
         }

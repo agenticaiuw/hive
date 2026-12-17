@@ -32,6 +32,7 @@ final class IdeStore: ObservableObject {
     @Published var busyNudgeIds: Set<Int> = []
     @Published var lifeViewRev: Int64 = 0
     var lifeViewTab = "goals"
+    var kbViewTab = "core"
     @Published var idea = ""
     @Published var selectedNoteId: Int? = nil
     var noteSaveTask: Task<Void, Never>? = nil
@@ -451,7 +452,10 @@ final class IdeStore: ObservableObject {
                     if next != apps { apps = next }
                 }
                 if let ns = v["nodes"] as? [[String: Any]] {
-                    let next = ns.map { NodeItem(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", kind: $0["kind"] as? String ?? "", seen: ($0["seen"] as? NSNumber)?.int64Value ?? 0) }
+                    let next = ns.map { d -> NodeItem in
+                        let meta = (d["meta"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                        return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: meta?["engine"] as? String ?? "")
+                    }
                     if next != nodes { nodes = next }
                 }
                 if let ao = v["always_on_agents"] as? [[String: Any]] {

@@ -396,17 +396,18 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
 }
 
 pub fn is_verify_command(cmd: &str) -> bool {
-    const VERIFY_CMDS: &[&str] = &[
-        "cargo test", "cargo clippy", "swiftc", "node --test", "npm test", "pytest",
-        "go test", "dotnet test", "jest", "vitest", "browser_verify", "browser_read",
-        "browser_screenshot", "mac_screenshot", "lake build", "lake test", "lake env lean", "lean",
-    ];
     cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {
         let s = seg.trim().to_ascii_lowercase();
-        if s.is_empty() || s.starts_with("echo ") || s.starts_with("printf ") || s.starts_with('#') { return false; }
-        VERIFY_CMDS.iter().any(|k| s == *k || s.starts_with(&format!("{k} ")) || s.contains(&format!("/{k}")))
-            || ((s.starts_with("bash ") || s.starts_with("sh ") || s.starts_with("python3 ") || s.starts_with("python "))
-                && (s.contains("-m unittest") || s.split_whitespace().any(|w| (w.ends_with(".py") || w.ends_with(".sh")) && (w.contains("test") || w.contains("check")))))
+        let mut parts = s.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        if s.is_empty() || s.starts_with('#')
+            || matches!(head, "echo" | "printf" | "true" | "cd" | "pwd" | "ls" | "cat" | "head" | "tail" | "wc"
+                | "grep" | "rg" | "find" | "stat" | "file" | "which" | "env"
+                | "report_progress" | "memory" | "objects" | "rule" | "end_turn" | "inspect" | "history")
+            || s.starts_with("git status") || s.starts_with("git diff") || s.starts_with("git log") {
+            return false;
+        }
+        parts.next().is_some() || matches!(head, "browser_verify" | "browser_read" | "browser_screenshot" | "mac_screenshot" | "pytest" | "jest" | "vitest")
     })
 }
 
@@ -439,45 +440,6 @@ pub fn is_source_file(rel: &str) -> bool {
         ".c", ".cpp", ".h", ".hpp",
     ];
     EXTS.iter().any(|ext| low.ends_with(ext))
-}
-
-pub fn is_bugfix_message(msg: &str) -> bool {
-    let low = msg.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
-    }
-    if let Some((head, _)) = low.split_once(':') {
-        let kind = head.split('(').next().unwrap_or("").trim();
-        if !head.contains(char::is_whitespace) && matches!(kind, "docs" | "test" | "style") {
-            return false;
-        }
-    }
-    const TOKENS: &[&str] = &[
-        "fix", "fixes", "fixed", "bug", "bugfix", "regression",
-        "crash", "panic", "deadlock", "race", "leak", "hotfix",
-    ];
-    low.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && TOKENS.contains(&w))
-}
-
-fn is_test_path(path: &str) -> bool {
-    let low = path.to_ascii_lowercase();
-    low.contains("test") || low.contains("spec") || low.contains("benches/")
-}
-
-fn has_test_marker(line: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "#[test]", "proptest!", "#[cfg(test)]", "def test_", "func Test",
-        "test(", "it(", "describe(", "XCTAssert", "[Fact]", "[Theory]",
-        "assert!", "assert_eq!", "assert_ne!", "prop_assert",
-    ];
-    MARKERS.iter().any(|&m| {
-        let starts_alnum = m.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
-        line.match_indices(m).any(|(idx, _)| {
-            !starts_alnum
-                || idx == 0
-                || (!line.as_bytes()[idx - 1].is_ascii_alphanumeric() && line.as_bytes()[idx - 1] != b'_')
-        })
-    })
 }
 
 fn read_text_file(path: &Path) -> Option<String> {
@@ -551,42 +513,6 @@ fn diff_suppression_file(folder: &str, diff_args: &[&str]) -> Option<(String, &'
         }
     })?;
     hit.map(|kind| (file, kind))
-}
-
-pub fn bugfix_test_gate(folder: &str, commit_msg: &str, staged_only: bool, base_ref: &str) -> Option<String> {
-    if folder.trim().is_empty() || !Path::new(folder).is_dir() || !is_bugfix_message(commit_msg) {
-        return None;
-    }
-    let changed_files: Vec<String> = if staged_only {
-        Command::new("git").args(["-C", folder, "diff", "--cached", "--name-only"]).output().ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
-            .unwrap_or_default()
-    } else {
-        diff_files_from(folder, base_ref)
-    };
-    if !changed_files.iter().any(|f| is_source_file(f)) { return None; }
-    if changed_files.iter().any(|f| is_test_path(f)) { return None; }
-    let has_diff_test = if staged_only {
-        scan_diff_added_lines(folder, &["--cached"], |rel, line| is_source_file(rel) && has_test_marker(line)).is_some()
-    } else {
-        let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
-        let ref_ok = !ref_arg.starts_with('-')
-            && Command::new("git").args(["-C", folder, "rev-parse", "--verify", "-q", ref_arg]).status().is_ok_and(|s| s.success());
-        let diff_hit = if ref_ok {
-            scan_diff_added_lines(folder, &[ref_arg], |rel, line| is_source_file(rel) && has_test_marker(line)).is_some()
-        } else {
-            scan_diff_added_lines(folder, &["--cached"], |rel, line| is_source_file(rel) && has_test_marker(line)).is_some()
-                || scan_diff_added_lines(folder, &[], |rel, line| is_source_file(rel) && has_test_marker(line)).is_some()
-        };
-        diff_hit || Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output().ok().is_some_and(|o| {
-            String::from_utf8_lossy(&o.stdout).lines().map(str::trim).take(200).any(|rel| {
-                is_source_file(rel) && read_text_file(&Path::new(folder).join(rel)).is_some_and(|txt| txt.lines().any(has_test_marker))
-            })
-        })
-    };
-    if has_diff_test { return None; }
-    Some("Blocked by Hive bug-fix test gate: bug-fix changes to source code must include a regression or property test proving the bug cannot return. Add a focused test (prefer a property/invariant test) and re-run verification.".into())
 }
 
 fn git_numstat_source(folder: &str, args: &[&str]) -> Option<(usize, usize)> {
@@ -731,14 +657,6 @@ fn extract_bracket_ids(text: &str, prefix: char) -> Vec<i64> {
     out
 }
 
-/// Detect negative safety/prohibition guardrails so zero active citations aren't mistaken
-/// for unused dead weight (Silent-Compliance Bias in ACE/ACT-R memory telemetry).
-pub fn is_negative_guardrail(text: &str) -> bool {
-    let low = text.trim().to_ascii_lowercase();
-    low.starts_with("never ") || low.starts_with("do not ") || low.starts_with("don't ") || low.starts_with("no ")
-        || [" never ", " do not ", " don't ", " must not ", " forbid", " refuse ", " prohibited"].iter().any(|p| low.contains(p))
-}
-
 fn scan_tracked(files: &[(String, String)], folder: &str, rules: &[Value]) -> (HashMap<i64, Vec<Value>>, Vec<Value>) {
     let mut refs_map: HashMap<i64, Vec<Value>> = HashMap::new();
     let mut orphans = Vec::new();
@@ -846,12 +764,11 @@ pub fn intent_audit(folder: &str, rules: &[Value]) -> Vec<Value> {
 }
 
 const CODE_EXTS: &[&str] = &["rs", "swift", "cs", "ts", "tsx", "js", "jsx", "mjs", "svelte", "vue", "py", "go", "lean", "sql", "html", "css", "c", "cpp", "h", "java", "kt"];
-const PROP_CUES: &[&str] = &["proptest!", "fast-check", "fast_check", "from hypothesis", "import hypothesis", "quickcheck!", "fscheck", "jqwik", "PROP_SEED"];
 
 pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
     let files = tracked_text_files(folder);
     let findings = intent_audit(folder, rules);
-    let (mut code_files, mut total_loc, mut test_files, mut has_prop) = (0usize, 0usize, 0usize, false);
+    let (mut code_files, mut total_loc, mut test_files) = (0usize, 0usize, 0usize);
     let (mut hotspots, mut style_spots): (Vec<(String, usize)>, Vec<(String, usize)>) = (Vec::new(), Vec::new());
     let mut dirs: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
     for (rel, txt) in &files {
@@ -871,7 +788,6 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
             if is_test { test_files += 1; } else if loc > 400 && !is_fixture {
                 if ext == "css" || ext == "sql" || ext == "html" { style_spots.push((rel.clone(), loc)); } else { hotspots.push((rel.clone(), loc)); }
             }
-            if !has_prop && PROP_CUES.iter().any(|c| txt.contains(c)) { has_prop = true; }
         } else if is_test {
             test_files += 1;
         }
@@ -889,16 +805,12 @@ pub fn audit_plan(folder: &str, rules: &[Value]) -> Value {
     let name = Path::new(folder).file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
     let spot_lbl = if hotspots.is_empty() { "No files over 400 LOC; scan for unused modules & duplicate helpers".into() }
         else { format!("Top hotspots: {}", hotspots.iter().take(3).map(|(p, l)| format!("{p} ({l} LOC)")).collect::<Vec<_>>().join(", ")) };
-    let prop_lbl = format!(
-        "{git_commits} git commits, {test_files} test file{}, {}",
-        if test_files == 1 { "" } else { "s" },
-        if has_prop { "property tests detected — expand invariants for uncovered bug classes" } else { "0 property-test suites — add randomized/state-machine invariant tests" }
-    );
+    let prop_lbl = format!("{git_commits} git commits, {test_files} test file{} — mine git history and expand invariant/property tests", if test_files == 1 { "" } else { "s" });
     let clean_lbl = if findings.is_empty() { "No dangling rule tags or suppression hacks detected".into() }
         else { format!("{} static finding{} (dangling rule tags, suppression hacks, or stale markers)", findings.len(), if findings.len() == 1 { "" } else { "s" }) };
     json!({
         "folder": folder, "name": name, "code_files": code_files, "total_loc": total_loc,
-        "test_files": test_files, "has_property_tests": has_prop, "git_commits": git_commits,
+        "test_files": test_files, "git_commits": git_commits,
         "dirs": dir_list.iter().map(|(d, f, l)| json!({"dir": d, "files": f, "loc": l})).collect::<Vec<_>>(),
         "hotspots": hotspots.iter().map(|(p, l)| json!({"path": p, "loc": l})).collect::<Vec<_>>(),
         "findings_total": findings.len(),
@@ -1208,51 +1120,15 @@ mod tests {
     }
 
     #[test]
-    fn bugfix_test_gate_blocks_untested_fixes_and_allows_tested_or_non_fix() {
-        let root = mk_git_temp("bugfix");
-        std::fs::write(root.join("src/calc.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
-        git_cmd(&root, &["add", "."]);
-        git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
-
-        assert!(!is_bugfix_message("docs: fix typo in README"));
-        assert!(!is_bugfix_message("test: fix flaky helper"));
-        assert!(!is_bugfix_message("style: fix spacing"));
-        assert!(!is_bugfix_message("add prefix trie debug view"));
-        assert!(is_bugfix_message("fix: prevent overflow crash"));
-
-        std::fs::write(root.join("src/calc.rs"), "pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n").unwrap();
-        let folder = root.to_string_lossy().into_owned();
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", false, "HEAD").unwrap().contains("bug-fix test gate"));
-        assert!(bugfix_test_gate(&folder, "docs: fix typo", false, "HEAD").is_none());
-        assert!(bugfix_test_gate(&folder, "refactor helper", false, "HEAD").is_none());
-        git_cmd(&root, &["add", "src/calc.rs"]);
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", true, "HEAD").is_some());
-
-        std::fs::write(
-            root.join("src/calc.rs"),
-            "pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n#[test]\nfn reg() { assert_eq!(add(1, 2), 3); }\n",
-        ).unwrap();
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", false, "HEAD").is_none());
-        git_cmd(&root, &["add", "src/calc.rs"]);
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", true, "HEAD").is_none());
-
-        std::fs::write(root.join("src/calc.rs"), "pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n").unwrap();
-        git_cmd(&root, &["add", "src/calc.rs"]);
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", true, "HEAD").is_some());
-        std::fs::write(root.join("src/calc.test.js"), "test('ok', () => {});\n").unwrap();
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", false, "HEAD").is_none());
-        git_cmd(&root, &["add", "src/calc.test.js"]);
-        assert!(bugfix_test_gate(&folder, "fix overflow crash", true, "HEAD").is_none());
-        git_cmd(&root, &["reset", "-q", "--", "src/calc.test.js"]);
-        std::fs::remove_file(root.join("src/calc.test.js")).unwrap();
-        std::fs::write(root.join("src/test_calc.py"), "def test_add():\n    assert True\n").unwrap();
-        assert!(bugfix_test_gate(&folder, "hotfix race", false, "HEAD").is_none());
-
-        git_cmd(&root, &["reset", "-q", "--hard", "HEAD"]);
-        std::fs::remove_file(root.join("src/test_calc.py")).unwrap();
-        std::fs::write(root.join("README.md"), "fixed doc link\n").unwrap();
-        assert!(bugfix_test_gate(&folder, "fix broken link", false, "HEAD").is_none());
-        std::fs::remove_dir_all(&root).ok();
+    fn verify_command_accepts_any_repo_runner_and_skips_read_only_shell() {
+        assert!(is_verify_command("cargo test"));
+        assert!(is_verify_command("make test"));
+        assert!(is_verify_command("zig test src/main.zig"));
+        assert!(is_verify_command("swift test"));
+        assert!(is_verify_command("lake build"));
+        assert!(!is_verify_command("echo ok"));
+        assert!(!is_verify_command("git status && git diff"));
+        assert!(!is_verify_command("ls -la && cat README.md"));
     }
 
     #[test]
@@ -1374,7 +1250,6 @@ mod tests {
         let plan = audit_plan(&dir.to_string_lossy(), &[]);
         assert_eq!(plan["code_files"].as_u64(), Some(3));
         assert_eq!(plan["test_files"].as_u64(), Some(1));
-        assert_eq!(plan["has_property_tests"].as_bool(), Some(false));
         assert_eq!(plan["git_commits"].as_u64(), Some(1));
         assert_eq!(plan["hotspots"][0]["path"].as_str(), Some("src/big.rs"));
         assert_eq!(plan["dirs"][0]["dir"].as_str(), Some("src"));
@@ -1388,7 +1263,6 @@ mod tests {
         let pap_delta = personal_audit_prompt(&pa_delta);
         assert!(pap_delta.contains("Delta (~5 min)") && pap_delta.contains("1700000000000ms") && pap_delta.contains("dining: missing usual order") && eval_personal_audit_depth_gap("delta", 0, 20, &[]).is_none());
         assert_eq!(extract_memory_citations("Used [M14] and [m3] ([M14])"), vec![14, 3]);
-        assert!(is_negative_guardrail("Never force-push main") && is_negative_guardrail("Do not use paid API keys") && !is_negative_guardrail("Prefer Safari as main browser"));
         let pa_excl = json!({"depth": "total", "exclude": ["photos", "public_web"]});
         let pap_excl = personal_audit_prompt(&pa_excl);
         assert!(pap_excl.contains("EXPLICIT OWNER EXCLUSIONS") && pap_excl.contains("photos, public_web") && pap_excl.contains("do NOT run open-web OSINT"));

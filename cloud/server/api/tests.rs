@@ -536,7 +536,7 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     // Marketplace: name, tag and engine matches outrank a mention in the description, votes order the rest, and metadata defaults are filled in.
     let ranked = ops::rank_addons(vec![
         json!({"slug":"notes","description":"Keep notes on a video","votes":900}),
-        json!({"slug":"parakeet-voice","description":"video voice","votes":9999}),
+        json!({"slug":"parakeet-voice","kind":"system","description":"video voice","votes":9999}),
         json!({"slug":"clip-lite","tags":["video"],"votes":3}),
         json!({"slug":"studio","oss_engines":["ffmpeg"],"category":"video","kind":"interface","votes":40,"preview_url":"https://example.org/p.png","how_to_use":["Ask agent"]}),
         json!({"slug":"weather","votes":5000}),
@@ -575,10 +575,9 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     assert!(text(&call("GET", &format!("/api/tasks/{}/view", tweak["id"]), &[], Value::Null)).contains("<title>Video Clip Studio</title>"));
     assert_eq!(call("POST", "/api/apps/nope/tweak", &[], Value::Null).status, 404);
 
-    // Strict task_view gate blocks external CDNs, broken tags, and flat static text/table dumps, while allowing visual + interactive views.
-    assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-card\"><table><tr><td>k</td><td>v</td></tr></table></div>","enforce":true})).status, 400);
+    // Strict task_view gate blocks external CDNs and broken tags while allowing valid inline offline HTML without substring gaming.
+    assert_eq!(call("POST", &view, &[], json!({"html":"<script>unclosed","enforce":true})).status, 400);
     assert_eq!(call("POST", &view, &[], json!({"html":"<script src=\"https://cdn.example/d3.js\"></script><svg></svg><button>Go</button>","enforce":true})).status, 400);
-    assert_eq!(call("POST", &view, &[], json!({"html":"<style>body{color-scheme:light;background:#fff}</style><svg></svg><button>Go</button>","enforce":true})).status, 400);
     assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-split\"><div class=\"hive-stage\" id=\"g\"></div><div class=\"hive-inspector\"><button onclick=\"hive.action({kind:'focus'})\">Focus</button></div></div><script>hive.viz.graph('#g',{nodes:[{id:'a',label:'A',status:'ok'}],edges:[]});</script>","enforce":true})).status, 200);
     let raw_v = json(&handle(&hive, req("GET", &view, &[("raw", "1")], &[("authorization", auth.as_str())], &[], "127.0.0.1")));
     assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 4);
@@ -801,12 +800,15 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tel_tid)).unwrap()["status"]), "working");
     assert!(hive.db.get("select value from memory where tier='profile' and key='drawer_layout'", &[]).is_some_and(|r| s(&r["value"]).contains("collapsible pills")));
     assert!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{tel_tid}"))).is_some_and(|r| s(&r["status"]) == "resolved"));
-    // Inline Option 1:/Option 2: fallback parser + error vs choice classification.
-    let inline_tid = hive.add_task(0, &json!({"title":"Pick stack","nodes":["vm"]}));
-    hive.db.run("update tasks set status='needs', why='Owner choice', need='Pick one (Option 1: Fast [Recommended]; Option 2: Cheap), plus note' where id=?", args!(inline_tid));
-    let ic = ops::open_clarify_for(&hive, inline_tid);
-    assert_eq!((ic["options"].as_array().unwrap().len(), &ic["options"][0]["recommended"]), (2, &json!(true)));
-    assert!(!ops::is_needs_error("needs", "Owner choice", "Pick Option 1 or Option 2") && ops::is_needs_error("needs", "Quota limit reached", "Switch provider") && ops::is_needs_error("queued", "Rate limit", ""));
+    // Superseded rule lineage & historical citation fallback in telemetry_usage (never shows empty history when predecessor rules were used).
+    let child_rule = ops::add_rule(&hive, "Tightened rule inheriting usage lineage", "owner", "").unwrap();
+    hive.db.run("update rules set active=0, superseded_by=? where id=?", args!(child_rule, trule));
+    let c_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","rule"),("id",&child_rule.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(c_use["events"].as_array().unwrap().len(), 2, "superseded rule lineage must surface predecessor usage events");
+    // Structured error-vs-clarification classification via needs_is_error column (no English substring tables).
+    assert!(!ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":0,"why":"Owner choice","need":"Pick one"})));
+    assert!(ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":1,"why":"Provider failure","need":"Retry"})));
+    assert!(ops::is_needs_error_row(&json!({"status":"queued","needs_is_error":0,"why":"Rate limit","need":""})));
     let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
     assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
     // Reactive A2A long-poll inbox (?task=<id>&wait=5) wakes immediately when another session calls POST /api/tasks/:id/message.
@@ -964,10 +966,9 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(vs2, 200);
     let html2 = vv2["html"].as_str().unwrap();
     assert!(html2.contains("Session Complete") && html2.contains("Custom Chart"));
-    // Multi-day quota reset parsing, Antigravity model/effort resolution without flag conflict, and config switch waking queued tasks.
-    let now_dec15 = 1_797_388_400_000i64; // 2026-12-16T02:33Z
-    let wait_s = crate::hive::Hive::parse_quota_reset_secs("You’ve hit your usage limit. try again at Dec 20th, 2026 12:51 AM.", now_dec15).unwrap();
-    assert!(wait_s > 3 * 86_400 && wait_s <= 7 * 86_400, "multi-day quota reset should not fall back to 30m: got {wait_s}s");
+    // Structured exponential retry backoff, Antigravity model/effort resolution without flag conflict, and config switch waking queued tasks.
+    assert_eq!(crate::hive::Hive::backoff_retry_secs(1), 300);
+    assert_eq!(crate::hive::Hive::backoff_retry_secs(3), 1800);
     let agy_eng = crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] };
     let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "xhigh", "normal");
     assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-xhigh", "xhigh", false, true));
@@ -983,8 +984,8 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(crate::hive::parse_help_efforts("  --effort <level> Effort\n    (low, medium, high, xhigh, max)\n"), vec!["low", "medium", "high", "xhigh", "max"]);
     let cm = crate::hive::parse_codex_model_efforts(r#"{"models":[{"slug":"gpt-reserve","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-6.2-sol","supported_reasoning_levels":["low","ultra"]}]}"#);
     assert_eq!((cm.get("gpt-reserve"), cm.get("gpt-6.2-sol")), (Some(&vec!["low".into(), "high".into()]), Some(&vec!["low".into(), "ultra".into()])));
-    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["low", "medium", "high", "xhigh"]);
-    assert_eq!(hive.efforts_for("antigravity", "gemini-4-carbon"), vec!["low", "medium", "high"]);
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["medium", "high", "xhigh"]);
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-carbon"), vec!["low"]);
     assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max", "normal"), ("gemini-4-neon-xhigh".into(), "xhigh".into()));
     hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
     let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));

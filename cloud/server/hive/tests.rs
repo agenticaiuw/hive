@@ -49,8 +49,7 @@ fn chat_model_and_effort_selection_validates_provider_and_defaults() {
     assert_eq!(super::normalize_effort(&codex, "ultra", "medium"), "ultra");
     assert_eq!(super::normalize_effort(&claude, "ultra", "medium"), "max");
     assert_eq!(super::normalize_effort(&agy, "ultra", "medium"), "max");
-    assert!(Hive::needs_action_for("This content was flagged for possible cybersecurity risk.").contains("safety filter"));
-    assert!(Hive::needs_action_for("401 Unauthorized: invalid token").contains("Sign in to this provider again"));
+    assert_eq!((Hive::backoff_retry_secs(1), Hive::backoff_retry_secs(2), Hive::backoff_retry_secs(3)), (300, 900, 1800));
 
     let hive = mk(None);
     std::fs::create_dir_all(hive.state.join("codex")).unwrap();
@@ -256,9 +255,12 @@ fn completion_gate_enforces_verify_commands_outcome_and_circuit_breaker() {
     hive.record_evidence(1, false, "mac_get_file", None);
     assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
     hive.record_evidence(1, true, "", None);
-    hive.record_evidence(1, false, "python3 -c 'print(1)'", None);
+    hive.record_evidence(1, false, "git status && rg foo src/", None);
     assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_some());
     hive.record_evidence(1, false, "cd ~/pnp && python3 check_switches.py", None);
+    assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
+    hive.record_evidence(1, true, "", None);
+    hive.record_evidence(1, false, "zig build test", None);
     assert!(gate_completion(&done, hive.evidence.lock().unwrap().get(&1).unwrap()).is_none());
     // Oversized tool-item log blobs compact cleanly while preserving tool metadata.
     let mut big_row = json!({"who":"tool-item","text":json!({"id":"t1","tool":"ui","arguments":{"html":"x".repeat(5000)},"output":"y".repeat(5000)}).to_string()});
@@ -562,26 +564,22 @@ fn interrupted_turn_cannot_idle_its_replacement_or_consume_its_completion() {
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"], "done");
 
-    // Hard provider errors (like 429 usage limits) surface immediately with actionable why + need.
-    hive.db.run("update tasks set status='working', why=null, need=null where id=1", &[]);
+    // Hard provider errors surface immediately with structured needs_is_error=1 and actionable why + need.
+    hive.db.run("update tasks set status='working', why=null, need=null, needs_is_error=0 where id=1", &[]);
     hive.db.run("update agents set status='working' where id=1", &[]);
-    hive.after_turn(1, 1, "completed", Some("You've hit your 5-hour limit · resets 6am (UTC)"));
-    let err_t = hive.db.get("select status, why, need from tasks where id=1", &[]).unwrap();
-    assert_eq!(err_t["status"], "needs");
-    assert!(s(&err_t["why"]).contains("5-hour limit"));
-    assert!(s(&err_t["need"]).contains("usage limit"));
+    hive.after_turn(1, 1, "completed", Some("429 quota limit reached"));
+    let err_t = hive.db.get("select status, needs_is_error, why, need from tasks where id=1", &[]).unwrap();
+    assert_eq!((err_t["status"].as_str(), err_t["needs_is_error"].as_i64()), (Some("needs"), Some(1)));
+    assert!(s(&err_t["why"]).contains("429 quota"));
 
-    // Quota reset duration parser + /goal tasks auto-queue on quota limits instead of abandoning to Needs You.
-    assert_eq!(Hive::parse_quota_reset_secs("Third-party quota reached. Resets in 19h18m58s.", 0), Some(19 * 3600 + 18 * 60 + 58 + 60));
-    assert_eq!(Hive::parse_quota_reset_secs("You've hit your 5-hour limit · resets 6am (UTC)", 4 * 3600 * 1000), Some(2 * 3600 + 60));
-    assert_eq!(Hive::parse_quota_reset_secs("syntax error", 0), None);
+    // /goal tasks auto-queue on quota limits with structured resume_at column (no prose '(at:...)' encoding).
     assert!(hive_protocol::rules::is_verify_command("lake build"));
     hive.db.run("insert into agents(id,task_id,status) values(2,2,'working')", &[]);
     hive.db.run("insert into tasks(id,agent_id,title,quote,status) values(2,2,'/goal Solve P vs NP in Lean 4','/goal','working')", &[]);
-    hive.after_turn(2, 2, "completed", Some("You've hit your 5-hour limit · resets 6am (UTC)"));
-    let goal_t = hive.db.get("select status, need, progress from tasks where id=2", &[]).unwrap();
-    assert_eq!(goal_t["status"], "queued");
-    assert!(s(&goal_t["need"]).contains("(at:") && s(&goal_t["progress"]).contains("auto-resuming"));
+    hive.after_turn(2, 2, "completed", Some("429 quota limit reached"));
+    let goal_t = hive.db.get("select status, needs_is_error, resume_at, need, progress from tasks where id=2", &[]).unwrap();
+    assert_eq!((goal_t["status"].as_str(), goal_t["needs_is_error"].as_i64()), (Some("queued"), Some(1)));
+    assert!(goal_t["resume_at"].as_i64().unwrap_or(0) > 0 && !s(&goal_t["need"]).contains("(at:") && s(&goal_t["progress"]).contains("Auto-retrying"));
 }
 
 #[test]
@@ -748,15 +746,15 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let schema = planner::plan_schema(&["vm".into(), "mac".into()]);
     let props = &schema["properties"]["tasks"]["items"]["properties"];
     assert!(props["provider"].is_object() && props["model"].is_object() && props["effort"].is_object());
-    let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-fable-5-2","effort":"high"}));
+    let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-opus-5-5","effort":"high"}));
     let row = hive.db.get("select provider, model, effort, status from tasks where id=?", args!(old)).unwrap();
-    assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-fable-5-2".into(), "high".into()));
-    let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6.3-astra","replaces":old}));
+    assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-opus-5-5".into(), "high".into()));
+    let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6-astra","replaces":old}));
     let old_after = hive.db.get("select status, outcome from tasks where id=?", args!(old)).unwrap();
     let new_row = hive.db.get("select provider, model from tasks where id=?", args!(newer)).unwrap();
     assert_eq!(s(&old_after["status"]), "done");
     assert!(s(&old_after["outcome"]).contains(&format!("Superseded by task #{newer}")));
-    assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6.3-astra".into()));
+    assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6-astra".into()));
     // External CLI auto-resume builds safe args for claude/codex and rejects non-CLI or flag-injection IDs.
     assert_eq!(Hive::cli_resume_args("claude:abc-123", "ping"), Some(("claude", vec!["--resume".into(), "abc-123".into(), "-p".into(), "ping".into()])));
     assert_eq!(Hive::cli_resume_args("codex:xyz_9", "go"), Some(("codex", vec!["exec".into(), "resume".into(), "xyz_9".into(), "go".into()])));
@@ -825,8 +823,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));
     assert!(s(&srow["nodes"]).contains("mac") && hive.instructions(&srow).contains("mac_shell"));
     let old_ts = crate::db::now() - 600_000;
-    hive.db.run("update tasks set status='queued', progress='[verifying] ok', updated=? where id=?", args!(old_ts, tid3));
+    hive.db.run("update tasks set status='queued', outcome='', progress='[verifying] ok', updated=? where id=?", args!(old_ts, tid3));
     hive.db.run("update agents set status='idle', task_id=? where id=?", args!(tid3, aid3));
+    hive.reconcile_statuses();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "idle");
+    hive.db.run("update tasks set status='queued', outcome='Verified and finished', updated=? where id=?", args!(old_ts, tid3));
     hive.reconcile_statuses();
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "done");
 
@@ -896,17 +897,15 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_some());
     hive.record_evidence(91, false, "cargo test", None);
     assert!(hive.evidence.lock().unwrap().get(&91).unwrap().last_failed.is_none());
-    // Persistent scheduled retry recovery: an overdue queued /goal task (e.g. after server restart) auto-resumes on tick().
-    assert_eq!(Hive::parse_resume_at("Transient drop — auto-retrying in 3m (at:1797335070313)"), Some(1797335070313));
-    assert_eq!(Hive::parse_resume_at("No schedule here"), None);
+    // Persistent scheduled retry recovery: an overdue queued /goal task with structured resume_at auto-resumes on tick().
     let q_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','/goal Solve P vs NP','{\"goal\":true}','direct','')", &[]);
     let q_tid = hive.add_task(q_req, &json!({"title":"/goal Solve P vs NP","quote":"/goal","nodes":["vm"],"status":"queued"}));
     let q_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','PnP','idle',1,1)", args!(q_tid));
-    hive.db.run("update tasks set agent_id=?, status='queued', need='Transient provider stream drop — auto-retrying in 3m (at:1000)' where id=?", args!(q_aid, q_tid));
+    hive.db.run("update tasks set agent_id=?, status='queued', resume_at=1000, need='Auto-retrying in 3m' where id=?", args!(q_aid, q_tid));
     hive.tick();
-    let q_after = hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(q_tid)).unwrap();
-    assert_eq!(s(&q_after["status"]), "working", "overdue queued /goal task with agent_id must flip to working on tick()");
-    assert!(s(&q_after["need"]).is_empty(), "overdue queued /goal task must clear (at:...) need on resume");
+    let q_after = hive.db.get("select status, resume_at, coalesce(need,'') as need from tasks where id=?", args!(q_tid)).unwrap();
+    assert_eq!((s(&q_after["status"]).as_str(), q_after["resume_at"].as_i64()), ("working", Some(0)), "overdue queued /goal task with resume_at must flip to working and clear resume_at on tick()");
+    assert!(s(&q_after["need"]).is_empty(), "overdue queued /goal task must clear need on resume");
     // Dropped task must cascade to active child subagents and ignore non-owner revival messages (e.g. late orchestrator replies).
     let d_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','audit','{}','direct','')", &[]);
     let d_parent = hive.add_task(d_req, &json!({"title":"Parent Audit","quote":"audit","nodes":["vm"],"status":"working"}));

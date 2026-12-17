@@ -120,8 +120,9 @@ pub fn agy_env(
         std::fs::write(dir.join("mcp_config.json"), &mcp_cfg)
             .map_err(|e| format!("couldn't write agy {sub}/mcp_config.json: {e}"))?;
     }
-    let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME").cloned().collect();
+    let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME" && k != "BROWSER").cloned().collect();
     next.push(("HOME".into(), tmp.to_string_lossy().into()));
+    next.push(("BROWSER".into(), "/usr/bin/false".into()));
     Ok((Some(tmp), next))
 }
 

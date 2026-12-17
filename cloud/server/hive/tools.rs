@@ -734,7 +734,7 @@ impl Hive {
         } else {
             self.db
                 .all(
-                    "select id, kind, coalesce(display_name,name) as name, seen, tools from nodes order by seen desc",
+                    "select id, kind, coalesce(display_name,name) as name, seen, tools, coalesce(meta,'{}') as meta from nodes order by seen desc",
                     &[],
                 )
                 .into_iter()
@@ -744,7 +744,8 @@ impl Hive {
         if check_node {
             self.require_node(task, &s(&node["kind"]))?;
         }
-        if node["name"] == "Safari on iPhone" {
+        let nmeta: Value = serde_json::from_str(&s(&node["meta"])).unwrap_or(Value::Null);
+        if nmeta["locks"].as_array().is_some_and(|a| a.iter().any(|x| x == "phone:touch")) || nmeta["platform"] == "ios" {
             self.take_lock(&format!("{PHONE_ID} touch"), agent)?;
         }
         let is_hand_back = name == "mac_hand_back" || (name == "mac_input" && s(&a["action"]) == "hand_back");

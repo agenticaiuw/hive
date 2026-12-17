@@ -223,7 +223,7 @@ fn perf_api_state_and_rules_within_budget() {
 }
 
 #[test]
-fn completion_gate_blocks_untested_bugfix_and_allows_tested_bugfix() {
+fn completion_gate_blocks_lint_suppression_and_allows_clean_fix() {
     let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("hive-inv-gate-{}-{n}", std::process::id()));
     let repo = root.join("repo");
@@ -236,9 +236,9 @@ fn completion_gate_blocks_untested_bugfix_and_allows_tested_bugfix() {
 
     let hive = Hive::new(Db::open(":memory:"), root.join("state"), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "inv".into(), String::new());
     let tid = hive.add_task(0, &json!({"title":"Fix integer overflow crash","quote":"fix crash","nodes":["hive"],"mode":"external","agent":"claude:inv"}));
-    std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x.saturating_add(1) }\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), concat!("#[allow(", "dead_", "code)]\npub fn f(x: i32) -> i32 { x.saturating_add(1) }\n")).unwrap();
     let err = hive.end_task(tid, &json!({"done": true, "outcome": "Fixed overflow"})).unwrap_err();
-    assert!(err.contains("bug-fix test gate"), "unexpected error: {err}");
+    assert!(err.contains("dead-code") || err.contains("suppression"), "unexpected error: {err}");
 
     std::fs::write(repo.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x.saturating_add(1) }\n#[test]\nfn reg() { assert_eq!(f(i32::MAX), i32::MAX); }\n").unwrap();
     // Human-owned uncommitted edits to AGENTS.md/SPECS.md in the live repo must NOT block external end_task (PreToolUse guards agent edits directly).

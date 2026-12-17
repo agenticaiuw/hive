@@ -189,13 +189,15 @@ export async function joinTicket(raw) {
 async function pair(server, code) {
   const brands = (navigator.userAgentData?.brands || []).map((b) => b.brand);
   const safari = !brands.length && /Safari/.test(navigator.userAgent) && !/Chrom/.test(navigator.userAgent);
-  const name = safari ? (/iPhone|iPad/.test(navigator.userAgent) ? 'Safari on iPhone' : 'Safari') : brands.find((b) => !/Not.A.Brand|Chromium/i.test(b)) || 'Chrome';
+  const ios = safari && /iPhone|iPad/.test(navigator.userAgent);
+  const engine = safari ? 'safari' : 'chromium', platform = ios ? 'ios' : 'desktop';
+  const name = safari ? (ios ? 'Safari on iPhone' : 'Safari') : brands.find((b) => !/Not.A.Brand|Chromium/i.test(b)) || 'Chrome';
   const r = await request(server, '/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, kind: 'browser', name }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
   if (!j.token) throw new Error('Hive did not return a browser pairing.');
   const prev = await conf();
-  const c = { server, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name };
+  const c = { server, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name, engine, platform };
   await chrome.storage.local.set(prev?.server === server ? { hive: c } : { hive: c, last: [] });
   return c;
 }

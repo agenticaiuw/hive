@@ -14,9 +14,8 @@ fn auto_update_clis(state: &Path) {
     let stamp = state.join("cli-update.stamp");
     if stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(12 * 3600)) { return; }
     let _ = std::fs::write(&stamp, now().to_string());
-    let mut args = vec!["install", "-g", "@anthropic-ai/claude-code@latest", "@openai/codex@latest"];
-    if Path::new("/root/.local/lib/node_modules").is_dir() { args.splice(1..1, ["--prefix", "/root/.local"]); }
-    let run = |bin: &str, a: &[&str]| { let _ = Command::new(bin).args(a).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); };
+    let args = ["install", "-g", "@anthropic-ai/claude-code@latest", "@openai/codex@latest"];
+    let run = |bin: &str, a: &[&str]| { let _ = Command::new(bin).args(a).env("BROWSER", "/usr/bin/false").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); };
     run("npm", &args);
     for (bin, arg) in [("claude", "update"), ("agy", "update")] { run(bin, &[arg]); }
     crate::setup::update_managed_clis(state);
@@ -50,10 +49,13 @@ impl Hive {
             std::thread::spawn(move || {
                 let mut last_run = std::time::Instant::now();
                 loop {
-                    std::thread::sleep(Duration::from_secs(30));
+                    let seen = *me.changed.0.lock().unwrap();
+                    let next_due_ms = me.db.get("select min(due) as m from (select cast(json_extract(r.context,'$.run_at') as integer) as due from tasks t join requests r on r.id=t.request_id where t.status='queued' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)>0 union all select resume_at as due from tasks where status='queued' and coalesce(resume_at,0)>0)", &[])
+                        .and_then(|r| r["m"].as_i64()).map(|ts| (ts - now()).clamp(1000, 300_000) as u64).unwrap_or(300_000);
+                    me.wait_until(next_due_ms, || (*me.changed.0.lock().unwrap() != seen).then_some(()));
                     if me.is_stub() { continue; }
                     let pending = me.db.get("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-                    if pending >= 3 || (pending > 0 && last_run.elapsed() >= Duration::from_secs(90)) || last_run.elapsed() >= Duration::from_secs(6 * 3600) {
+                    if pending >= 3 || (pending > 0 && last_run.elapsed() >= Duration::from_secs(90)) {
                         let _ = crate::db::manager::run_manager_cycle(&me);
                         last_run = std::time::Instant::now();
                     }
@@ -128,13 +130,10 @@ impl Hive {
         );
         self.db.run("update tasks set status='done' where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]);
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
-        for q in self.db.all("select t.id, t.agent_id, coalesce(t.need,'') as need, coalesce(t.progress,'') as progress, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.task_id=t.id and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
-            let (tid, aid, prog) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0), s(&q["progress"]));
-            if live.contains(&aid) || s(&q["need"]).contains("(at:") || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
-            if prog.starts_with("[done]") || prog.starts_with("[verifying]") {
-                self.db.run("update tasks set status='done', outcome=case when trim(coalesce(outcome,''))='' then ? else outcome end where id=?", args!(prog, tid));
-                self.db.run("update agents set status='done' where id=?", args!(aid));
-            } else { self.db.run("update tasks set status='idle' where id=?", args!(tid)); }
+        for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.task_id=t.id and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
+            let (tid, aid) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0));
+            if live.contains(&aid) || q["resume_at"].as_i64().unwrap_or(0) > now() || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
+            self.db.run("update tasks set status='idle' where id=?", args!(tid));
         }
         let ts = now();
         self.db.run(
@@ -274,11 +273,10 @@ impl Hive {
                 }
             }
         }
-        for t in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%'", &[]) {
-            let (id, need) = (t["id"].as_i64().unwrap_or(0), s(&t["need"]));
-            if Self::parse_resume_at(&need).is_some_and(|at| now() >= at) {
-                let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue your /goal right where you left off.", "orchestrator");
-            }
+        for t in self.db.all("select id from tasks where status='queued' and coalesce(resume_at,0)>0 and resume_at<=?", args!(now())) {
+            let id = t["id"].as_i64().unwrap_or(0);
+            self.db.run("update tasks set resume_at=0 where id=?", args!(id));
+            let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue your /goal right where you left off.", "orchestrator");
         }
         for t in self.db.all(
             "select t.id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
@@ -454,12 +452,7 @@ impl Hive {
                         let ml = m.to_ascii_lowercase();
                         ml == low || super::strip_effort_suffix(&ml) == base
                     })
-                }).map(String::from).unwrap_or_else(|| {
-                    if low.starts_with("claude") { "claude".into() }
-                    else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") || low.contains("codex") { "codex".into() }
-                    else if low.starts_with("gemini") { "antigravity".into() }
-                    else { String::new() }
-                })
+                }).map(String::from).unwrap_or_default()
             } else {
                 String::new()
             }
@@ -558,7 +551,7 @@ impl Hive {
         } else {
             None
         };
-        let prompt = if b["audit_plan"].is_object() {
+        let raw_prompt = if b["audit_plan"].is_object() {
             hive_protocol::rules::audit_session_prompt(&b["audit_plan"])
         } else if let Some(ref pa) = pa_plan {
             hive_protocol::rules::personal_audit_prompt(pa)
@@ -566,6 +559,9 @@ impl Hive {
             let p = s(&b["prompt"]);
             if p.trim().is_empty() { s(&b["text"]) } else { p }
         };
+        let prompt = if s(&b["mode"]) == "plan" && !raw_prompt.starts_with("[PLAN MODE:") {
+            format!("[PLAN MODE: outline a plan and wait before editing]\n{raw_prompt}")
+        } else { raw_prompt };
         if prompt.trim().is_empty() {
             return Err("Give a starting prompt for the session.".into());
         }
@@ -1013,10 +1009,10 @@ impl Hive {
         if e["done"] == true {
             let out = s(&e["outcome"]);
             let prog = format!("[done] {}", short(&out, 240));
-            let manual_close = matches!(out.trim(), "Closed from Board" | "Completed from Hive");
+            let manual_close = e["manual"] == true;
             self.db.run(
-                if manual_close { "update tasks set status='done', outcome=?, progress=?, updated=coalesce(nullif(updated,0), at, ?) where id=?" }
-                else { "update tasks set status='done', outcome=?, progress=?, updated=? where id=?" },
+                if manual_close { "update tasks set status='done', needs_is_error=0, resume_at=0, outcome=?, progress=?, updated=coalesce(nullif(updated,0), at, ?) where id=?" }
+                else { "update tasks set status='done', needs_is_error=0, resume_at=0, outcome=?, progress=?, updated=? where id=?" },
                 args!(out, prog, now(), task),
             );
             self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(now(), task));
@@ -1044,9 +1040,10 @@ impl Hive {
         } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
             let (why, need) = (s(&e["why"]), s(&e["need"]));
             let prog = format!("[blocked] {}", short(&need, 240));
+            let is_err = i64::from(e["is_error"] == true);
             self.db.run(
-                "update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?",
-                args!(why, need, prog, now(), task),
+                "update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=?",
+                args!(is_err, why, need, prog, now(), task),
             );
             ops::save_clarification(self, task, &why, &need, &e["options"]);
             ops::expire_takeover_approvals(self, agent);

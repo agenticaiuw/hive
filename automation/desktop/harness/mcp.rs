@@ -573,6 +573,22 @@ pub fn run_handoff_worker(spec_path: &str) {
 
 fn execute_local_agent(tid: i64, provider: &str, model: &str, effort: &str, folder: &str, prompt: &str) {
     let (bin, args) = build_local_agent_cmd(provider, model, effort, folder, prompt);
+    if bin == "agy" {
+        let auth_ok = std::process::Command::new(&bin)
+            .arg("usage")
+            .env("BROWSER", "/usr/bin/false")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|o| {
+                let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase();
+                o.status.success() && !t.contains("sign in") && !t.contains("not logged") && !t.contains("unauthenticated")
+            });
+        if !auth_ok {
+            let _ = call("POST", &format!("/api/tasks/{tid}/end"), Some(&json!({"done":false,"why":"Local `agy` CLI is not signed in — skipped running to avoid opening an interactive Safari OAuth popup.","need":"Sign in to local `agy` once (`agy login`) or hand off with remote=true to run on your signed-in Hive Server."})), 15);
+            return;
+        }
+    }
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hb_done = done.clone();
     let hb_label = if model.trim().is_empty() { provider.to_string() } else { format!("{provider} ({})", model.trim()) };
@@ -586,7 +602,7 @@ fn execute_local_agent(tid: i64, provider: &str, model: &str, effort: &str, fold
         }
     });
     let mut cmd = std::process::Command::new(&bin);
-    cmd.args(&args).current_dir(folder).stdin(std::process::Stdio::null());
+    cmd.args(&args).current_dir(folder).env("BROWSER", "/usr/bin/false").stdin(std::process::Stdio::null());
     let res = cmd.output();
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     match res {

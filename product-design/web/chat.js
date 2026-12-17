@@ -158,10 +158,7 @@ function originDrawerHtml(o, esc) {
 }
 
 export function isNeedsError(task) {
-  if (typeof task?.needs_is_error === 'boolean') return task.needs_is_error;
-  if (task?.status === 'queued' && task?.why) return true;
-  const low = `${task?.why || ''} ${task?.need || ''}`.toLowerCase();
-  return ['turn failed', 'invalid model', 'quota', 'usage limit', 'rate_limit', '429', '401', 'unauthenticated', 'safety filter', 'exited 3 times', 'stopped 3 times', 'reply to retry, switch model/provider'].some(k => low.includes(k));
+  return task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why);
 }
 
 export function clarifyNeedsHtml(task, summary, esc, altProviders = [], inActivity = false) {
@@ -286,7 +283,7 @@ export function normalizeMemoryFacts(mem) {
   return out;
 }
 
-export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
+export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
   const topBar = `<div class="rules-bar">${tab !== 'kb_view' && tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('kb_view')">← Knowledge Base</button>` : ''}<button type="button" class="btn${tab === 'kb_view' ? ' primary' : ''}" onclick="setDataTab('kb_view')">Knowledge</button><button type="button" class="btn${tab === 'life_os' ? ' primary' : ''}" onclick="openLifeOS()">Life OS</button><button type="button" class="btn${tab === 'vault' ? ' primary' : ''}" onclick="setDataTab('vault')">Saved Logins (${creds.length})</button><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
@@ -330,7 +327,7 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, query, open
       + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
       + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
-  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view" style="width:100%;min-height:76vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
+  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'core')}" style="width:100%;min-height:76vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
   if (tab === 'life_os') return topBar + `<iframe id="life-frame" class="dash ready" src="/api/life/view" style="width:100%;min-height:74vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
   if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
   if (tab.startsWith('obj:')) {
