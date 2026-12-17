@@ -380,7 +380,7 @@ struct MessageView: View, Equatable {
                         HStack(alignment: .top, spacing: 8) {
                             RoundedRectangle(cornerRadius: 1.5).fill(Ink.honey).frame(width: 2.5)
                             Text(quoted).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
-                        }.padding(.vertical, 2)
+                        }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 2)
                     } else {
                         Text(part).font(inter(14.5)).lineSpacing(3).textSelection(.enabled)
                     }

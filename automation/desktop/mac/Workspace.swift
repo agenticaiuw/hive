@@ -7,14 +7,14 @@ import WebKit
 struct Workspace: View {
     @ObservedObject var s: IdeStore
     @State private var files: [URL] = []
-    @State private var quotes: [String] = []
+    @State private var pendingQuote: (id: Int, text: String)?
     @State private var focusComposerToken = 0
     @State private var subRailOpen = true
     private func addQuote(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if !quotes.contains(trimmed) { quotes.append(trimmed) }
         focusComposerToken += 1
+        pendingQuote = (id: focusComposerToken, text: trimmed)
     }
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
         for provider in providers {
@@ -60,7 +60,7 @@ struct Workspace: View {
                     } else {
                         ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
                     }
-                    if !s.onHome { Composer(s: s, files: $files, quotes: $quotes, focusToken: focusComposerToken) }
+                    if !s.onHome { Composer(s: s, files: $files, pendingQuote: $pendingQuote, focusToken: focusComposerToken) }
                     if s.inFolder && s.showTerm { TerminalPane(s: s) }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {
@@ -433,10 +433,121 @@ struct ObjectiveDashboardView: View {
         }
     }
 }
+final class QuoteAttachmentCell: NSTextAttachmentCell {
+    let preview: String
+    private static let tagFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let tagColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 1)
+    private static let bodyColor = NSColor(srgbRed: 0.86, green: 0.83, blue: 0.77, alpha: 0.92)
+    private static let fillColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.16)
+    private static let strokeColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.42)
+
+    init(quotedText: String) {
+        let oneLine = quotedText.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        self.preview = oneLine.count > 26 ? String(oneLine.prefix(25)) + "…" : oneLine
+        super.init(textCell: "")
+    }
+    required init(coder: NSCoder) { self.preview = ""; super.init(coder: coder) }
+
+    private var label: NSAttributedString {
+        let s = NSMutableAttributedString(string: "@Quote", attributes: [.font: Self.tagFont, .foregroundColor: Self.tagColor])
+        if !preview.isEmpty { s.append(NSAttributedString(string: " · \(preview)", attributes: [.font: Self.bodyFont, .foregroundColor: Self.bodyColor])) }
+        return s
+    }
+    override func cellSize() -> NSSize {
+        let sz = label.size()
+        return NSSize(width: min(240, ceil(sz.width) + 16), height: 20)
+    }
+    override func cellBaselineOffset() -> NSPoint { NSPoint(x: 0, y: -4.5) }
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let box = cellFrame.insetBy(dx: 1, dy: 0.5)
+        let path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
+        Self.fillColor.setFill(); path.fill()
+        Self.strokeColor.setStroke(); path.lineWidth = 1; path.stroke()
+        let textRect = box.insetBy(dx: 7, dy: 2.5)
+        label.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+final class QuoteAttachment: NSTextAttachment {
+    let quotedText: String
+    init(quotedText: String) {
+        self.quotedText = quotedText
+        super.init(data: nil, ofType: nil)
+        attachmentCell = QuoteAttachmentCell(quotedText: quotedText)
+    }
+    required init?(coder: NSCoder) { self.quotedText = ""; super.init(coder: coder) }
+}
+
 final class ChatTextView: NSTextView {
+    static let quoteStart: Character = "\u{E000}"
+    static let quoteEnd: Character = "\u{E001}"
     var submit: () -> Void = {}
     var attach: (URL) -> Void = { _ in }
     var attachmentError: () -> Void = {}
+    var baseFontSize: CGFloat = 15
+
+    var baseAttributes: [NSAttributedString.Key: Any] {
+        [.font: NSFont.systemFont(ofSize: baseFontSize), .foregroundColor: NSColor.labelColor]
+    }
+    var encodedText: String {
+        guard let ts = textStorage else { return string }
+        var out = ""
+        let full = NSRange(location: 0, length: ts.length)
+        ts.enumerateAttributes(in: full, options: []) { attrs, range, _ in
+            if let att = attrs[.attachment] as? QuoteAttachment {
+                out += "\(Self.quoteStart)\(att.quotedText)\(Self.quoteEnd)"
+            } else {
+                out += (ts.string as NSString).substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
+            }
+        }
+        return out
+    }
+    func setEncodedText(_ encoded: String) {
+        let attr = NSMutableAttributedString()
+        var i = encoded.startIndex
+        while i < encoded.endIndex {
+            if encoded[i] == Self.quoteStart, let end = encoded[encoded.index(after: i)...].firstIndex(of: Self.quoteEnd) {
+                let q = String(encoded[encoded.index(after: i)..<end])
+                if !q.isEmpty { attr.append(Self.quoteAttributed(q, base: baseAttributes)) }
+                i = encoded.index(after: end)
+            } else {
+                let next = encoded[i...].firstIndex(of: Self.quoteStart) ?? encoded.endIndex
+                attr.append(NSAttributedString(string: String(encoded[i..<next]), attributes: baseAttributes))
+                i = next
+            }
+        }
+        textStorage?.setAttributedString(attr)
+        typingAttributes = baseAttributes
+    }
+    private static func quoteAttributed(_ text: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let s = NSMutableAttributedString(attachment: QuoteAttachment(quotedText: text))
+        s.addAttributes([.toolTip: text, .font: base[.font] ?? NSFont.systemFont(ofSize: 15)], range: NSRange(location: 0, length: s.length))
+        return s
+    }
+    func insertQuote(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let ts = textStorage else { return }
+        let sel = selectedRange()
+        let loc = min(max(0, sel.location), ts.length)
+        let insert = NSMutableAttributedString()
+        if loc > 0 {
+            let prev = (ts.string as NSString).substring(with: NSRange(location: loc - 1, length: 1))
+            if prev.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
+                insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
+            }
+        }
+        insert.append(Self.quoteAttributed(trimmed, base: baseAttributes))
+        insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
+        let replaceRange = NSRange(location: loc, length: min(sel.length, ts.length - loc))
+        if shouldChangeText(in: replaceRange, replacementString: nil) {
+            ts.replaceCharacters(in: replaceRange, with: insert)
+            didChangeText()
+            typingAttributes = baseAttributes
+            setSelectedRange(NSRange(location: loc + insert.length, length: 0))
+        }
+    }
+    override func paste(_ sender: Any?) { pasteAsPlainText(sender) }
 
     private func accepts(_ pasteboard: NSPasteboard) -> Bool {
         pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSURL.self, NSImage.self], options: nil)
@@ -476,9 +587,10 @@ final class ChatTextView: NSTextView {
         if event.keyCode == 36 && !hasMarkedText() {
             if event.modifierFlags.contains(.shift) { insertNewline(nil) } else {
                 submit()
-                if !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !encodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     inputContext?.discardMarkedText()
-                    string = ""
+                    textStorage?.setAttributedString(NSAttributedString())
+                    typingAttributes = baseAttributes
                     setSelectedRange(NSRange(location: 0, length: 0))
                 }
             }
@@ -489,6 +601,7 @@ final class ChatTextView: NSTextView {
 }
 struct ChatEditor: NSViewRepresentable {
     @Binding var text: String
+    @Binding var pendingQuote: (id: Int, text: String)?
     var focusToken = 0
     var fontSize: CGFloat = 15
     let submit: () -> Void
@@ -497,7 +610,8 @@ struct ChatEditor: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); let view = ChatTextView()
-        view.isRichText = false; view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = .labelColor
+        view.baseFontSize = fontSize; view.isRichText = true; view.importsGraphics = false; view.allowsImageEditing = false; view.usesFontPanel = false
+        view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = .labelColor; view.typingAttributes = view.baseAttributes
         view.registerForDraggedTypes([.fileURL, .png, .tiff] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
@@ -508,10 +622,16 @@ struct ChatEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let view = scroll.documentView as? ChatTextView else { return }
-        if view.string != text {
+        view.baseFontSize = fontSize
+        if view.encodedText != text {
             view.inputContext?.discardMarkedText()
-            view.string = text
-            view.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+            view.setEncodedText(text)
+            view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
+        }
+        if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id {
+            context.coordinator.lastQuoteId = pq.id
+            view.insertQuote(pq.text)
+            DispatchQueue.main.async { pendingQuote = nil }
         }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
@@ -524,15 +644,16 @@ struct ChatEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ChatEditor
         var lastFocusToken = 0
+        var lastQuoteId = 0
         init(_ parent: ChatEditor) { self.parent = parent }
-        func textDidChange(_ notification: Notification) { if let view = notification.object as? NSTextView { parent.text = view.string } }
+        func textDidChange(_ notification: Notification) { if let view = notification.object as? ChatTextView { parent.text = view.encodedText } }
     }
 }
 
 struct Composer: View {
     @ObservedObject var s: IdeStore
     @Binding var files: [URL]
-    @Binding var quotes: [String]
+    @Binding var pendingQuote: (id: Int, text: String)?
     var focusToken = 0
     @FocusState private var focus: Bool
 
@@ -593,16 +714,27 @@ struct Composer: View {
         guard !failed.isEmpty else { return current }
         return current.isEmpty ? failed : "\(failed)\n\(current)"
     }
-    static func formatMessage(draft: String, quotes: [String]) -> String {
+    static func formatInlineMessage(_ encoded: String) -> String {
         var sections: [String] = []
-        for raw in quotes {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            sections.append(trimmed.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n"))
+        var i = encoded.startIndex
+        while i < encoded.endIndex {
+            if encoded[i] == ChatTextView.quoteStart, let end = encoded[encoded.index(after: i)...].firstIndex(of: ChatTextView.quoteEnd) {
+                let q = String(encoded[encoded.index(after: i)..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty { sections.append(q.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")) }
+                i = encoded.index(after: end)
+            } else {
+                let next = encoded[i...].firstIndex(of: ChatTextView.quoteStart) ?? encoded.endIndex
+                let body = String(encoded[i..<next]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !body.isEmpty { sections.append(body) }
+                i = next
+            }
         }
-        let body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !body.isEmpty { sections.append(body) }
         return sections.joined(separator: "\n\n")
+    }
+    static func formatMessage(draft: String, quotes: [String]) -> String {
+        let prefix = quotes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            .map { "\(ChatTextView.quoteStart)\($0)\(ChatTextView.quoteEnd)" }.joined(separator: " ")
+        return formatInlineMessage(prefix.isEmpty ? draft : "\(prefix) \(draft)")
     }
     static func extractQuote(_ part: String) -> String? {
         let lines = part.components(separatedBy: "\n")
@@ -611,16 +743,14 @@ struct Composer: View {
     }
     private func send() {
         guard !blank else { return }
-        let text = s.input, batch = files, sentQuotes = quotes
-        let composed = Self.formatMessage(draft: text, quotes: sentQuotes)
+        let raw = s.input, batch = files
+        let composed = Self.formatInlineMessage(raw)
         s.input = ""
         files.removeAll { batch.contains($0) }
-        quotes.removeAll { sentQuotes.contains($0) }
         Task {
             if !(await s.send(composed, files: batch)) {
-                s.input = Self.mergeRestoredDraft(text, current: s.input)
+                s.input = Self.mergeRestoredDraft(raw, current: s.input)
                 files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
-                quotes.insert(contentsOf: sentQuotes.filter { !quotes.contains($0) }, at: 0)
             }
         }
     }
@@ -681,28 +811,12 @@ struct Composer: View {
             }
             VoiceStatus(target: .composer)
             VStack(spacing: 4) {
-                if !quotes.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(quotes.enumerated()), id: \.offset) { i, quote in
-                            HStack(alignment: .top, spacing: 8) {
-                                RoundedRectangle(cornerRadius: 1.5).fill(Ink.honey).frame(width: 3)
-                                Text(quote).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Button { quotes.remove(at: i) } label: {
-                                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.buttonStyle(HandPlain()).help("Remove quote")
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(Ink.hover, in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }.padding(.bottom, 4)
-                }
                 if !files.isEmpty {
                     ScrollView(.horizontal) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in
                         HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(HandPlain()).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $s.input, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read dropped picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach pictures or files")
                     VoiceMic(target: .composer)
