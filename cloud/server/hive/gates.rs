@@ -361,9 +361,9 @@ impl Hive {
                     return Err((
                         if view_missing { "missing workspace" } else { "stale workspace" },
                         if view_missing {
-                            "Publish a genuinely useful interactive Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with real live data, visual comparisons, media, or direct controls (never decorative summary boxes), then end again.".into()
+                            "Publish a domain-native interactive Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with live visual/interactive controls directly relevant to the work (NEVER put task completion checklists or test-count summary cards here — task completion belongs in the Tasks tab), then end again.".into()
                         } else {
-                            "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with live data/controls reflecting your latest changes (never decorative summary boxes), then end again.".into()
+                            "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with domain-native interactive controls/data relevant to the work (NEVER task completion checklists or test-count cards), then end again.".into()
                         },
                     ));
                 }

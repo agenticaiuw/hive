@@ -895,7 +895,7 @@ pub mod hook {
                         hook_state::set_flag(&state_path, session, "ws_nudged");
                         let verb = if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) { "Hive Workspace is stale (you edited files since the last update): refresh" } else { "Hive Workspace required: publish" };
                         let cli = if cfg!(target_os = "macos") { format!(" (or `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or `hive view {tid} <file.html>`)") };
-                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, idiom=..., controls=..., html=...)` with real data/controls/diffs (never decorative summary boxes — or retry to skip for tiny fixes){cli}.")));
+                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, url=... | idiom=..., controls=..., html=...)` with domain-native interactive UI or live localhost app embed directly relevant to the work (NEVER put task completion checklists, 'Verified' lists, or test-count cards here — task completion belongs strictly in the Tasks tab via `end_task`; retry to skip for pure backend/tiny fixes){cli}.")));
                     }
                 }
             }
