@@ -99,7 +99,7 @@ fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
 
 #[cfg(unix)]
 #[test]
-fn real_subprocess_fail_closed_read_only_tier2_verifier_rejects_then_approves() {
+fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tmp_dir("verifier");
     let repo = dir.join("repo");
@@ -109,7 +109,7 @@ fn real_subprocess_fail_closed_read_only_tier2_verifier_rejects_then_approves() 
     std::fs::write(repo.join("auth.rs"), "pub fn v1() {}\n").unwrap();
     git(&["add", "auth.rs"]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
-    // Sensitive Tier-2 modification to auth.rs
+    // Sensitive modification to auth.rs
     std::fs::write(repo.join("auth.rs"), "pub fn v2() {}\n").unwrap();
 
     // Real executable fake Claude CLI that enforces `--tools ""` (read-only) and rejects attempt 1, approves attempt 2.

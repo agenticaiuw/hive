@@ -68,38 +68,16 @@ export const LEARN_EXCLUSIONS = [
   { id: 'messages', title: 'Private messages' },
   { id: 'public_web', title: 'Public web' },
 ];
-export const LEARN_DEPTH_SUMMARY = {
-  thorough: 'Active apps, accounts, recent work, commitments, and top recurring defaults right now.',
-  exhaustive: 'Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts.',
-  total: 'Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history.',
-};
-
-export const KB_DOMAINS = [
-  { id: 'operating_style', title: 'Working Style & Guardrails' },
-  { id: 'commitments', title: 'Commitments & Schedules' },
-  { id: 'environment', title: 'Projects, Tools & Environment' },
-  { id: 'people_orgs', title: 'People & Organizations' },
-  { id: 'biography', title: 'Background & Life History' },
-  { id: 'habits_prefs', title: 'Habits, Places & Preferences' },
-  { id: 'contacts', title: 'People & Contacts' },
-  { id: 'playbooks', title: 'Site Playbooks' },
-  { id: 'vault', title: 'Saved Logins' },
-];
-const KB_CATS = new Set(['operating_style', 'commitments', 'environment', 'people_orgs', 'biography', 'habits_prefs']);
-
 export function factDomain(section, _key, category = '') {
   if (section === 'contacts') return 'contacts';
   if (section === 'playbooks') return 'playbooks';
   const cat = String(category || '').trim().toLowerCase();
-  return KB_CATS.has(cat) ? cat : 'habits_prefs';
+  return cat || 'general';
 }
 
-export function personalAuditCardHtml(open, excluded, focus, depth, esc, ai = {}) {
+export function personalAuditCardHtml(open, excluded, focus, esc, ai = {}) {
   if (!open) return '';
-  const d = ['thorough', 'exhaustive', 'total'].includes(depth) ? depth : 'thorough';
   const excl = new Set(Array.isArray(excluded) ? excluded : []);
-  const depths = [['thorough', 'Broad (~20 min)'], ['exhaustive', 'Thorough (~1–2 hr)'], ['total', 'Deep (~3–6 hr)']];
-  const dBtns = depths.map(([id, lbl]) => `<button type="button" class="rules-pill${d === id ? ' on' : ''}" onclick="setLearnDepth('${id}')">${esc(lbl)}</button>`).join('');
   const exBtns = LEARN_EXCLUSIONS.map(x => `<button type="button" class="rules-pill${excl.has(x.id) ? ' on' : ''}" onclick="toggleLearnExclude('${x.id}')" style="${excl.has(x.id) ? 'text-decoration:line-through;opacity:.85' : ''}">${esc(x.title)}</button>`).join('');
   const provs = (ai.providers || []).filter(p => p.signed_in);
   const pList = provs.length ? provs : (ai.providers || []);
@@ -116,8 +94,7 @@ export function personalAuditCardHtml(open, excluded, focus, depth, esc, ai = {}
       + `<select aria-label="Effort" onchange="setLearnAi('effort',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${effOpts}</select></div>`
     : '';
   const syncOn = ai.continuous !== false;
-  const goLbl = d === 'total' ? 'Start (~3–6 hr)' : d === 'exhaustive' ? 'Start (~1–2 hr)' : 'Start (~20 min)';
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div class="rules-pills" style="margin:0 0 8px">${dBtns}</div><p style="margin:0 0 10px;font-size:12.5px;color:var(--fg)">${esc(LEARN_DEPTH_SUMMARY[d])}</p><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">${esc(goLbl)}</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">Start indexing</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -283,10 +260,10 @@ export function normalizeMemoryFacts(mem) {
   return out;
 }
 
-export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnDepth, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
+export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
-  const topBar = `<div class="rules-bar">${tab !== 'kb_view' && tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('kb_view')">← Knowledge Base</button>` : ''}<button type="button" class="btn${tab === 'kb_view' ? ' primary' : ''}" onclick="setDataTab('kb_view')">Knowledge</button><button type="button" class="btn${tab === 'life_os' ? ' primary' : ''}" onclick="openLifeOS()">Life OS</button><button type="button" class="btn${tab === 'vault' ? ' primary' : ''}" onclick="setDataTab('vault')">Saved Logins (${creds.length})</button><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, learnDepth, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
+  const topBar = `<div class="rules-bar">${tab !== 'kb_view' && tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('kb_view')">← Knowledge Base</button>` : ''}<button type="button" class="btn${tab === 'kb_view' ? ' primary' : ''}" onclick="setDataTab('kb_view')">Knowledge</button><button type="button" class="btn${tab === 'life_os' ? ' primary' : ''}" onclick="openLifeOS()">Life OS</button><button type="button" class="btn${tab === 'vault' ? ' primary' : ''}" onclick="setDataTab('vault')">Saved Logins (${creds.length})</button><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
@@ -313,10 +290,12 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
       + (mo.length ? `<div class="label">Captured data matches<span class="count">${mo.length}</span></div><div class="rules-grid">${mo.map(objCard).join('')}</div>` : '')
       + (!mf.length && !mo.length ? '<div class="empty">No matching entries in your Knowledge Base.</div>' : '');
   }
+  const labelFor = id => id === 'vault' ? 'Saved Logins' : id.replace(/[_-]/g, ' ').replace(/^\w/, c => c.toUpperCase());
   if (tab === 'all') {
-    const domCards = KB_DOMAINS.map(d => {
-      const cnt = d.id === 'vault' ? creds.length : facts.filter(f => f.domain === d.id).length;
-      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab('${d.id}')"><div class="rule-card-top"><b>${esc(d.title)}</b><span class="count end">${cnt}</span></div></button>`;
+    const cats = [...new Set([...facts.map(f => f.domain), 'contacts', 'playbooks', 'vault'])];
+    const domCards = cats.map(id => {
+      const cnt = id === 'vault' ? creds.length : facts.filter(f => f.domain === id).length;
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify(id).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(labelFor(id))}</b><span class="count end">${cnt}</span></div></button>`;
     }).join('');
     const kindCards = (kinds || []).map(k => {
       const first = objects.find(o => o.kind === k.kind);
@@ -327,14 +306,13 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
       + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
       + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
-  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'core')}" style="width:100%;min-height:76vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
+  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;min-height:76vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
   if (tab === 'life_os') return topBar + `<iframe id="life-frame" class="dash ready" src="/api/life/view" style="width:100%;min-height:74vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
   if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
   if (tab.startsWith('obj:')) {
     const kind = tab.slice(4), list = objects.filter(o => o.kind === kind);
     return topBar + `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div>` + (list.length ? `<div class="rules-grid">${list.map(objCard).join('')}</div>` : '<div class="empty">No entries yet.</div>');
   }
-  const dom = KB_DOMAINS.find(d => d.id === tab);
   const rows = facts.filter(f => f.domain === tab || f.section === tab);
-  return topBar + `<div class="label">${esc(dom?.title || tab)}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
+  return topBar + `<div class="label">${esc(labelFor(tab))}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
 }

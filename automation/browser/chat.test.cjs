@@ -41,24 +41,21 @@ test('file selection, drop, paste and removal share an upload queue that survive
   } finally { global.document = priorDocument; global.FileReader = priorReader; }
 });
 
-test('Index My Life decouples algorithmic depth from opt-out exclusions with continuous sync and zero boilerplate subtitles', async () => {
-  const { LEARN_EXCLUSIONS, LEARN_DEPTH_SUMMARY, personalAuditCardHtml } = await load();
+test('Index My Life exposes opt-out exclusions, continuous sync, and clean single start action without depth tiers', async () => {
+  const { LEARN_EXCLUSIONS, personalAuditCardHtml } = await load();
   const esc = s => String(s || '');
   assert.equal(LEARN_EXCLUSIONS.length, 4);
-  const htmlBroad = personalAuditCardHtml(true, [], '', 'thorough', esc);
-  assert.ok(htmlBroad.includes('Index My Life') && htmlBroad.includes('Continuous sync: On') && htmlBroad.includes('Broad (~20 min)') && htmlBroad.includes('Thorough (~1–2 hr)') && htmlBroad.includes('Deep (~3–6 hr)'));
-  assert.ok(htmlBroad.includes(LEARN_DEPTH_SUMMARY.thorough) && !htmlBroad.includes('100×') && !htmlBroad.includes('Sensitive'));
-  const htmlDeep = personalAuditCardHtml(true, ['finances'], '', 'total', esc, { continuous: false });
-  assert.ok(htmlDeep.includes(LEARN_DEPTH_SUMMARY.total) && htmlDeep.includes('1-sentence delegation') && htmlDeep.includes('Continuous sync: Off') && htmlDeep.includes('Exclude:') && htmlDeep.includes('Start (~3–6 hr)'));
-  assert.ok(htmlDeep.includes('Focus or extra exclusions…'));
+  const htmlOn = personalAuditCardHtml(true, [], '', esc);
+  assert.ok(htmlOn.includes('Index My Life') && htmlOn.includes('Continuous sync: On') && htmlOn.includes('Start indexing') && !htmlOn.includes('Broad (~20 min)') && !htmlOn.includes('100×') && !htmlOn.includes('Sensitive'));
+  const htmlOff = personalAuditCardHtml(true, ['finances'], '', esc, { continuous: false });
+  assert.ok(htmlOff.includes('Continuous sync: Off') && htmlOff.includes('Exclude:') && htmlOff.includes('Focus or extra exclusions…'));
 });
 
-test('Knowledge Base renders 6 operational categories without boilerplate subtitles and trusts server categories', async () => {
-  const { KB_DOMAINS, factDomain, normalizeMemoryFacts, knowledgePageHtml } = await load();
-  assert.deepEqual(KB_DOMAINS.map(d => d.id), ['operating_style', 'commitments', 'environment', 'people_orgs', 'biography', 'habits_prefs', 'contacts', 'playbooks', 'vault']);
+test('Knowledge Base renders free-form server categories without closed allowlists or boilerplate subtitles', async () => {
+  const { factDomain, normalizeMemoryFacts, knowledgePageHtml } = await load();
   assert.equal(factDomain('facts', 'custom_key', 'commitments'), 'commitments');
-  assert.equal(factDomain('facts', 'hometown', 'biography'), 'biography');
-  assert.equal(factDomain('facts', 'unclassified_key'), 'habits_prefs');
+  assert.equal(factDomain('facts', 'custom_key', 'research_notes'), 'research_notes');
+  assert.equal(factDomain('facts', 'unclassified_key'), 'general');
   const mem = {
     profile: [
       { key: 'approval_policy', value: 'Ask before external sends', category: 'operating_style', exposures: 12, acks: 5, utility: 0.35 },
@@ -70,12 +67,12 @@ test('Knowledge Base renders 6 operational categories without boilerplate subtit
   const facts = normalizeMemoryFacts(mem);
   assert.equal(facts[0].domain, 'operating_style'); assert.equal(facts[0].acks, 5); assert.equal(facts[0].exposures, 12);
   const esc = s => String(s || '');
-  const htmlAll = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'all', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
-  assert.ok(htmlAll.includes('Working Style & Guardrails') && htmlAll.includes('Commitments & Schedules') && htmlAll.includes('Background & Life History'));
+  const htmlAll = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'all', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  assert.ok(htmlAll.includes('Operating style') && htmlAll.includes('Habits prefs') && htmlAll.includes('Saved Logins'));
   assert.ok(!htmlAll.includes('CoALA/Letta') && !htmlAll.includes('TTL-aware') && !htmlAll.includes('loaded JIT') && !htmlAll.includes('cold retrieval'));
-  const htmlOp = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'operating_style', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  const htmlOp = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'operating_style', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
   assert.ok(htmlOp.includes('5 acks · 12 shown'));
-  const htmlHabits = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'habits_prefs', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', learnDepth: 'thorough', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
+  const htmlHabits = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'habits_prefs', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
   assert.ok(htmlHabits.includes('4 shown') && !htmlHabits.includes('0 acks'));
   // Clickable bi-directional usage history + Ambient Manager Decision Inbox / Undo / Research Backing.
   const { usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml } = await load();
@@ -94,7 +91,7 @@ test('Knowledge Base renders 6 operational categories without boilerplate subtit
   assert.equal(isNeedsError({ status: 'needs', why: 'Owner choice', need: 'Pick Option 1 or 2' }), false);
   const rHtml = clarifyNeedsHtml({ id: 11, agent_role: 'worker', status: 'needs', needs_is_error: true, why: 'Quota limit reached' }, 'Quota limit reached', esc, [{ id: 'antigravity', label: 'Antigravity', default: true }]);
   assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));
-  const pHtml = personalAuditCardHtml(true, [], '', 'total', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] } }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'max' });
+  const pHtml = personalAuditCardHtml(true, [], '', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] } }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'max' });
   assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high') && !pHtml.includes('>Max<'));
   // Rules sorting, Slide-Over Usage Inspector with contrastive diffs, Chat Influence Disclosure, and Write-Only Schedule modal.
   const { sortRules, usageDrawerHtml, influenceMsgHtml, scheduleModalHtml } = await load();

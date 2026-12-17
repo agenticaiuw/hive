@@ -16,7 +16,7 @@ public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
     private bool _showLearn, _showAddLogin, _showManager, _managerBusy, _usageLoading;
-    private string _learnFocus = "", _learnDepth = "thorough", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
+    private string _learnFocus = "", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
     private JsonObject? _kbHealth;
     private readonly Dictionary<string, JsonArray> _usageCache = [];
     private async Task ToggleUsageAsync(string kind, int id) {
@@ -70,11 +70,6 @@ public sealed partial class MainWindow {
     private static readonly (string Id, string Title)[] LearnExclusions = [
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ];
-    private string LearnDepthSummary => _learnDepth switch {
-        "total" => "Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history.",
-        "exhaustive" => "Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts.",
-        _ => "Active apps, accounts, recent work, commitments, and top recurring defaults right now.",
-    };
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
             _creds.Clear();
@@ -86,7 +81,7 @@ public sealed partial class MainWindow {
         var excl = new JsonArray();
         foreach (var ex in _learnExclude.OrderBy(x => x, StringComparer.Ordinal)) excl.Add(ex);
         var syncOn = _kbHealth?["index_life"]?["enabled"]?.GetValue<bool>() ?? true;
-        var body = new JsonObject { ["title"] = "Index My Life", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["depth"] = _learnDepth, ["focus"] = _learnFocus.Trim(), ["continuous"] = syncOn } };
+        var body = new JsonObject { ["title"] = "Index My Life", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["mode"] = "full", ["focus"] = _learnFocus.Trim(), ["continuous"] = syncOn } };
         var prov = ActiveLearnProvider;
         if (prov.Length > 0) body["provider"] = prov;
         if (_learnEffort.Length > 0 && _learnEffort != "default") body["effort"] = _learnEffort;
@@ -752,17 +747,6 @@ public sealed partial class MainWindow {
                 _pageStack.Children.Add(CardBox(rows));
             }
         } else if (_page == "knowledge") {
-            var domains = new[] {
-                ("operating_style", "Working Style & Guardrails"),
-                ("commitments", "Commitments & Schedules"),
-                ("environment", "Projects, Tools & Environment"),
-                ("people_orgs", "People & Organizations"),
-                ("biography", "Background & Life History"),
-                ("habits_prefs", "Habits, Places & Preferences"),
-                ("contacts", "People & Contacts"),
-                ("playbooks", "Site Playbooks"),
-                ("vault", "Saved Logins"),
-            };
             var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
             AddDock(bar, Dock.Right, Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
             var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
@@ -780,15 +764,7 @@ public sealed partial class MainWindow {
                 syncBtn.Margin = new(0, 0, 8, 0);
                 AddChildren(hdrRight, syncBtn, Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
                 box.Children.Add(DockPair(hdrRight, Dock.Right, Lbl("Index My Life", Fg, 15, true)));
-                var drow = Row(0, 6, 0, 8);
-                foreach (var (did, dlbl) in new[] { ("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)") }) {
-                    var on = _learnDepth == did;
-                    var db = Plain(Lbl(dlbl, on ? Fg : Muted, 12, on), () => { _learnDepth = did; RenderPage(); return Task.CompletedTask; }, () => on, new(10, 5, 10, 5), 14);
-                    db.Margin = new(0, 0, 6, 0); drow.Children.Add(db);
-                }
-                box.Children.Add(drow);
-                box.Children.Add(new TextBlock { Text = LearnDepthSummary, Foreground = Fg, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 8) });
-                var exRow = new WrapPanel { Margin = new(0, 0, 0, 8) };
+                var exRow = new WrapPanel { Margin = new(0, 6, 0, 8) };
                 exRow.Children.Add(Lbl("Exclude:", Faint, 12, m: new(0, 4, 8, 0)));
                 foreach (var (exId, exTitle) in LearnExclusions) {
                     var off = _learnExclude.Contains(exId);
@@ -816,8 +792,7 @@ public sealed partial class MainWindow {
                 }
                 box.Children.Add(new TextBlock { Text = "Read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 10) });
                 var acts = Row(0, 0, 0, 0);
-                var goLbl = _learnDepth == "total" ? "Start (~3–6 hr)" : _learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)";
-                var start = Pill(goLbl, StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
+                var start = Pill("Start indexing", StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
                 AddChildren(acts, start, Pill("Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
                 box.Children.Add(acts);
                 _pageStack.Children.Add(CardBox(box));
@@ -830,7 +805,7 @@ public sealed partial class MainWindow {
                     var head = new DockPanel { Margin = new(0, 8, 0, 8) };
                     AddDock(head, Dock.Right, Pill(isLo ? "Open interactive Life OS" : "Open interactive Knowledge Base", () => { OpenAuthed(isLo ? "/api/life/view" : "/api/knowledge/view"); return Task.CompletedTask; }, primary: true));
                     head.Children.Add(Section(isLo ? "Life OS" : "Knowledge Base")); kbBody.Children.Add(head);
-                    kbBody.Children.Add(Lbl(isLo ? "Interactive Goal Graph, Prerequisite Knowledge Tree & Quizzes, and Weekly Calendar/Action Queue." : "Tiered Core vs Long-Tail Knowledge Base with inline editing, pinning, contact merging, and live Always-On Agents.", Muted, 13, m: new(4, 2, 0, 10)));
+                    kbBody.Children.Add(Lbl(isLo ? "Interactive Goal Graph, Prerequisite Knowledge Tree & Quizzes, and Weekly Calendar/Action Queue." : "Auto-ranked Knowledge Base with inline editing, pinning, contact merging, and live Always-On services.", Muted, 13, m: new(4, 2, 0, 10)));
                     if (!isLo) {
                         var vbtn = Pill($"Saved Logins ({_creds.Count})", () => { _dataTab = "vault"; RenderPage(); return Task.CompletedTask; });
                         kbBody.Children.Add(vbtn);

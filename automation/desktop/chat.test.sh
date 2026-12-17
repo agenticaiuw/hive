@@ -216,7 +216,7 @@ struct ChatTests {
         let fallbackFact = Fact(id: 4, section: "Facts", key: "misc", value: "tea", group: "", origin: .empty)
         let contactFact = Fact(id: 3, section: "Contacts", key: "Alex", value: "teammate", group: "Club", origin: .empty, category: "people_orgs", exposures: 3, acks: 1)
         precondition(opFact.domain == "operating_style" && opFact.acks == 4 && opFact.exposures == 12, "Fact must honor explicit operational category and utility counters")
-        precondition(bioFact.domain == "biography" && fallbackFact.domain == "habits_prefs" && contactFact.domain == "contacts", "Fact must trust server categories without keyword guessing and preserve Contacts section")
+        precondition(bioFact.domain == "biography" && fallbackFact.domain == "general" && contactFact.domain == "contacts", "Fact must trust server categories without closed allowlists and preserve Contacts section")
         let tIdle = MacControlIndicator.transition(wasActive: false, deadline: nil, now: 1000)
         precondition(!tIdle.active && !tIdle.showToast, "Never show 'You can use your Mac again' toast when Mac was never taken over")
         let tExpiredIdle = MacControlIndicator.transition(wasActive: false, deadline: 900, now: 1000)
@@ -237,5 +237,5 @@ struct ChatTests {
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift && ! grep -q 'setActivationPolicy(.accessory)' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must stay a .regular single-window app so macOS never opens Hive over fullscreen Spaces" >&2; exit 1; }
-grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Index My Life must use time estimates without 100x/10,000x or boilerplate KB subtitles" >&2; exit 1; }
+grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Start indexing' automation/desktop/mac/Pages.swift && ! grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Index My Life must use a single clean start action without depth tiers or boilerplate KB subtitles" >&2; exit 1; }
 "$testdir/chat-tests"

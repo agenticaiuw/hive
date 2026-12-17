@@ -321,14 +321,14 @@ extension IdeStore {
         auditPlan = nil
         Task { _ = await send(prompt, files: [], auditPlan: payload) }
     }
-    func startPersonalAudit(exclude: [String], depth: String, focus: String, continuous: Bool = true, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
+    func startPersonalAudit(exclude: [String], focus: String, continuous: Bool = true, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
         let p = (chosenProvider?.isEmpty == false ? chosenProvider : nil) ?? provider
         let m = chosenModel ?? (chosenProvider == nil ? activeModel : "")
         let e = chosenEffort ?? (chosenProvider == nil ? activeEffort : "")
         var body: [String: Any] = [
             "title": "Index My Life",
             "node": "mac",
-            "personal_audit": ["exclude": exclude, "depth": depth, "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines), "continuous": continuous],
+            "personal_audit": ["exclude": exclude, "mode": "full", "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines), "continuous": continuous],
         ]
         if !p.isEmpty { body["provider"] = p }
         if !m.isEmpty { body["model"] = m }

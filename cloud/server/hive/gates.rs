@@ -242,7 +242,7 @@ impl Hive {
         }
     }
 
-    fn verify_diff_tier2(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str) -> Result<(bool, String), String> {
+    fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str) -> Result<(bool, String), String> {
         if self.is_stub() { return Ok((true, "stub".into())); }
         let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
         let mut diff = Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", ref_arg]).output().ok()
@@ -309,17 +309,17 @@ impl Hive {
                 }
             }
         }
-        let (mut diff_stat, mut risk_tier) = (String::new(), 0u8);
+        let (mut diff_stat, mut needs_review) = (String::new(), false);
         if is_git {
             if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, 0, "") { return Err(("anti-bloat guard", report)); }
-            let (tier, stat, tier_files) = hive_protocol::rules::diff_risk_tier_from(&cwd_str, base_ref);
-            diff_stat = stat; risk_tier = tier;
-            let only_human_specs = is_external && tier_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
-            if tier == 2 && !only_human_specs && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done) {
-                match self.verify_diff_tier2(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
+            let (review, stat, review_files) = hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref);
+            diff_stat = stat; needs_review = review;
+            let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
+            if needs_review && !only_human_specs && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done) {
+                match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
                     Ok((true, _)) => { self.evidence.lock().unwrap().entry(agent).or_default().verifier_done = true; self.log(agent, task, 0, "check", "pass: verifier"); }
-                    Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("tier-2 verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
-                    Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("tier-2 verifier unavailable", format!("Independent Tier-2 verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
+                    Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
+                    Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
                 }
             }
         }
@@ -337,7 +337,7 @@ impl Hive {
             crate::memory::record_acks(&self.db, &cited_mems, true);
             self.log(agent, task, 0, "cite", &format!("Acknowledged memory: {}", cited_mems.iter().map(|id| format!("[M{id}]")).collect::<Vec<_>>().join(", ")));
         }
-        if (!diff_files.is_empty() || edited) && cited_rules.is_empty() && risk_tier == 2 {
+        if (!diff_files.is_empty() || edited) && cited_rules.is_empty() && needs_review {
             let ctx_rows = self.db.all("select text from log where task_id=? and who='context' order by id desc limit 10", args!(task));
             let active_ids: std::collections::HashSet<i64> = if ctx_rows.is_empty() { Default::default() } else { self.db.all("select id from rules where active=1", &[]).into_iter().filter_map(|r| r["id"].as_i64()).collect() };
             let mut injected: Vec<i64> = ctx_rows.into_iter().filter_map(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok())
@@ -345,7 +345,7 @@ impl Hive {
                 .filter(|id| *id > 0 && active_ids.contains(id)).collect();
             injected.sort_unstable(); injected.dedup();
             if !injected.is_empty() {
-                self.log(agent, task, 0, "cite", &format!("warn: Tier-2 diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
+                self.log(agent, task, 0, "cite", &format!("warn: sensitive diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
             }
         }
         let view_missing = s(&task_row["view_html"]).trim().is_empty();
@@ -383,33 +383,7 @@ impl Hive {
         self.fallback_provider(cur_id)
     }
 
-    pub(super) fn personal_audit_depth_gap(&self, agent: i64, task: i64) -> Option<(usize, usize, String)> {
-        if self.is_stub() { return None; }
-        let row = self.db.get("select request_id, at from tasks where id=?", args!(task))?;
-        let rid = row["request_id"].as_i64().unwrap_or(0);
-        let ctx: Value = self.db.get("select context from requests where id=?", args!(rid))
-            .and_then(|r| serde_json::from_str(&s(&r["context"])).ok())
-            .unwrap_or(Value::Null);
-        let depth = s(&ctx["personal_audit_depth"]);
-        if depth.trim().is_empty() || ctx["personal_audit_stop"] == true { return None; }
-        let waves_done = self.db.get("select count(*) as n from log where task_id=? and who='gate' and text like 'audit depth wave%'", args!(task))
-            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let log_actions = self.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','subagent')", args!(task))
-            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let call_actions = self.db.get("select count(*) as n from calls where agent_id=? or agent_id in (select id from agents where task_id=?)", args!(agent, task))
-            .and_then(|r| r["n"].as_i64()).unwrap_or(0).max(0) as usize;
-        let excluded: Vec<String> = ctx["personal_audit_exclude"].as_array().into_iter().flatten()
-            .filter_map(|v| v.as_str().map(str::to_string)).collect();
-        hive_protocol::rules::eval_personal_audit_depth_gap(&depth, waves_done, log_actions + call_actions, &excluded)
-    }
-
-    fn goal_nudge_cap(&self, task: i64) -> usize {
-        let rid = self.db.get("select request_id from tasks where id=?", args!(task)).and_then(|r| r["request_id"].as_i64()).unwrap_or(0);
-        let depth = self.db.get("select context from requests where id=?", args!(rid))
-            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
-            .map(|c| s(&c["personal_audit_depth"])).unwrap_or_default();
-        if depth.trim().is_empty() { 12 } else { hive_protocol::rules::personal_audit_depth_targets(&depth).3 }
-    }
+    fn goal_nudge_cap(&self, _task: i64) -> usize { 12 }
 
     pub(super) fn is_goal_task(&self, task: i64) -> bool {
         let Some(row) = self.db.get("select request_id, title, quote from tasks where id=?", args!(task)) else { return false };
@@ -476,14 +450,9 @@ impl Hive {
                 }
             }
             (Some(e), Some(Ok(diff_stat))) => {
-                if let Some((wave, min_waves, directive)) = self.personal_audit_depth_gap(agent, task) {
-                    self.log(agent, task, 0, "gate", &format!("audit depth wave {wave}/{min_waves}"));
-                    self.spawn_turn(agent, directive);
-                } else {
-                    if !diff_stat.is_empty() { self.log(agent, task, 0, "diff", &diff_stat); }
-                    self.nudges.lock().unwrap().remove(&agent);
-                    let _ = self.finish(agent, task, &e);
-                }
+                if !diff_stat.is_empty() { self.log(agent, task, 0, "diff", &diff_stat); }
+                self.nudges.lock().unwrap().remove(&agent);
+                let _ = self.finish(agent, task, &e);
             }
             (Some(e), None) if self.finish(agent, task, &e) => {}
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {

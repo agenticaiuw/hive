@@ -295,12 +295,11 @@ struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen:
 struct Fact: Identifiable, Equatable {
     let id: Int; var memId = 0; let section, key, value, group: String; let origin: DataOrigin
     var category = ""; var exposures = 0; var acks = 0
-    static let categories: Set<String> = ["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"]
     var domain: String {
         if section == "Contacts" { return "contacts" }
         if section == "Playbooks" { return "playbooks" }
         let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return Self.categories.contains(c) ? c : "habits_prefs"
+        return c.isEmpty ? "general" : c
     }
 }
 struct UsageEvent: Identifiable, Equatable {

@@ -950,9 +950,9 @@ pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
     files
 }
 
-pub fn diff_risk_tier_from(folder: &str, base_ref: &str) -> (u8, String, Vec<String>) {
+pub fn diff_needs_review_from(folder: &str, base_ref: &str) -> (bool, String, Vec<String>) {
     let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
-    let Ok(o) = Command::new("git").args(["-C", folder, "diff", ref_arg, "--numstat"]).output() else { return (0, String::new(), vec![]); };
+    let Ok(o) = Command::new("git").args(["-C", folder, "diff", ref_arg, "--numstat"]).output() else { return (false, String::new(), vec![]); };
     let (mut added, mut deleted, mut files, mut sensitive) = (0usize, 0usize, Vec::new(), false);
     let is_sens = |f: &str| {
         let low = f.to_ascii_lowercase();
@@ -976,10 +976,9 @@ pub fn diff_risk_tier_from(folder: &str, base_ref: &str) -> (u8, String, Vec<Str
             files.push(f.to_string());
         }
     }
-    if files.is_empty() { return (0, String::new(), files); }
+    if files.is_empty() { return (false, String::new(), files); }
     let stat = format!("+{} -{} across {} file{}", added, deleted, files.len(), if files.len() == 1 { "" } else { "s" });
-    let tier = if sensitive || (added + deleted > 250 && files.len() >= 5) { 2 } else if added + deleted <= 80 && files.len() <= 3 && files.iter().all(|f| f.ends_with(".md") || f.ends_with(".txt")) { 0 } else { 1 };
-    (tier, stat, files)
+    (sensitive || (added + deleted > 250 && files.len() >= 5), stat, files)
 }
 
 #[cfg(test)]
@@ -1256,26 +1255,20 @@ mod tests {
         assert_eq!(plan["steps"].as_array().map(Vec::len), Some(6));
         let p = audit_session_prompt(&plan);
         assert!(p.contains("Correctness, Access-Control & Implicit-Invariant Reviewer") && p.contains("PROP_SEED") && p.contains("Hot-Path Performance") && p.contains("Subsystems to cover: src") && p.contains("NEVER run `git push`"));
-        let pa = personal_audit_plan_for("total");
+        let pa = personal_audit_plan_for("full");
         let pap = personal_audit_prompt(&pa);
-        assert!(pap.contains("Index My Life") && pap.contains("action_default") && pap.contains("1-Sentence Delegation") && pap.contains("save_playbook") && pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("Background-First") && pap.contains("mac_take_over") && pap.contains("spawn_subagent") && pap.contains("NEVER invent ad-hoc object kinds") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Deep (~3–6 hr)") && pap.contains("Adversarial Blind-Spot") && pap.contains("STRICT REDACTION") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Index My Life"));
-        let pa_delta = json!({"depth": "delta", "since_ms": 1700000000000i64, "focus": "dining: missing usual order"});
-        let pap_delta = personal_audit_prompt(&pa_delta);
-        assert!(pap_delta.contains("Delta (~5 min)") && pap_delta.contains("1700000000000ms") && pap_delta.contains("dining: missing usual order") && eval_personal_audit_depth_gap("delta", 0, 20, &[]).is_none());
+        assert!(pap.contains("Index My Life") && pap.contains("action_default") && pap.contains("1-Sentence Delegation") && pap.contains("save_playbook") && pap.contains("type_password(kind=\"list\")") && pap.contains("NEVER limit yourself to a preset checklist") && pap.contains("Background-First") && pap.contains("mac_take_over") && pap.contains("spawn_subagent") && pap.contains("NEVER invent ad-hoc object kinds") && pap.contains("STRICTLY READ-ONLY") && pap.contains("Full index") && pap.contains("STRICT REDACTION") && !pap.contains("Layer 1") && !pap.contains("10,000x") && render_personal_audit_workspace_html(&pa).contains("Index My Life"));
+        let pa_sync = json!({"mode": "sync", "since_ms": 1700000000000i64, "focus": "dining: missing usual order"});
+        let pap_sync = personal_audit_prompt(&pa_sync);
+        assert!(pap_sync.contains("Incremental sync") && pap_sync.contains("1700000000000ms") && pap_sync.contains("dining: missing usual order"));
         assert_eq!(extract_memory_citations("Used [M14] and [m3] ([M14])"), vec![14, 3]);
-        let pa_excl = json!({"depth": "total", "exclude": ["photos", "public_web"]});
+        let pa_excl = json!({"mode": "full", "exclude": ["photos", "public_web"]});
         let pap_excl = personal_audit_prompt(&pa_excl);
         assert!(pap_excl.contains("EXPLICIT OWNER EXCLUSIONS") && pap_excl.contains("photos, public_web") && pap_excl.contains("do NOT run open-web OSINT"));
-        let pa_broad = personal_audit_plan_for("thorough");
-        let pap_broad = personal_audit_prompt(&pa_broad);
-        assert!(pap_broad.contains("Broad (~20 min)") && !pap_broad.contains("EXPLICIT OWNER EXCLUSIONS"));
-        assert_eq!(personal_audit_depth_id("quick"), "thorough");
-        assert_eq!(personal_audit_depth_id("standard"), "thorough");
-        assert_eq!(personal_audit_depth_id("deep"), "total");
-        assert_eq!(personal_audit_depth_id("incremental"), "delta");
-        assert!(eval_personal_audit_depth_gap("total", 0, 20, &["photos".into()]).is_some());
-        assert!(eval_personal_audit_depth_gap("total", 7, 350, &[]).is_none());
-        assert!(eval_personal_audit_depth_gap("thorough", 1, 60, &[]).is_none());
+        assert_eq!(personal_audit_mode("delta"), "sync");
+        assert_eq!(personal_audit_mode("incremental"), "sync");
+        assert_eq!(personal_audit_mode("deep"), "full");
+        assert_eq!(personal_audit_mode(""), "full");
         let projs = vec![("hive".into(), "/Users/you/hive".into()), ("omni_codec".into(), "/Users/you/omni_codec".into())];
         let aliases = vec![("/Users/you/image_compression".into(), "/Users/you/omni_codec".into())];
         assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/you/hive");

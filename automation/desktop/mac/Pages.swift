@@ -624,7 +624,6 @@ struct KnowledgePage: View {
     init(s: IdeStore) { self.s = s; _category = State(initialValue: s.searchResult.isEmpty ? nil : s.searchResult) }
     @State private var confirmCred: String? = nil
     @State private var showLearn = false
-    @State private var learnDepth = "thorough"
     @State private var learnFocus = ""
     @State private var learnExclude: Set<String> = []
     @State private var learnProvider = ""
@@ -642,13 +641,6 @@ struct KnowledgePage: View {
     private static let learnExclusions: [(id: String, title: String)] = [
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ]
-    private var learnDepthSummary: String {
-        switch learnDepth {
-        case "total": return "Recursive multi-hop indexing of recurring defaults, executable playbooks, habits, and 1-sentence delegation simulation across your full history."
-        case "exhaustive": return "Multi-year cross-source indexing of recurring choices, workflows, contacts, and operational defaults across devices and accounts."
-        default: return "Active apps, accounts, recent work, commitments, and top recurring defaults right now."
-        }
-    }
     @State private var showAddLogin = false
     @State private var lifeLoading = false
     @State private var credQuery = ""
@@ -661,7 +653,7 @@ struct KnowledgePage: View {
     var body: some View {
         PageColumn(maxWidth: 1080) {
             HStack(spacing: 8) {
-                Button("Knowledge") { s.kbViewTab = "core"; category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
+                Button("Knowledge") { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
                 Button("Life OS") { category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
                 Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
                 Spacer()
@@ -685,15 +677,6 @@ struct KnowledgePage: View {
                             Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
                         HStack(spacing: 6) {
-                            ForEach([("thorough", "Broad (~20 min)"), ("exhaustive", "Thorough (~1–2 hr)"), ("total", "Deep (~3–6 hr)")], id: \.0) { id, lbl in
-                                Button { learnDepth = id } label: {
-                                    Text(lbl).font(inter(12, learnDepth == id ? .semibold : .medium)).foregroundStyle(learnDepth == id ? Ink.onHoney : Ink.muted)
-                                        .padding(.horizontal, 10).frame(height: 26).background(learnDepth == id ? Ink.honey : Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(learnDepth == id ? Ink.honey : Ink.line))
-                                }.buttonStyle(HandPlain())
-                            }
-                        }
-                        Text(learnDepthSummary).font(inter(12.5)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 6) {
                             Text("Exclude:").font(inter(12)).foregroundStyle(Ink.faint)
                             ForEach(Self.learnExclusions, id: \.id) { ex in
                                 let off = learnExclude.contains(ex.id)
@@ -712,14 +695,13 @@ struct KnowledgePage: View {
                         Text("Read-only. Account numbers, card numbers, and secrets are never stored.")
                             .font(inter(11.5)).foregroundStyle(Ink.muted)
                         HStack(spacing: 8) {
-                            let goLabel = learnDepth == "total" ? "Start (~3–6 hr)" : (learnDepth == "exhaustive" ? "Start (~1–2 hr)" : "Start (~20 min)")
                             let pInfo = s.providers.first { $0.id == activeLearnProvider }
                             let mList = s.models[activeLearnProvider] ?? (activeLearnModel.isEmpty ? [] : [activeLearnModel])
                             let effList = s.efforts(for: activeLearnProvider, model: activeLearnModel)
                             let curEff = effList.contains(learnEffort) ? learnEffort : (effList.last ?? learnEffort)
-                            Button(goLabel) {
+                            Button("Start indexing") {
                                 showLearn = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), depth: learnDepth, focus: f, continuous: syncOn, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
+                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), focus: f, continuous: syncOn, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
                             }.buttonStyle(Pill(primary: true))
                             Menu {
                                 Picker("AI", selection: Binding(get: { activeLearnProvider }, set: { v in learnProvider = v; learnModel = "" })) {

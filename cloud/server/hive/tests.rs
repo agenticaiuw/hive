@@ -301,8 +301,8 @@ fn completion_gate_enforces_verify_commands_outcome_and_circuit_breaker() {
 }
 
 #[test]
-fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2() {
-    let root = std::env::temp_dir().join(format!("hive-tier2-{}", std::process::id()));
+fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_sensitive_diffs() {
+    let root = std::env::temp_dir().join(format!("hive-review-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
     let db_path = root.join("nested/fresh/hive.db");
     let db = Db::open(&db_path.to_string_lossy());
@@ -327,7 +327,7 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "working");
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='gate' order by id desc limit 1", &[]).unwrap()["text"]), "protected path modified");
 
-    // Revert SPECS.md, modify db.rs (tier-2 sensitive path), verify Tier-2 check + diff_stat + provenance warning + citation log.
+    // Revert SPECS.md, modify auth.rs (sensitive path), verify independent check + diff_stat + provenance warning + citation log.
     let r_db = ops::add_rule(&hive, "Keep DB migrations safe", "safe migrations", "").unwrap();
     ops::record_context_inject(&hive, 1, 1, "task_start", &[r_db], "db rule");
     git(&["checkout", "--", "SPECS.md"]);
@@ -337,7 +337,7 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_tier2()
     assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "done");
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='check' order by id desc limit 1", &[]).unwrap()["text"]), "pass: verifier");
     assert!(s(&hive.db.get("select text from log where task_id=1 and who='diff' order by id desc limit 1", &[]).unwrap()["text"]).contains("across 1 file"));
-    assert!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]).contains("warn: Tier-2 diff cited no [R<id>]"));
+    assert!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]).contains("warn: sensitive diff cited no [R<id>]"));
     // Explicit [R<id>] citation in outcome logs cited provenance cleanly.
     hive.db.run("update tasks set status='working' where id=1", &[]);
     hive.db.run("update agents set status='working' where id=1", &[]);
@@ -410,7 +410,7 @@ fn worker_status_does_not_repeat_a_long_task_brief() {
 }
 
 #[test]
-fn three_tier_memory_and_card_confirmation_gate() {
+fn encrypted_vault_secret_guards_and_card_confirmation_gate() {
     let hive = mk(Some(std::env::temp_dir()));
     hive.tool_inner("memory", &json!({"action":"save_profile","key":"school","value":"UW Madison"}), 1, 0).unwrap();
     hive.tool_inner("memory", &json!({"action":"save_playbook","host":"canvas.wisc.edu","title":"Grades","steps":"Open /grades","selectors":"table.grades"}), 1, 0).unwrap();
@@ -745,16 +745,16 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let hive = mk(None);
     let schema = planner::plan_schema(&["vm".into(), "mac".into()]);
     let props = &schema["properties"]["tasks"]["items"]["properties"];
-    assert!(props["provider"].is_object() && props["model"].is_object() && props["effort"].is_object());
-    let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-opus-5-5","effort":"high"}));
+    assert!(props["provider"].is_object() && props["model"].is_object() && props["effort"].is_object() && props["level"].is_null());
+    let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-sonnet-5-5","effort":"high"}));
     let row = hive.db.get("select provider, model, effort, status from tasks where id=?", args!(old)).unwrap();
-    assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-opus-5-5".into(), "high".into()));
-    let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6-astra","replaces":old}));
+    assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-sonnet-5-5".into(), "high".into()));
+    let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6.1-sol","replaces":old}));
     let old_after = hive.db.get("select status, outcome from tasks where id=?", args!(old)).unwrap();
     let new_row = hive.db.get("select provider, model from tasks where id=?", args!(newer)).unwrap();
     assert_eq!(s(&old_after["status"]), "done");
     assert!(s(&old_after["outcome"]).contains(&format!("Superseded by task #{newer}")));
-    assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6-astra".into()));
+    assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6.1-sol".into()));
     // External CLI auto-resume builds safe args for claude/codex and rejects non-CLI or flag-injection IDs.
     assert_eq!(Hive::cli_resume_args("claude:abc-123", "ping"), Some(("claude", vec!["--resume".into(), "abc-123".into(), "-p".into(), "ping".into()])));
     assert_eq!(Hive::cli_resume_args("codex:xyz_9", "go"), Some(("codex", vec!["exec".into(), "resume".into(), "xyz_9".into(), "go".into()])));
@@ -853,25 +853,25 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
     }
-    let pa = hive.start_direct_session(&json!({"personal_audit": {"depth": "total", "focus": "focus on research & classes"}})).unwrap();
+    let pa = hive.start_direct_session(&json!({"personal_audit": {"mode": "full", "focus": "focus on research & classes"}})).unwrap();
     let parow = hive.db.get("select nodes, quote, effort, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
     let panodes = s(&parow["nodes"]);
     assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("Index My Life") && s(&parow["quote"]).contains("Deep (~3–6 hr)") && !s(&parow["quote"]).contains("10,000x") && s(&parow["quote"]).contains("NEVER limit yourself to a preset checklist") && s(&parow["quote"]).contains("action_default") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
-    assert!(s(&parow["view_html"]).contains("Deep (~3–6 hr)") && s(&parow["view_html"]).contains("1-sentence critic") && parow["view_rev"].as_i64() == Some(1));
-    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "all Index My Life depths must run in /goal mode");
-    let pa_broad = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
-    assert!(hive.is_goal_task(pa_broad["id"].as_i64().unwrap()), "Broad depth must also run in /goal mode");
-    // Continuous Loop 2: blocked while an Index My Life session is active, and runs a delta sweep once idle + gap/interval due.
+    assert!(s(&parow["quote"]).contains("Index My Life") && s(&parow["quote"]).contains("Full index") && !s(&parow["quote"]).contains("Layer 1") && s(&parow["quote"]).contains("NEVER limit yourself to a preset checklist") && s(&parow["quote"]).contains("action_default") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
+    assert!(s(&parow["view_html"]).contains("Full index") && s(&parow["view_html"]).contains("1-sentence delegation") && parow["view_rev"].as_i64() == Some(1));
+    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "Index My Life must run in /goal mode");
+    let pa_legacy = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
+    assert!(hive.is_goal_task(pa_legacy["id"].as_i64().unwrap()), "legacy depth param must still map cleanly");
+    // Continuous sync: blocked while an Index My Life session is active, and runs an incremental sync once idle + gap/interval due.
     assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
     hive.drop_task(pa["id"].as_i64().unwrap());
-    hive.drop_task(pa_broad["id"].as_i64().unwrap());
+    hive.drop_task(pa_legacy["id"].as_i64().unwrap());
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 5 * 60_000})).unwrap();
     assert!(hive.maybe_run_continuous_index().is_none(), "must respect 20m anti-spam cooldown");
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 60_000})).unwrap();
     crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
-    let delta_tid = hive.maybe_run_continuous_index().expect("gap/fresh activity past 20m cooldown must spawn delta sync");
-    assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Delta (~5 min)"));
+    let delta_tid = hive.maybe_run_continuous_index().expect("gap/fresh activity past 20m cooldown must spawn incremental sync");
+    assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Incremental sync"));
     hive.db.run("update tasks set status='done' where id=?", args!(delta_tid));
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();
     hive.db.run("update nodes set seen=0", &[]);

@@ -77,12 +77,6 @@ pub struct Hive {
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
 }
 
-pub const LEVELS: [(&str, &str, &str); 4] = [
-    ("easy", "gpt-6-luna", "low"),
-    ("normal", "gpt-6.1-terra", "low"),
-    ("hard", "gpt-6.1-sol", "medium"),
-    ("hardest", "gpt-6-astra", "high"),
-];
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
 pub fn strip_effort_suffix(model: &str) -> &str {
     ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none"]
@@ -173,14 +167,12 @@ pub fn parse_codex_model_efforts(json_text: &str) -> HashMap<String, Vec<String>
 }
 
 fn static_raw_models(provider: &str) -> Vec<String> {
-    let mut out = Vec::new();
     match provider {
-        "codex" => { for (_, m, _) in LEVELS { push_unique(&mut out, m); } }
-        "claude" => { for (_, m, _) in CLAUDE_LEVELS { push_unique(&mut out, m); } }
-        "antigravity" => { for (_, m, _) in AGY_LEVELS { push_unique(&mut out, m); } }
-        _ => {}
+        "codex" => vec![PLANNER_MODEL.0.into()],
+        "claude" => vec![CLAUDE_PLANNER.0.into()],
+        "antigravity" => vec![AGY_PLANNER.0.into()],
+        _ => vec![],
     }
-    out
 }
 
 pub(super) fn display_models(provider: &str, raw: &[String]) -> Vec<String> {
@@ -269,19 +261,7 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
     Ok((raw_m.unwrap_or(default.0).into(), effort))
 }
 
-pub const CLAUDE_LEVELS: [(&str, &str, &str); 4] = [
-    ("easy", "claude-haiku-5-5", "low"),
-    ("normal", "claude-sonnet-5-5", "medium"),
-    ("hard", "claude-opus-5-5", "high"),
-    ("hardest", "claude-opus-5-5", "xhigh"),
-];
 pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
-pub const AGY_LEVELS: [(&str, &str, &str); 4] = [
-    ("easy", "gemini-4-carbon-low", "low"),
-    ("normal", "gemini-4-neon-medium", "medium"),
-    ("hard", "gemini-4-neon-high", "high"),
-    ("hardest", "gemini-4-neon-xhigh", "xhigh"),
-];
 pub(crate) const AGY_PLANNER: (&str, &str) = ("gemini-4-neon-medium", "medium");
 pub(super) const CLAUDE_AGENT: &str = "claude-agent";
 pub(super) const AGY_AGENT: &str = "agy";
@@ -500,14 +480,12 @@ impl Hive {
             Engine::Codex { .. } => "codex",
         }
     }
-    pub fn model_for_engine(e: &Engine, level: &str) -> (&'static str, &'static str) {
-        let t = match e {
-            Engine::Claude { .. } => &CLAUDE_LEVELS,
-            Engine::Antigravity { .. } => &AGY_LEVELS,
-            Engine::Codex { .. } => &LEVELS,
-        };
-        let (_, m, eff) = t.iter().find(|l| l.0 == level).copied().unwrap_or(t[1]);
-        (m, eff)
+    pub fn default_for_engine(e: &Engine) -> (&'static str, &'static str) {
+        match e {
+            Engine::Claude { .. } => CLAUDE_PLANNER,
+            Engine::Antigravity { .. } => AGY_PLANNER,
+            Engine::Codex { .. } => PLANNER_MODEL,
+        }
     }
     pub(super) fn mk_engine(state: &Path, id: &str, bin: &Path) -> Engine {
         let (cmd, env) = (bin.to_string_lossy().into(), crate::setup::engine_env(state, id));
@@ -517,8 +495,8 @@ impl Hive {
             _ => Engine::Codex { cmd, env },
         }
     }
-    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str, level: &str) -> (String, String) {
-        let (def_m, def_e) = Self::model_for_engine(eng, level);
+    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> (String, String) {
+        let (def_m, def_e) = Self::default_for_engine(eng);
         let mut effort = normalize_effort(eng, raw_effort, def_e);
         let (prov, raw) = (Self::engine_id(eng), raw_model.trim());
         let base = if raw.is_empty() { strip_effort_suffix(def_m) } else { strip_effort_suffix(raw) };

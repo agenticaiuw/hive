@@ -157,15 +157,19 @@ fn index_row(db: &Db, tier: &str, ref_id: &str, key_or_host: &str, body: &str) {
     );
 }
 
-pub const KB_CATEGORIES: &[&str] = &["operating_style", "commitments", "environment", "people_orgs", "biography", "habits_prefs"];
+const DEFAULT_STABILITY_DAYS: f64 = 45.0;
 
-/// Validate an operational memory category (never guess via hardcoded keyword tables).
-pub fn classify_category(_key: &str, _value: &str, explicit: &str) -> &'static str {
-    let ex = explicit.trim().to_ascii_lowercase();
-    KB_CATEGORIES.iter().copied().find(|&c| c == ex).unwrap_or("habits_prefs")
+/// Normalize a free-form memory category tag without forcing closed allowlists.
+pub fn normalize_category(explicit: &str) -> String {
+    let clean: String = explicit
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() { "general".into() } else { trimmed.chars().take(40).collect() }
 }
-
-fn default_stability(cat: &str) -> f64 { match cat { "operating_style" | "biography" | "people_orgs" => 120.0, "commitments" => 14.0, "environment" => 60.0, _ => 45.0 } }
 
 /// ACT-R base-level activation + Ebbinghaus retrievability + Beta-smoothed utility (active acks only).
 pub fn utility_metrics(acks: i64, exposures: i64, helpful: i64, fails: i64, last_ack: i64, updated: i64, ack_ts: &[i64], stability: f64, now_ms: i64) -> (f64, f64, f64, f64) {
@@ -193,7 +197,7 @@ fn add_telemetry(mut v: Value, r: &Value, m: &Value, cat: &str) -> Value {
     let (exp, acks, uses, fails) = (r["exposures"].as_i64().unwrap_or(0), r["acks"].as_i64().unwrap_or(0), r["uses"].as_i64().unwrap_or(0), r["fails"].as_i64().unwrap_or(0));
     let (last_ack, upd, arch) = (r["last_ack"].as_i64().unwrap_or(0), r["updated"].as_i64().unwrap_or(0), r["archived_at"].as_i64().unwrap_or(0));
     let ts: Vec<i64> = m["_ack_ts"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-    let (u, _, _, reb) = utility_metrics(acks, exp, uses.max(acks), fails, last_ack, upd, &ts, m["_stability_s"].as_f64().unwrap_or_else(|| default_stability(cat)), now());
+    let (u, _, _, reb) = utility_metrics(acks, exp, uses.max(acks), fails, last_ack, upd, &ts, m["_stability_s"].as_f64().unwrap_or(DEFAULT_STABILITY_DAYS), now());
     if let Some(o) = v.as_object_mut() {
         for (k, val) in [("category", json!(cat)), ("exposures", json!(exp)), ("acks", json!(acks)), ("uses", json!(uses)), ("fails", json!(fails)), ("utility", json!(u)), ("retrievability", json!(reb)), ("last_exposed", json!(r["last_exposed"].as_i64().unwrap_or(0))), ("last_ack", json!(last_ack)), ("archived_at", json!(arch)), ("superseded_by", json!(r["superseded_by"].as_i64().unwrap_or(0))), ("status", json!(if arch > 0 { "archived" } else { "active" }))] { o.insert(k.into(), val); }
     }
@@ -201,8 +205,8 @@ fn add_telemetry(mut v: Value, r: &Value, m: &Value, cat: &str) -> Value {
 }
 fn profile_json(r: &Value) -> Value {
     let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
-    let cat = classify_category(&s(&r["key"]), &s(&r["value"]), m["category"].as_str().unwrap_or(""));
-    add_telemetry(json!({"id":r["id"],"key":r["key"],"value":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, cat)
+    let cat = normalize_category(m["category"].as_str().unwrap_or(""));
+    add_telemetry(json!({"id":r["id"],"key":r["key"],"value":r["value"],"updated":upd,"origin":origin_from_meta(&m, upd)}), r, &m, &cat)
 }
 fn contact_json(r: &Value) -> Value {
     let (m, upd) = (meta_obj(r), r["updated"].as_i64().unwrap_or(0));
@@ -279,9 +283,9 @@ pub fn backfill_origins(db: &Db) -> Value {
         let mut m = meta_obj(r);
         let (cur, key, title, val, upd) = (&m["_origin"].clone(), s(&r["key"]), s(&r["title"]), s(&r["value"]), r["updated"].as_i64().unwrap_or(0));
         let mut dirty = false;
-        if s(&r["tier"]) == "profile" && !KB_CATEGORIES.contains(&m["category"].as_str().unwrap_or("")) {
+        if s(&r["tier"]) == "profile" && m["category"].as_str().unwrap_or("").trim().is_empty() {
             if !m.is_object() { m = json!({}); }
-            m["category"] = json!(classify_category(&key, &val, m["category"].as_str().unwrap_or("")));
+            m["category"] = json!("general");
             dirty = true;
         }
         if !(cur["task_id"].as_i64().unwrap_or(0) > 0 && (!s(&cur["source"]).is_empty() || !s(&cur["session_title"]).is_empty())) {
@@ -412,12 +416,12 @@ pub fn save_profile_with_origin(db: &Db, key: &str, value: &str, a: &Value) -> R
     if let Some(row) = db.get("select id, meta from memory where tier='profile' and key=?", args!(k)) {
         let mut m = meta_obj(&row);
         if !m.is_object() { m = json!({}); }
-        m["category"] = json!(classify_category(k, v, if ex_cat.is_empty() { m["category"].as_str().unwrap_or("") } else { &ex_cat }));
+        m["category"] = json!(normalize_category(if ex_cat.is_empty() { m["category"].as_str().unwrap_or("") } else { &ex_cat }));
         if let Some(vu) = a["valid_until"].as_i64().filter(|&x| x > 0) { m["valid_until"] = json!(vu); }
         m["_origin"] = build_origin(db, a, &m["_origin"], v);
         db.run("update memory set value=?, meta=?, archived_at=0, superseded_by=0, updated=? where id=?", args!(v, m.to_string(), now(), row["id"].clone()));
     } else {
-        let mut m = json!({"category": classify_category(k, v, &ex_cat), "_origin": build_origin(db, a, &Value::Null, v)});
+        let mut m = json!({"category": normalize_category(&ex_cat), "_origin": build_origin(db, a, &Value::Null, v)});
         if let Some(vu) = a["valid_until"].as_i64().filter(|&x| x > 0) { m["valid_until"] = json!(vu); }
         db.run("insert into memory(tier, key, value, meta, updated) values('profile',?,?,?,?)", args!(k, v, m.to_string(), now()));
     }
@@ -436,13 +440,12 @@ pub fn record_acks(db: &Db, ids: &[i64], helpful: bool) -> usize {
         let Some(row) = (id > 0).then(|| db.get("select id, key, value, meta from memory where id=?", args!(id))).flatten() else { continue };
         let mut m = meta_obj(&row);
         if !m.is_object() { m = json!({}); }
-        let cat = classify_category(&s(&row["key"]), &s(&row["value"]), m["category"].as_str().unwrap_or(""));
         if helpful {
             let mut list: Vec<i64> = m["_ack_ts"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
             list.push(ts);
             if list.len() > 32 { list = list.split_off(list.len() - 32); }
             m["_ack_ts"] = json!(list);
-            m["_stability_s"] = json!((m["_stability_s"].as_f64().unwrap_or_else(|| default_stability(cat)) * 1.35).min(365.0));
+            m["_stability_s"] = json!((m["_stability_s"].as_f64().unwrap_or(DEFAULT_STABILITY_DAYS) * 1.35).min(365.0));
             db.run("update memory set acks=coalesce(acks,0)+1, uses=coalesce(uses,0)+1, last_ack=?, meta=? where id=?", args!(ts, m.to_string(), id));
         } else {
             db.run("update memory set fails=coalesce(fails,0)+1, last_ack=?, meta=? where id=?", args!(ts, m.to_string(), id));
@@ -740,7 +743,7 @@ fn is_visible_meta(m: &Value, ts: i64) -> bool {
     vu <= 0 || vu > ts
 }
 
-/// Empirical SOTA 2-Phase JIT retrieval (Self-RAG/CRAG abstention + MemRL/ACT-R post-gate rerank).
+/// Relevance-gated FTS5 BM25F retrieval with usage-based rerank.
 /// Returns [] (clean abstention) whenever no candidate clears calibrated BM25F relevance thresholds.
 pub fn search_jit(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
     let (limit, tier, ts) = (limit.clamp(1, 6), tier.trim().to_ascii_lowercase(), now());
@@ -915,17 +918,18 @@ pub fn search(db: &Db, query: &str, tier: &str, limit: i64) -> Vec<Value> {
 }
 
 pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
+    let kind_arg = { let k = s(&a["kind"]); if !k.trim().is_empty() { k } else { s(&a["tier"]) } };
     match s(&a["action"]).trim().to_ascii_lowercase().as_str() {
         "" | "search" if !s(&a["query"]).trim().is_empty() => {
             let res = if s(&a["mode"]).eq_ignore_ascii_case("jit") {
-                search_jit(db, &s(&a["query"]), &s(&a["tier"]), a["limit"].as_i64().unwrap_or(3))
+                search_jit(db, &s(&a["query"]), &kind_arg, a["limit"].as_i64().unwrap_or(3))
             } else {
-                search(db, &s(&a["query"]), &s(&a["tier"]), a["limit"].as_i64().unwrap_or(10))
+                search(db, &s(&a["query"]), &kind_arg, a["limit"].as_i64().unwrap_or(10))
             };
             Ok(json!({"results": res}))
         }
         "" | "search" | "get" | "list" => {
-            get(db, &s(&a["tier"]), &s(&a["key"]), &s(&a["host"]), a["id"].as_i64().unwrap_or(0))
+            get(db, &kind_arg, &s(&a["key"]), &s(&a["host"]), a["id"].as_i64().unwrap_or(0))
         }
         "save_profile" => save_profile_with_origin(db, &s(&a["key"]), &s(&a["value"]), a).map(|m| json!({"ok":true,"message":m})),
         "save_contact" => save_contact(db, a).map(|row| json!({"ok":true,"contact":row})),
@@ -941,7 +945,7 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
         "archive" => archive_row(db, a["id"].as_i64().unwrap_or(0), a["superseded_by"].as_i64().unwrap_or(0), &s(&a["reason"])),
         "restore" => restore_row(db, a["id"].as_i64().unwrap_or(0)),
         "delete" => {
-            let tier = s(&a["tier"]).trim().to_ascii_lowercase();
+            let tier = kind_arg.trim().to_ascii_lowercase();
             match tier.as_str() {
                 "profile" => {
                     let k = s(&a["key"]).trim().to_string();
@@ -1027,7 +1031,7 @@ mod tests {
         );
     }
     #[test]
-    fn fts_search_across_all_tiers_and_stale_playbook_suppression() {
+    fn fts_search_across_all_kinds_and_stale_playbook_suppression() {
         let db = Db::open(":memory:");
         save_profile(&db, "home_address", "123 State St, Madison WI").unwrap();
         assert!(save_profile(&db, "api_key", "sk-abcdefghijklmnopqrstuvwxyz1234").is_err());
@@ -1088,10 +1092,10 @@ mod tests {
     }
 
     #[test]
-    fn classifies_operational_categories_separates_exposures_from_acks_and_restores_archives() {
-        assert_eq!(classify_category("any_key", "any value", "environment"), "environment");
-        assert_eq!(classify_category("any_key", "any value", "operating_style"), "operating_style");
-        assert_eq!(classify_category("any_key", "any value", "unknown_slot"), "habits_prefs");
+    fn normalizes_freeform_categories_separates_exposures_from_acks_and_restores_archives() {
+        assert_eq!(normalize_category("environment"), "environment");
+        assert_eq!(normalize_category("Custom Tag"), "custom_tag");
+        assert_eq!(normalize_category(""), "general");
         let db = Db::open(":memory:");
         exec(&db, &json!({"action":"save_profile","key":"approval_style","value":"Show exact recipient before outbound approval","category":"operating_style"})).unwrap();
         let row = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();

@@ -970,8 +970,8 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(crate::hive::Hive::backoff_retry_secs(1), 300);
     assert_eq!(crate::hive::Hive::backoff_retry_secs(3), 1800);
     let agy_eng = crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] };
-    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "xhigh", "normal");
-    assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-xhigh", "xhigh", false, true));
+    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "medium");
+    assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-medium", "medium", false, true));
     let qtid = hive.add_task(0, &json!({"title":"Quota queued","provider":"codex","model":"gpt-6.3-astra"}));
     let qaid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Q','worker','gpt-6.3-astra','medium','idle','old-thread-1',?,?,?)", args!(qtid, 1, 1));
     hive.db.run("update tasks set agent_id=?, status='queued', why='Quota limit', need='Auto-resuming' where id=?", args!(qaid, qtid));
@@ -984,9 +984,10 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(crate::hive::parse_help_efforts("  --effort <level> Effort\n    (low, medium, high, xhigh, max)\n"), vec!["low", "medium", "high", "xhigh", "max"]);
     let cm = crate::hive::parse_codex_model_efforts(r#"{"models":[{"slug":"gpt-reserve","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-6.2-sol","supported_reasoning_levels":["low","ultra"]}]}"#);
     assert_eq!((cm.get("gpt-reserve"), cm.get("gpt-6.2-sol")), (Some(&vec!["low".into(), "high".into()]), Some(&vec!["low".into(), "ultra".into()])));
-    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["medium", "high", "xhigh"]);
-    assert_eq!(hive.efforts_for("antigravity", "gemini-4-carbon"), vec!["low"]);
-    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max", "normal"), ("gemini-4-neon-xhigh".into(), "xhigh".into()));
+    let raw_agy = vec!["gemini-4-neon-medium".into(), "gemini-4-neon-high".into(), "gemini-4-neon-xhigh".into()];
+    assert_eq!(crate::hive::resolve_agy_model(&raw_agy, "gemini-4-neon", "max"), Some("gemini-4-neon-xhigh".into()));
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["medium"]);
+    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max"), ("gemini-4-neon-medium".into(), "medium".into()));
     hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
     let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));
     assert_eq!((ef_st, ef_v["resumed"].as_bool(), ef_v["effort"].as_str()), (200, Some(true), Some("medium")));

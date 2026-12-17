@@ -1,6 +1,6 @@
 //! Task & request scheduling, direct/external session lifecycle, and message routing.
 
-use super::{list, Hive, LEVELS, STALL_MS};
+use super::{list, Hive, STALL_MS};
 use crate::{args, db::now, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
@@ -420,10 +420,7 @@ impl Hive {
     }
 
     pub fn try_add_task(self: &Arc<Self>, request: i64, t: &Value) -> Result<i64, String> {
-        let level = {
-            let l = s(&t["level"]);
-            if LEVELS.iter().any(|x| x.0 == l) { l } else { "normal".into() }
-        };
+        let level = "normal".to_string();
         let nodes = if t["nodes"].is_array() { t["nodes"].clone() } else { json!(["vm"]) };
         let req_row = self.db.get("select agent, context from requests where id=?", args!(request));
         let req_ctx = req_row
@@ -537,14 +534,14 @@ impl Hive {
 
     pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
         let pa_plan = if b["personal_audit"].is_object() {
-            let depth = hive_protocol::rules::personal_audit_depth_id(b["personal_audit"]["depth"].as_str().unwrap_or("thorough"));
-            let mut p = hive_protocol::rules::personal_audit_plan_for(depth);
+            let mode = hive_protocol::rules::personal_audit_mode(b["personal_audit"]["mode"].as_str().or_else(|| b["personal_audit"]["depth"].as_str()).unwrap_or("full"));
+            let mut p = hive_protocol::rules::personal_audit_plan_for(mode);
             if b["personal_audit"]["exclude"].is_array() { p["exclude"] = b["personal_audit"]["exclude"].clone(); }
             if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
             if b["personal_audit"]["allow_screen"].as_bool() == Some(true) { p["allow_screen"] = json!(true); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
             if let Some(ms) = b["personal_audit"]["since_ms"].as_i64().filter(|&x| x > 0) { p["since_ms"] = json!(ms); }
-            p["depth"] = json!(depth);
+            p["mode"] = json!(mode);
             Some(p)
         } else if b["personal_audit"].as_bool() == Some(true) {
             Some(hive_protocol::rules::personal_audit_plan())
@@ -589,10 +586,10 @@ impl Hive {
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
         let inh = |k: &str| { let v = s(&b[k]); if !v.trim().is_empty() { v } else { parent_row.as_ref().map(|r| s(&r[k])).unwrap_or_default() } };
         let (provider, model, mut raw_effort) = (inh("provider"), inh("model"), inh("effort"));
-        let pa_depth = pa_plan.as_ref().map(|p| hive_protocol::rules::personal_audit_depth_id(&s(&p["depth"])).to_string()).unwrap_or_default();
+        let pa_mode = pa_plan.as_ref().map(|p| hive_protocol::rules::personal_audit_mode(&s(&p["mode"])).to_string()).unwrap_or_default();
         let pa_exclude: Vec<String> = pa_plan.as_ref().map(hive_protocol::rules::personal_audit_exclusions).unwrap_or_default();
-        if raw_effort.trim().is_empty() && !pa_depth.is_empty() {
-            raw_effort = if pa_depth == "total" { "max".into() } else { "high".into() };
+        if raw_effort.trim().is_empty() && !pa_mode.is_empty() {
+            raw_effort = "high".into();
         }
         let effort = if raw_effort.trim().is_empty() { String::new() } else if let Ok(eng) = self.resolve_engine(&provider) { super::normalize_effort(&eng, &raw_effort, "") } else { raw_effort };
         let is_goal = b["goal"].as_bool() == Some(true) || parent_ctx["goal"] == true || pa_plan.is_some() || prompt.to_ascii_lowercase().contains("/goal") || title.to_ascii_lowercase().contains("/goal");
@@ -601,7 +598,7 @@ impl Hive {
         let run_at = { let p = Self::parse_schedule_ms(&b["run_at"], now_ms); if p > now_ms { p } else if delay_mins > 0 { now_ms + delay_mins * 60_000 } else { 0 } };
         let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
         let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
-        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_depth": pa_depth, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
+        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
         let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now_ms, if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let wait_mins = if run_at > now_ms { ((run_at - now_ms) / 60_000).max(1) } else { 0 };
         let blocked_by = self.unresolved_deps(&Self::parse_depends_on(&b["depends_on"]));
@@ -610,14 +607,14 @@ impl Hive {
         } else if !blocked_by.is_empty() {
             Some(format!("Waiting on {}", blocked_by.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ")))
         } else { None };
-        let mut tspec = json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "level": s(&b["level"]), "provider": provider, "model": model, "effort": effort, "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": if delay_msg.is_some() { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()});
+        let mut tspec = json!({"title": title, "quote": prompt.trim(), "project": proj, "nodes": nodes, "provider": provider, "model": model, "effort": effort, "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": if delay_msg.is_some() { "queued" } else { "open" }, "progress": delay_msg.clone().unwrap_or_default()});
         if !b["depends_on"].is_null() { tspec["depends_on"] = b["depends_on"].clone(); }
         let tid = self.add_task(rid, &tspec);
         if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
         else if let Some(ref pa) = pa_plan {
             let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa);
             let mut patch = json!({"last_run_at": now()});
-            if pa_depth != "delta" {
+            if pa_mode != "sync" {
                 patch["enabled"] = json!(b["personal_audit"]["continuous"].as_bool().unwrap_or(true));
                 patch["exclude"] = json!(pa_exclude);
                 if !provider.is_empty() { patch["provider"] = json!(provider); }
@@ -681,13 +678,12 @@ impl Hive {
         fired
     }
 
-    /// Loop 2 of the always-on engine: quietly launch a rate-limited incremental `Index My Life`
-    /// delta sweep when continuous sync is enabled, a device is online, no index session is running,
-    /// and either the interval elapsed or the Ambient Manager flagged an `index_gap` (min 4h cooldown).
+    /// Quietly launch a rate-limited incremental `Index My Life` sync when continuous sync is enabled,
+    /// a device is online, no index session is running, and either the interval elapsed or an `index_gap` fired.
     pub fn maybe_run_continuous_index(self: &Arc<Self>) -> Option<i64> {
         let cfg = crate::db::manager::index_life_config(self);
         if cfg["enabled"] != true { return None; }
-        let busy = self.db.get("select 1 from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' limit 1", &[]).is_some();
+        let busy = self.db.get("select 1 from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and (coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='') limit 1", &[]).is_some();
         if busy { return None; }
         let ts = now();
         if self.db.get("select 1 from nodes where kind in ('browser','mac','windows','phone') and seen>=? limit 1", args!(ts - 600_000)).is_none() { return None; }
@@ -701,9 +697,9 @@ impl Hive {
         if elapsed < interval_ms && ((gaps.is_empty() && !fresh_act) || elapsed < cooldown_ms) { return None; }
         let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
         let started = self.start_direct_session(&json!({
-            "title": "Index My Life (Delta Sync)", "node": "continuous",
+            "title": "Index My Life (Incremental Sync)", "node": "continuous",
             "provider": s(&cfg["provider"]), "model": s(&cfg["model"]), "effort": s(&cfg["effort"]),
-            "personal_audit": {"depth": "delta", "since_ms": last, "exclude": cfg["exclude"], "focus": focus}
+            "personal_audit": {"mode": "sync", "since_ms": last, "exclude": cfg["exclude"], "focus": focus}
         })).ok()?;
         for g in &gaps { self.db.run("update objects set status='done', updated=? where id=?", args!(ts, g["id"].clone())); }
         started["id"].as_i64()
@@ -749,7 +745,7 @@ impl Hive {
             }
         };
         let kind = Self::worker_kind_for(&eng);
-        let (resolved_m, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]), &s(&task["level"]));
+        let (resolved_m, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]));
         let model = if matches!(eng, super::Engine::Antigravity { .. }) { super::strip_effort_suffix(&resolved_m).to_string() } else { resolved_m };
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
@@ -874,7 +870,7 @@ impl Hive {
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {
         let (aid, canon_prov, stored_m, effort, resume_mode) = {
             let _lock = self.assignments.lock().unwrap();
-            let Some(t) = self.db.get("select id,agent_id,status,provider,model,effort,level from tasks where id=?", args!(tid)) else { return Err("No such task.".into()); };
+            let Some(t) = self.db.get("select id,agent_id,status,provider,model,effort from tasks where id=?", args!(tid)) else { return Err("No such task.".into()); };
             let old_prov = s(&t["provider"]);
             let req_prov = { let p = s(&b["provider"]); if !p.trim().is_empty() { p.trim().into() } else { old_prov.clone() } };
             let eng = self.resolve_engine(&req_prov)?;
@@ -886,7 +882,7 @@ impl Hive {
             let prov_changed = !old_prov.eq_ignore_ascii_case(canon_prov) || old_agent.as_ref().is_some_and(|a| !is_external && s(&a["kind"]) != new_kind);
             let raw_m = if !b["model"].is_null() { s(&b["model"]) } else if prov_changed { String::new() } else { s(&t["model"]) };
             let raw_e = if !b["effort"].is_null() { s(&b["effort"]) } else { s(&t["effort"]) };
-            let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e, &s(&t["level"]));
+            let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e);
             let stored_m = if matches!(eng, super::Engine::Antigravity { .. }) { super::strip_effort_suffix(&resolved_m).to_string() } else { resolved_m };
             let new_title = s(&b["title"]);
             if !new_title.trim().is_empty() {

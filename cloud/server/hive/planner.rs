@@ -369,8 +369,8 @@ pub(crate) fn plan_schema(kinds: &[String]) -> Value {
         &["reply", "tasks", "messages", "grant", "rules", "projects", "start", "drop"],
         json!({
             "reply": st,
-            "tasks": arr(obj(&["title","quote","nodes","level","project","provider","model","effort","depends_on","continue_worker","every"],
-                json!({"title":st,"quote":st,"project":st,"provider":st,"model":st,"effort":st,"nodes":ns,"level":{"type":"string","enum":["easy","normal","hard","hardest"]},"depends_on":int,"continue_worker":int,"every":int}))),
+            "tasks": arr(obj(&["title","quote","nodes","project","provider","model","effort","depends_on","continue_worker","every"],
+                json!({"title":st,"quote":st,"project":st,"provider":st,"model":st,"effort":st,"nodes":ns,"depends_on":int,"continue_worker":int,"every":int}))),
             "messages": arr(obj(&["task","text"], json!({"task":int,"text":st}))),
             "grant": arr(obj(&["task","nodes"], json!({"task":int,"nodes":ns}))),
             "rules": arr(obj(&["text","quote","scope"], json!({"text":st,"quote":st,"scope":st}))),
