@@ -33,6 +33,7 @@ struct TaskItem: Identifiable, Equatable {
     var clarifyOptions: [ClarifyOption] = []
     var needsIsError: Bool? = nil
     var isSystemService = false
+    var reviewedAt: Int64 = 0
     var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }
     var effectiveNeedsIsError: Bool { needsIsError ?? (status == "queued" && !why.isEmpty) }
     var needsSummary: String {

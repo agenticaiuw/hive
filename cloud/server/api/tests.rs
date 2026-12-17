@@ -991,5 +991,11 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
     let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));
     assert_eq!((ef_st, ef_v["resumed"].as_bool(), ef_v["effort"].as_str()), (200, Some(true), Some("medium")));
+    // Explicit review state syncs via POST /api/tasks/:id/review and exposes reviewed_at in /api/state.
+    let (rv_st, rv_v) = call("POST", &format!("/api/tasks/{dtid}/review"), &[], json!({"reviewed":true}));
+    assert_eq!((rv_st, rv_v["ok"].as_bool()), (200, Some(true)));
+    assert!(rv_v["reviewed_at"].as_i64().unwrap_or(0) > 0);
+    let (_, st_after) = call("GET", "/api/state", &[], Value::Null);
+    assert!(st_after["tasks"].as_array().unwrap().iter().any(|t| t["id"] == dtid && t["reviewed_at"].as_i64().unwrap_or(0) > 0));
     std::fs::remove_dir_all(state).ok();
 }

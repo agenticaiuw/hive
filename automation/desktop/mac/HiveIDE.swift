@@ -207,6 +207,8 @@ struct TopBar: View {
                 Button { s.resumeTask(t.id) } label: {
                     HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
                 }.buttonStyle(Pill(primary: true)).help("Resume this paused agent")
+            } else if let t, t.status == "done", !s.isDoneReviewed(t) {
+                Button("Mark reviewed ✓") { s.markReviewed(t); s.show(.agents) }.buttonStyle(Pill()).help("Move out of Ready to Review into Finished")
             }
             if t != nil && !s.inFolder {
                 HStack(spacing: 2) {

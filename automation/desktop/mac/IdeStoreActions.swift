@@ -10,7 +10,6 @@ extension IdeStore {
     // Moving between chats and pages.
     func openHive() { show(.agents) }
     func open(task id: Int) {
-        if let t = tasks.first(where: { $0.id == id && $0.status == "done" }) { markReviewed(t) }
         openSession(id)
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {

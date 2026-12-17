@@ -1,7 +1,7 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
 
-const DONE_INVARIANT: &str = "Call `end_task(task=ID, done=true, outcome=...)` immediately once each task is verified — never wait until session end or pause just for the owner to try it (use `done=false, why, need` when blocked OR awaiting owner confirmation/design sign-off so Hive pauses cleanly). Refer to tasks and rules in plain language when replying to the owner — never expose raw internal IDs like `#88` or `R12`.";
+const DONE_INVARIANT: &str = "Call `end_task(task=ID, done=true, outcome=...)` immediately once each task is verified — never wait until session end or pause just for the owner to try it (use `done=false, why, need` when blocked, when a multi-stage goal still has a pending next stage or owner-only personal sign-in step, OR when awaiting owner confirmation/design sign-off so Hive keeps it surfaced in Needs You). Refer to tasks and rules in plain language when replying to the owner — never expose raw internal IDs like `#88` or `R12`.";
 const MEMORY_INVARIANT: &str = "Save durable facts/contacts/playbooks via `memory` or `objects` (never secrets, logs, or `instruction_ledger`) and search them before asking.";
 
 pub fn urlencode(v: &str) -> String {

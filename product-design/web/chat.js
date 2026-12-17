@@ -11,20 +11,11 @@ export function stripTrailingEndTurn(raw) {
   return s;
 }
 export function reviewedDoneStore() {
-  const key = 'hive_reviewed_done';
-  let map = {}; try { map = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch {}
-  let seeded = Object.keys(map).length > 0;
-  const save = () => { try { localStorage.setItem(key, JSON.stringify(map)); } catch {} };
+  const map = {};
   return {
-    seed(doneList, nowMs) {
-      if (seeded || !doneList.length) return;
-      seeded = true;
-      const cut = (nowMs || Date.now()) - 7200000;
-      for (const [t] of doneList) if ((t.updated || 0) < cut) map[t.id] = Math.max(t.updated || 1, 1);
-      save();
-    },
-    isReviewed: t => t.status !== 'done' || (map[t.id] || 0) >= (t.updated || 0),
-    mark(t) { if (!t) return; map[t.id] = Math.max(map[t.id] || 0, t.updated || 1); seeded = true; save(); },
+    seed() {},
+    isReviewed: t => !t || t.status !== 'done' || Math.max(t.reviewed_at || 0, map[t.id] || 0) >= (t.updated || 0),
+    mark(t) { if (!t) return; map[t.id] = Math.max(map[t.id] || 0, t.reviewed_at || 0, t.updated || 1); },
   };
 }
 export function sendsOnEnter(e) { return e.key === 'Enter' && !e.shiftKey && !e.isComposing; }

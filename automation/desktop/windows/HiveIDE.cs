@@ -41,7 +41,8 @@ sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommende
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false, long ReviewedAt = 0) {
+    public bool IsDoneReviewed => Status != "done" || ReviewedAt >= Updated;
     public bool IsBackgroundService => IsSystemService || Title.StartsWith("Index My Life (Incremental", StringComparison.OrdinalIgnoreCase);
     public bool EffectiveNeedsIsError => NeedsIsError ?? (Status == "queued" && Why.Length > 0);
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
@@ -501,7 +502,7 @@ public sealed partial class MainWindow : Window {
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
             string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
-            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null, Flag(n, "is_system_service"));
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null, Flag(n, "is_system_service"), Num(n, "reviewed_at"));
     }
 
     private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;

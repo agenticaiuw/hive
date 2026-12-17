@@ -31,7 +31,6 @@ final class IdeStore: ObservableObject {
     @Published var reflectUndo: [String: Any]? = nil
     @Published var busyNudgeIds: Set<Int> = []
     @Published var reviewedDone: [Int: Int64] = [:]
-    private var seededReviewedDone = false
     @Published var lifeViewRev: Int64 = 0
     var lifeViewTab = "goals"
     var kbViewTab = "overview"
@@ -241,10 +240,6 @@ final class IdeStore: ObservableObject {
                 me.refreshProviders()
             }
         }
-        if let saved = defaults.dictionary(forKey: "hive.reviewedDone") as? [String: NSNumber] {
-            reviewedDone = Dictionary(uniqueKeysWithValues: saved.compactMap { k, v in Int(k).map { ($0, v.int64Value) } })
-            seededReviewedDone = !reviewedDone.isEmpty
-        }
         refreshState(); refreshChat()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
@@ -426,11 +421,11 @@ final class IdeStore: ObservableObject {
                                 let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
                             },
                             needsIsError: r["needs_is_error"] as? Bool,
-                            isSystemService: (r["is_system_service"] as? Bool) ?? false
+                            isSystemService: (r["is_system_service"] as? Bool) ?? false,
+                            reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0
                         )
                     }
                     if next != tasks { tasks = next }
-                    seedOrSyncReviewedDone(next)
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let rows = v["approvals"] as? [[String: Any]] {
@@ -665,21 +660,11 @@ final class IdeStore: ObservableObject {
         }
         return s
     }
-    func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || (reviewedDone[t.id] ?? 0) >= t.updated }
+    func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || max(t.reviewedAt, reviewedDone[t.id] ?? 0) >= t.updated }
     func markReviewed(_ t: TaskItem) {
-        let target = max(reviewedDone[t.id] ?? 0, max(t.updated, 1))
-        guard reviewedDone[t.id] != target else { return }
-        reviewedDone[t.id] = target; seededReviewedDone = true
-        defaults.set(Dictionary(uniqueKeysWithValues: reviewedDone.map { (String($0.key), NSNumber(value: $0.value)) }), forKey: "hive.reviewedDone")
-    }
-    private func seedOrSyncReviewedDone(_ list: [TaskItem]) {
-        if !seededReviewedDone && !list.isEmpty {
-            seededReviewedDone = true
-            let cut = (now > 0 ? now : Int64(Date().timeIntervalSince1970 * 1000)) - 7_200_000
-            for t in list where t.status == "done" && t.updated < cut { reviewedDone[t.id] = max(t.updated, 1) }
-            defaults.set(Dictionary(uniqueKeysWithValues: reviewedDone.map { (String($0.key), NSNumber(value: $0.value)) }), forKey: "hive.reviewedDone")
-        }
-        if let sid = selectedChat, let cur = list.first(where: { $0.id == sid && $0.status == "done" }) { markReviewed(cur) }
+        let target = max(max(t.reviewedAt, reviewedDone[t.id] ?? 0), max(t.updated, 1))
+        reviewedDone[t.id] = target
+        Task { _ = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": true]); refreshState() }
     }
 
     nonisolated static func summary(_ text: String) -> String {

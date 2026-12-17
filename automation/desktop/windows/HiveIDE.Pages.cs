@@ -337,6 +337,18 @@ public sealed partial class MainWindow {
             }
             foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
         }
+        var allDone = sessions[3].ToList();
+        var readyToReview = allDone.Where(t => !t.IsDoneReviewed).ToList();
+        var finished = allDone.Where(t => t.IsDoneReviewed).ToList();
+        if (readyToReview.Count > 0) {
+            _pageStack.Children.Add(Section("Ready to Review"));
+            var revRows = new StackPanel { Margin = new(4) };
+            foreach (var t in readyToReview) {
+                var chk = Pill("✓", async () => { await ApiAsync("POST", $"/api/tasks/{t.Id}/review", new { reviewed = true }); await RefreshStateAsync(); });
+                revRows.Children.Add(DockPair(chk, Dock.Right, taskRow(t, Ago(_now, t.Updated))));
+            }
+            _pageStack.Children.Add(CardBox(revRows));
+        }
         if (_alwaysOn.Count > 0) {
             _pageStack.Children.Add(Section("System Services · Always-On"));
             var svcRows = new StackPanel();
@@ -355,7 +367,7 @@ public sealed partial class MainWindow {
             _pageStack.Children.Add(CardBox(svcRows));
         }
         if (_pageStack.Children.Count == 1) _pageStack.Children.Add(Lbl("No active agents", Faint, 12.5, m: new(10, 14, 0, 0)));
-        var paused = sessions[2].ToList(); var finished = sessions[3].ToList();
+        var paused = sessions[2].ToList();
         if (paused.Count + finished.Count == 0) return;
         var line = Row(0, 0, 0, 0); AddChildren(line, Lbl($"{paused.Count} paused · {finished.Count} finished", Faint, 12.5), Lbl(_digestOpen ? "Digest ▴" : "Digest ▾", Muted, 12.5, true, new(10, 0, 0, 0)));
         var toggle = Plain(line, () => { _digestOpen = !_digestOpen; RenderPage(); return Task.CompletedTask; }, pad: new(8, 5, 8, 5));
