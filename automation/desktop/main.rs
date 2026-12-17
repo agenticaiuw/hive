@@ -62,13 +62,16 @@ mod os {
     pub fn scroll(_x: f64, _y: f64, _dx: i64, _dy: i64) -> Result<(), String> {
         unsupported()
     }
-    pub fn type_text(_text: &str) -> Result<(), String> {
+    pub fn type_text(_text: &str, _app: &str) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn type_password(_secret: &str, _app: &str, _index: Option<usize>, _enter: bool) -> Result<String, String> {
         unsupported()
     }
     pub fn tcc_status() -> (bool, bool) {
         (true, true)
     }
-    pub fn key(_combo: &str) -> Result<(), String> {
+    pub fn key(_combo: &str, _app: &str) -> Result<(), String> {
         unsupported()
     }
 }
