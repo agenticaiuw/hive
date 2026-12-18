@@ -64,7 +64,6 @@ private struct RuleNotUsefulButton: View {
 struct RulesPage: View {
     @ObservedObject var s: IdeStore
     @State private var confirm: Int? = nil
-    @State private var tab = 0
     @State private var selectedScope: String? = nil
     @State private var query = ""
     @State private var expandedRefs: Set<Int> = []
@@ -78,13 +77,8 @@ struct RulesPage: View {
     ]
     private var sortLabel: String { Self.sortModes.first { $0.id == sortBy }?.label ?? "Default" }
 
-    init(s: IdeStore) {
-        self.s = s; _query = State(initialValue: s.searchResult)
-        _tab = State(initialValue: s.rules.contains { "r\($0.id)" == s.searchResult && $0.isExtension } ? 1 : 0)
-    }
-    private var agentRules: [RuleItem] { s.rules.filter { !$0.isExtension } }
-    private var siteTweaks: [RuleItem] { s.rules.filter { $0.isExtension } }
-    private var activeRules: [RuleItem] { tab == 0 ? agentRules : siteTweaks }
+    init(s: IdeStore) { self.s = s; _query = State(initialValue: s.searchResult) }
+    private var activeRules: [RuleItem] { s.rules.filter { !$0.isExtension } }
     private var scopeSummary: [(scope: String, count: Int)] { Self.scopeSummary(activeRules) }
     private var effectiveScope: String? {
         guard let sc = selectedScope, scopeSummary.contains(where: { $0.scope == sc }) else { return nil }
@@ -146,16 +140,6 @@ struct RulesPage: View {
         }
     }
 
-    private func tabBtn(_ title: String, _ count: Int, _ idx: Int) -> some View {
-        Button { tab = idx; selectedScope = nil; confirm = nil; if idx != 0 { showComposer = false } } label: {
-            HStack(spacing: 5) {
-                Text(title).font(inter(12.5, tab == idx ? .semibold : .medium)).foregroundStyle(tab == idx ? Ink.honey : Ink.muted)
-                if count > 0 { Text("\(count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
-            }
-            .padding(.horizontal, 10).frame(height: 26)
-            .background(tab == idx ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
-        }.buttonStyle(HandPlain())
-    }
     private func scopeTab(_ title: String, _ count: Int, _ active: Bool, _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             VStack(spacing: 0) {
@@ -233,8 +217,8 @@ struct RulesPage: View {
     var body: some View {
         PageColumn(maxWidth: 1120) {
             HStack(spacing: 8) {
-                HStack(spacing: 2) { tabBtn("Rules", agentRules.count, 0); tabBtn("Meta", siteTweaks.count, 1) }
-                    .padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                Text("Rules").font(inter(14, .semibold)).foregroundStyle(Ink.text)
+                if !activeRules.isEmpty { Badge(count: activeRules.count) }
                 Spacer(minLength: 8)
                 FilterField(prompt: "Filter…", text: $query).frame(width: 190)
                 Menu {
@@ -244,11 +228,9 @@ struct RulesPage: View {
                         .foregroundStyle(sortBy == "default" ? Ink.muted : Ink.honey).padding(.horizontal, 9).frame(height: 28)
                         .background(Ink.card, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
-                if tab == 0 {
-                    Button(showComposer ? "Cancel" : "+ New") { showComposer.toggle() }.buttonStyle(Pill(primary: !showComposer))
-                }
+                Button(showComposer ? "Cancel" : "+ New") { showComposer.toggle() }.buttonStyle(Pill(primary: !showComposer))
             }.padding(.bottom, showComposer ? 10 : 4)
-            if tab == 0 && showComposer {
+            if showComposer {
                 HStack(spacing: 8) {
                     Field(prompt: addPrompt, text: $s.ruleInput) { s.addRule(scope: effectiveScope ?? ""); showComposer = false }
                     Field(prompt: "Check command (optional)", text: $s.ruleCheck) { s.addRule(scope: effectiveScope ?? ""); showComposer = false }.frame(width: 220)
@@ -270,7 +252,7 @@ struct RulesPage: View {
                     Hair()
                 }.padding(.bottom, 10)
             }
-            if tab == 0 && !s.autoAllows.isEmpty {
+            if !s.autoAllows.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Button { showAutoAllows.toggle() } label: {
                         HStack(spacing: 6) {
@@ -294,7 +276,7 @@ struct RulesPage: View {
                 }.padding(.bottom, 8)
             }
             if groups.isEmpty {
-                Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet."))
+                Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : "No agent rules yet.")
                     .font(inter(13.5)).foregroundStyle(Ink.faint).padding(.top, 18)
             }
             ForEach(groups, id: \.scope) { group in
@@ -308,23 +290,106 @@ struct RulesPage: View {
     }
 }
 
-// Agents: + New Agent, who needs you (why and what it needs), who is working, and finished work folded into one Digest line.
+// Hive: inline modeless composer at top, who needs you, who is working, ready to review, always-on, and Digest (Scheduled / Paused / Finished).
+private struct HomeComposer: View {
+    @ObservedObject var s: IdeStore
+    @State private var files: [URL] = []
+    @State private var folder = ""
+    @State private var focused = false
+    @State private var focusToken = 0
+    @State private var noQuote: (id: Int, text: String)? = nil
+    private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var expanded: Bool { focused || !s.input.isEmpty || !files.isEmpty || !folder.isEmpty }
+    private var choices: [ProviderInfo] { let r = s.providers.filter(\.signedIn); return r.isEmpty ? s.providers : r }
+    private var folderSlug: String { folder.isEmpty ? "" : (s.projects.first { $0.path == folder }?.slug ?? (folder as NSString).lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")) }
+    private func pickFolder() { let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "Attach"; if p.runModal() == .OK, let u = p.url { folder = u.path; focused = true } }
+    private func pickFiles() { let p = NSOpenPanel(); p.canChooseDirectories = false; p.allowsMultipleSelection = true; p.begin { if $0 == .OK { files.append(contentsOf: p.urls); focused = true } } }
+    @discardableResult
+    private func submit(_ overrideText: String? = nil) -> Bool {
+        let raw = overrideText ?? s.input, batch = files, f = folder, slug = folderSlug
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !batch.isEmpty else { return false }
+        let composed = Composer.formatInlineMessage(raw)
+        s.selectedChat = nil; s.direct = true; s.attachedPath = f; s.runTarget = f.isEmpty ? "all" : "local"; s.selectedProject = slug
+        s.input = ""; files.removeAll { batch.contains($0) }; folder = ""; focused = false
+        Task { if !(await s.send(composed, files: batch)) { s.direct = false; s.input = Composer.mergeRestoredDraft(raw, current: s.input); files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0); folder = f } }
+        return true
+    }
+    var body: some View {
+        VStack(spacing: 6) {
+            VoiceStatus(target: .composer)
+            VStack(spacing: 6) {
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) { HStack { ForEach(Array(files.enumerated()), id: \.offset) { i, url in HStack(spacing: 6) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(HandPlain()) }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8)) } } }
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    IconButton(icon: "plus", help: "Attach pictures or files", tap: pickFiles)
+                    VoiceMic(target: .composer)
+                    ChatEditor(text: $s.input, pendingQuote: $noQuote, focusToken: focusToken, fontSize: 14.5, submit: { submit($0) }, attach: { files.append($0); focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
+                        .frame(height: expanded ? 48 : 26)
+                        .overlay(alignment: .topLeading) { if s.input.isEmpty { Text("Ask or delegate anything…").font(inter(14.5)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
+                    Button { _ = submit() } label: { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle()) }.buttonStyle(HandPlain()).disabled(blank).help("Send")
+                }
+                if expanded {
+                    HStack(spacing: 8) {
+                        let pathLbl = (folder as NSString).abbreviatingWithTildeInPath
+                        HStack(spacing: 5) {
+                            Button(action: pickFolder) { HStack(spacing: 4) { Image(systemName: folder.isEmpty ? "plus" : "folder").font(.system(size: 10.5, weight: .semibold)); Text(folder.isEmpty ? "Folder" : (pathLbl.count > 30 ? "\(pathLbl.prefix(10))…\(pathLbl.suffix(18))" : pathLbl)).font(inter(12)).lineLimit(1) }.contentShape(Rectangle()) }.buttonStyle(HandPlain()).help(folder.isEmpty ? "Attach a folder for coding" : folder)
+                            if !folder.isEmpty { Button { folder = "" } label: { Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)) }.buttonStyle(HandPlain()) }
+                        }.foregroundStyle(Ink.muted).padding(.horizontal, 9).frame(height: 24).background(Ink.hover, in: Capsule())
+                        if !folder.isEmpty { Button("Audit codebase") { s.selectedChat = nil; s.attachedPath = folder; s.selectedProject = folderSlug; s.runTarget = "local"; s.direct = true; s.page = .chat; s.loadAuditPlan() }.buttonStyle(Pill()) }
+                        Menu {
+                            Picker("AI", selection: $s.provider) { ForEach(choices) { Text($0.label).tag($0.id) } }.pickerStyle(.inline)
+                            Picker("Model", selection: Binding(get: { s.activeModel }, set: { s.model = ($0 == s.defaultModel ? "" : $0) })) { ForEach(s.modelChoices, id: \.self) { Text(Composer.modelOptionLabel($0, defaultModel: s.defaultModel)).tag($0) } }.pickerStyle(.inline)
+                        } label: { HStack(spacing: 4) { Image(systemName: "slider.horizontal.3").font(.system(size: 11)); Text([s.currentProvider?.label ?? (s.provider.isEmpty ? "Provider" : s.provider.capitalized), s.activeModel].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12)) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule()) }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
+                        Menu {
+                            Picker("Effort", selection: Binding(get: { s.activeEffort.isEmpty ? "default" : s.activeEffort }, set: { s.effort = ($0 == s.defaultEffort ? "default" : $0) })) { ForEach(s.efforts(for: s.provider, model: s.activeModel), id: \.self) { Text(Composer.effortOptionLabel($0, defaultEffort: s.defaultEffort)).tag($0) } }.pickerStyle(.inline)
+                        } label: { HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11)); Text(Composer.effortLabel(s.activeEffort)).font(inter(12)) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule()) }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
+                        Spacer()
+                    }.padding(.leading, 4)
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 9).background(Ink.card, in: RoundedRectangle(cornerRadius: 20)).overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(expanded ? Ink.honey.opacity(0.45) : Ink.strong)).onTapGesture { focused = true; focusToken += 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSText.didBeginEditingNotification)) { if $0.object is ChatTextView { focused = true } }
+        .onReceive(NotificationCenter.default.publisher(for: NSText.didEndEditingNotification)) { if $0.object is ChatTextView { focused = false } }
+        .onReceive(NotificationCenter.default.publisher(for: .init("hive.focusComposer"))) { _ in focused = true; focusToken += 1 }
+        .padding(.bottom, 6)
+    }
+}
+
 struct AgentsPage: View {
     @ObservedObject var s: IdeStore
     @State private var digest = false
-    @State private var showPlanner = false
-    @State private var plannerLoading = false
     @State private var hidReceiptAt: Int64 = 0
     @State private var expandedSummaryId: Int? = nil
+    private func isScheduled(_ t: TaskItem) -> Bool {
+        guard IdeStore.pending.contains(t.status) else { return false }
+        return t.progress.localizedCaseInsensitiveContains("[scheduled]")
+            || (t.status == "queued" && (t.progress.localizedCaseInsensitiveContains("queued on always-on") || t.progress.localizedCaseInsensitiveContains("auto-retry") || t.need.localizedCaseInsensitiveContains("auto-resum")))
+    }
+    private func scheduleLabel(_ t: TaskItem) -> String {
+        let p = t.progress.replacingOccurrences(of: #"^\[(?:scheduled|queued)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = "\(t.progress) \(t.need)".range(of: #"(?:in|after)\s+(\d+)\s*m"#, options: [.regularExpression, .caseInsensitive]),
+           let mins = Int(String("\(t.progress) \(t.need)"[r]).filter(\.isNumber)), t.updated > 0 {
+            let target = t.updated + Int64(mins) * 60_000
+            if target > s.now {
+                let d = Date(timeIntervalSince1970: Double(target) / 1000.0)
+                let f = DateFormatter(); f.dateFormat = Calendar.current.isDateInToday(d) ? "h:mm a" : "MMM d, h:mm a"
+                return "Runs \(f.string(from: d))"
+            }
+        }
+        return p.isEmpty ? "Scheduled" : p
+    }
     var body: some View {
         let sessions = s.sessions
         let userSessions = sessions.filter { !$0.focus.isBackgroundService }
         let needs = sessions.filter { $0.focus.status == "needs" }, working = userSessions.filter { $0.focus.status == "working" }
         let allDone = userSessions.filter { $0.focus.status == "done" }
         let readyToReview = allDone.filter { !s.isDoneReviewed($0.focus) }, archivedDone = allDone.filter { s.isDoneReviewed($0.focus) }
+        let waitingAll = userSessions.filter { IdeStore.pending.contains($0.focus.status) }
+        let scheduled = waitingAll.filter { isScheduled($0.focus) }, paused = waitingAll.filter { !isScheduled($0.focus) }
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                Button("+ New Agent") { s.newAgent() }.buttonStyle(Pill()).padding(.horizontal, 4).help("Start a new agent")
+                HomeComposer(s: s)
                 lifePlanCard
                 if !s.approvals.isEmpty || !needs.isEmpty {
                     SectionLabel(text: "Needs You")
@@ -365,28 +430,16 @@ struct AgentsPage: View {
                     }
                 }
                 if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && readyToReview.isEmpty && s.alwaysOnAgents.isEmpty {
-                    Text("No active agents").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
+                    Text("No active tasks").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
-                digestFooter(paused: userSessions.filter { IdeStore.pending.contains($0.focus.status) }, done: archivedDone)
+                digestFooter(scheduled: scheduled, paused: paused, done: archivedDone)
             }
-            .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
+            .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
-        .overlay {
-            if showPlanner {
-                ZStack {
-                    Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { showPlanner = false; s.refreshState() }
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text("Life Coach").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
-                            Spacer()
-                            Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill()).keyboardShortcut(.escape, modifiers: [])
-                        }.padding(.horizontal, 14).frame(height: 38)
-                        Hair()
-                        ZStack { TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading); if plannerLoading { Spinner() } }
-                    }.frame(maxWidth: 1120, maxHeight: 740).background(Ink.bg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.strong))
-                        .shadow(color: .black.opacity(0.5), radius: 28, y: 12).padding(24)
-                }
+        .onAppear {
+            if s.selectedChat != nil || s.direct {
+                s.selectedChat = nil; s.direct = false; s.attachedPath = ""; s.runTarget = "all"
+                s.suppressingDraftSave = true; s.input = s.draft(for: "chat:new"); s.suppressingDraftSave = false
             }
         }
     }
@@ -407,13 +460,13 @@ struct AgentsPage: View {
                         let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
                         Text("Tomorrow ready · \(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).lineLimit(1)
                         Spacer()
-                        Button("Review ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
+                        Button("Review ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
                         Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
                     } else if showApplied {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
                         Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
                         Spacer()
-                        Button("Check-In ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
+                        Button("Check-In ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
                         Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
                         Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
                     }
@@ -422,8 +475,8 @@ struct AgentsPage: View {
         }
     }
 
-    @ViewBuilder private func digestFooter(paused: [BoardSession], done: [BoardSession]) -> some View {
-        let parts = [paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished"].compactMap { $0 }
+    @ViewBuilder private func digestFooter(scheduled: [BoardSession], paused: [BoardSession], done: [BoardSession]) -> some View {
+        let parts = [scheduled.isEmpty ? nil : "\(scheduled.count) scheduled", paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished"].compactMap { $0 }
         if !parts.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 Hair()
@@ -435,10 +488,11 @@ struct AgentsPage: View {
                     }.padding(.vertical, 12).contentShape(Rectangle())
                 }.buttonStyle(HandPlain())
                 if digest {
-                    if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, paused: true) } }
-                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done) { digestRow($0.focus, paused: false) } }
+                    if !scheduled.isEmpty { SectionLabel(text: "Scheduled"); ForEach(scheduled) { digestRow($0.focus, kind: "scheduled") } }
+                    if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, kind: "paused") } }
+                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done) { digestRow($0.focus, kind: "done") } }
                 }
-            }.padding(.top, 28)
+            }.padding(.top, 24)
         }
     }
 
@@ -447,22 +501,24 @@ struct AgentsPage: View {
         return [t.harness, includeDevice ? t.device : "", proj].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private func digestRow(_ t: TaskItem, paused: Bool) -> some View {
-        let preview = [t.outcome, paused ? t.need : "", paused ? t.progress : ""].first { !$0.isEmpty } ?? ""
+    private func digestRow(_ t: TaskItem, kind: String) -> some View {
+        let sched = kind == "scheduled", paused = kind == "paused"
+        let preview = sched ? scheduleLabel(t) : ([t.outcome, paused ? t.need : "", paused ? t.progress : ""].first { !$0.isEmpty } ?? "")
         return HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(t.displayTitle).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                        if sched { Tag(text: scheduleLabel(t), color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                         Spacer(minLength: 6)
                         Text(rowMeta(t)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                         Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                     }
-                    if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
+                    if !sched && !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
-            if paused {
-                Button("Resume") { s.resumeTask(t.id) }.buttonStyle(Pill()).help("Resume agent")
+            if sched || paused {
+                Button(sched ? "Run now" : "Resume") { s.resumeTask(t.id) }.buttonStyle(Pill()).help(sched ? "Run scheduled task now" : "Resume agent")
                 Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Mark finished")
             }
         }.padding(.horizontal, 10)
@@ -530,7 +586,11 @@ struct AgentsPage: View {
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
     @State private var category: String?
-    init(s: IdeStore) { self.s = s; _category = State(initialValue: s.searchResult.isEmpty ? nil : s.searchResult) }
+    init(s: IdeStore) {
+        self.s = s
+        let r = s.searchResult
+        _category = State(initialValue: ["planner", "life_os", "coach"].contains(r) ? "coach" : (r == "vault" ? "vault" : nil))
+    }
     @State private var confirmCred: String? = nil
     @State private var showLearn = false
     @State private var learnFocus = ""
@@ -573,9 +633,8 @@ struct KnowledgePage: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
-                    kbSegment("Knowledge", active: category == nil) { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }
-                    kbSegment("Planner", active: category == "planner") { s.lifeViewTab = "plan"; category = "planner"; s.lifeViewRev += 1 }
-                    kbSegment("Life OS", active: category == "life_os") { s.lifeViewTab = "goals"; category = "life_os"; s.lifeViewRev += 1 }
+                    kbSegment("Memory", active: category == nil) { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }
+                    kbSegment("Coach", active: category == "coach") { s.lifeViewTab = "plan"; category = "coach"; s.lifeViewRev += 1 }
                     kbSegment("Logins", active: category == "vault", count: s.credentials.count) { category = "vault" }
                 }.padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                 Spacer()
@@ -718,7 +777,7 @@ struct KnowledgePage: View {
                 }
             } else {
                 ZStack {
-                    TaskDashboard(id: (category == "life_os" || category == "planner") ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading)
+                    TaskDashboard(id: category == "coach" ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading)
                     if lifeLoading { Spinner() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -726,22 +785,33 @@ struct KnowledgePage: View {
     }
 }
 
-// What is installed, then the community Marketplace to find more (agents look there too before building an interface from scratch).
+// Add-ons hub: Installed · Custom · Discover (including Browser Meta-extensions migrated out of Rules).
 struct AppsPage: View {
     @ObservedObject var s: IdeStore
+    @State private var tab = 0
     @State private var confirm: String? = nil
+    @State private var confirmRule: Int? = nil
     @State private var query = ""
     @State private var selected: AppItem? = nil
+    private var browserMods: [RuleItem] { s.rules.filter(\.isExtension) }
+    private var marketSlugs: Set<String> { Set((s.market ?? []).map(\.slug)) }
+    private var customApps: [AppItem] { s.apps.filter { $0.tweakable && !marketSlugs.contains($0.slug) } }
     private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
-    private func previewThumb(_ urlStr: String, w: CGFloat, h: CGFloat) -> some View {
-        AsyncImage(url: URL(string: urlStr)) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color(Ink.hover) }
-            .frame(width: w, height: h, alignment: .top).clipped().background(Ink.bg)
-            .clipShape(RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+    private func seg(_ title: String, _ count: Int, _ idx: Int) -> some View {
+        Button { tab = idx } label: {
+            HStack(spacing: 5) {
+                Text(title).font(inter(12.5, tab == idx ? .semibold : .medium)).foregroundStyle(tab == idx ? Ink.text : Ink.muted)
+                if count > 0 { Text("\(count)").font(inter(11)).foregroundStyle(Ink.faint) }
+            }.padding(.horizontal, 10).frame(height: 26).background(tab == idx ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+        }.buttonStyle(HandPlain())
     }
     private func row(_ a: AppItem, preview: Bool = false, @ViewBuilder actions: () -> some View) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            if preview, !a.previewUrl.isEmpty { previewThumb(a.previewUrl, w: 176, h: 99) }
-            else { Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24, height: 24) }
+            if preview, !a.previewUrl.isEmpty {
+                AsyncImage(url: URL(string: a.previewUrl)) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color(Ink.hover) }
+                    .frame(width: 176, height: 99, alignment: .top).clipped().background(Ink.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+            } else { Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24, height: 24) }
             VStack(alignment: .leading, spacing: 5) {
                 Text(a.name).font(inter(14, .medium)).lineLimit(1)
                 if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) }
@@ -750,39 +820,66 @@ struct AppsPage: View {
             actions()
         }.padding(.horizontal, 14).padding(.vertical, 12)
     }
+    private func modRow(_ r: RuleItem) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "puzzlepiece.extension").font(.system(size: 15)).foregroundStyle(Ink.honey).frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Tag(text: "Browser Mod", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                    if !r.scope.isEmpty { Tag(text: IdeStore.scopeName(r.scope)).fixedSize() }
+                }
+                Text(r.text).font(inter(13)).foregroundStyle(Ink.text).lineLimit(2)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            DeleteButton(armed: confirmRule == r.id) { if confirmRule == r.id { s.deleteRule(r.id); confirmRule = nil } else { confirmRule = r.id } }
+        }.padding(.horizontal, 14).padding(.vertical, 11)
+    }
     var body: some View {
-        PageColumn {
-            HStack(alignment: .firstTextBaseline) {
-                SectionLabel(text: "Installed").padding(.leading, -6)
+        PageColumn(maxWidth: 920) {
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    seg("Installed", s.apps.count + browserMods.count, 0)
+                    seg("Custom", customApps.count + browserMods.count, 1)
+                    seg("Discover", (s.market ?? []).count, 2)
+                }.padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                 Spacer()
-                Button("Scout Open-Source Tools") { s.scoutOssAddons() }.buttonStyle(Pill(primary: true)).help("Have an agent discover and package high-utility open-source tools as Hive Add-ons")
-                Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
-            }
-            Card {
-                if s.apps.isEmpty { note("Nothing installed yet.") }
-                ForEach(Array(s.apps.enumerated()), id: \.element.id) { i, a in
-                    if i > 0 { Hair() }
-                    row(a) {
-                        Button("Open") { s.openApp(a.slug) }.buttonStyle(Pill())
-                        if a.tweakable { Button("Tweak with Agent") { s.tweakApp(a.slug) }.buttonStyle(Pill()) }
-                        Button("Share / Export") { s.exportApp(a.slug) }.buttonStyle(Pill())
-                        DeleteButton(armed: confirm == a.slug) { if confirm == a.slug { s.deleteApp(a.slug); confirm = nil } else { confirm = a.slug } }
+                if tab == 2 {
+                    FilterField(prompt: "Search add-ons & interfaces…", text: $query).frame(width: 240)
+                    Button("Scout Open-Source Tools") { s.scoutOssAddons() }.buttonStyle(Pill(primary: true)).help("Have an agent discover and package open-source tools as Hive Add-ons")
+                } else {
+                    if tab == 1 {
+                        Button("+ Build with Agent") { s.show(.agents); NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }.buttonStyle(Pill(primary: true))
+                    }
+                    Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
+                }
+            }.padding(.vertical, 8)
+            if tab == 0 || tab == 1 {
+                let list = tab == 0 ? s.apps : customApps
+                Card {
+                    if list.isEmpty && browserMods.isEmpty { note(tab == 0 ? "No add-ons installed yet. Explore Discover to install one." : "No custom add-ons or browser mods yet.") }
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, a in
+                        if i > 0 { Hair() }
+                        row(a) {
+                            Button("Open") { s.openApp(a.slug) }.buttonStyle(Pill())
+                            if a.tweakable { Button("Tweak with Agent") { s.tweakApp(a.slug) }.buttonStyle(Pill()) }
+                            Button("Share / Export") { s.exportApp(a.slug) }.buttonStyle(Pill())
+                            DeleteButton(armed: confirm == a.slug) { if confirm == a.slug { s.deleteApp(a.slug); confirm = nil } else { confirm = a.slug } }
+                        }
+                    }
+                    ForEach(Array(browserMods.enumerated()), id: \.element.id) { i, r in
+                        if !list.isEmpty || i > 0 { Hair() }
+                        modRow(r)
                     }
                 }
-            }
-            HStack(alignment: .firstTextBaseline) {
-                SectionLabel(text: "Marketplace").padding(.leading, -6)
-                Spacer()
-                FilterField(prompt: "Search open-source add-ons & interfaces…", text: $query)
-            }.padding(.top, 14)
-            Card {
-                let found = s.market ?? []
-                if found.isEmpty { note(s.market == nil ? "Looking…" : "Nothing matches yet.") }
-                ForEach(Array(found.enumerated()), id: \.element.id) { i, a in
-                    if i > 0 { Hair() }
-                    row(a, preview: true) {
-                        if a.votes > 0 { Text("▲ \(a.votes)").font(inter(12)).foregroundStyle(Ink.faint) }
-                        if s.apps.contains(where: { $0.slug == a.slug }) { Tag(text: "Installed") } else { Button("Install") { s.installAddon(a.slug) }.buttonStyle(Pill()) }
+            } else {
+                Card {
+                    let found = s.market ?? []
+                    if found.isEmpty { note(s.market == nil ? "Looking…" : "Nothing matches yet.") }
+                    ForEach(Array(found.enumerated()), id: \.element.id) { i, a in
+                        if i > 0 { Hair() }
+                        row(a, preview: true) {
+                            if a.votes > 0 { Text("▲ \(a.votes)").font(inter(12)).foregroundStyle(Ink.faint) }
+                            if s.apps.contains(where: { $0.slug == a.slug }) { Tag(text: "Installed", color: Ink.good, fill: Ink.goodBg) } else { Button("Install") { s.installAddon(a.slug) }.buttonStyle(Pill()) }
+                        }
                     }
                 }
             }
@@ -828,6 +925,8 @@ struct DevicesPage: View {
     @ObservedObject var s: IdeStore
     @State private var voice = IdeStore.shared.voiceSettings
     @State private var savingVoice = false
+    @State private var revealPair = false
+    @State private var showChanges = false
     private func saveVoice(runOn: String? = nil, autoPaste: Bool? = nil) {
         guard !savingVoice else { return }
         savingVoice = true
@@ -853,10 +952,13 @@ struct DevicesPage: View {
     }
     var body: some View {
         PageColumn {
+            SectionLabel(text: "AI Accounts").padding(.leading, -6)
+            AccountsCard(s: s)
             SectionLabel(text: "Connect another device").padding(.leading, -6)
             Card {
-                devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket, monoDetail: true) {
+                devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Starting P2P endpoint…" : (revealPair ? s.pairTicket : "hive://••••#••••"), monoDetail: true) {
                     Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                    Button(revealPair ? "Hide" : "Reveal") { revealPair.toggle() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
                 }
                 Hair()
@@ -917,7 +1019,7 @@ struct DevicesPage: View {
                     filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
                     filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
                     filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
-                    Button("Open Coach ›") { s.lifeViewTab = "plan"; s.searchResult = "planner"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
+                    Button("Open Coach ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
                     if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
                 }
                 ViewThatFits(in: .horizontal) {
@@ -957,14 +1059,22 @@ struct DevicesPage: View {
                 if !s.buildChanges.isEmpty {
                     Hair()
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(s.buildNote).font(inter(12, .semibold)).foregroundStyle(Ink.faint)
-                        ForEach(Array(s.buildChanges.enumerated()), id: \.offset) { _, c in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text("•").foregroundStyle(Ink.honey)
-                                Text(c).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
+                        Button { showChanges.toggle() } label: {
+                            HStack(spacing: 6) {
+                                Text("\(s.buildNote) · \(s.buildChanges.count)").font(inter(12, .semibold)).foregroundStyle(Ink.muted)
+                                Image(systemName: showChanges ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
+                                Spacer()
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(HandPlain())
+                        if showChanges {
+                            ForEach(Array(s.buildChanges.enumerated()), id: \.offset) { _, c in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("•").foregroundStyle(Ink.honey)
+                                    Text(c).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
+                                }
                             }
                         }
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
+                    }.padding(.horizontal, 14).padding(.vertical, 10)
                 }
             }
             if !s.harnesses.isEmpty {
@@ -997,8 +1107,6 @@ struct DevicesPage: View {
                     }
                 }
             }
-            SectionLabel(text: "AI Accounts").padding(.leading, -6)
-            AccountsCard(s: s)
             if !s.nodes.isEmpty {
                 SectionLabel(text: "Connected devices").padding(.leading, -6)
                 Card {

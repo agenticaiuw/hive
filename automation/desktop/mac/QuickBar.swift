@@ -3,6 +3,7 @@ import ApplicationServices
 import Foundation
 import ScreenCaptureKit
 import SwiftUI
+import WebKit
 // MARK: - Floating Quick Bar (`fn+Shift` voice-first toggle; `fn` tap dictates anywhere)
 extension IdeStore {
     func startQuickBarSession(_ prompt: String, frontApp: String) async -> (id: Int, title: String, error: String?) {
@@ -52,14 +53,8 @@ struct QuickTextField: NSViewRepresentable {
         f.font = NSFont(name: "Inter", size: 16) ?? .systemFont(ofSize: 16)
         f.textColor = NSColor(srgbRed: 0.965, green: 0.945, blue: 0.902, alpha: 1)
         f.usesSingleLineMode = true; f.lineBreakMode = .byTruncatingHead; f.cell?.isScrollable = true
-        f.placeholderAttributedString = NSAttributedString(
-            string: placeholder,
-            attributes: [.foregroundColor: NSColor(srgbRed: 0.541, green: 0.510, blue: 0.467, alpha: 1),
-                         .font: f.font ?? .systemFont(ofSize: 16)]
-        )
-        f.delegate = context.coordinator
-        onBind(f)
-        return f
+        f.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [.foregroundColor: NSColor(srgbRed: 0.541, green: 0.510, blue: 0.467, alpha: 1), .font: f.font ?? .systemFont(ofSize: 16)])
+        f.delegate = context.coordinator; onBind(f); return f
     }
     func updateNSView(_ f: NSTextField, context: Context) {
         context.coordinator.parent = self
@@ -77,12 +72,19 @@ final class QuickBar: ObservableObject {
     @Published var reply = ""
     @Published var tasks: [QuickTask] = []
     @Published var sessionId = 0
+    @Published var viewRev: Int64 = 0
     @Published var sending = false
+    @Published var sharing = false
+    @Published var shareNote = ""
     @Published var liveStatus = ""
     @Published var frontApp = ""
     @Published var screenshot: Data? = nil
     @Published var screenshotThumb: NSImage? = nil
     @Published var capturing = false
+    var hasWidget: Bool { sessionId > 0 && viewRev > 0 }
+    static func panelSize(hasWidget: Bool, fittingHeight: CGFloat) -> NSSize {
+        hasWidget ? NSSize(width: 560, height: 480) : NSSize(width: 600, height: min(max(fittingHeight, 64), 420))
+    }
 
     enum FnShiftAction: Equatable { case openAndListen, finishAndSubmit, stopDictation, hide }
     static func resolveFnShift(visible: Bool, quickBarListening: Bool, anyListening: Bool) -> FnShiftAction {
@@ -96,23 +98,23 @@ final class QuickBar: ObservableObject {
         if !frontApp.isEmpty { b["app"] = frontApp }
         return b
     }
-    private static let savedPromptKey = "hive.quickbar.prompt", savedReplyKey = "hive.quickbar.reply", savedSessionKey = "hive.quickbar.sessionId"
+    private static let savedPromptKey = "hive.quickbar.prompt", savedReplyKey = "hive.quickbar.reply", savedSessionKey = "hive.quickbar.sessionId", savedViewRevKey = "hive.quickbar.viewRev"
     private init() { restoreSavedReply() }
     private func persistReply() {
         let ud = UserDefaults.standard
-        if reply.isEmpty && sessionId == 0 {
-            ud.removeObject(forKey: Self.savedPromptKey); ud.removeObject(forKey: Self.savedReplyKey); ud.removeObject(forKey: Self.savedSessionKey)
+        if reply.isEmpty && sessionId == 0 && viewRev == 0 {
+            for k in [Self.savedPromptKey, Self.savedReplyKey, Self.savedSessionKey, Self.savedViewRevKey] { ud.removeObject(forKey: k) }
         } else {
-            ud.set(prompt, forKey: Self.savedPromptKey); ud.set(reply, forKey: Self.savedReplyKey); ud.set(sessionId, forKey: Self.savedSessionKey)
+            ud.set(prompt, forKey: Self.savedPromptKey); ud.set(reply, forKey: Self.savedReplyKey); ud.set(sessionId, forKey: Self.savedSessionKey); ud.set(Int(viewRev), forKey: Self.savedViewRevKey)
         }
     }
     private func restoreSavedReply() {
-        guard !sending, reply.isEmpty, tasks.isEmpty else { return }
-        let ud = UserDefaults.standard, savedReply = ud.string(forKey: Self.savedReplyKey) ?? "", sid = ud.integer(forKey: Self.savedSessionKey)
+        guard !sending, reply.isEmpty, tasks.isEmpty, viewRev == 0 else { return }
+        let ud = UserDefaults.standard, savedReply = ud.string(forKey: Self.savedReplyKey) ?? "", sid = ud.integer(forKey: Self.savedSessionKey), vrev = Int64(ud.integer(forKey: Self.savedViewRevKey))
         guard !savedReply.isEmpty || sid > 0 else { return }
-        prompt = ud.string(forKey: Self.savedPromptKey) ?? ""; reply = savedReply; sessionId = sid
+        prompt = ud.string(forKey: Self.savedPromptKey) ?? ""; reply = savedReply; sessionId = sid; viewRev = vrev
     }
-    func clearReply() { pollTask?.cancel(); pollTask = nil; prompt = ""; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; persistReply(); resize() }
+    func clearReply() { pollTask?.cancel(); pollTask = nil; prompt = ""; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; sharing = false; shareNote = ""; persistReply(); resize(animated: true) }
 
     weak var textField: NSTextField?
     private var panel: EscapePanel?, host: NSHostingView<QuickBarView>?, fnDown: Date?, fnShiftChord = false, pollTask: Task<Void, Never>?
@@ -131,14 +133,10 @@ final class QuickBar: ObservableObject {
             return swallow ? nil : e
         }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(opts) {
-            attachGlobal()
-        } else {
+        if AXIsProcessTrustedWithOptions(opts) { attachGlobal() } else {
             axTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] t in
-                guard AXIsProcessTrusted() else { return }
-                t.invalidate()
-                guard let me = self else { return }
-                Task { @MainActor in me.attachGlobal() }
+                guard AXIsProcessTrusted() else { return }; t.invalidate()
+                guard let me = self else { return }; Task { @MainActor in me.attachGlobal() }
             }
         }
     }
@@ -204,12 +202,15 @@ final class QuickBar: ObservableObject {
         panel = p; host = hv; return p
     }
 
-    func resize() {
+    func resize(animated: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self, let p = self.panel, let hv = self.host else { return }
             hv.layoutSubtreeIfNeeded()
-            let top = p.frame.maxY, x = p.frame.origin.x, h = min(max(hv.fittingSize.height, 64), 420)
-            p.setFrame(NSRect(x: x, y: top - h, width: 600, height: h), display: true)
+            let sz = Self.panelSize(hasWidget: self.hasWidget, fittingHeight: hv.fittingSize.height)
+            let vf = (p.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+            let x = min(max(vf.minX + 16, p.frame.midX - sz.width / 2), vf.maxX - sz.width - 16)
+            let target = NSRect(x: x, y: max(vf.minY + 16, p.frame.maxY - sz.height), width: sz.width, height: sz.height)
+            if animated { NSAnimationContext.runAnimationGroup { $0.duration = 0.22; p.animator().setFrame(target, display: true) } } else { p.setFrame(target, display: true) }
         }
     }
 
@@ -233,13 +234,13 @@ final class QuickBar: ObservableObject {
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         host?.layoutSubtreeIfNeeded()
-        let h = min(max(host?.fittingSize.height ?? 64, 64), 420)
-        p.setFrame(NSRect(x: vf.midX - 300, y: vf.origin.y + vf.height * 0.72 - h, width: 600, height: h), display: true)
+        let sz = Self.panelSize(hasWidget: hasWidget, fittingHeight: host?.fittingSize.height ?? 64)
+        p.setFrame(NSRect(x: vf.midX - sz.width / 2, y: max(vf.minY + 16, vf.origin.y + vf.height * 0.72 - sz.height), width: sz.width, height: sz.height), display: true)
     }
 
     private func surfaceAnswerIfHidden() {
-        guard panel?.isVisible != true, (!reply.isEmpty || !tasks.isEmpty) else { return }
-        let p = ensurePanel(); position(panel: p); p.orderFrontRegardless(); resize()
+        guard panel?.isVisible != true, (!reply.isEmpty || !tasks.isEmpty || hasWidget) else { return }
+        let p = ensurePanel(); position(panel: p); p.orderFrontRegardless(); resize(animated: hasWidget)
     }
 
     func hide() {
@@ -252,40 +253,22 @@ final class QuickBar: ObservableObject {
         guard !capturing else { return }
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
-            reply = "Allow Screen Recording for Hive in System Settings, then click Screenshot again."
-            resize()
-            return
+            reply = "Allow Screen Recording for Hive in System Settings, then click Screenshot again."; resize(); return
         }
         capturing = true
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         panel?.orderOut(nil)
         Task {
-            defer {
-                capturing = false
-                panel?.makeKeyAndOrderFront(nil)
-                if let f = textField { panel?.makeFirstResponder(f) }
-                resize()
-            }
+            defer { capturing = false; panel?.makeKeyAndOrderFront(nil); if let f = textField { panel?.makeFirstResponder(f) }; resize() }
             try? await Task.sleep(for: .milliseconds(70))
             guard let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
                   let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                  let display = content.displays.first(where: { $0.displayID == id }) else {
-                reply = "Couldn’t capture screen."
-                return
-            }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let config = SCStreamConfiguration()
-            let scale = screen?.backingScaleFactor ?? 2
-            config.width = Int(ceil(display.frame.width * scale))
-            config.height = Int(ceil(display.frame.height * scale))
-            config.showsCursor = false
+                  let display = content.displays.first(where: { $0.displayID == id }) else { reply = "Couldn’t capture screen."; return }
+            let filter = SCContentFilter(display: display, excludingWindows: []), config = SCStreamConfiguration(), scale = screen?.backingScaleFactor ?? 2
+            config.width = Int(ceil(display.frame.width * scale)); config.height = Int(ceil(display.frame.height * scale)); config.showsCursor = false
             guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
-                  let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
-                reply = "Couldn’t capture screen."
-                return
-            }
-            screenshot = png
-            screenshotThumb = NSImage(data: png)
+                  let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { reply = "Couldn’t capture screen."; return }
+            screenshot = png; screenshotThumb = NSImage(data: png)
         }
     }
 
@@ -294,7 +277,7 @@ final class QuickBar: ObservableObject {
         guard (!q.isEmpty || screenshot != nil), !sending else { return }
         let png = screenshot, label = q.isEmpty ? "Screenshot" : q
         pollTask?.cancel(); pollTask = nil
-        text = ""; screenshot = nil; screenshotThumb = nil; prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; sending = true; resize()
+        text = ""; screenshot = nil; screenshotThumb = nil; prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; sharing = false; shareNote = ""; sending = true; resize()
         pollTask = Task {
             var body = q.isEmpty ? "Look at this screenshot." : q
             if let png {
@@ -313,7 +296,7 @@ final class QuickBar: ObservableObject {
     }
 
     private func pollSession(_ tid: Int) async {
-        defer { sending = false; liveStatus = ""; persistReply(); resize(); surfaceAnswerIfHidden(); IdeStore.shared.refreshState() }
+        defer { sending = false; liveStatus = ""; persistReply(); resize(animated: hasWidget); surfaceAnswerIfHidden(); IdeStore.shared.refreshState() }
         for _ in 0..<180 {
             if Task.isCancelled { return }
             try? await Task.sleep(for: .milliseconds(900))
@@ -321,8 +304,11 @@ final class QuickBar: ObservableObject {
             guard let r = await IdeStore.shared.api("GET", "/api/tasks/\(tid)?session=1", timeout: 15) as? [String: Any],
                   let t = r["task"] as? [String: Any] else { continue }
             let st = t["status"] as? String ?? "working", title = (t["session_title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (t["title"] as? String ?? prompt)
-            let rows = r["log"] as? [[String: Any]] ?? []
+            let rev = (t["view_rev"] as? NSNumber)?.int64Value ?? 0, rows = r["log"] as? [[String: Any]] ?? []
             tasks = [QuickTask(id: tid, title: title, status: st)]
+            if rev > 0 && rev != viewRev {
+                let grew = viewRev == 0; viewRev = rev; persistReply(); resize(animated: grew); surfaceAnswerIfHidden()
+            }
             let latestAgent = rows.reversed().compactMap { row -> String? in
                 guard ["agent", "done", "needs you"].contains(row["who"] as? String ?? "") else { return nil }
                 let clean = IdeStore.stripTrailingEndTurn(row["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -333,14 +319,34 @@ final class QuickBar: ObservableObject {
                 if !act.isEmpty { liveStatus = act }
             }
             if st == "done" || st == "needs" || st == "idle" || st == "dropped" {
+                if rev > 0 { viewRev = rev }
                 let out = (t["outcome"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let need = [t["why"] as? String ?? "", t["need"] as? String ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " — ")
                 reply = st == "needs" ? (need.isEmpty ? (latestAgent ?? "Needs your input in Hive.") : need) : (latestAgent ?? (out.isEmpty ? "Finished." : out))
                 return
             }
-            if let latestAgent, !latestAgent.isEmpty { reply = latestAgent; resize() }
+            if let latestAgent, !latestAgent.isEmpty, viewRev == 0 { reply = latestAgent; resize() }
         }
-        if reply.isEmpty { reply = "Still working in Hive — click Open in Hive to follow live." }
+        if reply.isEmpty && viewRev == 0 { reply = "Still working in Hive — click Open in Hive to follow live." }
+    }
+
+    func shareAddon() {
+        guard sessionId > 0, !sharing else { return }
+        let tid = sessionId, title = prompt
+        sharing = true; shareNote = ""
+        Task {
+            defer { sharing = false }
+            guard let r = await IdeStore.shared.api("POST", "/api/tasks/\(tid)/publish-addon", body: ["title": title], timeout: 20) as? [String: Any],
+                  let slug = r["slug"] as? String, !slug.isEmpty else { shareNote = "Share failed"; return }
+            let redacted = (r["redacted_count"] as? NSNumber)?.intValue ?? 0
+            if let bundle = r["bundle"], let data = try? JSONSerialization.data(withJSONObject: bundle, options: [.prettyPrinted, .sortedKeys]),
+               let txt = String(data: data, encoding: .utf8) {
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(txt, forType: .string)
+            }
+            IdeStore.shared.refreshState()
+            shareNote = redacted > 0 ? "Shared ✓ · \(redacted) PII stripped" : "Saved to Add-ons ✓"
+            Task { try? await Task.sleep(for: .seconds(4)); if self.sessionId == tid { self.shareNote = "" } }
+        }
     }
 
     func openTask(_ id: Int) { hide(); IdeStore.shared.open(task: id); (NSApp.delegate as? AppDelegate)?.showDesktopWindow() }
@@ -357,9 +363,9 @@ private final class EscapePanel: QuickBarPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            let hit = contentView?.hitTest(event.locationInWindow)
-            let inText = hit is NSTextView || hit is NSTextField
-            dragDown = inText ? nil : NSEvent.mouseLocation; dragOrigin = frame.origin; dragging = false
+            var cur = contentView?.hitTest(event.locationInWindow), inInteractive = false
+            while let v = cur { if v is NSTextView || v is NSTextField || v is WKWebView { inInteractive = true; break }; cur = v.superview }
+            dragDown = inInteractive ? nil : NSEvent.mouseLocation; dragOrigin = frame.origin; dragging = false
             super.sendEvent(event)
         case .leftMouseDragged:
             if let d = dragDown, let o = dragOrigin {
@@ -381,6 +387,8 @@ private final class EscapePanel: QuickBarPanel {
 
 struct QuickBarView: View {
     @ObservedObject var b: QuickBar
+    @ObservedObject private var store = IdeStore.shared
+    @State private var widgetLoading = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -393,8 +401,7 @@ struct QuickBarView: View {
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
-                    let blank = b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let canSend = !blank || b.screenshot != nil
+                    let canSend = !b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || b.screenshot != nil
                     Button { b.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
                             .frame(width: 28, height: 28).background(canSend ? Ink.honey : Ink.on, in: Circle())
@@ -404,26 +411,49 @@ struct QuickBarView: View {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
                         .frame(width: 24, height: 24).contentShape(Rectangle())
                 }.buttonStyle(HandPlain())
-            }.padding(.horizontal, 16).padding(.vertical, 16)
+            }.padding(.horizontal, 16).padding(.vertical, b.hasWidget ? 12 : 16)
 
             if let thumb = b.screenshotThumb {
                 HStack(spacing: 8) {
-                    Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
-                        .frame(width: 44, height: 28).clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                    Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill).frame(width: 44, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
                     Text("Full-screen screenshot attached").font(inter(12, .medium)).foregroundStyle(Ink.muted)
                     Spacer()
-                    Button { b.clearScreenshot() } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.faint)
-                            .frame(width: 22, height: 22).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).help("Remove screenshot")
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Ink.hover, in: RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 16).padding(.bottom, 12)
+                    Button { b.clearScreenshot() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.faint).frame(width: 22, height: 22).contentShape(Rectangle()) }
+                        .buttonStyle(HandPlain()).help("Remove screenshot")
+                }.padding(.horizontal, 10).padding(.vertical, 6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 10)).padding(.horizontal, 16).padding(.bottom, 10)
             }
             VoiceStatus(target: .quickBar)
-            if b.sending || !b.reply.isEmpty || !b.tasks.isEmpty || b.sessionId > 0 {
+            if b.hasWidget {
+                Hair()
+                HStack(spacing: 8) {
+                    if b.sending || widgetLoading { Spinner() }
+                    Text(b.prompt.isEmpty ? "Interactive Widget" : b.prompt).font(inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !b.shareNote.isEmpty {
+                        let fail = b.shareNote.contains("fail")
+                        Text(b.shareNote).font(inter(11, .medium)).foregroundStyle(fail ? Ink.alert : Ink.good)
+                            .padding(.horizontal, 8).padding(.vertical, 3).background(fail ? Ink.alertBg : Ink.goodBg, in: Capsule()).lineLimit(1)
+                    } else {
+                        Button { b.shareAddon() } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.arrow.up").font(.system(size: 10, weight: .semibold))
+                                Text(b.sharing ? "Sharing…" : "Share Add-on").font(inter(11.5, .medium))
+                            }.foregroundStyle(Ink.text).padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong))
+                        }.buttonStyle(HandPlain()).disabled(b.sharing).help("Strip PII & publish reusable Add-on")
+                    }
+                    Button { b.openTask(b.sessionId) } label: {
+                        Text("Open in Hive ↗").font(inter(11.5, .semibold)).foregroundStyle(Ink.onHoney)
+                            .padding(.horizontal, 10).padding(.vertical, 4).background(Ink.honey, in: Capsule())
+                    }.buttonStyle(HandPlain())
+                    Button("Clear") { b.clearReply() }.font(inter(11.5, .medium)).foregroundStyle(Ink.faint).buttonStyle(HandPlain())
+                }.padding(.horizontal, 14).padding(.vertical, 8)
+                Hair()
+                TaskDashboard(id: b.sessionId, version: b.viewRev, loading: $widgetLoading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Ink.bg)
+            } else if b.sending || !b.reply.isEmpty || !b.tasks.isEmpty || b.sessionId > 0 {
                 Hair()
                 ViewThatFits(in: .vertical) {
                     answerBody.fixedSize(horizontal: false, vertical: true)
@@ -431,11 +461,14 @@ struct QuickBarView: View {
                 }
             }
         }
-        .frame(width: 600)
+        .frame(width: b.hasWidget ? 560 : 600, height: b.hasWidget ? 480 : nil)
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Ink.strong))
         .foregroundStyle(Ink.text).font(inter(14)).tint(Ink.honey).preferredColorScheme(.dark)
         .onChange(of: b.reply) { _, _ in b.resize() }
+        .onChange(of: b.viewRev) { _, _ in b.resize(animated: true) }
+        .onChange(of: store.tasks.first(where: { $0.id == b.sessionId })?.viewRev) { _, rev in if let rev, rev > b.viewRev { b.viewRev = rev } }
         .onChange(of: b.tasks.count) { _, _ in b.resize() }
         .onChange(of: b.sending) { _, _ in b.resize() }
     }
@@ -447,7 +480,7 @@ struct QuickBarView: View {
                 HStack(spacing: 8) {
                     Spinner(); Text(b.liveStatus.isEmpty ? "Working in Hive…" : b.liveStatus).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(1)
                     Spacer()
-                    if b.sessionId > 0 { Button("Open in Hive ›") { b.openTask(b.sessionId) }.font(inter(12, .semibold)).foregroundStyle(Ink.honey).buttonStyle(HandPlain()) }
+                    if b.sessionId > 0 { Button("Open in Hive ↗") { b.openTask(b.sessionId) }.font(inter(12, .semibold)).foregroundStyle(Ink.honey).buttonStyle(HandPlain()) }
                 }
             }
             if !b.reply.isEmpty { Text(Prose.inline(b.reply)).font(inter(14)).lineSpacing(3).textSelection(.enabled).tint(Ink.link) }
@@ -455,7 +488,7 @@ struct QuickBarView: View {
                 HStack(spacing: 8) {
                     if b.sessionId > 0 {
                         Button { b.openTask(b.sessionId) } label: {
-                            Text("Open in Hive ›").font(inter(12, .semibold)).foregroundStyle(Ink.onHoney)
+                            Text("Open in Hive ↗").font(inter(12, .semibold)).foregroundStyle(Ink.onHoney)
                                 .padding(.horizontal, 11).padding(.vertical, 6).background(Ink.honey, in: Capsule())
                         }.buttonStyle(HandPlain())
                     }

@@ -53,48 +53,22 @@ impl Hive {
 
     pub(crate) fn kinds(&self) -> Vec<String> {
         let mut k = vec!["vm".to_string()];
-        if self.repo.is_some() {
-            k.push("hive".into());
-        }
+        if self.repo.is_some() { k.push("hive".into()); }
         k.extend(self.db.all("select distinct kind from nodes order by kind", &[]).iter().map(|r| s(&r["kind"])));
         k
     }
-
-    pub(crate) fn task_kinds(&self, task: &Value) -> Vec<String> {
-        let k = list(&task["nodes"]);
-        if k.is_empty() {
-            vec!["vm".into()]
-        } else {
-            k
-        }
-    }
-
+    pub(crate) fn task_kinds(&self, task: &Value) -> Vec<String> { let k = list(&task["nodes"]); if k.is_empty() { vec!["vm".into()] } else { k } }
     pub(crate) fn tools_for(&self, kinds: &[String]) -> Vec<Value> {
-        const HIDDEN: &[&str] = &[
-            "browser_type_password",
-            "mac_type_password",
-            "windows_type_password",
-            "mac_hand_back",
-            "mac_restore_phone_passcode",
-        ];
+        const HIDDEN: &[&str] = &["browser_type_password", "mac_type_password", "windows_type_password", "mac_hand_back", "mac_restore_phone_passcode"];
         let mut out = tools::worker(kinds);
         let mut seen: HashSet<String> = out.iter().map(|t| s(&t["name"])).collect();
         for n in self.db.all("select kind, tools from nodes order by seen desc", &[]) {
-            if !kinds.contains(&s(&n["kind"])) {
-                continue;
-            }
+            if !kinds.contains(&s(&n["kind"])) { continue; }
             for mut t in list_values(&n["tools"]) {
                 let name = s(&t["name"]);
-                if HIDDEN.contains(&name.as_str()) {
-                    continue;
-                }
-                if n["kind"] == "browser" {
-                    t["inputSchema"]["properties"]["browser"] =
-                        json!({"type":"string","description":"Browser device ID from browser_devices."});
-                }
-                if seen.insert(name) {
-                    out.push(t);
-                }
+                if HIDDEN.contains(&name.as_str()) { continue; }
+                if n["kind"] == "browser" { t["inputSchema"]["properties"]["browser"] = json!({"type":"string","description":"Browser device ID from browser_devices."}); }
+                if seen.insert(name) { out.push(t); }
             }
         }
         out
@@ -188,112 +162,46 @@ impl Hive {
 
     pub(crate) fn run_orchestrator_tool(self: &Arc<Self>, name: &str, a: &Value) -> (bool, String, Vec<String>) {
         let id = crate::api::random(12);
-        let rec = |st: &str, out: &str| {
-            self.log(
-                0,
-                0,
-                0,
-                "tool-item",
-                &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)})
-                    .to_string(),
-            )
-        };
+        let rec = |st: &str, out: &str| self.log(0, 0, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)}).to_string());
         rec("inProgress", "");
         let res = match name {
-            "inspect" => {
-                ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| v.to_string())
-            }
-            "history" => Ok(serde_json::to_string(&self.history(
-                &s(&a["query"]),
-                &s(&a["project"]),
-                a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX),
-                10,
-            ))
-            .unwrap_or_default()),
+            "inspect" => ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| v.to_string()),
+            "history" => Ok(serde_json::to_string(&self.history(&s(&a["query"]), &s(&a["project"]), a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX), 10)).unwrap_or_default()),
             "memory" => ops::memory(self, a).map(|v| v.to_string()),
             "objects" => self.run_objects_tool(a),
             "manage_worker" => {
                 let (act, tid) = (s(&a["action"]), a["task"].as_i64().unwrap_or(0));
                 match act.trim() {
                     "check_in" => {
-                        let msg = {
-                            let t = s(&a["text"]);
-                            if t.trim().is_empty() {
-                                "Orchestrator check-in: call report_progress with your current phase, progress, and any blockers.".into()
-                            } else {
-                                t
-                            }
-                        };
-                        self.message_task(tid, 0, &msg, "orchestrator")
-                            .map(|_| format!("Check-in sent to task #{tid}."))
+                        let t = s(&a["text"]);
+                        let msg = if t.trim().is_empty() { "Orchestrator check-in: call report_progress with your current phase, progress, and any blockers." } else { &t };
+                        self.message_task(tid, 0, msg, "orchestrator").map(|_| format!("Check-in sent to task #{tid}."))
                     }
-                    "message" => self
-                        .message_task(tid, 0, &s(&a["text"]), "orchestrator")
-                        .map(|_| format!("Sent message to task #{tid}.")),
+                    "message" => self.message_task(tid, 0, &s(&a["text"]), "orchestrator").map(|_| format!("Sent message to task #{tid}.")),
                     "grant" => ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&a["nodes"])).map(|ns| {
-                        let _ = self.message_task(
-                            tid,
-                            0,
-                            "Orchestrator granted additional device nodes; updated tools are active.",
-                            "hive",
-                        );
+                        let _ = self.message_task(tid, 0, "Orchestrator granted additional device nodes; updated tools are active.", "hive");
                         format!("Task #{tid} nodes: {}", ns.join(", "))
                     }),
                     "start" => self.start_now(tid).map(|_| format!("Started queued task #{tid}.")),
-                    "drop" => {
-                        self.drop_task(tid);
-                        Ok(format!("Dropped task #{tid}."))
-                    }
-                    other => {
-                        Err(format!("Unknown manage_worker action '{other}' (use check_in|message|grant|start|drop)."))
-                    }
+                    "drop" => { self.drop_task(tid); Ok(format!("Dropped task #{tid}.")) }
+                    other => Err(format!("Unknown manage_worker action '{other}' (use check_in|message|grant|start|drop).")),
                 }
             }
             "rule" => match s(&a["action"]).trim() {
-                "" | "add" => ops::add_rule_replacing(
-                    self,
-                    &s(&a["text"]),
-                    &s(&a["quote"]),
-                    &s(&a["scope"]),
-                    a["replaces"].as_i64().unwrap_or(0),
-                )
-                .map(|r| {
-                    ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]);
-                    format!("Saved as R{r}.")
-                }),
-                "update" => ops::update_rule(
-                    self,
-                    Actor::orchestrator(),
-                    a["id"].as_i64().unwrap_or(0),
-                    a["text"].as_str(),
-                    a["scope"].as_str(),
-                )
-                .map(|v| {
-                    let rid = v["id"].as_i64().unwrap_or(0);
-                    ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
-                    format!("Updated R{rid}.")
-                }),
-                "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0))
-                    .map(|_| "Deleted rule.".into()),
+                "" | "add" => ops::add_rule_replacing(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), a["replaces"].as_i64().unwrap_or(0)).map(|r| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); format!("Saved as R{r}.") }),
+                "update" => ops::update_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0), a["text"].as_str(), a["scope"].as_str()).map(|v| { let rid = v["id"].as_i64().unwrap_or(0); ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]); format!("Updated R{rid}.") }),
+                "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0)).map(|_| "Deleted rule.".into()),
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
             },
             "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
-            "reinstall" => {
-                ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message)
-            }
+            "reinstall" => ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message),
             "schedule_task" => self.schedule_task_tool(a, 0),
             "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
-            Ok(t) => {
-                rec("completed", &t);
-                (true, t, vec![])
-            }
-            Err(e) => {
-                rec("failed", &e);
-                (false, e, vec![])
-            }
+            Ok(t) => { rec("completed", &t); (true, t, vec![]) }
+            Err(e) => { rec("failed", &e); (false, e, vec![]) }
         }
     }
 
@@ -883,11 +791,12 @@ impl Hive {
             "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
             "publish_app" => ops::save_app(self, a)
                 .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
+            "publish_workspace_addon" => ops::publish_sanitized_workspace(self, task_id, &s(&a["title"]), &s(&a["description"])).map(|v| v.to_string()),
             "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon).")),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon).")),
         }
     }
 
@@ -923,7 +832,7 @@ pub mod schema {
     }
     fn ui_tool() -> Value {
         let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
-        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md) ONLY when the task produces a genuine visual/media/spatial artifact, visual option comparison, or live localhost app (`url`). NEVER put task completion checklists, status reports, or redundant prose walls here (skip task_view if the task has no visual artifact, or use clear_view to remove a stale one). Keep uncollapsed canvas text <=140 words (<=24 words per paragraph/bullet) and put specs, paths, and rationale inside `<details>`. Every editable <textarea>/<input> MUST persist via `hive.setState(...)` with a visible `Saves to draft` / `Saved ✓` badge (never ambiguous copy-only boxes). Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise publish bespoke visual HTML (`task_view`; call `kit_guide` for zero-dependency offline primitives). Keep view/tab/preview switches local JS or `hive.setState`, and call `hive.action({kind, label, ...values})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first). Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|clear_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or manipulation controls; <=140 uncollapsed words)"),"url":s("Optional live localhost dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
+        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md) ONLY when the task produces a genuine visual/media/spatial artifact, visual option comparison, or live localhost app (`url`). NEVER put task completion checklists, status reports, or redundant prose walls here (skip task_view if the task has no visual artifact, or use clear_view to remove a stale one). Keep uncollapsed canvas text <=140 words (<=24 words per paragraph/bullet) and put specs, paths, and rationale inside `<details>`. Every editable <textarea>/<input> MUST persist via `hive.setState(...)` with a visible `Saves to draft` / `Saved ✓` badge (never ambiguous copy-only boxes). Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise publish bespoke visual HTML (`task_view`; call `kit_guide` for zero-dependency offline primitives) separating generic template markup from instance `state` so `publish_workspace_addon` can export a PII-stripped reusable Add-on in 1 click. Keep view/tab/preview switches local JS or `hive.setState`, and call `hive.action({kind, label, ...values})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first). Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or manipulation controls; <=140 uncollapsed words)"),"url":s("Optional live localhost dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
     }
     fn history_tool() -> Value {
         tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])

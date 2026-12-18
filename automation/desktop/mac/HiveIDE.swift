@@ -148,7 +148,7 @@ struct WorkspaceSearch: View {
         VStack(spacing: 8) {
             HStack {
                 Image(systemName: "magnifyingglass")
-                TextField("Search sessions, tasks, rules and data", text: $query).textFieldStyle(.plain).focused($focused)
+                TextField("Search sessions, tasks, rules and Memory", text: $query).textFieldStyle(.plain).focused($focused)
                 IconButton(icon: "xmark", help: "Close") { s.searching = false }
             }.padding(.horizontal, 8)
             Hair()
@@ -183,17 +183,28 @@ struct TopBar: View {
     var body: some View {
         let chat = s.page == .chat, t = chat ? s.task : nil
         HStack(spacing: 6) {
-            Logo(size: 20).padding(.trailing, 4)
             if chat && (s.selectedChat != nil || s.inFolder || s.direct) {
-                Button("← Agents") { s.show(.agents) }.buttonStyle(HandPlain()).foregroundStyle(Ink.muted)
-                Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : s.direct ? "New agent" : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
-                if let t { TaskStatus(t: t); Tag(text: t.harness).fixedSize() }
+                Button { s.selectedChat = nil; s.direct = false; s.show(.agents) } label: {
+                    HStack(spacing: 5) { Logo(size: 18); Text("← Hive").font(inter(13, .medium)).foregroundStyle(Ink.muted) }
+                        .padding(.horizontal, 9).frame(height: 28).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
+                }.buttonStyle(HandPlain()).fixedSize()
+                Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
+                if let t { TaskStatus(t: t) }
             } else {
                 let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
                 let activeCnt = needsCnt + s.sessions.filter { !$0.focus.isBackgroundService && $0.focus.status == "working" }.count
-                tabButton("Agents", on: s.page == .agents, count: activeCnt, urgent: needsCnt > 0) { s.show(.agents) }
+                Button { s.show(.agents) } label: {
+                    HStack(spacing: 6) {
+                        Logo(size: 18)
+                        Text("Hive").font(inter(13, s.page == .agents ? .semibold : .medium)).foregroundStyle(s.page == .agents ? Ink.text : Ink.muted)
+                        if activeCnt > 0 {
+                            Text("\(activeCnt)").font(inter(11, .semibold)).foregroundStyle(needsCnt > 0 ? Ink.honey : Ink.muted)
+                                .padding(.horizontal, 6).padding(.vertical, 1).background(needsCnt > 0 ? Ink.honeyBg : Ink.hover, in: Capsule())
+                        }
+                    }.padding(.horizontal, 10).frame(height: 28).background(s.page == .agents ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
+                }.buttonStyle(HandPlain()).fixedSize()
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
-                tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
+                tabButton("Memory", on: s.page == .knowledge) { s.show(.knowledge) }
                 tabButton("Add-ons", on: s.page == .apps) { s.show(.apps) }
                 tabButton("Settings", on: s.page == .devices || s.page == .accounts) { s.show(.devices) }
             }
@@ -241,6 +252,7 @@ struct TopBar: View {
             }
             if t != nil || s.inFolder {
                 Menu {
+                    if let t { Text("Harness: \(t.harness)") }
                     if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Retire") { s.retireTask(t.id, title: t.displayTitle) } }
                     if s.inFolder {
                         Button("Terminal") { s.showTerm.toggle() }
@@ -302,198 +314,106 @@ enum HiveInstance {
     enum Action: Equatable { case launch, focusExisting, replaceExisting }
 
     static let installedApp = "/Applications/Hive.app"
-
-    static func shouldStartInBackground(arguments: [String]) -> Bool {
-        arguments.contains("--background") || arguments.contains("--replace")
-    }
-
+    static func shouldStartInBackground(arguments: [String]) -> Bool { arguments.contains("--background") || arguments.contains("--replace") }
     static func shouldSelfInstall(bundlePath: String, home: String = NSHomeDirectory()) -> Bool {
         let p = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
         guard p.hasSuffix(".app"), p != installedApp else { return false }
-        let prefixes = ["/Volumes/", home + "/Downloads/", home + "/Desktop/"]
-        return p.contains("/AppTranslocation/") || prefixes.contains(where: { p.hasPrefix($0) })
+        return p.contains("/AppTranslocation/") || ["/Volumes/", home + "/Downloads/", home + "/Desktop/"].contains(where: { p.hasPrefix($0) })
     }
-
-    static func resolveDuplicate(
-        replace: Bool,
-        myBundlePath: String,
-        myExecutablePath: String,
-        otherExecutablePaths: [String]
-    ) -> Action {
+    static func resolveDuplicate(replace: Bool, myBundlePath: String, myExecutablePath: String, otherExecutablePaths: [String]) -> Action {
         guard !otherExecutablePaths.isEmpty else { return .launch }
         if replace { return .replaceExisting }
-        let myBundle = URL(fileURLWithPath: myBundlePath).standardizedFileURL.path
-        let myExe = URL(fileURLWithPath: myExecutablePath).standardizedFileURL.path
+        let myBundle = URL(fileURLWithPath: myBundlePath).standardizedFileURL.path, myExe = URL(fileURLWithPath: myExecutablePath).standardizedFileURL.path
         let others = otherExecutablePaths.map { $0.isEmpty ? "" : URL(fileURLWithPath: $0).standardizedFileURL.path }
-        if others.allSatisfy({ $0 == myExe }) { return .focusExisting }
-        if myBundle != installedApp && others.contains(where: { $0.hasPrefix(installedApp + "/") }) {
-            return .focusExisting
-        }
+        if others.allSatisfy({ $0 == myExe }) || (myBundle != installedApp && others.contains(where: { $0.hasPrefix(installedApp + "/") })) { return .focusExisting }
         return .replaceExisting
     }
-
     private static var instanceLockFd: Int32 = -1
-
-    static var lockDirectory: String {
-        (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive")
-    }
-
+    static var lockDirectory: String { (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive") }
     static func openLockFile(_ path: String) -> Int32 {
-        let dir = (path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         return Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
     }
-
     static func readPid(from fd: Int32) -> Int32? {
-        guard fd >= 0 else { return nil }
-        Darwin.lseek(fd, 0, SEEK_SET)
-        var buf = [UInt8](repeating: 0, count: 64)
-        let n = Darwin.read(fd, &buf, buf.count)
-        guard n > 0 else { return nil }
-        let s = String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let pid = Int32(s), pid > 0 else { return nil }
+        guard fd >= 0 else { return nil }; Darwin.lseek(fd, 0, SEEK_SET)
+        var buf = [UInt8](repeating: 0, count: 64); let n = Darwin.read(fd, &buf, buf.count); guard n > 0 else { return nil }
+        guard let pid = Int32(String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
         return pid
     }
-
     static func writePid(_ pid: Int32, to fd: Int32) {
-        guard fd >= 0 else { return }
-        Darwin.ftruncate(fd, 0)
-        Darwin.lseek(fd, 0, SEEK_SET)
-        let bytes = Array("\(pid)\n".utf8)
-        _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, bytes.count) }
+        guard fd >= 0 else { return }; Darwin.ftruncate(fd, 0); Darwin.lseek(fd, 0, SEEK_SET)
+        let bytes = Array("\(pid)\n".utf8); _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, bytes.count) }
     }
-
     static func tryAcquireInstanceLock(at path: String, pid: Int32 = ProcessInfo.processInfo.processIdentifier) -> (acquired: Bool, fd: Int32, holderPid: Int32?) {
-        let fd = openLockFile(path)
-        guard fd >= 0 else { return (true, -1, nil) }
-        if hiveFlock(fd, LOCK_EX | LOCK_NB) == 0 {
-            writePid(pid, to: fd)
-            return (true, fd, nil)
-        }
+        let fd = openLockFile(path); guard fd >= 0 else { return (true, -1, nil) }
+        if hiveFlock(fd, LOCK_EX | LOCK_NB) == 0 { writePid(pid, to: fd); return (true, fd, nil) }
         return (false, fd, readPid(from: fd))
     }
-
     private static func executablePath(forPid pid: Int32) -> String {
-        var buf = [CChar](repeating: 0, count: 4096)
-        let capacity = UInt32(buf.count - 1)
-        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(pid, $0.baseAddress!, capacity) }
+        var buf = [CChar](repeating: 0, count: 4096); let cap = UInt32(buf.count - 1)
+        let len = buf.withUnsafeMutableBytes { hiveProcPidPath(pid, $0.baseAddress!, cap) }
         return len > 0 ? String(cString: buf) : ""
     }
-
     private static func executablePath(for app: NSRunningApplication) -> String {
         let p = executablePath(forPid: app.processIdentifier)
-        if !p.isEmpty { return p }
-        return app.executableURL?.standardizedFileURL.path ?? app.bundleURL?.standardizedFileURL.path ?? ""
+        return !p.isEmpty ? p : (app.executableURL?.standardizedFileURL.path ?? app.bundleURL?.standardizedFileURL.path ?? "")
     }
-
     @discardableResult
     static func installToApplicationsIfNeeded() -> Bool {
-        let here = Bundle.main.bundleURL.standardizedFileURL
-        guard shouldSelfInstall(bundlePath: here.path) else { return false }
-        let dest = URL(fileURLWithPath: installedApp)
-        let staged = URL(fileURLWithPath: "/Applications/.Hive.app.staging")
-        let fm = FileManager.default
+        let here = Bundle.main.bundleURL.standardizedFileURL; guard shouldSelfInstall(bundlePath: here.path) else { return false }
+        let dest = URL(fileURLWithPath: installedApp), staged = URL(fileURLWithPath: "/Applications/.Hive.app.staging"), fm = FileManager.default
         try? fm.removeItem(at: staged)
-        let copy = Process()
-        copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        copy.arguments = ["--noqtn", here.path, staged.path]
-        guard (try? copy.run()) != nil else { return false }
-        copy.waitUntilExit()
+        let copy = Process(); copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto"); copy.arguments = ["--noqtn", here.path, staged.path]
+        guard (try? copy.run()) != nil else { return false }; copy.waitUntilExit()
         guard copy.terminationStatus == 0 else { try? fm.removeItem(at: staged); return false }
         do {
-            if fm.fileExists(atPath: dest.path) {
-                _ = try fm.replaceItemAt(dest, withItemAt: staged, backupItemName: nil, options: [.usingNewMetadataOnly])
-            } else {
-                try fm.moveItem(at: staged, to: dest)
-            }
-        } catch {
-            try? fm.removeItem(at: staged)
-            return false
-        }
+            if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: staged, backupItemName: nil, options: [.usingNewMetadataOnly]) }
+            else { try fm.moveItem(at: staged, to: dest) }
+        } catch { try? fm.removeItem(at: staged); return false }
         registerSafariExtension(in: dest.path)
-        let open = Process()
-        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-g", "-n", dest.path, "--args", "--replace", "--background"]
-        guard (try? open.run()) != nil else { return false }
-        open.waitUntilExit()
-        guard open.terminationStatus == 0 else { return false }
+        let open = Process(); open.executableURL = URL(fileURLWithPath: "/usr/bin/open"); open.arguments = ["-g", "-n", dest.path, "--args", "--replace", "--background"]
+        guard (try? open.run()) != nil else { return false }; open.waitUntilExit(); guard open.terminationStatus == 0 else { return false }
         if here.path.hasPrefix("/Volumes/") {
-            let vol = here.deletingLastPathComponent().path
-            let detach = Process()
-            detach.executableURL = URL(fileURLWithPath: "/bin/sh")
-            detach.arguments = ["-c", "sleep 3; /usr/bin/hdiutil detach \"$0\" -quiet", vol]
-            try? detach.run()
+            let d = Process(); d.executableURL = URL(fileURLWithPath: "/bin/sh"); d.arguments = ["-c", "sleep 3; /usr/bin/hdiutil detach \"$0\" -quiet", here.deletingLastPathComponent().path]; try? d.run()
         }
         return true
     }
-
     static func registerSafariExtension(in bundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path) {
         let appex = (bundlePath as NSString).appendingPathComponent("Contents/PlugIns/Safari.appex")
         guard bundlePath == installedApp, FileManager.default.fileExists(atPath: appex) else { return }
         DispatchQueue.global(qos: .utility).async {
             let add = Process(); add.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit"); add.arguments = ["-a", appex]
-            add.standardOutput = FileHandle.nullDevice; add.standardError = FileHandle.nullDevice
-            try? add.run(); add.waitUntilExit()
+            add.standardOutput = FileHandle.nullDevice; add.standardError = FileHandle.nullDevice; try? add.run(); add.waitUntilExit()
         }
     }
-
     static func enforceSingleInstance() {
         let me = ProcessInfo.processInfo.processIdentifier
-        let launchLockPath = (lockDirectory as NSString).appendingPathComponent("ide-launch.lock")
-        let lockPath = (lockDirectory as NSString).appendingPathComponent("ide.lock")
-        // Serialize concurrent launches (e.g. updater relaunch + mac-install) so two processes can never race past each other.
-        let launchFd = openLockFile(launchLockPath)
+        let launchFd = openLockFile((lockDirectory as NSString).appendingPathComponent("ide-launch.lock"))
         if launchFd >= 0 { _ = hiveFlock(launchFd, LOCK_EX) }
         defer { if launchFd >= 0 { Darwin.close(launchFd) } }
-
         let bid = Bundle.main.bundleIdentifier ?? ""
-        let others = bid.isEmpty ? [] : NSRunningApplication.runningApplications(withBundleIdentifier: bid)
-            .filter { $0.processIdentifier != me && !$0.isTerminated }
-        let lock = tryAcquireInstanceLock(at: lockPath, pid: me)
+        let others = bid.isEmpty ? [] : NSRunningApplication.runningApplications(withBundleIdentifier: bid).filter { $0.processIdentifier != me && !$0.isTerminated }
+        let lock = tryAcquireInstanceLock(at: (lockDirectory as NSString).appendingPathComponent("ide.lock"), pid: me)
         var acquired = lock.acquired
         let holderPid = (!acquired ? lock.holderPid : nil).flatMap { ($0 != me && Darwin.kill($0, 0) == 0) ? $0 : nil }
-
-        if acquired && others.isEmpty {
-            instanceLockFd = lock.fd
-            return
-        }
-
+        if acquired && others.isEmpty { instanceLockFd = lock.fd; return }
         var otherPaths = others.map { executablePath(for: $0) }
-        if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) {
-            otherPaths.append(executablePath(forPid: hp))
-        }
+        if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) { otherPaths.append(executablePath(forPid: hp)) }
         if otherPaths.isEmpty { otherPaths.append(Bundle.main.executablePath ?? "") }
-
-        let action = resolveDuplicate(
-            replace: CommandLine.arguments.contains("--replace"),
-            myBundlePath: Bundle.main.bundleURL.path,
-            myExecutablePath: Bundle.main.executablePath ?? "",
-            otherExecutablePaths: otherPaths
-        )
-        switch action {
+        switch resolveDuplicate(replace: CommandLine.arguments.contains("--replace"), myBundlePath: Bundle.main.bundleURL.path, myExecutablePath: Bundle.main.executablePath ?? "", otherExecutablePaths: otherPaths) {
         case .launch:
-            if acquired {
-                instanceLockFd = lock.fd
-                return
-            }
-            if lock.fd >= 0 { Darwin.close(lock.fd) }
-            exit(0)
+            if acquired { instanceLockFd = lock.fd; return }
+            if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0)
         case .focusExisting:
             if !shouldStartInBackground(arguments: CommandLine.arguments) {
                 DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.showWindow"), object: nil, userInfo: nil, deliverImmediately: true)
-                let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") })
-                    ?? others.first
-                    ?? holderPid.flatMap { NSRunningApplication(processIdentifier: $0) }
-                preferred?.activate(options: [])
+                (others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others.first ?? holderPid.flatMap { NSRunningApplication(processIdentifier: $0) })?.activate(options: [])
             }
-            if lock.fd >= 0 { Darwin.close(lock.fd) }
-            exit(0)
+            if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0)
         case .replaceExisting:
             DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.quitForReplace"), object: "\(me)", userInfo: nil, deliverImmediately: true)
             for app in others { _ = app.terminate() }
-            if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) {
-                _ = Darwin.kill(hp, SIGTERM)
-            }
+            if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) { _ = Darwin.kill(hp, SIGTERM) }
             let deadline = Date().addingTimeInterval(2.5)
             while Date() < deadline {
                 if !acquired && lock.fd >= 0 && hiveFlock(lock.fd, LOCK_EX | LOCK_NB) == 0 { acquired = true }
@@ -508,13 +428,7 @@ enum HiveInstance {
                 if acquired && others.allSatisfy(\.isTerminated) { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
-            if acquired {
-                writePid(me, to: lock.fd)
-                instanceLockFd = lock.fd
-            } else {
-                if lock.fd >= 0 { Darwin.close(lock.fd) }
-                exit(0)
-            }
+            if acquired { writePid(me, to: lock.fd); instanceLockFd = lock.fd } else { if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0) }
         }
     }
 }
@@ -525,22 +439,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var suppressInitialWindow = HiveInstance.shouldStartInBackground(arguments: CommandLine.arguments)
     var openMainWindowAction: (() -> Void)?
 
-    private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] {
-        NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain }
-    }
-
-    func hideToMenuBar() {
-        for w in mainWindows() { w.close() }
-    }
-
+    private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] { NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain } }
+    func hideToMenuBar() { for w in mainWindows() { w.close() } }
     static func desktopCollectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
         current.subtracting([.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace, .stationary, .transient]).union([.managed, .fullScreenPrimary])
     }
     static func configureDesktopWindow(_ w: NSWindow) { w.collectionBehavior = desktopCollectionBehavior(from: w.collectionBehavior); w.level = .normal }
-
     func showDesktopWindow() {
         suppressInitialWindow = false
-        let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]); NSApp.activate(ignoringOtherApps: true) }
+        let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows]); NSApp.activate() }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let wins = self.mainWindows()
@@ -554,81 +461,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
-
-    func quitCompletely() {
-        allowFullQuit = true
-        NSApp.terminate(nil)
-    }
-
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-    }
-
+    func quitCompletely() { allowFullQuit = true; NSApp.terminate(nil) }
+    func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bin = ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "") + "/hive"
         if FileManager.default.isExecutableFile(atPath: bin) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = ["daemon"]
+            let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = ["daemon"]
             p.environment = ProcessInfo.processInfo.environment.merging(["HIVE_APP_PID": "\(ProcessInfo.processInfo.processIdentifier)"]) { _, new in new }
-            try? p.run()
-            daemon = p
+            try? p.run(); daemon = p
         }
         if suppressInitialWindow {
             hideToMenuBar()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.suppressInitialWindow else { return }
-                self.hideToMenuBar()
-            }
+            DispatchQueue.main.async { [weak self] in if self?.suppressInitialWindow == true { self?.hideToMenuBar() } }
         }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.allowFullQuit = true
-        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.allowFullQuit = true }
         for (ev, tag) in [(NSWorkspace.didWakeNotification, "wake"), (NSWorkspace.willSleepNotification, "sleep"), (NSWorkspace.screensDidWakeNotification, "screen_wake"), (NSWorkspace.screensDidSleepNotification, "screen_sleep")] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: ev, object: nil, queue: .main) { _ in
                 Task { @MainActor in IdeStore.shared.recordLifePulse(tag); if tag == "wake" { IdeStore.shared.syncAppleCalendarOverlay() } }
             }
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] note in
-            if let sender = note.object as? String, sender == "\(ProcessInfo.processInfo.processIdentifier)" { return }
-            self?.quitCompletely()
+            if note.object as? String != "\(ProcessInfo.processInfo.processIdentifier)" { self?.quitCompletely() }
         }
-        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in
-            self?.showDesktopWindow()
-        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in self?.showDesktopWindow() }
         Task { @MainActor in
-            HiveInstance.registerSafariExtension()
-            IdeStore.shared.loadNotesCache()
-            IdeStore.shared.recordLifePulse("app_start")
-            IdeStore.shared.syncAppleCalendarOverlay()
+            HiveInstance.registerSafariExtension(); IdeStore.shared.loadNotesCache(); IdeStore.shared.recordLifePulse("app_start"); IdeStore.shared.syncAppleCalendarOverlay()
             MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup()
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if allowFullQuit { return .terminateNow }
-        hideToMenuBar()
-        return .terminateCancel
-    }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showDesktopWindow() }
-        return true
-    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { if allowFullQuit { return .terminateNow }; hideToMenuBar(); return .terminateCancel }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if !flag { showDesktopWindow() }; return true }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first, url.scheme?.lowercased() == "hive" else { return }
         showDesktopWindow()
-        let host = (url.host ?? "").lowercased()
-        let segs = url.pathComponents.filter { $0 != "/" }
+        let host = (url.host ?? "").lowercased(), segs = url.pathComponents.filter { $0 != "/" }
         Task { @MainActor in
             if host == "task", let tid = segs.first.flatMap(Int.init), tid > 0 {
                 let lid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "log" }?.value.flatMap(Int.init) ?? 0
                 IdeStore.shared.open(task: tid, focusLogId: lid)
                 if lid == 0 { IdeStore.shared.dashboard = segs.dropFirst().first?.lowercased() != "activity" }
-            } else if host == "tasks" || host == "agents" {
-                IdeStore.shared.show(.agents)
-            } else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id {
-                IdeStore.shared.open(task: cur); IdeStore.shared.dashboard = true
-            }
+            } else if host == "tasks" || host == "agents" { IdeStore.shared.show(.agents) }
+            else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id { IdeStore.shared.open(task: cur); IdeStore.shared.dashboard = true }
         }
     }
     func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.shutdown() }
@@ -695,13 +569,13 @@ struct HiveIDEApp: App {
                     Button("Close to Menu Bar") { delegate.hideToMenuBar() }.keyboardShortcut("q")
                 }
                 CommandGroup(replacing: .newItem) {
-                    Button("New Session") { IdeStore.shared.newChat() }.keyboardShortcut("n")
+                    Button("New Task") { IdeStore.shared.show(.agents); NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }.keyboardShortcut("n")
                     Button("Open Folder…") { IdeStore.shared.addProjectFolder() }.keyboardShortcut("o")
                 }
                 CommandGroup(after: .toolbar) {
-                    Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")
+                    Button("Hive") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")
                     Button("Rules") { IdeStore.shared.show(.rules) }.keyboardShortcut("2")
-                    Button("Knowledge Base") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("3")
+                    Button("Memory") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("3")
                     Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("4")
                     Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("5")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
@@ -714,14 +588,10 @@ struct HiveIDEApp: App {
                 Button("Copy Last Dictation") { VoiceEngine.shared.copyManually(VoiceEngine.shared.lastTranscript) }
             }
             Button("Quick Bar (fn+Shift)") { QuickBar.shared.toggle() }
-            Button("Agents & Tasks") {
-                delegate.openMainWindowAction = { openWindow(id: "main") }
-                delegate.showDesktopWindow()
-                IdeStore.shared.show(.agents)
-            }
             Button("Open Hive") {
                 delegate.openMainWindowAction = { openWindow(id: "main") }
                 delegate.showDesktopWindow()
+                IdeStore.shared.show(.agents)
             }
             Divider()
             Button("Quit Hive Completely") { delegate.quitCompletely() }

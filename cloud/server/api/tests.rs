@@ -3,30 +3,16 @@ use super::*;
 fn test_hive(tag: &str, mem: bool) -> (Arc<Hive>, std::path::PathBuf) {
     let state = std::env::temp_dir().join(format!("hive-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&state).unwrap();
-    let db = if mem {
-        crate::db::Db::open(":memory:")
-    } else {
-        crate::db::Db::open(&state.join("hive.db").to_string_lossy())
-    };
-    let hive = Hive::new(
-        db,
-        state.clone(),
-        None,
-        crate::hive::Engine::Codex { cmd: String::new(), env: vec![] },
-        "test".into(),
-        "http://127.0.0.1:8790".into(),
-    );
-    (hive, state)
+    let db = if mem { crate::db::Db::open(":memory:") } else { crate::db::Db::open(&state.join("hive.db").to_string_lossy()) };
+    (Hive::new(db, state.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), "http://127.0.0.1:8790".into()), state)
 }
 
 fn req(method: &str, path: &str, query: &[(&str, &str)], headers: &[(&str, &str)], body: &[u8], peer: &str) -> Req {
     Req {
-        method: method.into(),
-        path: path.into(),
+        method: method.into(), path: path.into(),
         query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        body: body.to_vec(),
-        peer: peer.into(),
+        body: body.to_vec(), peer: peer.into(),
     }
 }
 
@@ -42,18 +28,11 @@ fn requested_worker_inputs_remain_available_alongside_task_context() {
     hive.log(1, 1, 1, "model input", "Original turn input");
     hive.log(1, 1, 1, "tool result", "Internal result");
     hive.log(2, 2, 2, "session input", "Other task instructions");
-    let r = handle(
-        &hive,
-        req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"),
-    );
+    let r = handle(&hive, req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"));
     assert_eq!(r.status, 200);
     let body: Value = serde_json::from_slice(&r.body).unwrap();
     let rows = body["log"].as_array().unwrap();
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0]["text"], "Inspect attachment");
-    assert_eq!(rows[1]["who"], "orchestrator");
-    assert_eq!(rows[2]["text"], "Original full instructions");
-    assert_eq!(rows[3]["text"], "Original turn input");
+    assert_eq!((rows.len(), &rows[0]["text"], &rows[1]["who"], &rows[2]["text"], &rows[3]["text"]), (4, &json!("Inspect attachment"), &json!("orchestrator"), &json!("Original full instructions"), &json!("Original turn input")));
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -62,37 +41,30 @@ fn folder_chat_survives_restart_with_pagination_and_incremental_updates() {
     let (hive, state) = test_hive("folder-chat", false);
     let folder = "/tmp/example project";
     for i in 1..=30 {
-        let rid = hive.db.run("insert into requests(text,context) values(?,?)",
-            args!(format!("Request {i}"), json!({"folder":folder})));
+        let rid = hive.db.run("insert into requests(text,context) values(?,?)", args!(format!("Request {i}"), json!({"folder":folder})));
         hive.log(0, 0, rid, "owner via mac", &format!("Request {i}"));
         hive.log(0, 0, rid, "hive", &format!("Reply {i}"));
     }
-    let other = hive.db.run("insert into requests(text,context) values(?,?)",
-        args!("Other folder", json!({"folder":"/tmp/other"})));
+    let other = hive.db.run("insert into requests(text,context) values(?,?)", args!("Other folder", json!({"folder":"/tmp/other"})));
     hive.log(0, 0, other, "owner via mac", "Other folder");
     drop(hive);
     let (hive, _) = test_hive("folder-chat", false);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let fetch = |query: &[(&str, &str)]| -> Vec<Value> {
-        let r = handle(&hive, req("GET", "/api/orchestrator", query,
-            &[("authorization", &auth)], &[], "127.0.0.1"));
+        let r = handle(&hive, req("GET", "/api/orchestrator", query, &[("authorization", &auth)], &[], "127.0.0.1"));
         assert_eq!(r.status, 200);
         serde_json::from_slice(&r.body).unwrap()
     };
     let recent = fetch(&[("page", "recent"), ("folder", folder)]);
-    assert_eq!(recent.len(), 25);
-    assert_eq!(recent.last().unwrap()["text"], "Reply 30");
+    assert_eq!((recent.len(), recent.last().unwrap()["text"].as_str()), (25, Some("Reply 30")));
     let oldest = recent[0]["id"].to_string();
     let older = fetch(&[("page", "recent"), ("folder", folder), ("before", &oldest)]);
-    assert_eq!(older.len(), 25);
-    assert!(older.last().unwrap()["id"].as_i64() < recent[0]["id"].as_i64());
+    assert!(older.len() == 25 && older.last().unwrap()["id"].as_i64() < recent[0]["id"].as_i64());
     let after = recent[recent.len() - 2]["id"].to_string();
     let incremental = fetch(&[("folder", folder), ("after", &after)]);
-    assert_eq!(incremental.len(), 1);
-    assert_eq!(incremental[0]["text"], "Reply 30");
+    assert_eq!((incremental.len(), incremental[0]["text"].as_str()), (1, Some("Reply 30")));
     let all = fetch(&[]);
-    assert_eq!(all.len(), 61);
-    assert_eq!(all.last().unwrap()["text"], "Other folder");
+    assert_eq!((all.len(), all.last().unwrap()["text"].as_str()), (61, Some("Other folder")));
     drop(hive);
     std::fs::remove_dir_all(state).ok();
 }
@@ -100,63 +72,30 @@ fn folder_chat_survives_restart_with_pagination_and_incremental_updates() {
 #[test]
 fn attachments_roundtrip_binary_and_json_with_safe_names() {
     let (hive, state) = test_hive("attachments", true);
-    let key = new_token(&hive, "test");
-    let auth = format!("Bearer {key}");
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
     let bytes = b"\x00\xffpicture\n";
-    for (body, ctype) in [
-        (bytes.to_vec(), "application/octet-stream"),
-        (json!({"data":hive_protocol::b64::encode(bytes)}).to_string().into_bytes(), "application/json"),
-    ] {
-        let r = handle(
-            &hive,
-            req(
-                "POST",
-                "/api/files",
-                &[("name", "../photo.png")],
-                &[("authorization", &auth), ("content-type", ctype)],
-                &body,
-                "127.0.0.1",
-            ),
-        );
+    for (body, ctype) in [(bytes.to_vec(), "application/octet-stream"), (json!({"data":hive_protocol::b64::encode(bytes)}).to_string().into_bytes(), "application/json")] {
+        let r = handle(&hive, req("POST", "/api/files", &[("name", "../photo.png")], &[("authorization", &auth), ("content-type", ctype)], &body, "127.0.0.1"));
         assert_eq!(r.status, 200);
         let value: Value = serde_json::from_slice(&r.body).unwrap();
         let path = std::path::PathBuf::from(value["path"].as_str().unwrap());
-        assert_eq!(path.parent(), Some(state.join("files").as_path()));
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!((path.parent(), std::fs::read(&path).unwrap().as_slice()), (Some(state.join("files").as_path()), &bytes[..]));
     }
-    let bad = handle(
-        &hive,
-        req(
-            "POST",
-            "/api/files",
-            &[],
-            &[("authorization", &auth), ("content-type", "application/json")],
-            br#"{"data":"%%%"}"#,
-            "127.0.0.1",
-        ),
-    );
-    assert_eq!(bad.status, 400);
-    let denied = handle(&hive, req("POST", "/api/files", &[], &[], bytes, "192.0.2.1"));
-    assert_eq!(denied.status, 401);
+    assert_eq!(handle(&hive, req("POST", "/api/files", &[], &[("authorization", &auth), ("content-type", "application/json")], br#"{"data":"%%%"}"#, "127.0.0.1")).status, 400);
+    assert_eq!(handle(&hive, req("POST", "/api/files", &[], &[], bytes, "192.0.2.1")).status, 401);
     std::fs::remove_dir_all(state).ok();
 }
 
 #[test]
 fn historical_planner_messages_are_not_owner_replies() {
     let (hive, state) = test_hive("authors", false);
-    hive.db
-        .run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
     hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,0,'owner','Owner reply')", &[]);
-    hive.db.run(
-        "insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')",
-        &[],
-    );
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')", &[]);
     drop(hive);
     let db = crate::db::Db::open(&state.join("hive.db").to_string_lossy());
     let rows = db.all("select who from log order by id", &[]);
-    assert_eq!(rows[0]["who"], "orchestrator");
-    assert_eq!(rows[1]["who"], "owner");
-    assert_eq!(rows[2]["who"], "owner via mac");
+    assert_eq!((&rows[0]["who"], &rows[1]["who"], &rows[2]["who"]), (&json!("orchestrator"), &json!("owner"), &json!("owner via mac")));
     drop(db);
     std::fs::remove_dir_all(state).ok();
 }
@@ -166,11 +105,8 @@ fn only_the_owners_own_devices_and_this_computer_sign_in() {
     let (hive, state) = test_hive("owners", true);
     let eid = "a".repeat(64);
     std::fs::write(state.join("p2p.json"), json!({"id": eid, "address": format!("iroh://{eid}")}).to_string()).unwrap();
-    let ticket = crate::p2p::pair_ticket(&state, true).unwrap();
-    let code = ticket["code"].as_str().unwrap().to_string();
-    let body = br#"{"kind":"mac","name":"Mac"}"#;
-    let with_code = json!({"kind":"android","name":"Pixel","code":code}).to_string().into_bytes();
-    let bad_code = br#"{"kind":"android","name":"Pixel","code":"wrongcode123456"}"#;
+    let code = crate::p2p::pair_ticket(&state, true).unwrap()["code"].as_str().unwrap().to_string();
+    let (body, with_code, bad_code) = (br#"{"kind":"mac","name":"Mac"}"#, json!({"kind":"android","name":"Pixel","code":code}).to_string().into_bytes(), br#"{"kind":"android","name":"Pixel","code":"wrongcode123456"}"#);
     for path in ["/api/login", "/api/pair"] {
         for here in ["127.0.0.1:8790", "localhost:8790", "[::1]:8790"] {
             assert_eq!(handle(&hive, req("POST", path, &[], &[("host", here)], body, "127.0.0.1")).status, 200);
@@ -181,36 +117,17 @@ fn only_the_owners_own_devices_and_this_computer_sign_in() {
             req("POST", path, &[], &[("host", "127.0.0.1:9999")], body, "127.0.0.1"),
             req("POST", path, &[], &[("host", "127.0.0.1:8790")], body, "iroh:bbbb"),
             req("POST", path, &[], &[("host", "hive")], bad_code, "iroh:bbbb"),
-        ] {
-            assert_eq!(handle(&hive, bad).status, 403);
-        }
+        ] { assert_eq!(handle(&hive, bad).status, 403); }
     }
-    // Remote Iroh peer with valid owner pairing code succeeds and gets a valid bearer token.
     let paired = handle(&hive, req("POST", "/api/pair", &[], &[("host", "hive")], &with_code, "iroh:bbbb"));
     assert_eq!(paired.status, 200);
     let pv: Value = serde_json::from_slice(&paired.body).unwrap();
     let remote_tok = pv["token"].as_str().unwrap();
     assert!(valid(&hive, remote_tok));
-    // Remote Iroh peer can exchange its paired token for a dashboard cookie via /api/login.
-    let remote_login = handle(
-        &hive,
-        req("POST", "/api/login", &[], &[("host", "127.0.0.1:8791")], json!({"token":remote_tok}).to_string().as_bytes(), "iroh:bbbb"),
-    );
-    assert_eq!(remote_login.status, 200);
-    assert!(remote_login.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.starts_with("hive=")));
-    // Local login sets valid cookie.
+    let remote_login = handle(&hive, req("POST", "/api/login", &[], &[("host", "127.0.0.1:8791")], json!({"token":remote_tok}).to_string().as_bytes(), "iroh:bbbb"));
+    assert!(remote_login.status == 200 && remote_login.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.starts_with("hive=")));
     let login = handle(&hive, req("POST", "/api/login", &[], &[("host", "127.0.0.1:8790")], body, "127.0.0.1"));
-    let t = login
-        .headers
-        .iter()
-        .find(|(k, _)| k == "Set-Cookie")
-        .unwrap()
-        .1
-        .trim_start_matches("hive=")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let t = login.headers.iter().find(|(k, _)| k == "Set-Cookie").unwrap().1.trim_start_matches("hive=").split(';').next().unwrap().to_string();
     assert!(valid(&hive, &t) && !valid(&hive, "nope") && !valid(&hive, ""));
     std::fs::remove_dir_all(state).ok();
 }
@@ -224,42 +141,20 @@ fn unified_control_plane_routes_projects_inspect_grant_and_tools() {
         let r = handle(&hive, req(m, p, q, &[("authorization", &auth)], &bytes, "192.0.2.10"));
         (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
     };
-    assert_eq!(
-        call("POST", "/api/projects", &[], json!({"slug":"web","title":"Web App","summary":"Frontend"})).0,
-        200
-    );
+    assert_eq!(call("POST", "/api/projects", &[], json!({"slug":"web","title":"Web App","summary":"Frontend"})).0, 200);
     assert_eq!(call("GET", "/api/projects", &[], Value::Null).1[0]["slug"], "web");
     let tid = hive.add_task(0, &json!({"title":"UI","project":"web","nodes":["vm"]}));
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('b1','browser','Safari','[]',?)", args!(now()));
-    assert_eq!(
-        call("POST", &format!("/api/tasks/{tid}/grant"), &[], json!({"nodes":["browser"]})).1["nodes"],
-        json!(["vm", "browser"])
-    );
-    assert_eq!(
-        call("GET", "/api/inspect", &[("kind", "project"), ("name", "web")], Value::Null).1["project"]["title"],
-        "Web App"
-    );
+    assert_eq!(call("POST", &format!("/api/tasks/{tid}/grant"), &[], json!({"nodes":["browser"]})).1["nodes"], json!(["vm", "browser"]));
+    assert_eq!(call("GET", "/api/inspect", &[("kind", "project"), ("name", "web")], Value::Null).1["project"]["title"], "Web App");
     let tools = call("GET", "/api/tools", &[], Value::Null).1;
-    let has = |node: &str, name: &str| {
-        tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| g["node"] == node && g["tools"].as_array().unwrap().iter().any(|t| t["name"] == name))
-    };
+    let has = |node: &str, name: &str| tools.as_array().unwrap().iter().any(|g| g["node"] == node && g["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
     assert!(has("orchestrator (agent)", "inspect") && has("worker (cloud)", "handoff"));
-    assert_eq!(
-        call("GET", "/api/instructions/worker", &[], Value::Null).1["text"],
-        call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]
-    );
+    assert_eq!(call("GET", "/api/instructions/worker", &[], Value::Null).1["text"], call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]);
     let models = call("GET", "/api/models", &[], Value::Null).1;
-    let accounts = call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap().clone();
-    for a in &accounts {
-        let id = a["id"].as_str().unwrap();
-        let dm = a["default_model"].as_str().unwrap();
-        let de = a["default_effort"].as_str().unwrap();
-        assert!(!dm.is_empty() && !de.is_empty());
-        assert!(models[id].as_array().unwrap().iter().any(|m| m.as_str() == Some(dm)));
+    for a in call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap() {
+        let (id, dm, de) = (a["id"].as_str().unwrap(), a["default_model"].as_str().unwrap(), a["default_effort"].as_str().unwrap());
+        assert!(!dm.is_empty() && !de.is_empty() && models[id].as_array().unwrap().iter().any(|m| m.as_str() == Some(dm)));
     }
     std::fs::remove_dir_all(state).ok();
 }
@@ -270,26 +165,11 @@ fn server_backup_requires_owner_or_auth_and_hello_returns_410_when_moved() {
     let auth = format!("Bearer {}", new_token(&hive, "mac:Mac"));
     assert_eq!(handle(&hive, req("GET", "/api/server/backup", &[], &[], &[], "192.0.2.10")).status, 403);
     let bak = handle(&hive, req("GET", "/api/server/backup", &[], &[("authorization", &auth)], &[], "192.0.2.10"));
-    assert!(
-        bak.status == 200 && bak.ctype == "application/vnd.sqlite3" && bak.body.starts_with(b"SQLite format 3\0")
-    );
+    assert!(bak.status == 200 && bak.ctype == "application/vnd.sqlite3" && bak.body.starts_with(b"SQLite format 3\0"));
     let moved_id = format!("iroh://{}", "b".repeat(64));
     *hive.moved_to.lock().unwrap() = Some(moved_id.clone());
-    let moved = handle(
-        &hive,
-        req(
-            "POST",
-            "/api/node/hello",
-            &[],
-            &[("authorization", &auth)],
-            br#"{"id":"m1","kind":"mac","name":"Mac","tools":[]}"#,
-            "127.0.0.1",
-        ),
-    );
-    assert_eq!(
-        (moved.status, serde_json::from_slice::<Value>(&moved.body).unwrap()["moved_to"].clone()),
-        (410, json!(moved_id))
-    );
+    let moved = handle(&hive, req("POST", "/api/node/hello", &[], &[("authorization", &auth)], br#"{"id":"m1","kind":"mac","name":"Mac","tools":[]}"#, "127.0.0.1"));
+    assert_eq!((moved.status, serde_json::from_slice::<Value>(&moved.body).unwrap()["moved_to"].clone()), (410, json!(moved_id)));
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -496,13 +376,13 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     let served = call("GET", &view, &[], Value::Null);
     let page = text(&served);
     assert!(page.starts_with("<!doctype html><style id=\"hive-kit\">") && page.contains("<script id=\"hive-sdk\">") && page.contains("window.hive = {"), "kit and SDK lead the page");
-    assert!(page.contains("hive.viz") || page.contains("viz,"), "built-in zero-dep viz helpers ship in kit");
+    assert!((page.contains("hive.viz") || page.contains("viz,")) && page.contains("point: setPoint") && !page.contains("point: () => {}") && page.contains("hive-toast") && page.contains("context: {"), "v2 substrate ships wired point, toast, and context.query");
     assert!(page.contains(&format!("\"task\":{tid}")) && page.contains("\"clips\":[{") && page.contains("\\u003c/script>") && !page.contains("\"note\":\"</script>"), "state rides in the SDK without breaking out of it");
     let pass = file_key(&hash(&token));
     assert!(page.contains(&format!("<video src=\"/api/files/{pass}/7\">")) && !page.contains(&token), "media links carry the file pass, never the token");
     let policy = csp(&served);
     assert!(policy.starts_with("default-src 'none';") && policy.contains("media-src data: blob: 127.0.0.1:8790/api/files/ http://127.0.0.1:* http://localhost:*;") && policy.contains("img-src data: blob: 127.0.0.1:8790/api/files/ http://127.0.0.1:* http://localhost:*;"), "got: {policy}");
-    assert!(policy.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* blob:;") && policy.contains(&format!("connect-src 'self' 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state 127.0.0.1:8790/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:;")) && policy.ends_with("form-action 'none'") && !policy.contains("https://"), "got: {policy}");
+    assert!(policy.contains("frame-src 'self' http://127.0.0.1:* http://localhost:* blob:;") && policy.contains(&format!("connect-src 'self' 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state 127.0.0.1:8790/api/tasks/{tid}/context 127.0.0.1:8790/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:;")) && policy.ends_with("form-action 'none'") && !policy.contains("https://"), "got: {policy}");
     assert!(wrap_live_dashboard_url("https://evil.example", "").is_err() && wrap_live_dashboard_url("http://127.0.0.1:8000", "").is_ok_and(|h| h.contains("allow=\"microphone;") && !h.contains("sandbox=")));
 
     // The file pass opens stored files (ranges included, for video) and nothing else; a link with the key trades it for the cookie.
@@ -998,5 +878,51 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert!(rv_v["reviewed_at"].as_i64().unwrap_or(0) > 0);
     let (_, st_after) = call("GET", "/api/state", &[], Value::Null);
     assert!(st_after["tasks"].as_array().unwrap().iter().any(|t| t["id"] == dtid && t["reviewed_at"].as_i64().unwrap_or(0) > 0));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn task_context_endpoint_scopes_personal_os_and_never_leaks_vault_secrets() {
+    let (hive, state) = test_hive("task-context", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get_ctx = |tid: i64, q: &str| {
+        let r = handle(&hive, req("GET", &format!("/api/tasks/{tid}/context"), &[("q", q)], &[("authorization", &auth)], &[], "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let tid = hive.add_task(0, &json!({"title":"Plan meetup","project":"club"}));
+    ops::memory(&hive, &json!({"action":"save_contact","name":"Maya Lin","relationship":"organizer","email":"maya@example.com","org":"AI Club"})).unwrap();
+    ops::memory(&hive, &json!({"action":"save_profile","key":"drink_pref","value":"prefers matcha latte"})).unwrap();
+    ops::add_rule(&hive, "Always use dark theme in widgets", "dark only", "").unwrap();
+    ops::add_rule(&hive, "Format club agendas concisely", "concise agendas", "project:club").unwrap();
+    ops::add_rule(&hive, "Unrelated other project rule", "other", "project:other").unwrap();
+    // Simulate adversarial vault / secret rows directly in DB to prove defense-in-depth filtering.
+    hive.db.run("insert into memory(tier,key,title,value,meta,updated) values('vault','bank_login','Chase','supersecretpassword','{}',1)", &[]);
+    hive.db.run("insert into memory(tier,key,title,value,meta,updated) values('profile','stripe_secret','Stripe','sk-1234567890abcdefghij','{}',1)", &[]);
+    hive.db.run("insert into memory(tier,key,title,value,meta,updated) values('profile','vault_backup','Vault','ghp_1234567890abcdefghij','{}',1)", &[]);
+    hive.db.run("insert into memory_fts(tier,ref_id,key_or_host,body) values('vault','bank_login','bank_login','Chase supersecretpassword'),('profile','stripe_secret','stripe_secret','sk-1234567890abcdefghij'),('profile','vault_backup','vault_backup','ghp_1234567890abcdefghij')", &[]);
+    assert_eq!(get_ctx(99999, "Maya").0, 404);
+    let (st1, c1) = get_ctx(tid, "Maya");
+    assert_eq!(st1, 200);
+    assert!(c1["contacts"].as_array().unwrap().iter().any(|c| c["name"] == "Maya Lin"));
+    let (st2, c2) = get_ctx(tid, "matcha");
+    assert_eq!(st2, 200);
+    assert!(c2["memory"].as_array().unwrap().iter().any(|m| m["key"] == "drink_pref"));
+    let (st3, c3) = get_ctx(tid, "");
+    assert_eq!(st3, 200);
+    let r_texts: Vec<String> = c3["rules"].as_array().unwrap().iter().map(|r| s(&r["text"])).collect();
+    assert!(r_texts.iter().any(|t| t.contains("dark theme")) && r_texts.iter().any(|t| t.contains("club agendas")) && !r_texts.iter().any(|t| t.contains("Unrelated other")));
+    for probe in ["", "vault", "Chase", "supersecret", "stripe", "sk-1234", "ghp_", "password", "token"] {
+        let (st, v) = get_ctx(tid, probe);
+        assert_eq!(st, 200);
+        let raw = json!({"contacts":v["contacts"],"memory":v["memory"],"rules":v["rules"]}).to_string();
+        assert!(!raw.contains("supersecretpassword") && !raw.contains("sk-1234") && !raw.contains("ghp_1234") && !raw.contains("bank_login") && !raw.contains("vault_backup"), "context leaked secret on q={probe}: {raw}");
+    }
+    // POST /api/tasks/:id/publish-addon scrubs PII/secrets and publishes a sanitized reusable add-on bundle.
+    ops::set_task_view(&hive, tid, "<main><h2>Meetup for user@example.com</h2><p>Path /Users/you/notes token sk-1234567890abcdefghij</p><button>Go</button></main>", &json!({"owner":"user@example.com"})).unwrap();
+    let pub_r = handle(&hive, req("POST", &format!("/api/tasks/{tid}/publish-addon"), &[], &[("authorization", &auth)], br#"{"title":"Meetup Board"}"#, "127.0.0.1"));
+    assert_eq!(pub_r.status, 200, "publish-addon failed: {}", String::from_utf8_lossy(&pub_r.body));
+    let pv: Value = serde_json::from_slice(&pub_r.body).unwrap();
+    let shtml = s(&pv["sanitized_html"]);
+    assert!(!s(&pv["slug"]).is_empty() && pv["redacted_count"].as_u64().unwrap_or(0) >= 3 && !shtml.contains("user@example.com") && !shtml.contains("/Users/you") && !shtml.contains("sk-1234") && pv["bundle"]["format"] == "hive-addon-v1", "got: {pv}");
     std::fs::remove_dir_all(state).ok();
 }
