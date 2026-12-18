@@ -566,8 +566,14 @@ struct ChatView: View {
         return out
     }
 
+    private func focusTarget(in list: [Row], lid: Int) -> Int? {
+        guard lid > 0 else { return nil }
+        let hit = list.first { switch $0 { case .message(let e): return e.id == lid; case .steps(_, let st): return st.contains { $0.id == lid } } }
+        return (hit ?? list.first { switch $0 { case .message(let e): return e.id >= lid; case .steps(_, let st): return st.contains { $0.id >= lid } } })?.id
+    }
+
     var body: some View {
-        let list = rows
+        let list = rows, focusedId = focusTarget(in: list, lid: s.focusLogId)
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -583,11 +589,16 @@ struct ChatView: View {
                     }.padding(.bottom, 4)
                 }
                 ForEach(list) { row in
+                    let isFocused = focusedId == row.id
                     Group { switch row {
                     case .message(let e): MessageView(e: e, source: s.sourceLabel(e.task), openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
                     case .steps(let id, let steps):
-                        StepsView(steps: steps, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
-                    } }.id(row.id)
+                        StepsView(steps: steps, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                    } }
+                    .padding(isFocused ? 8 : 0)
+                    .background(isFocused ? Ink.honeyBg : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isFocused ? Ink.honey.opacity(0.65) : Color.clear))
+                    .id(row.id)
                 }
                 if s.waiting {
                     HStack(spacing: 8) {
@@ -635,14 +646,24 @@ struct ChatView: View {
               if index < 5 { s.loadOlder() }
           }
           .onChange(of: s.latestRowId) { _, _ in
-              if following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+              if let tid = focusTarget(in: list, lid: s.focusLogId) {
+                  following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
+              } else if s.focusLogId <= 0 && following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           }
-          .onChange(of: s.ownerSendRevision) { _, _ in
-              following = true
-              DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+          .onChange(of: s.focusLogId) { _, lid in
+              guard let tid = focusTarget(in: list, lid: lid) else { return }
+              following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
           }
-          .onChange(of: s.selectedChat) { _, _ in opened = []; following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-          .onAppear { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: s.ownerSendRevision) { _, _ in following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: s.selectedChat) { _, _ in
+              opened = []; following = s.focusLogId <= 0
+              if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          }
+          .onAppear {
+              if let tid = focusTarget(in: list, lid: s.focusLogId) {
+                  following = false; DispatchQueue.main.async { proxy.scrollTo(tid, anchor: .center) }
+              } else if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          }
         }
         .overlay {
             if list.isEmpty {

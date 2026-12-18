@@ -9,6 +9,22 @@ fn goal_terms(hive: &Hive) -> Vec<String> {
         .into_iter().flat_map(|r| format!("{} {}", s(&r["title"]), s(&r["scope"])).split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.to_ascii_lowercase()).filter(|w| w.len() >= 4).collect::<Vec<_>>()).collect()
 }
 
+fn contact_closeness_bonus(key: &str, title: &str, org: &str, value: &str) -> i64 {
+    let head = format!("{key} {title} {org}").to_ascii_lowercase();
+    let words: std::collections::HashSet<&str> = head.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has_w = |terms: &[&str]| terms.iter().any(|t| words.contains(t));
+    let has_p = |terms: &[&str]| terms.iter().any(|t| head.contains(t));
+    let is_fam_friend = head.contains("family friend");
+    let fam_w = ["father","mother","dad","mom","parent","parents","brother","sister","sibling","spouse","wife","husband","girlfriend","boyfriend"];
+    let fam_cjk = ["爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
+    let is_fam = has_w(&fam_w) || (!is_fam_friend && words.contains("family")) || has_p(&fam_cjk);
+    let is_close = is_fam_friend || has_p(&["best friend","close friend","close peer","co-founder"]) || has_w(&["roommate","cofounder","teammate","partner"]);
+    let is_core = has_p(&["faculty advisor","exec board","vice president","head of"]) || has_w(&["advisor","mentor","president","lead"]);
+    let is_prof = has_w(&["professor","prof","dean","director"]);
+    let base = if is_fam { 360 } else if is_close { 200 } else if is_core { 120 } else if is_prof { 50 } else { 0 };
+    base + if !value.trim().is_empty() && base > 0 { 10 } else { 0 }
+}
+
 fn rank_score(blob: &str, acks: i64, exposures: i64, pinned: bool, hidden: bool, gterms: &[String]) -> i64 {
     if hidden { return -1000; }
     let low = blob.to_ascii_lowercase();
@@ -16,19 +32,35 @@ fn rank_score(blob: &str, acks: i64, exposures: i64, pinned: bool, hidden: bool,
     (if pinned { 1000 } else { 0 }) + acks * 40 + exposures.min(10) * 2 + ghit * 15
 }
 
-fn human_val(v: &Value, depth: u8) -> String {
+fn is_machine_key(k: &str) -> bool {
+    k.starts_with('_') || matches!(k, "id"|"at"|"ts"|"timestamp"|"updated"|"created"|"events"|"raw"|"hash"|"rev"|"token"|"version"|"external_id"|"task_id"|"log_id")
+        || k.ends_with("_at") || k.ends_with("_ms") || k.ends_with("_id") || k.ends_with("_ids") || k.ends_with("_json")
+}
+
+fn clean_preview(v: &Value, depth: u8) -> String {
     match v {
         Value::Null => String::new(),
-        Value::String(x) => x.trim().into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Array(arr) => arr.iter().filter_map(|x| { let t = human_val(x, depth + 1); (!t.is_empty()).then_some(t) }).take(6).collect::<Vec<_>>().join(", "),
+        Value::Number(n) => if n.as_i64().is_some_and(|x| x >= 1_000_000_000) { String::new() } else { n.to_string() },
+        Value::String(x) => {
+            let t = x.trim();
+            if t.is_empty() || (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) || ((10..=13).contains(&t.len()) && t.starts_with('1') && t.chars().all(|c| c.is_ascii_digit())) { String::new() } else { t.into() }
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() { return String::new(); }
+            if arr[0].is_object() {
+                let names: Vec<String> = arr.iter().filter_map(|o| ["title","name","restaurant","merchant","item","kind","summary"].iter().find_map(|k| { let t = clean_preview(&o[*k], depth + 1); (!t.is_empty()).then_some(t) })).take(3).collect();
+                return if !names.is_empty() { names.join(", ") } else if depth == 0 { format!("{} entries", arr.len()) } else { String::new() };
+            }
+            arr.iter().filter_map(|x| { let t = clean_preview(x, depth + 1); (!t.is_empty()).then_some(t) }).take(4).collect::<Vec<_>>().join(", ")
+        }
         Value::Object(map) => {
-            if depth > 2 { return String::new(); }
-            map.iter().filter(|(k, _)| !k.starts_with('_')).filter_map(|(k, val)| {
-                let t = human_val(val, depth + 1);
-                (!t.is_empty()).then(|| format!("{}: {t}", k.replace('_', " ")))
-            }).take(6).collect::<Vec<_>>().join(" · ")
+            if depth > 1 { return String::new(); }
+            for k in ["summary","rationale","why_now","description","text","notes","value","restaurant","merchant","airline","provider","entity","platform"] {
+                if let Some(val) = map.get(k) { let t = clean_preview(val, depth + 1); if !t.is_empty() { return t; } }
+            }
+            let bits: Vec<String> = map.iter().filter(|(k, _)| !is_machine_key(k)).filter_map(|(_, val)| { let t = clean_preview(val, depth + 1); (!t.is_empty()).then_some(t) }).take(4).collect();
+            if !bits.is_empty() { bits.join(" · ") } else if let Some(evs) = map.get("events").and_then(Value::as_array).filter(|e| !e.is_empty()) { format!("{} recorded events", evs.len()) } else { String::new() }
         }
     }
 }
@@ -44,7 +76,8 @@ pub fn snapshot(hive: &Hive) -> Value {
         let m: Value = serde_json::from_str(&s(&r["meta"])).unwrap_or_else(|_| json!({}));
         let (id, acks, exps, pin, hid) = (r["id"].as_i64().unwrap_or(0), r["acks"].as_i64().unwrap_or(0), r["exposures"].as_i64().unwrap_or(0), m["pinned"] == true, m["hidden"] == true);
         let blob = format!("{} {} {} {}", s(&r["key"]), s(&r["title"]), s(&r["value"]), s(&m["org"]));
-        let score = rank_score(&blob, acks, exps, pin, hid, &gterms);
+        let score = rank_score(&blob, acks, exps, pin, hid, &gterms)
+            + if tier == "contact" && !hid { contact_closeness_bonus(&s(&r["key"]), &s(&r["title"]), &s(&m["org"]), &s(&r["value"])) } else { 0 };
         let item = json!({
             "id": id, "kind": tier, "tier": tier, "key": s(&r["key"]), "title": s(&r["title"]), "value": s(&r["value"]),
             "category": s(&m["category"]), "org": s(&m["org"]), "email": s(&m["email"]), "phone": s(&m["phone"]),
@@ -61,7 +94,7 @@ pub fn snapshot(hive: &Hive) -> Value {
             let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
             let (pin, hid) = (d["_pinned"] == true, d["_hidden"] == true);
             let score = rank_score(&format!("{} {} {}", s(&r["title"]), s(&r["scope"]), s(&r["data_json"])), d["evidence_count"].as_i64().unwrap_or(0).min(5), 0, pin, hid, &gterms);
-            let summary_text = [human_val(&d["items_or_params"], 0), human_val(&d["summary"], 0), human_val(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+            let summary_text = [clean_preview(&d["items_or_params"], 0), clean_preview(&d["summary"], 0), clean_preview(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
             json!({"id":r["id"],"scope":r["scope"],"title":r["title"],"data":d,"summary_text":summary_text,"pinned":pin,"hidden":hid,"score":score,"updated":r["updated"]})
         }).collect();
     sort_by_score(&mut defaults);
@@ -70,23 +103,71 @@ pub fn snapshot(hive: &Hive) -> Value {
     let total_objects: i64 = object_kinds.iter().filter_map(|r| r["count"].as_i64()).sum();
     let map_obj = |r: Value| {
         let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
-        let summary_text = [human_val(&d["summary"], 0), human_val(&d["rationale"], 0), human_val(&d["text"], 0), human_val(&d["items_or_params"], 0), human_val(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+        let summary_text = [clean_preview(&d["summary"], 0), clean_preview(&d["rationale"], 0), clean_preview(&d["text"], 0), clean_preview(&d["items_or_params"], 0), clean_preview(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
         json!({"id":r["id"],"kind":r["kind"],"scope":r["scope"],"status":r["status"],"title":r["title"],"summary_text":short(&summary_text,220),"data":d,"origin":d["_origin"],"updated":r["updated"]})
     };
     let mut objects: Vec<Value> = hive.db.all(&format!("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind!='transcript' and kind not in {hidden_kinds} order by updated desc, id desc limit 260"), &[]).into_iter().map(&map_obj).collect();
     objects.extend(hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind='transcript' order by updated desc, id desc limit 40", &[]).into_iter().map(&map_obj));
     let health = manager::health_report(hive);
     let brief = json!({"personal": crate::db::brief::compile_context_brief(hive, "", "", None), "workspace": crate::db::brief::compile_context_brief(hive, "/workspace", "", None)});
+    let coach_sources = crate::db::life_os::coach_model(hive)["sources"].clone();
     json!({
         "summary": {
             "total_contacts": contacts.len(), "total_defaults": defaults.len(),
-            "total_profiles": profiles.len(), "playbooks": playbooks.len(),
+            "total_profiles": profiles.len(), "total_facts": profiles.len() + defaults.len(), "playbooks": playbooks.len(),
             "total_objects": total_objects,
             "open_decisions": health["open_decisions"].as_array().map(Vec::len).unwrap_or(0)
         },
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
-        "objects": objects, "object_kinds": object_kinds,
-        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief
+        "objects": objects, "object_kinds": object_kinds, "coach_sources": coach_sources,
+        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief,
+        "tools": tool_telemetry(hive, ""),
+    })
+}
+
+pub fn tool_telemetry(hive: &Hive, filter_tool: &str) -> Value {
+    let ft = filter_tool.trim().to_ascii_lowercase();
+    let mut by_tool: std::collections::HashMap<String, (i64, i64, i64, std::collections::HashSet<i64>, Vec<Value>)> = std::collections::HashMap::new();
+    let mut record = |name: String, failed: bool, at: i64, tid: i64, lid: i64, title: String, summary: String| {
+        let key = name.trim().to_string();
+        if key.is_empty() || (!ft.is_empty() && !key.to_ascii_lowercase().contains(&ft)) { return; }
+        let e = by_tool.entry(key).or_insert_with(|| (0, 0, 0, std::collections::HashSet::new(), Vec::new()));
+        e.0 += 1;
+        if failed { e.1 += 1; }
+        if at > e.2 { e.2 = at; }
+        if tid > 0 { e.3.insert(tid); }
+        if e.4.len() < 12 && (tid > 0 || !summary.is_empty()) {
+            e.4.push(json!({"at": at, "task_id": tid, "log_id": lid, "session_title": title, "summary": short(&summary, 160)}));
+        }
+    };
+    for r in hive.db.all("select c.tool, c.status, c.at, coalesce(t.id,0) as tid, coalesce(t.title,'') as title, substr(coalesce(c.args,''),1,160) as args from calls c left join tasks t on t.agent_id=c.agent_id and c.agent_id>0 order by c.id desc limit 1500", &[]) {
+        record(s(&r["tool"]), s(&r["status"]) == "failed", r["at"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), 0, s(&r["title"]), s(&r["args"]));
+    }
+    for r in hive.db.all("select l.id as lid, l.at, l.task_id, l.text, coalesce(t.title,'') as title from log l left join tasks t on t.id=l.task_id where l.who='tool-item' order by l.id desc limit 2000", &[]) {
+        let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
+        let name = { let a = s(&v["tool"]); if !a.is_empty() { a } else { let b = s(&v["command"]); if !b.is_empty() { b } else { s(&v["type"]) } } };
+        if name.is_empty() { continue; }
+        let sum = if let Some(args) = v["arguments"].as_object() {
+            args.iter().take(2).map(|(k, val)| format!("{k}={}", short(val.to_string().trim_matches('"'), 48))).collect::<Vec<_>>().join(", ")
+        } else { short(&s(&v["command"]), 120) };
+        record(name, s(&v["status"]) == "failed", r["at"].as_i64().unwrap_or(0), r["task_id"].as_i64().unwrap_or(0), r["lid"].as_i64().unwrap_or(0), s(&r["title"]), sum);
+    }
+    let mut tools: Vec<Value> = by_tool.into_iter().map(|(name, (calls, failed, last_used, sess, scenarios))| {
+        json!({"name": name, "calls": calls, "failed": failed, "sessions": sess.len(), "last_used": last_used, "scenarios": scenarios})
+    }).collect();
+    tools.sort_by(|a, b| b["calls"].as_i64().unwrap_or(0).cmp(&a["calls"].as_i64().unwrap_or(0)).then_with(|| a["name"].as_str().cmp(&b["name"].as_str())));
+    tools.truncate(40);
+    let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let dep_tasks = hive.db.all("select id, title, status, depends_on, depends_on_json, updated from tasks where coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2 order by updated desc limit 20", &[]);
+    json!({
+        "tools": tools,
+        "summary": {
+            "total_tasks": cnt("select count(*) as n from tasks where coalesce(quote,'')!='Imported session'"),
+            "dependent_tasks": cnt("select count(*) as n from tasks where coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2"),
+            "rules_created": cnt("select count(*) as n from rules where code is null or code=''"),
+            "rules_acked": cnt("select count(*) as n from rules where active=1 and coalesce(acks,0)>0"),
+        },
+        "dependent_tasks": dep_tasks,
     })
 }
 
@@ -94,27 +175,16 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
     let kind = s(&body["kind"]);
     let mut res = match kind.trim() {
         "edit_memory" => memory::update_entry(&hive.db, body["id"].as_i64().unwrap_or(0), body)?,
-        "pin" => {
+        "pin" | "hide" => {
+            let (is_pin, flag, id) = (kind.trim() == "pin", body[if kind.trim() == "pin" { "pinned" } else { "hidden" }] == true, body["id"].as_i64().unwrap_or(0));
             if body["obj"] == true {
-                let id = body["id"].as_i64().unwrap_or(0);
                 let row = hive.db.get("select data_json from objects where id=?", args!(id)).ok_or("Object not found.")?;
                 let mut d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
-                let p = body["pinned"] == true;
-                d["_pinned"] = json!(p); if p { d["_hidden"] = json!(false); }
+                d[if is_pin { "_pinned" } else { "_hidden" }] = json!(flag);
+                if flag { d[if is_pin { "_hidden" } else { "_pinned" }] = json!(false); }
                 ops::update_object(hive, id, &json!({"data": d}))?;
                 json!({"ok": true})
-            } else { memory::update_entry(&hive.db, body["id"].as_i64().unwrap_or(0), &json!({"pinned": body["pinned"] == true}))? }
-        }
-        "hide" => {
-            if body["obj"] == true {
-                let id = body["id"].as_i64().unwrap_or(0);
-                let row = hive.db.get("select data_json from objects where id=?", args!(id)).ok_or("Object not found.")?;
-                let mut d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
-                let h = body["hidden"] == true;
-                d["_hidden"] = json!(h); if h { d["_pinned"] = json!(false); }
-                ops::update_object(hive, id, &json!({"data": d}))?;
-                json!({"ok": true})
-            } else { memory::update_entry(&hive.db, body["id"].as_i64().unwrap_or(0), &json!({"hidden": body["hidden"] == true}))? }
+            } else { memory::update_entry(&hive.db, id, &json!({(if is_pin { "pinned" } else { "hidden" }): flag}))? }
         }
         "edit_default" => {
             let id = body["id"].as_i64().unwrap_or(0);
@@ -154,8 +224,8 @@ const KB_HTML: &str = include_str!("../../../product-design/web/knowledge.html")
 
 pub fn render_html(snap: &Value, initial_tab: &str) -> String {
     let tab = match initial_tab.trim() {
-        "people" | "defaults" | "prefs" | "playbooks" | "data" | "brief" | "agents" => initial_tab.trim(),
-        _ => "overview",
+        "people" | "facts" | "defaults" | "prefs" | "playbooks" | "data" | "brief" | "agents" => initial_tab.trim(),
+        _ => "people",
     };
     let init = serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     KB_HTML.replace("/*kb*/{}", &init).replace("/*kb_tab*/", tab)
@@ -195,6 +265,13 @@ mod tests {
         let sis = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["email"]) == "alex@example.com").unwrap();
         let rand = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["key"]) == "Random Call").unwrap();
         assert_eq!(s(&sis["org"]), "Chen Family");
+        // Family contacts (Father/Mother/Sister) must outrank non-family contacts by default, without substring false positives.
+        let top_key = s(&snap["contacts"][0]["key"]);
+        assert!(top_key.contains("Dad") || top_key.contains("Mom") || top_key.contains("Sister"), "expected family contact first, got {top_key}");
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Dr. Behdad", "Prof. of ECE", "University", "Notes"));
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Jordan Lee", "Corporate partnership sponsor", "Club", "Notes"));
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Pat Kim", "Family Friend Peer", "", "Notes"));
+        assert!(sis["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
         let sid = sis["id"].as_i64().unwrap();
         let _ = handle_action(&hive, &json!({"kind":"pin","obj":false,"id":sid,"pinned":true})).unwrap();
         let ed = handle_action(&hive, &json!({"kind":"edit_memory","id":sid,"org":"Chen Family","value":"Primary channel: Messaging + Email"})).unwrap();
@@ -202,9 +279,12 @@ mod tests {
         assert!(sis2["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
         assert!(s(&sis2["value"]).contains("Email"));
         assert!(ed["snapshot"]["always_on"].as_array().unwrap().iter().any(|a| a["id"] == "consolidation_manager" && a["last_run_at"].as_i64().unwrap_or(0) > 0));
+        let pulse = clean_preview(&json!({"events":[{"at":1797123456789i64,"kind":"wake"},{"at":1797123499999i64,"kind":"sleep"}]}), 0);
+        assert!(!pulse.contains("1797") && !pulse.contains("events: at:"));
         let html = render_html(&ed["snapshot"], "overview");
-        assert!(html.contains("Always-On") && html.contains("All Data") && html.contains("Merge") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("kb-amt") && !html.contains("[object Object]") && html.contains("tab='overview'"));
-        assert!(render_html(&ed["snapshot"], "agents").contains("tab='agents'"));
-        assert!(render_html(&ed["snapshot"], "data").contains("tab='data'"));
+        assert!(html.contains("Always-On") && html.contains("All Data") && html.contains("Facts") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("300px minmax(0,1fr)") && !html.contains(".kb-pills") && !html.contains("#fff") && !html.contains("[object Object]") && html.contains("rawTab='people'"));
+        assert!(render_html(&ed["snapshot"], "agents").contains("rawTab='agents'"));
+        assert!(render_html(&ed["snapshot"], "data").contains("rawTab='data'"));
+        assert!(render_html(&ed["snapshot"], "facts").contains("rawTab='facts'"));
     }
 }
