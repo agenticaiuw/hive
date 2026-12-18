@@ -11,12 +11,17 @@ fn goal_terms(hive: &Hive) -> Vec<String> {
 
 fn contact_closeness_bonus(key: &str, title: &str, org: &str, value: &str) -> i64 {
     let head = format!("{key} {title} {org}").to_ascii_lowercase();
-    let has = |terms: &[&str]| terms.iter().any(|t| head.contains(t));
-    let fam = ["father","mother","dad","mom","parent","brother","sister","sibling","family","partner","spouse","wife","husband","girlfriend","boyfriend","爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
-    let close = ["best friend","close friend","close peer","roommate","co-founder","cofounder","teammate"];
-    let core = ["faculty advisor","advisor","mentor","exec board","president","vice president","head of","lead"];
-    let prof = ["professor","prof.","dean","director"];
-    let base = if has(&fam) { 320 } else if has(&close) { 200 } else if has(&core) { 120 } else if has(&prof) { 50 } else { 0 };
+    let words: std::collections::HashSet<&str> = head.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has_w = |terms: &[&str]| terms.iter().any(|t| words.contains(t));
+    let has_p = |terms: &[&str]| terms.iter().any(|t| head.contains(t));
+    let is_fam_friend = head.contains("family friend");
+    let fam_w = ["father","mother","dad","mom","parent","parents","brother","sister","sibling","spouse","wife","husband","girlfriend","boyfriend"];
+    let fam_cjk = ["爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
+    let is_fam = has_w(&fam_w) || (!is_fam_friend && words.contains("family")) || has_p(&fam_cjk);
+    let is_close = is_fam_friend || has_p(&["best friend","close friend","close peer","co-founder"]) || has_w(&["roommate","cofounder","teammate","partner"]);
+    let is_core = has_p(&["faculty advisor","exec board","vice president","head of"]) || has_w(&["advisor","mentor","president","lead"]);
+    let is_prof = has_w(&["professor","prof","dean","director"]);
+    let base = if is_fam { 360 } else if is_close { 200 } else if is_core { 120 } else if is_prof { 50 } else { 0 };
     base + if !value.trim().is_empty() && base > 0 { 10 } else { 0 }
 }
 
@@ -260,9 +265,12 @@ mod tests {
         let sis = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["email"]) == "alex@example.com").unwrap();
         let rand = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["key"]) == "Random Call").unwrap();
         assert_eq!(s(&sis["org"]), "Chen Family");
-        // Family contacts (Father/Mother/Sister) must outrank non-family contacts by default.
+        // Family contacts (Father/Mother/Sister) must outrank non-family contacts by default, without substring false positives.
         let top_key = s(&snap["contacts"][0]["key"]);
         assert!(top_key.contains("Dad") || top_key.contains("Mom") || top_key.contains("Sister"), "expected family contact first, got {top_key}");
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Dr. Behdad", "Prof. of ECE", "University", "Notes"));
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Jordan Lee", "Corporate partnership sponsor", "Club", "Notes"));
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Pat Kim", "Family Friend Peer", "", "Notes"));
         assert!(sis["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
         let sid = sis["id"].as_i64().unwrap();
         let _ = handle_action(&hive, &json!({"kind":"pin","obj":false,"id":sid,"pinned":true})).unwrap();
