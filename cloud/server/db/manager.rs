@@ -139,7 +139,7 @@ pub fn always_on_agents(hive: &Hive) -> Value {
     let il = index_life_config(hive);
     let pending = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'");
     let gap_rows = hive.db.all("select id, scope, updated, coalesce(json_extract(data_json,'$.summary'),title) as summary from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap' order by id desc limit 10", &[]);
-    let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or (coalesce(t.agent_role,'')!='external' and (lower(t.title) like 'index my life%' or lower(t.title) like 'learn about me%')) order by t.updated desc, t.id desc limit 8", &[]);
+    let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or (coalesce(a.role,'')!='external' and (lower(t.title) like 'index my life%' or lower(t.title) like 'learn about me%')) order by t.updated desc, t.id desc limit 8", &[]);
     let active_idx = recent_runs.iter().find(|r| matches!(s(&r["status"]).as_str(), "open" | "working"));
     let cm_run = s(&ms["status"]) == "running";
     let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["summary"]), 90)) }
@@ -501,8 +501,13 @@ mod tests {
             "propose_opportunities": [{"domain":"health","title":"Renew or empty Rec Well Bakke locker before Thu Dec 24 ($15 penalty)","action_kind":"reminder","priority":90,"rationale":"dup","why_now":"now","draft":{},"confidence":0.95}]
         }));
         assert_eq!(dup_res["opportunities_proposed"], json!(0));
-        hive.db.run("insert into tasks(title,status,agent_role,updated) values('Fix Index My Life prompt','done','external',100)", &[]);
+        let ext_aid = hive.db.run("insert into agents(role,name,status) values('external','ext','done')", &[]);
+        assert!(ext_aid > 0);
+        assert!(hive.db.run("insert into tasks(title,status,agent_id,updated) values('Index My Life prompt fix','done',?,100)", args!(ext_aid)) > 0);
         let ao = always_on_agents(&hive);
         assert!(ao[1]["recent_runs"].as_array().unwrap().is_empty(), "external coding tasks must not appear under Index My Life runs");
+        assert!(hive.db.run("insert into tasks(title,status,updated) values('Index My Life — Incremental sync','done',101)", &[]) > 0);
+        let ao2 = always_on_agents(&hive);
+        assert_eq!(ao2[1]["recent_runs"].as_array().unwrap().len(), 1, "real Index My Life runs must appear");
     }
 }
