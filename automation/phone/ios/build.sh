@@ -2,8 +2,8 @@
 # Builds target/Hive.ipa (or `build.sh test` for simulator smoke + icon probe, `build.sh resign <ipa>` for UDID re-sign).
 set -e
 cd "$(dirname "$0")/../../.."
-ts=target/libtailscale; lib=target/libtailscale.xcframework; out=target/HivePhone
-rev=dacde75057ff350e146505829beff446e6823966; id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
+lib=target/libhive_p2p.xcframework; out=target/HivePhone
+id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
 archive=${CARGO_TARGET_DIR:-target/phone-launcher}/aarch64-apple-ios/release/libhive_phone_launcher.a
 
 write_scheme() {
@@ -28,22 +28,21 @@ EOF
 
 build_safari() {
   dest=target/HivePhone/HiveSafari.appex; mkdir -p "$dest"
-  if [ ! -f automation/browser/tailnet.wasm ]; then
-    (cd cloud/tailnet && GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o ../../automation/browser/tailnet.wasm .)
-    cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" automation/browser/wasm_exec.js 2>/dev/null || cp "$(go env GOROOT)/misc/wasm/wasm_exec.js" automation/browser/wasm_exec.js
+  if [ ! -f automation/browser/p2p/hive_p2p_bg.wasm ]; then
+    cloud/p2p-wasm/build.sh
   fi
   cat > "$dest/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.hive.xctrunner.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive for Safari</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>18.0</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html product-design/browser/* product-design/inter.woff2 "$dest/"
-  [ -f automation/browser/tailnet.wasm ] && cp automation/browser/tailnet.wasm "$dest/"
+  cp automation/browser/*.js automation/browser/*.html automation/browser/icon.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
+  rm -rf "$dest/p2p" && cp -R automation/browser/p2p "$dest/p2p"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())
 m.pop('minimum_chrome_version', None)
-m['permissions'] = [p for p in m['permissions'] if p not in ('offscreen', 'userScripts')]
+m['permissions'] = [p for p in m['permissions'] if p not in ('contextMenus', 'offscreen', 'userScripts')]
 m['background'] = {'scripts': ['worker.js'], 'type': 'module', 'persistent': False}
 Path(sys.argv[1], 'manifest.json').write_text(json.dumps(m, indent=2))
 MANIFEST
@@ -72,6 +71,15 @@ build_launcher() {
 
 sign_and_pack() {
   app=$1; ver=$2; bld=$3; rm -rf target/pages
+  # Emit an unsigned Hive-Unsigned.ipa alongside the signed build so unlimited users can self-sign with their own
+  # free Apple ID (SideStore / AltStore / Sideloadly / Hive Desktop idevice) with zero developer UDID cap.
+  if [ -n "$HIVE_IOS_IDENTITY" ]; then
+    uout="$out/UnsignedWrap"
+    rm -rf "$uout" && mkdir -p "$uout/Payload" && ditto "$app" "$uout/Payload/Hive.app"
+    find "$uout/Payload/Hive.app" \( -name 'embedded.mobileprovision' -o -name '_CodeSignature' \) -exec rm -rf {} + 2>/dev/null || true
+    (cd "$uout" && rm -f ../../Hive-Unsigned.ipa && zip -qry ../../Hive-Unsigned.ipa Payload) && rm -rf "$uout"
+    echo target/Hive-Unsigned.ipa
+  fi
   if [ -n "$HIVE_IOS_IDENTITY" ]; then
     find "$app" -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none {}
     for b in "$app"/PlugIns/*.appex "$app"; do
@@ -82,10 +90,17 @@ sign_and_pack() {
     done
     codesign --verify --deep --strict "$app"; mkdir -p target/pages
     printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>%s/Hive.ipa</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>%s</string><key>bundle-version</key><string>%s</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict></dict></array></dict></plist>\n' "$site" "$id" "$bld" > target/pages/manifest.plist
-    printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","devices":%s}\n' "$ver" "$bld" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
+    printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","sidestore_source":"%s/source.json","devices":%s}\n' "$ver" "$bld" "$site" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
+    printf '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hive for iPhone</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#14110f;color:#f6f1e6;font:500 16px/1.5 -apple-system,sans-serif;padding:24px}.c{max-width:360px;width:100%%;background:#1c1916;border:1px solid #2d2924;border-radius:18px;padding:24px;text-align:center}a.b{display:block;margin-top:16px;padding:12px 18px;border-radius:99px;background:#f0b43a;color:#1d1404;font-weight:600;text-decoration:none}a.s{display:block;margin-top:12px;color:#b5ada2;font-size:13px}</style><div class="c"><h2 style="margin:0 0 6px">Hive for iPhone</h2><div style="color:#b5ada2;font-size:13px">Build %s (%s)</div><a class="b" href="itms-services://?action=download-manifest&amp;url=%s/manifest.plist">Install / Update Hive</a><a class="s" href="%s/source.json">SideStore source JSON</a></div>\n' "$bld" "$ver" "$site" "$site" > target/pages/index.html
   fi
   (cd "$out" && rm -f ../Hive.ipa && zip -qry ../Hive.ipa Payload) && echo target/Hive.ipa
-  [ -d target/pages ] && cp target/Hive.ipa target/pages/ || true
+  if [ -d target/pages ]; then
+    cp target/Hive.ipa target/pages/ || true
+    [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa target/pages/ || true
+    usize=$(stat -f%z target/Hive-Unsigned.ipa 2>/dev/null || stat -c%s target/Hive-Unsigned.ipa 2>/dev/null || echo 0)
+    udate=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over peer-to-peer Iroh QUIC. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#E5A93B","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
+  fi
 }
 
 if [ "$1" = resign ]; then
@@ -95,16 +110,19 @@ if [ "$1" = resign ]; then
   sign_and_pack "$app" "$(plutil -extract HiveVersion raw "$app/Info.plist" 2>/dev/null || echo dev)" "$(plutil -extract CFBundleVersion raw "$app/Info.plist" 2>/dev/null || echo 1)"; exit 0
 fi
 
-if [ ! -d $lib ]; then
-  [ -d $ts/.git ] || { git init -q $ts && git -C $ts fetch -q --depth 1 https://github.com/tailscale/libtailscale $rev && git -C $ts checkout -q FETCH_HEAD; }
-  for p in ios ios-sim-arm; do (cd $ts && GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$PWD/swift/script/clangwrap-$p.sh" go build -trimpath -ldflags -w -tags ios -buildmode=c-archive -o libtailscale-$p.a); done
-  mkdir -p $ts/include && cp $ts/tailscale.h $ts/include/
-  xcodebuild -create-xcframework -library $ts/libtailscale-ios.a -headers $ts/include -library $ts/libtailscale-ios-sim-arm.a -headers $ts/include -output $lib
+if [ ! -d "$lib" ]; then
+  p2p_target=${CARGO_TARGET_DIR:-target/ios-p2p}
+  for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+    IPHONEOS_DEPLOYMENT_TARGET=18.0 CARGO_TARGET_DIR="$p2p_target" cargo build --release --target "$t" --manifest-path automation/phone/ios/p2p/Cargo.toml
+  done
+  xcodebuild -create-xcframework \
+    -library "$p2p_target/aarch64-apple-ios/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
+    -library "$p2p_target/aarch64-apple-ios-sim/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
+    -output "$lib"
 fi
-[ -f $ts/include/tailscale.h ] || { mkdir -p $ts/include && cp $lib/ios-arm64/Headers/tailscale.h $ts/include/; }
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/mobile/iphone product-design/browser cloud/tailnet 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs cloud/p2p-wasm 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {
@@ -177,6 +195,9 @@ ditto target/HivePhone/HiveSafari.appex $app/PlugIns/HiveSafari.appex
 plutil -replace UIFileSharingEnabled -bool true $app/Info.plist
 plutil -replace NSLocalNetworkUsageDescription -string "Hive connects to this iPhone's developer services and offers pairing in Developer Mode." $app/Info.plist
 plutil -replace NSBonjourServices -json '["_remotepairing._tcp","_remotepairing-pairable-host._tcp"]' $app/Info.plist
+plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact wake word 'hive' when hands-free voice control is enabled." $app/Info.plist
+plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
+plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist
 rm -rf $app/Frameworks; ditto $out/derived/Build/Products/Debug-iphoneos/HiveApp.framework $app/Frameworks/HiveApp.framework
 dress $app; echo "From DDI:" $(missing $app) | tee $out/disk-image.txt
 sign_and_pack "$app" "$version" "$build"

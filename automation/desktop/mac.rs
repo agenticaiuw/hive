@@ -70,6 +70,8 @@ extern "C" {
     fn CGSMainConnectionID() -> i32;
     fn CGSCopySpacesForWindows(conn: i32, mask: i32, wins: Ref) -> Ref;
 }
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
@@ -77,7 +79,9 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: Ref);
+    #[cfg(not(test))]
     fn CFNotificationCenterGetDistributedCenter() -> Ref;
+    #[cfg(not(test))]
     fn CFNotificationCenterPostNotification(center: Ref, name: Ref, object: Ref, info: Ref, immediately: bool);
 }
 
@@ -93,10 +97,17 @@ pub struct AppTarget {
     pub at: Point,
     pub size: Point,
 }
+const IDLE_HAND_BACK_SECS: u64 = 45;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Handover {
     end: Instant,
     granted_at_ms: u64,
+    last_activity: Instant,
+}
+impl Handover {
+    fn expired(&self, now_inst: Instant) -> bool {
+        now_inst > self.end || now_inst.saturating_duration_since(self.last_activity) >= std::time::Duration::from_secs(IDLE_HAND_BACK_SECS)
+    }
 }
 static TARGET: Mutex<Target> = Mutex::new(Target::Mac);
 static HANDED: Mutex<Option<Handover>> = Mutex::new(None);
@@ -107,9 +118,14 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn revoke_file() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive/control-revoke")
+fn control_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    { std::env::temp_dir().join(format!("hive-control-test-{}", std::process::id())) }
+    #[cfg(not(test))]
+    { std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".hive") }
 }
+fn revoke_file() -> std::path::PathBuf { control_dir().join("control-revoke") }
+fn control_active_file() -> std::path::PathBuf { control_dir().join("control-active") }
 fn revoked_since(granted_at_ms: u64) -> bool {
     std::fs::read_to_string(revoke_file())
         .ok()
@@ -118,23 +134,19 @@ fn revoked_since(granted_at_ms: u64) -> bool {
 }
 fn check_handed() -> Result<(), String> {
     let mut held = HANDED.lock().unwrap();
-    let Some(h) = *held else {
-        return Err(
-            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
-                .into(),
-        );
+    let Some(h) = held.as_mut() else {
+        return Err("Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app).".into());
     };
+    let now_inst = Instant::now();
     if revoked_since(h.granted_at_ms) {
-        *held = None;
+        *held = None; drop(held); control_indicator(None);
         return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
     }
-    if Instant::now() > h.end {
-        *held = None;
-        return Err(
-            "Whole-screen input needs mac_take_over(why, minutes), or target one app window via mac_screenshot(app)."
-                .into(),
-        );
+    if h.expired(now_inst) {
+        *held = None; drop(held); control_indicator(None);
+        return Err("Native mouse/keyboard control auto-closed after inactivity or expiry. Call mac_take_over if needed again.".into());
     }
+    h.last_activity = now_inst;
     Ok(())
 }
 
@@ -147,29 +159,78 @@ pub fn press_ui(index: usize) -> Result<String, String> {
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     ax::set_value_ui(index, text)
 }
-fn control_indicator(until: Option<std::time::Duration>) {
-    let name = NSString::from_str("app.hive.mac.control");
-    let deadline = until
-        .map(|d| {
-            (std::time::SystemTime::now() + d)
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64()
-                .to_string()
-        })
-        .unwrap_or_default();
-    let object = NSString::from_str(&deadline);
+static CONTROL_LABEL: Mutex<String> = Mutex::new(String::new());
+fn app_name_for_pid(pid: i32) -> String {
+    if pid <= 0 { return String::new(); }
     unsafe {
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDistributedCenter(),
-            &*name as *const NSString as Ref,
-            &*object as *const NSString as Ref,
-            std::ptr::null(),
-            true,
-        );
+        let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if app.is_null() { return String::new(); }
+        let n: *mut NSString = objc2::msg_send![app, localizedName];
+        if n.is_null() { String::new() } else { (*n).to_string() }
     }
 }
+fn control_indicator(until: Option<std::time::Duration>) {
+    let lbl = CONTROL_LABEL.lock().unwrap().clone();
+    control_indicator_mode(until, "full", &lbl);
+}
+fn control_indicator_mode(until: Option<std::time::Duration>, mode: &str, label: &str) {
+    let name = NSString::from_str("app.hive.mac.control");
+    let clean_lbl: String = label.replace(['|', '\n', '\r'], " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+    let deadline = until
+        .map(|d| {
+            let secs = (std::time::SystemTime::now() + d)
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            if clean_lbl.is_empty() { format!("{secs:.3}|{mode}") } else { format!("{secs:.3}|{mode}|{clean_lbl}") }
+        })
+        .unwrap_or_default();
+    let path = control_active_file();
+    if deadline.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(&path, &deadline);
+    }
+    #[cfg(not(test))]
+    {
+        let object = NSString::from_str(&deadline);
+        unsafe {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDistributedCenter(),
+                &*name as *const NSString as Ref,
+                &*object as *const NSString as Ref,
+                std::ptr::null(),
+                true,
+            );
+        }
+    }
+    #[cfg(test)]
+    let _ = (&name, &deadline);
+}
+static LAST_BANNER_PULSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn pulse_native_banner(t: Target) -> Result<(), String> {
+    let ts = now_ms();
+    if matches!(t, Target::App(_)) {
+        if revoked_since(ts.saturating_sub(15_000)) {
+            return Err("The owner took back Mac control. Stop native mouse/keyboard input.".into());
+        }
+        return Ok(());
+    }
+    let prev = LAST_BANNER_PULSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ts.saturating_sub(prev) < 1_000 && control_active_file().exists() { return Ok(()); }
+    LAST_BANNER_PULSE_MS.store(ts, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = *HANDED.lock().unwrap() {
+        let rem = h.end.saturating_duration_since(Instant::now());
+        if !rem.is_zero() { let lbl = CONTROL_LABEL.lock().unwrap().clone(); control_indicator_mode(Some(rem), "full", &lbl); }
+    }
+    Ok(())
+}
+static PROMPT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
 pub fn give_back() {
+    let pid = PROMPT_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid > 1 { unsafe { kill(pid as i32, 15); } }
     if HANDED.lock().unwrap().take().is_some() {
         control_indicator(None);
     }
@@ -177,8 +238,81 @@ pub fn give_back() {
 pub fn handed() -> bool {
     check_handed().is_ok()
 }
+pub fn list_apps() -> String {
+    let mut running = Vec::new();
+    if let Ok(wins) = windows("") {
+        for (_, d) in wins {
+            let owner = d.split("'s window").next().unwrap_or(&d).trim().to_string();
+            if !owner.is_empty() && !running.iter().any(|x: &String| x.eq_ignore_ascii_case(&owner)) {
+                running.push(owner);
+            }
+        }
+    }
+    let mut installed = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_default();
+    for dir in ["/Applications", "/System/Applications", &format!("{home}/Applications")] {
+        for ent in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("app") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if !installed.iter().any(|x: &String| x.eq_ignore_ascii_case(stem)) {
+                        installed.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    installed.sort_by_key(|s| s.to_ascii_lowercase());
+    format!(
+        "Open windows ({}): {}\nInstalled apps ({}): {}",
+        running.len(),
+        if running.is_empty() { "(none)".into() } else { running.join(", ") },
+        installed.len(),
+        installed.join(", ")
+    )
+}
+
+fn frontmost_pid() -> i32 {
+    unsafe {
+        let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let app: *mut AnyObject = if ws.is_null() { std::ptr::null_mut() } else { objc2::msg_send![ws, frontmostApplication] };
+        if app.is_null() { 0 } else { objc2::msg_send![app, processIdentifier] }
+    }
+}
+fn restore_focus(pid: i32) {
+    if pid <= 0 || frontmost_pid() == pid { return; }
+    unsafe { let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid]; if !app.is_null() { let _: bool = objc2::msg_send![app, activateWithOptions: 2usize]; } }
+}
+pub fn blocks_automation_popup(cmd: &str) -> bool { let l = cmd.to_ascii_lowercase(); l.contains("osascript") && (l.contains("tell application") || l.contains("tell app ")) }
+pub fn developer_mode() -> bool { std::fs::read_to_string(hive_protocol::conf_path("developer")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["enabled"] == true) }
+pub fn full_disk_access() -> bool { let b = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library"); [b.join("Safari/History.db"), b.join("Messages/chat.db")].iter().any(|p| std::fs::File::open(p).is_ok()) || std::fs::read_dir(b.join("Mail")).is_ok() }
+fn ensure_app_windows(app: &str) -> Result<Vec<(Target, String)>, String> {
+    if let Ok(found) = windows(app) { return Ok(found); }
+    let name = app.trim();
+    if name.is_empty() { return Err("Give an app name to open (call mac_input(action=\"list_apps\") to see installed apps).".into()); }
+    let prev_pid = frontmost_pid();
+    if let Ok(o) = Command::new("open").args(["-g", "-a", name]).stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+        if !o.status.success() { let err = String::from_utf8_lossy(&o.stderr).trim().to_string(); return Err(if err.is_empty() { format!("Could not open app '{name}'.") } else { err }); }
+    }
+    for _ in 0..12 { restore_focus(prev_pid); pause(250); restore_focus(prev_pid); if let Ok(found) = windows(name) { return Ok(found); } }
+    Err(format!("{name} opened in the background but has no visible window yet."))
+}
+pub fn close_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() { return Err("Give an app name to close.".into()); }
+    let pids: std::collections::HashSet<i32> = windows(name)?.into_iter().filter_map(|(t, _)| match t { Target::App(a) => Some(a.pid), _ => None }).collect();
+    for pid in &pids { unsafe { let o: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: *pid]; if !o.is_null() { let _: bool = objc2::msg_send![o, terminate]; } } }
+    Ok(format!("Closed {name} ({} process{}).", pids.len(), if pids.len() == 1 { "" } else { "es" }))
+}
+
+pub fn open_app(app: &str) -> Result<String, String> {
+    let wins = ensure_app_windows(app)?;
+    let first = wins.first().map(|(_, d)| d.as_str()).unwrap_or(app);
+    Ok(format!("Opened in background: {first}. Call mac_input(action=\"read\", app=\"{}\") or mac_screenshot(app=\"{}\") to inspect.", app.trim(), app.trim()))
+}
+
 pub fn find_app_target(app: &str) -> Result<(AppTarget, String), String> {
-    windows(app)?
+    ensure_app_windows(app)?
         .into_iter()
         .find_map(|(t, d)| match t {
             Target::App(a) => Some((a, d)),
@@ -222,44 +356,56 @@ fn target() -> Result<Target, String> {
 }
 pub fn take_over(a: &Value) -> Result<Value, String> {
     let minutes = a["minutes"].as_u64().unwrap_or(10).clamp(1, 120);
-    if away() {
-        return Err("The owner isn't at the Mac (screen asleep or locked).".into());
+    if let Some(ts) = a["_dispatched_at"].as_u64().filter(|&t| t > 0 && now_ms().saturating_sub(t) > 90_000) {
+        return Err(format!("Skipped stale mac_take_over request queued {}s ago.", now_ms().saturating_sub(ts) / 1000));
     }
-    if handed() {
-        return Err("Mac control is already granted. Use native input now or hand it back.".into());
-    }
+    if away() { return Err("The owner isn't at the Mac (screen asleep or locked).".into()); }
+    if handed() { return Err("Mac control is already granted. Use native input now or hand it back.".into()); }
     let reason = a["why"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     if reason.is_empty() || reason.chars().count() > 160 {
         return Err("Give one short reason for native mouse/keyboard control (1–160 characters). Finish shell preparation first.".into());
     }
-    let prompt = format!("{reason}\n\nAbout {minutes} min. Take back control anytime via the top bar or ⌃⌥⎋.");
-    let ok = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run a",
-            "-e",
-            "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\"",
-            "-e",
-            "end run",
-            &prompt,
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Approve"));
+    // Whole-screen physical mouse & keyboard takeover ALWAYS asks the owner first (even in Developer Mode).
+    let (ok, gave_up) = {
+        let prompt = format!("{reason}\n\nAbout {minutes} min (auto-closes after {IDLE_HAND_BACK_SECS}s idle). Take back control anytime via the top bar or ⌃⌥⎋.");
+        let child = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run a", "-e", "activate", "-e", "display alert \"Hive needs mouse & keyboard\" message (item 1 of a) buttons {\"Not now\", \"Approve\"} default button \"Approve\" giving up after 45", "-e", "end run", &prompt])
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        match child {
+            Ok(ch) => {
+                PROMPT_PID.store(ch.id(), std::sync::atomic::Ordering::SeqCst);
+                let res = ch.wait_with_output();
+                PROMPT_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+                res.map(|o| { let out = String::from_utf8_lossy(&o.stdout); let gu = out.contains("gave up:true"); (o.status.success() && out.contains("Approve") && !gu, gu) }).unwrap_or((false, false))
+            }
+            Err(_) => (false, false),
+        }
+    };
     if !ok {
-        return Err("The owner didn't hand the Mac over.".into());
+        return Err(if gave_up {
+            "Owner didn't respond within 45s (away from Mac) — native control prompt auto-dismissed. Continue without takeover.".into()
+        } else {
+            "The owner didn't hand the Mac over.".into()
+        });
     }
+    let t_title = a["task"]["title"].as_str().unwrap_or("").trim();
+    *CONTROL_LABEL.lock().unwrap() = if t_title.is_empty() { reason.clone() } else { format!("{} — {reason}", hive_protocol::short(t_title, 48)) };
     let duration = std::time::Duration::from_secs(minutes * 60);
-    let end = Instant::now() + duration;
+    let now_inst = Instant::now();
     let _ = std::fs::remove_file(revoke_file());
-    let handover = Handover { end, granted_at_ms: now_ms() };
-    *HANDED.lock().unwrap() = Some(handover);
+    let granted_at_ms = now_ms();
+    *HANDED.lock().unwrap() = Some(Handover { end: now_inst + duration, granted_at_ms, last_activity: now_inst });
     control_indicator(Some(duration));
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
         let mut held = HANDED.lock().unwrap();
-        if *held == Some(handover) {
-            *held = None;
-            control_indicator(None);
+        let Some(cur) = *held else { break };
+        if cur.granted_at_ms != granted_at_ms { break; }
+        if revoked_since(granted_at_ms) {
+            *held = None; break;
+        }
+        if cur.expired(Instant::now()) {
+            *held = None; drop(held); control_indicator(None); break;
         }
     });
     let mut shot = match screenshot("") {
@@ -310,6 +456,7 @@ fn post(t: Target, make: impl FnOnce(Ref) -> Ref) -> Result<(), String> {
     if matches!(t, Target::Mac) {
         check_handed()?;
     }
+    pulse_native_banner(t)?;
     static PRIVATE: OnceLock<usize> = OnceLock::new();
     unsafe {
         let e = make(match t {
@@ -400,12 +547,27 @@ fn press(t: Target, code: u16, flags: u64) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn key(combo: &str) -> Result<(), String> {
-    let (t, (code, flags)) = (target()?, chord(combo)?);
+#[path = "mac_auth.rs"]
+mod auth;
+#[path = "mac_apple.rs"]
+pub mod apple;
+pub use auth::{authenticate, type_password};
+
+fn target_for(app: &str) -> Result<Target, String> {
+    if !app.trim().is_empty() && !handed() {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err("macOS isn't letting Hive control this Mac yet: enable Hive in System Settings > Privacy & Security > Accessibility.".into());
+        }
+        return Ok(Target::App(find_app_target(app)?.0));
+    }
+    target()
+}
+pub fn key(combo: &str, app: &str) -> Result<(), String> {
+    let (t, (code, flags)) = (target_for(app)?, chord(combo)?);
     press(t, code, flags)
 }
-pub fn type_text(text: &str) -> Result<(), String> {
-    type_into(target()?, text)
+pub fn type_text(text: &str, app: &str) -> Result<(), String> {
+    type_into(target_for(app)?, text)
 }
 fn type_into(t: Target, text: &str) -> Result<(), String> {
     for c in text.chars() {
@@ -421,39 +583,6 @@ fn type_into(t: Target, text: &str) -> Result<(), String> {
         pause(4);
     }
     Ok(())
-}
-pub fn authenticate() -> Result<(), String> {
-    if !matches!(target()?, Target::Mac) {
-        return Err("Mac authentication needs a whole-Mac handover.".into());
-    }
-    let mut secret = read_device_credential("mac")?;
-    let res = std::str::from_utf8(&secret).map_err(|_| "Saved Mac credential isn't UTF-8.".to_string()).and_then(|s| {
-        if s.is_empty() {
-            Err("Saved Mac credential is empty.".into())
-        } else {
-            type_text(s)
-        }
-    });
-    for b in &mut secret {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    res
-}
-fn read_device_credential(acc_name: &str) -> Result<Vec<u8>, String> {
-    let saved = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", "local.personal-agent.authentication", "-a", acc_name, "-w"])
-        .output()
-        .map_err(|e| format!("Saved credential unavailable: {e}"))?;
-    if !saved.status.success() {
-        return Err("Saved credential unavailable in macOS Keychain.".into());
-    }
-    let mut b = saved.stdout;
-    if b.last() == Some(&b'\n') {
-        b.pop();
-    }
-    Ok(b)
 }
 unsafe fn unicode_event(e: Ref, units: &[u16]) -> Ref {
     if !e.is_null() {
@@ -510,126 +639,127 @@ fn keycode(name: &str) -> Option<u16> {
 fn cursor() -> (f64, f64) {
     unsafe {
         let e = CGEventCreate(std::ptr::null());
-        if e.is_null() {
-            return (0.0, 0.0);
-        }
-        let p = CGEventGetLocation(e);
-        CFRelease(e);
-        (p.x, p.y)
+        if e.is_null() { return (0.0, 0.0); }
+        let p = CGEventGetLocation(e); CFRelease(e); (p.x, p.y)
     }
 }
 fn windows(app: &str) -> Result<Vec<(Target, String)>, String> {
-    let list = unsafe {
-        Retained::from_raw(CGWindowListCopyWindowInfo(16, 0) as *mut NSArray<NSDictionary<NSString, AnyObject>>)
-    }
-    .ok_or("macOS didn't list windows")?;
+    let list = unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(16, 0) as *mut NSArray<NSDictionary<NSString, AnyObject>>) }.ok_or("macOS didn't list windows")?;
     let get = |d: &NSDictionary<NSString, AnyObject>, k: &str| d.objectForKey(&NSString::from_str(k));
-    let num = |v: Option<Retained<AnyObject>>| {
-        v.and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0)
-    };
-    let txt = |v: Option<Retained<AnyObject>>| {
-        v.and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default()
-    };
+    let num = |v: Option<Retained<AnyObject>>| v.and_then(|v| v.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0);
+    let txt = |v: Option<Retained<AnyObject>>| v.and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
     let want = app.trim().to_lowercase();
-    let mut wins: Vec<_> =
-        list.iter()
-            .filter_map(|d| {
-                let b = get(&d, "kCGWindowBounds")?.downcast::<NSDictionary>().ok()?;
-                let f = |k: &str| num(b.objectForKey(&NSString::from_str(k)));
-                let (size, id) = (Point { x: f("Width"), y: f("Height") }, num(get(&d, "kCGWindowNumber")) as u32);
-                let shown = || unsafe {
-                    let ids = NSArray::from_retained_slice(&[NSNumber::numberWithUnsignedInt(id)]);
-                    Retained::from_raw(CGSCopySpacesForWindows(CGSMainConnectionID(), 7, Retained::as_ptr(&ids).cast())
-                        as *mut NSArray)
-                    .is_some_and(|s| s.count() > 0)
-                };
-                (num(get(&d, "kCGWindowLayer")) == 0.0
-                    && num(get(&d, "kCGWindowAlpha")) > 0.0
-                    && size.x >= 50.0
-                    && size.y >= 50.0
-                    && shown())
-                .then(|| {
-                    (
-                        txt(get(&d, "kCGWindowOwnerName")),
-                        txt(get(&d, "kCGWindowName")),
-                        Target::App(AppTarget {
-                            pid: num(get(&d, "kCGWindowOwnerPID")) as i32,
-                            window: id,
-                            at: Point { x: f("X"), y: f("Y") },
-                            size,
-                        }),
-                        get(&d, "kCGWindowIsOnscreen").is_none(),
-                    )
-                })
-            })
-            .collect();
+    let mut wins: Vec<_> = list.iter().filter_map(|d| {
+        let b = get(&d, "kCGWindowBounds")?.downcast::<NSDictionary>().ok()?;
+        let f = |k: &str| num(b.objectForKey(&NSString::from_str(k)));
+        let (size, id) = (Point { x: f("Width"), y: f("Height") }, num(get(&d, "kCGWindowNumber")) as u32);
+        let shown = || unsafe {
+            let ids = NSArray::from_retained_slice(&[NSNumber::numberWithUnsignedInt(id)]);
+            Retained::from_raw(CGSCopySpacesForWindows(CGSMainConnectionID(), 7, Retained::as_ptr(&ids).cast()) as *mut NSArray).is_some_and(|s| s.count() > 0)
+        };
+        (num(get(&d, "kCGWindowLayer")) == 0.0 && num(get(&d, "kCGWindowAlpha")) > 0.0 && size.x >= 50.0 && size.y >= 50.0 && shown()).then(|| {
+            (txt(get(&d, "kCGWindowOwnerName")), txt(get(&d, "kCGWindowName")), Target::App(AppTarget { pid: num(get(&d, "kCGWindowOwnerPID")) as i32, window: id, at: Point { x: f("X"), y: f("Y") }, size }), get(&d, "kCGWindowIsOnscreen").is_none())
+        })
+    }).collect();
     wins.sort_by_key(|w| (w.1.is_empty(), w.3));
-    let exact = wins.iter().any(|w| w.0.to_lowercase() == want);
-    let found: Vec<_> = wins
-        .iter()
-        .filter(|w| if exact { w.0.to_lowercase() == want } else { w.0.to_lowercase().contains(&want) })
+    let exact = !want.is_empty() && wins.iter().any(|w| w.0.to_lowercase() == want);
+    let found: Vec<_> = wins.iter()
+        .filter(|w| want.is_empty() || if exact { w.0.to_lowercase() == want } else { w.0.to_lowercase().contains(&want) })
         .map(|(o, title, t, _)| (*t, if title.is_empty() { o.clone() } else { format!("{o}'s window \"{title}\"") }))
         .collect();
-    if found.is_empty() {
-        Err(format!("{app} has no window (not open or minimized)"))
-    } else {
-        Ok(found)
-    }
+    if found.is_empty() { Err(format!("{app} has no window (not open or minimized)")) } else { Ok(found) }
 }
 pub fn screenshot(app: &str) -> Result<Value, String> {
     let dir = std::env::temp_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't prepare screenshot dir: {e}"))?;
     let file = dir.join(format!("hive-shot-{}.jpg", std::process::id()));
     let p = file.to_string_lossy().into_owned();
-    let tries = if app.trim().is_empty() { vec![(Target::Mac, String::new())] } else { windows(app)? };
+    let tries = if app.trim().is_empty() { vec![(Target::Mac, String::new())] } else { ensure_app_windows(app)? };
     let mut failed = Vec::new();
-    let (t, what, width) = tries
-        .into_iter()
-        .find_map(|(t, what)| {
-            let (args, width) = match t {
-                Target::App(a) => (vec!["-x".into(), "-o".into(), "-l".into(), a.window.to_string()], a.size.x),
-                Target::Mac => (vec!["-x".into(), "-m".into()], screen_size().0),
-            };
-            std::fs::remove_file(&file).ok();
-            let out = Command::new("screencapture").args(&args).args(["-t", "jpg", &p]).output().ok()?;
-            if out.status.success() && file.exists() {
-                return Some((t, what, width));
-            }
-            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            failed.push(format!(
-                "{} ({})",
-                if what.is_empty() { "screen" } else { &what },
-                if why.is_empty() { "no reason" } else { &why }
-            ));
-            None
-        })
-        .ok_or_else(|| {
-            if !unsafe { CGPreflightScreenCaptureAccess() } {
-                "Hive doesn't have Screen Recording permission on this Mac".into()
-            } else {
-                format!("screencapture failed: {}", failed.join(", "))
-            }
-        })?;
-    Command::new("sips")
-        .args(["--resampleWidth", &(width as i64).to_string(), &p])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok();
+    let (t, what, width) = tries.into_iter().find_map(|(t, what)| {
+        let (args, width) = match t {
+            Target::App(a) => (vec!["-x".into(), "-o".into(), "-l".into(), a.window.to_string()], a.size.x),
+            Target::Mac => (vec!["-x".into(), "-m".into()], screen_size().0),
+        };
+        std::fs::remove_file(&file).ok();
+        let out = Command::new("screencapture").args(&args).args(["-t", "jpg", &p]).output().ok()?;
+        if out.status.success() && file.exists() { return Some((t, what, width)); }
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        failed.push(format!("{} ({})", if what.is_empty() { "screen" } else { &what }, if why.is_empty() { "no reason" } else { &why }));
+        None
+    }).ok_or_else(|| if !unsafe { CGPreflightScreenCaptureAccess() } { "Hive doesn't have Screen Recording permission on this Mac".into() } else { format!("screencapture failed: {}", failed.join(", ")) })?;
+    Command::new("sips").args(["--resampleWidth", &(width as i64).to_string(), &p]).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
     let data = std::fs::read(&file).map_err(|e| e.to_string())?;
     std::fs::remove_file(&file).ok();
     *TARGET.lock().unwrap() = t;
     let text = match t {
-        Target::App(_) => {
-            format!("{what}. Background app input active; owner keeps pointer/keyboard.")
-        }
-        Target::Mac => {
-            let (x, y) = cursor();
-            format!("Mac screen; pointer at ({x:.0}, {y:.0}). Whole-Mac input active.")
-        }
+        Target::App(_) => format!("{what}. Background app input active; owner keeps pointer/keyboard."),
+        Target::Mac => { let (x, y) = cursor(); format!("Mac screen; pointer at ({x:.0}, {y:.0}). Whole-Mac input active.") }
     };
     Ok(json!({ "text": text, "images": [format!("data:image/jpeg;base64,{}", b64::encode(&data))] }))
 }
+pub fn tcc_status() -> (bool, bool) {
+    unsafe { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
+}
+
+pub fn ensure_daemon_agent() -> bool {
+    let exe = std::path::Path::new("/Applications/Hive.app/Contents/MacOS/hive");
+    if !exe.exists() {
+        return false;
+    }
+    let cur = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let target = std::fs::canonicalize(exe).ok();
+    if cur != target {
+        return false;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return false;
+    }
+    let plist = std::path::PathBuf::from(&home).join("Library/LaunchAgents/app.hive.daemon.plist");
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.hive.daemon</string><key>ProgramArguments</key><array><string>{}</string><string>daemon</string><string>--background</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>\n",
+        exe.display()
+    );
+    let unchanged = std::fs::read_to_string(&plist).ok().as_deref() == Some(body.as_str());
+    let cur_mtime = std::fs::metadata(exe)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let prev_mtime = std::fs::read_to_string(hive_protocol::conf_path("status"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["app_mtime"].as_i64())
+        .unwrap_or(0);
+    if unchanged
+        && (prev_mtime == 0 || prev_mtime == cur_mtime)
+        && Command::new("launchctl")
+            .args(["list", "app.hive.daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    if let Some(d) = plist.parent() {
+        std::fs::create_dir_all(d).ok();
+    }
+    if !unchanged && std::fs::write(&plist, body).is_err() {
+        return false;
+    }
+    let p = plist.to_string_lossy().into_owned();
+    Command::new("launchctl").args(["unload", &p]).stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
+    Command::new("launchctl")
+        .args(["load", "-w", &p])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn install() {
     let dest = std::path::Path::new("/Applications/Hive.app");
     let home = std::env::var("HOME").unwrap_or_default();
@@ -696,6 +826,8 @@ mod tests {
                 super::CFRelease(e);
             }
         }
+        assert!(super::blocks_automation_popup("osascript -e 'tell application \"Microsoft Outlook\" to get name'"));
+        assert!(!super::blocks_automation_popup("sqlite3 ~/Library/Safari/History.db 'select 1'"));
     }
 }
 
@@ -896,7 +1028,7 @@ mod ax {
     static CACHE: Mutex<UiCache> = Mutex::new(UiCache { target: None, elems: Vec::new() });
 
     fn walk(el: &CfRef, depth: usize, visited: &mut usize, out: &mut Vec<CachedElem>) {
-        if depth > 16 || *visited >= 1500 || out.len() >= MAX_ITEMS {
+        if depth > 28 || *visited >= 3000 || out.len() >= MAX_ITEMS {
             return;
         }
         *visited += 1;
@@ -960,7 +1092,7 @@ mod ax {
             ch = attr_children(el.ptr(), "AXChildren");
         }
         for c in &ch {
-            if *visited >= 1500 || out.len() >= MAX_ITEMS {
+            if *visited >= 3000 || out.len() >= MAX_ITEMS {
                 break;
             }
             walk(c, depth + 1, visited, out);
@@ -1080,98 +1212,93 @@ mod ax {
             elem.role, elem.label
         ))
     }
-}
-
-pub mod apple {
-    use serde_json::{json, Value};
-    use std::process::Command;
-
-    const ACTIONS: &[&str] = &[
-        "list_reminders",
-        "create_reminder",
-        "complete_reminder",
-        "delete_reminder",
-        "list_events",
-        "create_event",
-        "delete_event",
-    ];
-
-    fn s(v: &Value) -> &str {
-        v.as_str().unwrap_or("").trim()
-    }
-
-    fn validate(a: &Value) -> Result<String, String> {
-        let act = s(&a["action"]).to_ascii_lowercase();
-        if !ACTIONS.contains(&act.as_str()) {
-            return Err(format!("Unknown mac_apple action '{act}'."));
-        }
-        match act.as_str() {
-            "create_reminder" if s(&a["title"]).is_empty() => Err("create_reminder requires title.".into()),
-            "complete_reminder" if s(&a["external_id"]).is_empty() && s(&a["title"]).is_empty() => {
-                Err("complete_reminder requires external_id or title.".into())
+    pub struct PasswordField { el: CfRef, pub pid: i32, pub label: String, pub settable: bool, pub before_len: Option<usize> }
+    fn value_len(el: CFTypeRef) -> Option<usize> {
+        if let Some(v) = copy_attr(el, "AXNumberOfCharacters") {
+            let mut iv = 0i64;
+            if unsafe { CFGetTypeID(v.ptr()) == CFNumberGetTypeID() && CFNumberGetValue(v.ptr(), 4, (&mut iv as *mut i64).cast()) } {
+                return Some(iv.max(0) as usize);
             }
-            "delete_reminder" | "delete_event" if s(&a["external_id"]).is_empty() => {
-                Err(format!("{act} requires external_id."))
-            }
-            "create_event" if s(&a["title"]).is_empty() || s(&a["start"]).is_empty() || s(&a["end"]).is_empty() => {
-                Err("create_event requires title and ISO-8601 start/end.".into())
-            }
-            _ => Ok(act),
         }
+        let (r, sr) = (attr_str(el, "AXRole"), attr_str(el, "AXSubrole"));
+        if ui::is_sensitive_role(&r, &sr) { return None; }
+        copy_attr(el, "AXValue").and_then(|v| unsafe { (CFGetTypeID(v.ptr()) == CFStringGetTypeID()).then(|| CFStringGetLength(v.ptr()).max(0) as usize) })
     }
-
-    pub fn run(a: &Value) -> Result<Value, String> {
-        let action = validate(a)?;
-        let helper = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("HiveIDE")))
-            .filter(|p| p.is_file())
-            .ok_or("HiveIDE helper binary not found next to hive.")?;
-        let out = Command::new(helper)
-            .args(["apple", &a.to_string()])
-            .output()
-            .map_err(|e| format!("Failed to invoke EventKit: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() { "EventKit call failed.".into() } else { err });
-        }
-        let parsed: Value =
-            serde_json::from_str(&stdout).map_err(|e| format!("EventKit parse error ({e}): {stdout}"))?;
-        if let Some(err) = parsed["error"].as_str().filter(|e| !e.is_empty()) {
-            return Err(err.into());
-        }
-        let mut res = json!({ "text": serde_json::to_string(&parsed).unwrap_or(stdout) });
-        if let Some(ext) = parsed["external_id"].as_str().filter(|s| !s.is_empty()) {
-            res["external_id"] = json!(ext);
-            res["apple_kind"] = json!(if action.contains("event") { "event" } else { "reminder" });
-        }
-        Ok(res)
+    fn field_from_el(el: CfRef) -> PasswordField {
+        let mut pid = 0i32;
+        unsafe { AXUIElementGetPid(el.ptr(), &mut pid) };
+        let role = attr_str(el.ptr(), "AXRole");
+        let label = ["AXTitle", "AXDescription", "AXPlaceholderValue"].iter().map(|a| attr_str(el.ptr(), a)).find(|s| !s.is_empty()).unwrap_or_else(|| normalize_role(&role));
+        let settable = is_text_role(&role) && is_settable(el.ptr(), "AXValue");
+        PasswordField { before_len: value_len(el.ptr()), el, pid, label, settable }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn validates_apple_actions() {
-            assert!(validate(&json!({"action":"bogus"})).is_err());
-            assert!(validate(&json!({"action":"create_reminder"})).is_err());
-            assert!(validate(&json!({"action":"create_reminder","title":"Buy milk"})).is_ok());
-            assert!(validate(&json!({"action":"complete_reminder","external_id":"abc"})).is_ok());
-            assert!(validate(&json!({"action":"create_event","title":"Sync","start":"2026-11-27T10:00:00Z","end":"2026-11-27T11:00:00Z"})).is_ok());
+    fn find_in_pid(pid: i32) -> Option<PasswordField> {
+        let app_el = CfRef::own(unsafe { AXUIElementCreateApplication(pid) })?;
+        unsafe { AXUIElementSetMessagingTimeout(app_el.ptr(), 0.8) };
+        if let Some(f) = copy_attr(app_el.ptr(), "AXFocusedUIElement").map(field_from_el) {
+            if f.settable || f.label.to_ascii_lowercase().contains("password") { return Some(f); }
         }
+        collect_from_app(&app_el).into_iter().find(|c| {
+            let (r, sr) = (attr_str(c.el.ptr(), "AXRole"), attr_str(c.el.ptr(), "AXSubrole"));
+            ui::is_sensitive_role(&r, &sr) || (is_text_role(&r) && c.elem.label.to_ascii_lowercase().contains("password"))
+        }).map(|c| field_from_el(c.el))
+    }
+    pub fn find_password_field(app: &str, index: Option<usize>) -> Option<PasswordField> {
+        if !unsafe { AXIsProcessTrusted() } { return None; }
+        if let Some(i) = index { return cached(i).ok().map(|(el, _, _, _)| field_from_el(el)); }
+        if !app.trim().is_empty() {
+            if let Ok((t, _)) = os::find_app_target(app) { if let Some(f) = find_in_pid(t.pid) { return Some(f); } }
+        }
+        if let Some(f) = CfRef::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|s| copy_attr(s.ptr(), "AXFocusedUIElement")).map(field_from_el) {
+            return Some(f);
+        }
+        super::auth::auth_agent_pids().into_iter().find_map(find_in_pid)
+    }
+    pub fn set_password_value(pf: &PasswordField, secret: &str) -> Result<Option<usize>, String> {
+        unsafe { AXUIElementSetMessagingTimeout(pf.el.ptr(), 1.5) };
+        if let Some(k) = cf_str("AXFocused") { unsafe { AXUIElementSetAttributeValue(pf.el.ptr(), k.ptr(), kCFBooleanTrue) }; }
+        let (Some(k), Some(v)) = (cf_str("AXValue"), cf_str(secret)) else { return Err("AXValue unavailable.".into()); };
+        if unsafe { AXUIElementSetAttributeValue(pf.el.ptr(), k.ptr(), v.ptr()) } != 0 { return Err("AXValue rejected password.".into()); }
+        crate::common::pause(50);
+        Ok(value_len(pf.el.ptr()))
+    }
+    pub fn confirm_field(pf: &PasswordField) -> bool { cf_str("AXConfirm").is_some_and(|k| unsafe { AXUIElementPerformAction(pf.el.ptr(), k.ptr()) == 0 }) }
+    pub fn measure_field(pf: &PasswordField) -> Option<usize> { value_len(pf.el.ptr()) }
+    pub fn is_use_password_label(label: &str) -> bool {
+        let l = label.trim().trim_end_matches(['.', '…']).trim().to_ascii_lowercase();
+        l == "use password" || l == "enter password"
+    }
+    pub fn click_use_password_button() -> bool {
+        if !unsafe { AXIsProcessTrusted() } { return false; }
+        let mut apps: Vec<CfRef> = CfRef::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|s| copy_attr(s.ptr(), "AXFocusedApplication")).into_iter().collect();
+        for pid in super::auth::auth_agent_pids() {
+            if let Some(a) = CfRef::own(unsafe { AXUIElementCreateApplication(pid) }) { apps.push(a); }
+        }
+        for app_el in apps {
+            unsafe { AXUIElementSetMessagingTimeout(app_el.ptr(), 0.8) };
+            for c in collect_from_app(&app_el) {
+                if c.elem.role == "button" && c.elem.enabled && is_use_password_label(&c.elem.label) {
+                    if cf_str("AXPress").is_some_and(|k| unsafe { AXUIElementPerformAction(c.el.ptr(), k.ptr()) == 0 }) { return true; }
+                    let (cx, cy) = c.elem.center();
+                    if os::click_screen_fallback(None, cx, cy).is_ok() { return true; }
+                }
+            }
+        }
+        false
     }
 }
 
 #[cfg(test)]
 mod control_tests {
     use super::*;
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn shell_is_rejected_until_native_control_is_released() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(revoke_file());
         *HANDED.lock().unwrap() =
-            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms() });
+            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: now_ms(), last_activity: Instant::now() });
         let result = crate::common::run("mac_shell", &json!({"command":"exit 99", "timeout":1}));
         *HANDED.lock().unwrap() = None;
         assert!(result.unwrap_err().contains("Hand back Mac control before running shell commands"));
@@ -1179,19 +1306,37 @@ mod control_tests {
 
     #[test]
     fn owner_revoke_file_immediately_releases_native_control() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = revoke_file();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::remove_file(&path);
         let granted = now_ms();
+        let now_inst = Instant::now();
         *HANDED.lock().unwrap() =
-            Some(Handover { end: Instant::now() + std::time::Duration::from_secs(60), granted_at_ms: granted });
+            Some(Handover { end: now_inst + std::time::Duration::from_secs(60), granted_at_ms: granted, last_activity: now_inst });
+        *CONTROL_LABEL.lock().unwrap() = "Test Task — Click Install".into();
+        control_indicator(Some(std::time::Duration::from_secs(60)));
+        let raw_sig = std::fs::read_to_string(control_active_file()).unwrap_or_default();
+        assert!(control_active_file().exists() && raw_sig.contains("|full|Test Task — Click Install"));
         assert!(handed());
+        // Idle > IDLE_HAND_BACK_SECS must auto-expire even when end is still minutes away.
+        assert!(Handover { end: now_inst + std::time::Duration::from_secs(600), granted_at_ms: granted, last_activity: now_inst }.expired(now_inst + std::time::Duration::from_secs(IDLE_HAND_BACK_SECS + 1)));
         std::fs::write(&path, (granted + 1).to_string()).unwrap();
         let err = check_handed().unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("The owner took back Mac control"));
-        assert!(!handed());
+        assert!(!handed() && !control_active_file().exists());
+        // Background per-app control must NEVER show the floating mouse/keyboard takeover banner.
+        let bg = Target::App(AppTarget { pid: std::process::id() as i32, window: 1, at: Point { x: 0.0, y: 0.0 }, size: Point { x: 100.0, y: 100.0 } });
+        assert!(pulse_native_banner(bg).is_ok());
+        assert!(!control_active_file().exists(), "background app control must never write control-active");
+    }
+
+    #[test]
+    fn lists_installed_mac_apps() {
+        let out = list_apps();
+        assert!(out.contains("Installed apps (") && out.contains("Safari"));
     }
 }

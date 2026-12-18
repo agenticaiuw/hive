@@ -106,14 +106,11 @@ pub fn save_passcode(state: &Path, passcode: &str) -> Result<(), String> {
         return Err("That isn't a passcode.".into());
     }
     let dev = phone::wda("/wda/device/info", "GET", None, 30).map_err(|_| "Open Hive Phone on the iPhone first.")?;
-    let f = state.join(phone::PASSCODE);
-    std::fs::write(&f, json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string())
-        .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).ok();
-    }
+    hive_protocol::write_private_atomic(
+        &state.join(phone::PASSCODE),
+        json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string().as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -1,0 +1,101 @@
+//! Pure-Rust DOM-structural Workspace gate (Bitter Lesson — zero keyword blocklists).
+//! Grounded in SPECS.md & HCI/GenUI research (Shneiderman 1996, Nielsen 2008, Cowan 2001, Tufte 1983):
+//! Workspaces must be genuine visual/media/direct-manipulation artifacts or live embeds, never flat prose reports.
+
+const MAX_WORDS: usize = 240;
+const MAX_BLOCK_WORDS: usize = 45;
+
+#[derive(Debug, Default)]
+pub struct ViewMetrics { pub prose_words: usize, pub max_block_words: usize, pub primitives: usize }
+
+fn words(s: &str) -> usize { s.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count() }
+
+pub fn analyze_html(html: &str) -> ViewMetrics {
+    let (mut m, bytes, len) = (ViewMetrics::default(), html.as_bytes(), html.len());
+    let (mut i, mut in_js, mut in_css, mut det_d, mut svg_d, mut skip_d, mut svg_geom) = (0, false, false, 0usize, 0usize, 0usize, false);
+    let (mut blocks, mut js) = (Vec::<usize>::new(), String::new());
+    while i < len {
+        if bytes[i] == b'<' {
+            if html[i..].starts_with("<!--") { if let Some(e) = html[i + 4..].find("-->") { i += e + 7; continue; } break; }
+            if let Some(end) = html[i + 1..].find('>') {
+                let low = html[i + 1..i + 1 + end].to_ascii_lowercase();
+                let t = low.trim();
+                let (closing, rest) = t.strip_prefix('/').map_or((false, t), |r| (true, r.trim_start()));
+                let name = &rest[..rest.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').unwrap_or(rest.len())];
+                let sc = t.ends_with('/');
+                if in_js { if closing && name == "script" { in_js = false; } else { js.push('<'); js.push_str(&low); js.push('>'); } i += end + 2; continue; }
+                if in_css { if closing && name == "style" { in_css = false; } i += end + 2; continue; }
+                match name {
+                    "script" if !closing && !sc => in_js = true,
+                    "style" if !closing && !sc => in_css = true,
+                    "details" => if closing { det_d = det_d.saturating_sub(1); } else if !sc { det_d += 1; },
+                    "svg" => if closing { if svg_d == 1 && svg_geom { m.primitives += 2; } svg_d = svg_d.saturating_sub(1); if svg_d == 0 { svg_geom = false; } } else if !sc { if svg_d == 0 { svg_geom = false; } svg_d += 1; },
+                    "code" | "pre" | "noscript" | "template" | "title" | "head" => if closing { skip_d = skip_d.saturating_sub(1); } else if !sc { skip_d += 1; },
+                    "path" | "rect" | "circle" | "line" | "polygon" | "polyline" | "ellipse" if !closing && svg_d > 0 => svg_geom = true,
+                    "img" | "audio" | "video" | "canvas" | "select" if !closing => m.primitives += 1,
+                    "iframe" if !closing && (low.contains("127.0.0.1") || low.contains("localhost") || low.contains("/api/")) => m.primitives += 3,
+                    "input" if !closing && ["range","checkbox","radio","color","number","date","time","search"].iter().any(|k| low.contains(&format!("type=\"{k}\"")) || low.contains(&format!("type='{k}'")) || low.contains(&format!("type={k}"))) => m.primitives += 1,
+                    "p" | "li" | "blockquote" if det_d == 0 && svg_d == 0 && skip_d == 0 => { if closing { if let Some(w) = blocks.pop() { m.max_block_words = m.max_block_words.max(w); } } else if !sc { blocks.push(0); } }
+                    _ => {}
+                }
+                if !closing && (low.contains("draggable=\"true\"") || low.contains("draggable='true'") || low.contains("hive-trim") || low.contains("hive-clip") || low.contains("hive-matrix")) { m.primitives += 1; }
+                i += end + 2; continue;
+            }
+        }
+        let next = html[i..].find('<').map(|p| i + p).unwrap_or(len);
+        let chunk = &html[i..next];
+        if in_js { js.push_str(&chunk.to_ascii_lowercase()); }
+        else if !in_css && det_d == 0 && svg_d == 0 && skip_d == 0 {
+            let w = words(chunk);
+            if w > 0 { m.prose_words += w; if let Some(top) = blocks.last_mut() { *top += w; } }
+        }
+        i = next;
+    }
+    for w in blocks { m.max_block_words = m.max_block_words.max(w); }
+    for v in ["hive.viz.graph", "hive.viz.timeline", "hive.viz.chart"] { m.primitives += js.matches(v).count() * 2; }
+    for d in ["<img", "<audio", "<video", "<canvas", "getcontext('2d')", "getcontext(\"2d\")", "createelementns('http://www.w3.org/2000/svg'", "createelementns(\"http://www.w3.org/2000/svg\""] { if js.contains(d) { m.primitives += 1; } }
+    m
+}
+
+pub fn validate_task_view(html: &str) -> Result<(), String> {
+    if html.trim().is_empty() { return Ok(()); }
+    let low = html.to_ascii_lowercase();
+    if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
+        return Err("Workspace rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS, inline <svg>/<canvas>, or `hive.viz.{graph,timeline,chart}`.".into());
+    }
+    for tag in ["script", "style", "svg"] {
+        let (o, c) = (low.matches(&format!("<{tag}")).count(), low.matches(&format!("</{tag}>")).count());
+        if o != c { return Err(format!("Workspace rejected: mismatched <{tag}> tags ({o} open vs {c} close). Fix markup and republish.")); }
+    }
+    let m = analyze_html(html);
+    if m.primitives == 0 {
+        return Err("Workspace rejected: 0 visual, media, or direct-manipulation primitives (looks like a static text report). Workspaces are for visual artifacts (images/audio/video, interactive SVG/Canvas/hive.viz diagrams, manipulation controls, or a localhost embed) — put task status in `end_task`, or omit `task_view` when this task has no visual artifact.".into());
+    }
+    if m.prose_words > MAX_WORDS {
+        return Err(format!("Workspace rejected: too text-heavy ({} uncollapsed words, limit {MAX_WORDS}). Keep the canvas visual and move explanations/specs into `<details>` or Tasks `outcome`.", m.prose_words));
+    }
+    if m.max_block_words > MAX_BLOCK_WORDS {
+        return Err(format!("Workspace rejected: uncollapsed paragraph/bullet has {} words (limit {MAX_BLOCK_WORDS}). Keep visible labels crisp (1–2 lines) and tuck details into `<details>`.", m.max_block_words));
+    }
+    if m.prose_words > 100 && m.prose_words > m.primitives * 65 {
+        return Err(format!("Workspace rejected: low visual-to-text density ({} uncollapsed words across {} visual/control primitive(s)). Show the artifact visually or defer prose to `<details>` / Tasks.", m.prose_words, m.primitives));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn visual_artifacts_and_details_pass_while_prose_reports_fail() {
+        assert!(validate_task_view("").is_ok());
+        assert!(validate_task_view(r#"<h2>Pick Thumbnail</h2><img src="/api/files/1"><img src="/api/files/2"><audio controls src="/api/files/3"></audio>"#).is_ok());
+        let with_det = format!(r#"<svg><rect width="40" height="20"/><path d="M0 0 L10 10"/></svg><details><summary>Specs</summary><p>{}</p></details>"#, "technical spec detail ".repeat(80));
+        assert!(validate_task_view(&with_det).is_ok());
+        assert!(validate_task_view(r#"<h2>Status Report</h2><p>Finished backend migration.</p><button>Refresh</button>"#).unwrap_err().contains("0 visual"));
+        let long_li = format!(r#"<svg><rect width="10" height="10"/></svg><ul><li>{}</li></ul>"#, "verbose bullet explanation text ".repeat(15));
+        assert!(validate_task_view(&long_li).unwrap_err().contains("paragraph/bullet"));
+        let wall = format!(r#"<svg><rect width="10" height="10"/></svg>{}"#, (0..30).map(|i| format!("<p>Short status summary item {i} with filler prose words.</p>")).collect::<String>());
+        assert!(validate_task_view(&wall).unwrap_err().contains("too text-heavy"));
+    }
+}

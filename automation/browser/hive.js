@@ -1,24 +1,72 @@
-// Shared Hive server transport, local/tailnet pairing, and embedded Go/WASM Tailscale node.
+// Shared Hive server transport, local/P2P pairing, and embedded Rust/WASM Iroh client.
 export const conf = async () => (await chrome.storage.local.get('hive')).hive;
 export const LOCAL = 'http://127.0.0.1:8790';
-const local = (url) => { try { return new URL(url).origin === LOCAL; } catch { return false; } };
+export const DESKTOP = 'http://127.0.0.1:8791';
+const P2P_BLOCKED = "Couldn't connect peer-to-peer on this network (relays may be blocked). Keep Hive Desktop open on this computer to connect automatically.";
+const friendlyError = (e) => { const s = String(e?.message || e || ''); return /No addressing information available/i.test(s) ? P2P_BLOCKED : s; };
 
-export async function startTailnet(store) {
-  await import('./wasm_exec.js');
-  const go = new Go();
-  const wasm = await (await fetch(chrome.runtime.getURL('tailnet.wasm'))).arrayBuffer();
-  go.run((await WebAssembly.instantiate(wasm, go.importObject)).instance);
-  const state = await store.load();
-  if (!state.hostname) store.save('hostname', (state.hostname = `hive-browser-${crypto.randomUUID().slice(0, 8)}`));
-  const err = hiveTailnet.start({ getState: (k) => state[k] || '', setState: (k, v) => { state[k] = v; store.save(k, v); } }, state.hostname, store.status);
-  if (err) throw new Error(err);
-  return { fetch: (url, init) => hiveTailnet.fetch(url, init), peers: async () => hiveTailnet.peers() };
+/** Parse `hive://<id>#<code>`, `hive://<id>?code=<code>`, `iroh://<id>`, or bare 64-hex Iroh EndpointId. */
+export function parseTicket(raw) {
+  const s = String(raw || '').trim();
+  const rest = s.startsWith('hive://') ? s.slice(7) : s.startsWith('iroh://') ? s.slice(7) : s;
+  let beforeHash = rest, code = '';
+  if (rest.includes('#')) { const i = rest.indexOf('#'); beforeHash = rest.slice(0, i); code = rest.slice(i + 1).split('?')[0]; }
+  let host = beforeHash;
+  if (beforeHash.includes('?')) {
+    const i = beforeHash.indexOf('?'); host = beforeHash.slice(0, i);
+    if (!code) code = new URLSearchParams(beforeHash.slice(i + 1)).get('code') || '';
+  }
+  const id = host.replace(/\/+$/, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(id)) return null;
+  return { id, code: code.trim() };
 }
 
-export const tailnetStorage = {
-  load: async () => Object.fromEntries(Object.entries(await chrome.storage.local.get(null)).filter(([k]) => k.startsWith('ts:')).map(([k, v]) => [k.slice(3), v])),
-  save: (k, v) => chrome.storage.local.set({ [`ts:${k}`]: v }),
-  status: (s) => chrome.storage.local.set({ tailnet: s }),
+export const isP2p = (server) => !!parseTicket(server);
+
+export function serverLabel(server) {
+  const t = parseTicket(server);
+  if (t) return `iroh:${t.id.slice(0, 8)}…`;
+  const s = String(server || '').replace(/\/+$/, '');
+  if (s === DESKTOP) return 'Hive Desktop';
+  if (s === LOCAL) return 'Local Hive';
+  try { return new URL(server).hostname; } catch { return String(server || ''); }
+}
+
+export async function startP2p(store) {
+  const mod = await import('./p2p/hive_p2p.js');
+  const wasmUrl = chrome.runtime.getURL('p2p/hive_p2p_bg.wasm');
+  await mod.default({ module_or_path: wasmUrl });
+  const state = await store.load();
+  const secret = await mod.init(state.secret || '');
+  if (secret && secret !== state.secret) store.save('secret', secret);
+  store.status({ state: 'Running' });
+  return {
+    fetch: async (endpointId, path, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      const headers = JSON.stringify(init.headers || {});
+      const body = init.body == null ? '' : String(init.body);
+      const timeout = init.timeout || 40_000;
+      let timer;
+      try {
+        const raw = await Promise.race([
+          mod.fetch_p2p(endpointId, method, path, headers, body),
+          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('P2P request timed out.')), timeout); }),
+        ]);
+        const parsed = JSON.parse(raw);
+        return parsed?.error ? { ...parsed, error: friendlyError(parsed.error) } : parsed;
+      } catch (e) {
+        return { error: friendlyError(e) };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+export const p2pStorage = {
+  load: async () => Object.fromEntries(Object.entries(await chrome.storage.local.get(null)).filter(([k]) => k.startsWith('p2p:')).map(([k, v]) => [k.slice(4), v])),
+  save: (k, v) => chrome.storage.local.set({ [`p2p:${k}`]: v }),
+  status: (s) => chrome.storage.local.set({ p2p: s }),
 };
 
 async function direct(url, { timeout, ...init } = {}) {
@@ -29,23 +77,25 @@ async function direct(url, { timeout, ...init } = {}) {
 }
 
 let opening;
-export const tailnet = {
+export const p2p = {
   call: async (op, ...args) => {
-    await (opening ||= chrome.offscreen?.createDocument({ url: 'offscreen.html', reasons: ['WORKERS'], justification: "Runs Tailscale's client to reach Hive." }).catch(() => {}).finally(() => { opening = null; }));
-    return chrome.runtime.sendMessage({ tailnet: 'call', op, args });
+    await (opening ||= chrome.offscreen?.createDocument({ url: 'offscreen.html', reasons: ['WORKERS'], justification: "Runs Hive's peer-to-peer Iroh client." }).catch(() => {}).finally(() => { opening = null; }));
+    return chrome.runtime.sendMessage({ p2p: 'call', op, args });
   },
-  fetch: (url, init) => (local(url) ? direct(url, init) : tailnet.call('fetch', url, init)),
-  peers: () => tailnet.call('peers'),
+  fetch: (server, path, init) => {
+    const t = parseTicket(server);
+    return t ? p2p.call('fetch', t.id, path, init) : direct(server.replace(/\/+$/, '') + path, init);
+  },
 };
 
-async function request(url, { signal, ...init }) {
-  const r = await tailnet.fetch(url, init);
-  if (r?.error) throw new Error(r.error);
+async function request(server, path, { signal, ...init } = {}) {
+  const r = await p2p.fetch(server, path, init);
+  if (r?.error) throw new Error(friendlyError(r.error));
   return new Response(r.status === 204 ? null : r.body, { status: r.status, headers: r.headers });
 }
 
 export async function api(c, path, body, method) {
-  const r = await request(c.server + path, {
+  const r = await request(c.server, path, {
     method: method || (body === undefined ? 'GET' : 'POST'),
     headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -54,52 +104,100 @@ export async function api(c, path, body, method) {
   if (r.status === 204) return null;
   const j = await r.json().catch(() => ({}));
   if (r.status === 410 && j.moved_to) {
-    await chrome.storage.local.set({ joining: j.moved_to === 'auto' ? true : j.moved_to, pairNote: 'Your Hive Server moved. Reconnecting…' });
+    await chrome.storage.local.set({ joining: j.moved_to, pairNote: 'Your Hive Server moved. Paste its new pairing link if needed.' });
   }
   if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
   return j;
 }
 
-export async function findServer(selected) {
-  const peers = await tailnet.peers();
-  if (peers?.error) throw new Error(peers.error);
-  const failures = [];
-  const matches = await Promise.all(peers.map(async (p) => {
-    const host = p.dnsName.replace(/\.$/, '') || p.ips[0];
-    if (!p.online || !/^hive(?:-\d+)?$/i.test(p.hostName) || !host) return;
-    const server = `http://${host}`;
-    if (selected && server !== selected) return;
-    try { const r = await request(`${server}/health`, { timeout: 5000 }); if (r.ok && (await r.json()).ok === true) return server; }
-    catch (err) { failures.push(`${host}: ${err.message || err}`); }
-  }));
-  const servers = [...new Set(matches.filter(Boolean))].sort();
-  if (!servers.length && failures.length) throw Object.assign(new Error(`Hive connection failed. ${failures.sort()[0]}. Retrying…`), { again: true });
-  if (servers.length > 1) throw Object.assign(new Error('Choose your Hive Server.'), { servers });
-  return servers[0] || null;
+async function probeHealth(base, timeout = 2000) {
+  const r = await direct(`${base}/health`, { timeout });
+  if (r.status !== 200) return null;
+  try { const j = JSON.parse(r.body); return j?.ok === true ? j : null; } catch { return null; }
 }
 
 export async function joinLocal() {
-  const r = await direct(`${LOCAL}/health`, { timeout: 2000 });
-  try { if (r.status !== 200 || JSON.parse(r.body).ok !== true) return null; } catch { return null; }
-  return pair(LOCAL);
+  for (const base of [LOCAL, DESKTOP]) {
+    if (!(await probeHealth(base))) continue;
+    try { return await pair(base, ''); } catch {}
+  }
+  return null;
 }
 
-export async function joinTailnet(selected) {
-  const server = await findServer(selected);
-  if (!server) throw Object.assign(new Error('Looking for your Hive Server… Make sure it is on and signed in to the same Tailscale account.'), { again: true });
-  return pair(server);
+export async function switchToDesktop(c) {
+  const t = c && parseTicket(c.server);
+  if (!t) return null;
+  const h = await probeHealth(DESKTOP);
+  if (!h?.endpoint_id || String(h.endpoint_id).toLowerCase() !== t.id) return null;
+  const me = await direct(`${DESKTOP}/api/me`, { headers: { authorization: `Bearer ${c.token}` }, timeout: 3000 });
+  try {
+    if (me.status === 200 && JSON.parse(me.body).ok === true) {
+      const next = { ...c, server: DESKTOP };
+      await chrome.storage.local.set({ hive: next, pairNote: '' });
+      return next;
+    }
+  } catch {}
+  return pair(DESKTOP, '').catch(() => null);
 }
 
-async function pair(server) {
+/** Auto-heal browser connection whenever Hive Desktop (:8791) or Local Hive (:8790) comes back or rotates tokens. */
+export async function reconnectLocal(c) {
+  if (c && isP2p(c.server)) {
+    const sw = await switchToDesktop(c).catch(() => null);
+    if (sw) return sw;
+  }
+  const bases = c?.server === LOCAL ? [LOCAL, DESKTOP] : [DESKTOP, LOCAL];
+  for (const base of bases) {
+    if (!(await probeHealth(base))) continue;
+    if (c?.token) {
+      const me = await direct(`${base}/api/me`, { headers: { authorization: `Bearer ${c.token}` }, timeout: 3000 });
+      try {
+        if (me.status === 200 && JSON.parse(me.body).ok === true) {
+          const next = { ...c, server: base };
+          await chrome.storage.local.set({ hive: next, pairNote: '' });
+          return next;
+        }
+      } catch {}
+    }
+    try {
+      const paired = await pair(base, '');
+      await chrome.storage.local.set({ pairNote: '' });
+      return paired;
+    } catch {}
+  }
+  return null;
+}
+
+export async function joinTicket(raw) {
+  const s = String(raw || '').trim();
+  const t = parseTicket(s);
+  if (t) {
+    const h = await probeHealth(DESKTOP);
+    if (h && (!h.endpoint_id || String(h.endpoint_id).toLowerCase() === t.id)) return pair(DESKTOP, t.code);
+    if (!t.code) throw new Error('Include the pairing code from Hive → Devices (hive://<id>#<code>).');
+    return pair(`iroh://${t.id}`, t.code);
+  }
+  if (/^https?:\/\//i.test(s)) {
+    const i = s.indexOf('#');
+    const base = (i >= 0 ? s.slice(0, i) : s).replace(/\/+$/, '');
+    const code = i >= 0 ? s.slice(i + 1).replace(/^code=/, '') : '';
+    return pair(base, code);
+  }
+  throw new Error('Paste a Hive pairing link (hive://<id>#<code>) from your Hive Server.');
+}
+
+async function pair(server, code) {
   const brands = (navigator.userAgentData?.brands || []).map((b) => b.brand);
   const safari = !brands.length && /Safari/.test(navigator.userAgent) && !/Chrom/.test(navigator.userAgent);
-  const name = safari ? (/iPhone|iPad/.test(navigator.userAgent) ? 'Safari on iPhone' : 'Safari') : brands.find((b) => !/Not.A.Brand|Chromium/i.test(b)) || 'Chrome';
-  const r = await request(`${server}/api/pair/tailnet`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: 'browser', name }) });
+  const ios = safari && /iPhone|iPad/.test(navigator.userAgent);
+  const engine = safari ? 'safari' : 'chromium', platform = ios ? 'ios' : 'desktop';
+  const name = safari ? (ios ? 'Safari on iPhone' : 'Safari') : brands.find((b) => !/Not.A.Brand|Chromium/i.test(b)) || 'Chrome';
+  const r = await request(server, '/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, kind: 'browser', name }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
   if (!j.token) throw new Error('Hive did not return a browser pairing.');
   const prev = await conf();
-  const c = { server, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name };
+  const c = { server, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name, engine, platform };
   await chrome.storage.local.set(prev?.server === server ? { hive: c } : { hive: c, last: [] });
   return c;
 }
