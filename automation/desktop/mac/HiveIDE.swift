@@ -633,8 +633,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let segs = url.pathComponents.filter { $0 != "/" }
         Task { @MainActor in
             if host == "task", let tid = segs.first.flatMap(Int.init), tid > 0 {
-                IdeStore.shared.open(task: tid)
-                IdeStore.shared.dashboard = segs.dropFirst().first?.lowercased() != "activity"
+                let lid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "log" }?.value.flatMap(Int.init) ?? 0
+                IdeStore.shared.open(task: tid, focusLogId: lid)
+                if lid == 0 { IdeStore.shared.dashboard = segs.dropFirst().first?.lowercased() != "activity" }
             } else if host == "tasks" || host == "agents" {
                 IdeStore.shared.show(.agents)
             } else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id {
