@@ -231,8 +231,8 @@ struct SubagentsRail: View {
             } else {
                 HStack(spacing: 8) {
                     Text("Subagents").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
-                    Text("\(s.subagents.count)").font(inter(11, .semibold)).foregroundStyle(Ink.onHoney)
-                        .padding(.horizontal, 6.5).padding(.vertical, 1.5).background(Ink.honey, in: Capsule())
+                    Text("\(s.subagents.count)").font(inter(11, .semibold)).foregroundStyle(Ink.muted)
+                        .padding(.horizontal, 6.5).padding(.vertical, 1.5).background(Ink.hover, in: Capsule())
                     Spacer()
                     Button { open = false } label: { Image(systemName: "sidebar.right").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
                         .buttonStyle(HandPlain()).handCursor().help("Collapse subagents")
@@ -250,7 +250,7 @@ struct SubagentsRail: View {
                                     Spacer(minLength: 0)
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                 }
-                                Text(sub.liveLine.isEmpty ? (sub.status == "done" ? "Finished — click to inspect history" : "Working…") : sub.liveLine)
+                                Text(sub.liveLine.isEmpty ? (sub.status == "done" ? "Finished" : "Working…") : sub.liveLine)
                                     .font(inter(12)).foregroundStyle(sub.liveLine.isEmpty ? Ink.faint : Ink.muted).lineLimit(3)
                                 if !diffSpec.isEmpty || !diffDev.isEmpty {
                                     HStack(spacing: 4) {
@@ -348,38 +348,77 @@ struct ObjectiveDashboardView: View {
         }
         return result
     }
+    @State private var showSessionTasks = false
     @ObservedObject var s: IdeStore
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
         let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
         let proof = t.proofStrip
-        PageColumn(maxWidth: t.hasView ? 1180 : 840) {
+        if t.hasView {
+            VStack(spacing: 0) {
+                TaskDashboard(id: t.id, version: t.viewRev > 0 ? t.viewRev : t.updated, loading: $loading)
+                    .background(Ink.bg)
+                    .overlay { if showSpinner { Spinner() } }
+                    .task(id: loading) {
+                        showSpinner = false
+                        if loading {
+                            try? await Task.sleep(for: .milliseconds(150))
+                            if !Task.isCancelled { showSpinner = true }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !proof.line.isEmpty || sessionTasks.count > 1 {
+                    Hair()
+                    HStack(spacing: 10) {
+                        if !proof.line.isEmpty {
+                            Text(proof.line).font(inter(11.5).monospacedDigit())
+                                .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
+                                .lineLimit(1).truncationMode(.tail).help(proof.help)
+                        }
+                        Spacer(minLength: 8)
+                        if sessionTasks.count > 1 {
+                            Button { showSessionTasks.toggle() } label: {
+                                Text("Session tasks (\(sessionTasks.count)) \(showSessionTasks ? "▾" : "▴")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                            }.buttonStyle(HandPlain()).fixedSize()
+                        }
+                    }.padding(.horizontal, 16).frame(height: 30).background(Ink.bg)
+                }
+                if showSessionTasks && sessionTasks.count > 1 {
+                    Hair()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(sessionTasks) { item in
+                                let done = item.status == "done"
+                                HStack(spacing: 8) {
+                                    Button { s.settleTask(item.id) } label: {
+                                        Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
+                                            .foregroundStyle(done ? Ink.good : Ink.faint)
+                                    }.disabled(done).buttonStyle(HandPlain())
+                                    Button { s.open(task: item.id) } label: {
+                                        HStack {
+                                            Text(item.title).font(inter(12.5, .medium)).foregroundStyle(done ? Ink.muted : Ink.text).lineLimit(1)
+                                            Spacer()
+                                            Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
+                                        }.contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain())
+                                }.padding(.horizontal, 16).padding(.vertical, 6).background(item.id == t.id ? Ink.on : Color.clear)
+                            }
+                        }
+                    }.frame(maxHeight: 150).background(Ink.card)
+                }
+            }
+        } else {
+        PageColumn(maxWidth: 840) {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
+                    let meta = [t.device, t.project].filter { !$0.isEmpty }.joined(separator: " · ")
                     HStack(spacing: 8) {
-                        Tag(text: t.harness).fixedSize()
-                        if !t.device.isEmpty { Tag(text: t.device, color: Ink.text, fill: Ink.hover).fixedSize() }
-                        if !t.project.isEmpty { Tag(text: t.project) }
-                        TaskStatus(t: t)
+                        if !meta.isEmpty { Text(meta).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1) }
                         Spacer()
                         Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
                     }
-                    if t.hasView {
-                        TaskDashboard(id: t.id, version: t.viewRev > 0 ? t.viewRev : t.updated, loading: $loading)
-                            .background(Ink.bg)
-                            .overlay { if showSpinner { Spinner() } }
-                            .task(id: loading) {
-                                showSpinner = false
-                                if loading {
-                                    try? await Task.sleep(for: .milliseconds(150))
-                                    if !Task.isCancelled { showSpinner = true }
-                                }
-                            }
-                            .containerRelativeFrame(.vertical) { height, _ in max(240, height - (proof.line.isEmpty ? 110 : 140)) }
-                    } else {
-                        Text(t.quote.isEmpty ? t.title : t.quote).font(inter(14.5)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
-                        if !latest.isEmpty { Text(latest).font(inter(13.5, .medium)).foregroundStyle(Ink.honey).lineLimit(4) }
-                    }
+                    Text(t.quote.isEmpty ? t.title : t.quote).font(inter(14.5)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
+                    if !latest.isEmpty { Text(latest).font(inter(13.5, .medium)).foregroundStyle(Ink.honey).lineLimit(4) }
                     if !proof.line.isEmpty {
                         Hair().padding(.top, 2)
                         HStack(spacing: 6) {
@@ -406,7 +445,7 @@ struct ObjectiveDashboardView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.title).font(inter(14, .medium)).foregroundStyle(done ? Ink.muted : Ink.text)
-                                        if !detail.isEmpty && (item.id != t.id || t.hasView) { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
+                                        if !detail.isEmpty && item.id != t.id { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
                                     }.lineLimit(1)
                                     Spacer()
                                     Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
@@ -417,19 +456,18 @@ struct ObjectiveDashboardView: View {
                     }
                 }
             }
-            if !t.hasView {
-                HStack {
-                    SectionLabel(text: "Recent updates").padding(.leading, -6)
-                    Spacer()
-                    Button("View full activity") { s.dashboard = false }.buttonStyle(HandPlain()).foregroundStyle(Ink.link).font(inter(12.5))
-                }
-                Card {
-                    ForEach(updates.filter { $0 != latest }, id: \.self) { update in
-                        Text(update).font(inter(13.5)).lineLimit(3).lineSpacing(2).textSelection(.enabled)
-                            .padding(.horizontal, 16).padding(.vertical, 10)
-                    }
+            HStack {
+                SectionLabel(text: "Recent updates").padding(.leading, -6)
+                Spacer()
+                Button("View full activity") { s.dashboard = false }.buttonStyle(HandPlain()).foregroundStyle(Ink.link).font(inter(12.5))
+            }
+            Card {
+                ForEach(updates.filter { $0 != latest }, id: \.self) { update in
+                    Text(update).font(inter(13.5)).lineLimit(3).lineSpacing(2).textSelection(.enabled)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
                 }
             }
+        }
         }
     }
 }
@@ -834,7 +872,7 @@ struct Composer: View {
                                 Button("Choose in Workspace ›") { s.dashboard = true }.buttonStyle(Pill(primary: true))
                             }
                             ForEach(t.clarifyOptions.prefix(3)) { opt in
-                                Button(opt.recommended ? "★ \(opt.label)" : opt.label) { s.answerClarification(task: t.id, option: opt) }
+                                Button(opt.label) { s.answerClarification(task: t.id, option: opt) }
                                     .buttonStyle(Pill(primary: opt.recommended && (s.dashboard || !t.hasView))).help(opt.detail.isEmpty ? opt.label : opt.detail)
                             }
                         }
@@ -857,17 +895,10 @@ struct Composer: View {
                     modelMenu
                     effortMenu
                     Spacer()
-                    if let t = s.task, (t.status == "working" || t.status == "open") && blank {
-                        Button { s.pauseTask(t.id) } label: {
-                            Image(systemName: "pause.fill").font(.system(size: 11.5, weight: .bold)).foregroundStyle(Ink.text)
-                                .frame(width: 30, height: 30).background(Ink.hover, in: Circle()).overlay(Circle().strokeBorder(Ink.strong))
-                        }.buttonStyle(HandPlain()).help("Pause agent")
-                    } else {
-                        Button(action: send) {
-                            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
-                                .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
-                        }.buttonStyle(HandPlain()).disabled(blank).help("Send")
-                    }
+                    Button(action: send) {
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
+                            .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
+                    }.buttonStyle(HandPlain()).disabled(blank).help("Send")
                 }
             }
             .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)

@@ -602,7 +602,7 @@ public sealed partial class MainWindow : Window {
             }
             var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|{_lifePlannerJson}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
-                "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}{_kbQuery}{_kbOpenId}"),
+                "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
                 "apps" => _apps.Select(x => x.Slug + x.Title + x.Description), "agents" => new[] { boardSig }, _ => Enumerable.Empty<string>()
             });
@@ -1119,11 +1119,10 @@ public sealed partial class MainWindow : Window {
         }
         if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } obj) {
             var hero = new StackPanel { Margin = new(16, 14, 16, 14) };
-            var meta = Row(0, 0, 0, 8);
-            AddChildren(meta, Chip(obj.Badge, Fg, HoverBg), StatusChip(obj.Status));
-            if (obj.Device.Length > 0) { var d = Chip(obj.Device, Fg, HoverBg); d.Margin = new(0, 0, 6, 0); meta.Children.Add(d); }
-            if (obj.Project.Length > 0) { var c = Chip(obj.Project, Muted, HoverBg); c.MaxWidth = 220; c.Margin = new(0, 0, 6, 0); meta.Children.Add(c); }
-            if (obj.Updated > 0) meta.Children.Add(Lbl($"Updated {Ago(_now, obj.Updated)}", Faint, 12, m: new(0, 2, 0, 0)));
+            var heroMeta = string.Join(" · ", new[] { obj.Device, obj.Project }.Where(x => x.Length > 0));
+            var meta = new DockPanel { Margin = new(0, 0, 0, 8) };
+            if (obj.Updated > 0) AddDock(meta, Dock.Right, Lbl($"Updated {Ago(_now, obj.Updated)}", Faint, 12));
+            if (heroMeta.Length > 0) meta.Children.Add(Lbl(heroMeta, Faint, 12));
             hero.Children.Add(meta);
             var latest = new[] { obj.Status == "needs" ? obj.NeedsSummary : "", obj.Outcome, obj.Progress, obj.LastLog }.FirstOrDefault(x => x.Length > 0);
             hero.Children.Add(new TextBlock { Text = obj.Quote.Length > 0 ? obj.Quote : obj.Title, FontSize = 14.5, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 22, MaxHeight = 110 });
@@ -1174,7 +1173,6 @@ public sealed partial class MainWindow : Window {
         else if (_log.Count == 0 && (_direct || InFolder)) {
             var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new(0, 48, 0, 0) };
             empty.Children.Add(new TextBlock { Text = "Start a new agent", Foreground = Faint, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center });
-            if (InFolder) { var ab = Pill(_loadingAuditPlan ? "Scanning…" : "Audit codebase", LoadAuditPlanAsync); ab.Margin = new(0, 10, 0, 0); ab.IsEnabled = !_loadingAuditPlan; empty.Children.Add(ab); }
             _chatStack.Children.Add(empty);
         }
         else if (_log.Count == 0 && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur) {
@@ -1384,7 +1382,7 @@ public sealed partial class MainWindow : Window {
         if (count > 0) row.Children.Add(Badge(count));
         return row;
     }
-    private static Border Badge(int count) => new() { Background = Honey, CornerRadius = new(8), Padding = new(6, 0, 6, 0), Margin = new(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Child = Lbl(count.ToString(), HoneyInk, 11, true) };
+    private static Border Badge(int count) => new() { Background = HoverBg, CornerRadius = new(8), Padding = new(6, 0, 6, 0), Margin = new(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Child = Lbl(count.ToString(), Muted, 11, true) };
     // A strip across the top: what happened, up to two lines of detail, and the buttons that deal with it.
     private static Border Banner(Brush bg, Brush line, string title, string detail, params Button[] acts) {
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center }; text.Children.Add(Lbl(title, Fg, 13.5, true));

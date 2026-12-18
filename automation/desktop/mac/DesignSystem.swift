@@ -101,7 +101,7 @@ struct IconButton: View {
 
 struct Badge: View {
     let count: Int
-    var body: some View { Text("\(count)").font(inter(11, .bold)).foregroundStyle(Ink.onHoney).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.honey, in: Capsule()) }
+    var body: some View { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
 }
 
 struct SectionLabel: View {
@@ -132,8 +132,8 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
         HStack(spacing: 6) {
             Text(title).font(inter(12.5, active ? .semibold : .medium)).lineLimit(1)
             if count > 0 {
-                Text("\(count)").font(inter(11)).foregroundStyle(active ? Ink.onHoney : Ink.faint)
-                    .padding(.horizontal, 6).padding(.vertical, 1).background(active ? Ink.honey : Ink.hover, in: Capsule())
+                Text("\(count)").font(inter(11)).foregroundStyle(active ? Ink.text : Ink.faint)
+                    .padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule())
             }
         }
         .foregroundStyle(active ? Ink.text : Ink.muted)

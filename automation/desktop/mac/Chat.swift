@@ -437,7 +437,7 @@ struct InfluenceDisclosureView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         ForEach(list) { it in
                             HStack(alignment: .top, spacing: 8) {
-                                Tag(text: it.kind == "memory" ? "M\(it.refId)" : "R\(it.refId)", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                                Tag(text: it.kind == "memory" ? "Memory" : "Rule", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
                                 VStack(alignment: .leading, spacing: 2) {
                                     if !it.def.isEmpty { Text("Would have: \(it.def)").font(inter(11.5)).foregroundStyle(Ink.faint) }
                                     if !it.changed.isEmpty { Text("Changed to: \(it.changed)").font(inter(12)).foregroundStyle(Ink.text) }
@@ -642,11 +642,6 @@ struct ChatView: View {
                         if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
                         else if s.direct {
                             Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint)
-                            if s.inFolder {
-                                Button { s.loadAuditPlan() } label: {
-                                    HStack(spacing: 6) { if s.loadingAuditPlan { Spinner() }; Text(s.loadingAuditPlan ? "Scanning codebase…" : "Audit codebase") }
-                                }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).padding(.top, 4)
-                            }
                         }
                     }
                 }

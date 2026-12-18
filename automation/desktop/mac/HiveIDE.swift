@@ -222,11 +222,6 @@ struct TopBar: View {
                 }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
             }
             Menu {
-                if let t, t.status == "working" || t.status == "open" {
-                    Button("Pause") { s.pauseTask(t.id) }
-                } else if let t, t.status == "idle" {
-                    Button("Resume") { s.resumeTask(t.id) }
-                }
                 if let t, t.status == "needs" || IdeStore.active.contains(t.status) {
                     Button("Drop") { s.dropSelectedTask() }
                 }
@@ -275,13 +270,13 @@ struct ConnectionBanner: View {
             if s.tccNotice {
                 HStack(spacing: 10) {
                     Image(systemName: "lock.shield").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Ink.honey)
-                    Text("macOS reset Hive’s Accessibility or Screen Recording access. Remove Hive with “–”, then add it back.").font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1)
-                        .help("This often follows a macOS or Hive update. In Privacy & Security → Accessibility and Screen Recording, select Hive, click “–”, then “+” to add it again.")
+                    Text("macOS reset Hive’s screen/accessibility access — re-add Hive in Privacy Settings.").font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2)
+                        .help("In Privacy & Security → Accessibility and Screen Recording, select Hive, click “–”, then “+” to add it again.")
                     Spacer(minLength: 8)
-                    Button { s.openPrivacySettings() } label: { Text("Open Privacy Settings").font(inter(12.5, .semibold)).foregroundStyle(Ink.link).underline(true, color: Ink.link.opacity(0.45)) }.buttonStyle(HandPlain())
+                    Button { s.openPrivacySettings() } label: { Text("Open Privacy Settings").font(inter(12.5, .semibold)).foregroundStyle(Ink.link).underline(true, color: Ink.link.opacity(0.45)) }.buttonStyle(HandPlain()).fixedSize()
                     Button { s.dismissTcc() } label: { Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Dismiss")
                 }
-                .padding(.horizontal, 12).frame(height: 34)
+                .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
         }.padding(.horizontal, 22).padding(.bottom, 8)

@@ -15,8 +15,8 @@ namespace HiveIDE;
 public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
-    private bool _showLearn, _showAddLogin, _showManager, _managerBusy, _usageLoading;
-    private string _learnFocus = "", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
+    private bool _showLearn, _showAddLogin, _showManager, _showRuleAdd, _managerBusy, _usageLoading;
+    private string _learnFocus = "", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
     private JsonObject? _kbHealth;
     private readonly Dictionary<string, JsonArray> _usageCache = [];
     private async Task ToggleUsageAsync(string kind, int id) {
@@ -48,7 +48,7 @@ public sealed partial class MainWindow {
     }
     private Button ManagerButton() {
         var n = (_kbHealth?["open_decisions"] as JsonArray)?.Count ?? 0;
-        return Pill(n > 0 ? $"Manager · {n}" : "Manager", () => { _showManager = !_showManager; RenderPage(); return Task.CompletedTask; }, primary: n > 0);
+        return Pill(n > 0 ? $"Manager · {n}" : "Manager", () => { _showManager = !_showManager; RenderPage(); return Task.CompletedTask; });
     }
     private FrameworkElement ManagerPanel() {
         var box = new StackPanel { Margin = new(14, 12, 14, 12) };
@@ -58,7 +58,7 @@ public sealed partial class MainWindow {
             if (_managerBusy) return; _managerBusy = true; RenderPage();
             try { await ApiAsync("POST", "/api/knowledge/consolidate", new JsonObject(), 120); SetStatus("Consolidation complete"); }
             finally { _managerBusy = false; await RefreshStateAsync(); }
-        }, primary: true); run.IsEnabled = !_managerBusy;
+        }); run.IsEnabled = !_managerBusy;
         var openKb = Pill("Knowledge Base ›", () => ShowPageAsync("knowledge")); openKb.Margin = new(6, 0, 0, 0);
         var acts = Row(0, 0, 0, 0); AddChildren(acts, run, openKb);
         var hdr = Row(0, 0, 0, 0); AddChildren(hdr, Lbl("Ambient Manager", Fg, 14, true), Lbl(stats, Faint, 11.5, m: new(8, 2, 0, 0)));
@@ -132,8 +132,6 @@ public sealed partial class MainWindow {
         var options = new StackPanel { Margin = new(6), MinWidth = 150 };
         var menu = new Popup { Child = CardBox(options), Placement = PlacementMode.Bottom, AllowsTransparency = true, StaysOpen = false };
         void item(string title, Func<Task> action) => options.Children.Add(Plain(Lbl(title, Fg, 13), () => { menu.IsOpen = false; return action(); }));
-        if (task != null && task.Status is "working" or "open") item("Pause", () => PauseTaskAsync(task.Id));
-        if (task != null && task.Status is "idle" or "queued") item("Resume", () => ResumeTaskAsync(task.Id));
         if (task != null && (task.Status is "needs" or "working" || Pending.Contains(task.Status)))
             item("Drop", async () => { await ApiAsync("POST", $"/api/tasks/{task.Id}/drop"); await RefreshStateAsync(); });
         if (!opened && !InFolder) item("Activity", () => OpenHomeAsync(false));
@@ -183,7 +181,7 @@ public sealed partial class MainWindow {
                 }
                 if (cur.Clarify is { Count: > 0 } opts) {
                     foreach (var o in opts.Take(3)) {
-                        var btn = Pill(o.Recommended ? $"★ {o.Label}" : o.Label, async () => {
+                        var btn = Pill(o.Label, async () => {
                             await ApiAsync("POST", $"/api/tasks/{cur.Id}/clarify", new JsonObject { ["option_index"] = o.Index, ["choice"] = o.Label, ["detail"] = o.Detail });
                             await RefreshStateAsync(); await RefreshChatAsync();
                         }, primary: o.Recommended && (_dashboard || !cur.HasView));
@@ -275,11 +273,10 @@ public sealed partial class MainWindow {
     // Agents: + New Agent, what needs you (why and what it needs), what is running, and one quiet Digest line.
     private void RenderAgents() {
         var sessions = GroupedSessions();
+        static string RowMeta(TaskItem t) => string.Join(" · ", new[] { t.Badge, t.Device, t.Project.Length > 0 && !t.Project.Equals(t.DisplayTitle, StringComparison.OrdinalIgnoreCase) ? t.Project : "" }.Where(x => x.Length > 0));
         Button taskRow(TaskItem t, string trail) {
             var meta = Row(8, 0, 0, 0);
-            meta.Children.Add(Chip(t.Badge, Fg, HoverBg));
-            if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); meta.Children.Add(d); }
-            if (t.Project.Length > 0) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 140; meta.Children.Add(p); }
+            meta.Children.Add(Lbl(RowMeta(t), Faint, 11.5, m: new(0, 2, 0, 0)));
             meta.Children.Add(Lbl(trail, Faint, 11.5, m: new(8, 2, 0, 0)));
             var col = new StackPanel();
             col.Children.Add(DockPair(meta, Dock.Right, Lbl(t.DisplayTitle, Fg, 13.5)));
@@ -296,19 +293,20 @@ public sealed partial class MainWindow {
             var pend = items.Where(x => Str(x, "status") == "pending").ToList();
             var appl = items.Where(x => Str(x, "status") == "applied" && Str(x, "external_id").Length > 0).ToList();
             if (runningLp || pend.Count > 0 || (appl.Count > 0 && _now - Num(planObj, "applied_at") < 86_400_000)) {
-                _pageStack.Children.Add(Section("Life Plan"));
-                var box = new StackPanel { Margin = new(14, 12, 14, 12) };
-                if (runningLp) box.Children.Add(Lbl("Synthesizing Calendar blocks & Reminders from your Knowledge Base…", Muted, 13));
+                _pageStack.Children.Add(Section("Life Planner"));
+                var box = new StackPanel { Margin = new(14, 10, 14, 10) };
+                if (runningLp) box.Children.Add(Lbl("Preparing tomorrow & upcoming focus…", Muted, 13));
                 else if (pend.Count > 0) {
-                    if (Str(planObj, "summary") is { Length: > 0 } sm) box.Children.Add(Lbl(sm, Muted, 12.5, m: new(0, 0, 0, 8)));
                     var calN = pend.Count(x => Str(x, "kind") == "calendar"); var remN = pend.Count - calN;
-                    var row = Row(0, 4, 0, 0);
-                    var go = Pill($"Review & Edit in Calendar ({calN} blocks · {remN} reminders) ›", () => { if (LoadNodeConf() is { } c) OpenUrl(c.BaseUrl + "/api/life/view?tab=plan"); return Task.CompletedTask; }, true); go.Margin = new(0, 0, 8, 0);
-                    AddChildren(row, go, Pill("Dismiss", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_dismiss" }); await RefreshStateAsync(); }));
-                    box.Children.Add(row);
+                    var acts = Row(0, 0, 0, 0);
+                    var go = Pill("Review ›", () => { if (LoadNodeConf() is { } c) OpenUrl(c.BaseUrl + "/api/life/view?tab=plan"); return Task.CompletedTask; }); go.Margin = new(0, 0, 6, 0);
+                    AddChildren(acts, go, Pill("Dismiss", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_dismiss" }); await RefreshStateAsync(); }));
+                    box.Children.Add(DockPair(acts, Dock.Right, Lbl($"Tomorrow ready · {calN} block{(calN == 1 ? "" : "s")}, {remN} reminder{(remN == 1 ? "" : "s")}", Fg, 13)));
                 } else {
-                    var row = Row(0, 0, 0, 0); AddChildren(row, Lbl($"Synced {appl.Count} items to Calendar & Reminders.", Muted, 12.5, m: new(0, 4, 10, 0)), Pill("Undo", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_undo" }, 60); await RefreshStateAsync(); }));
-                    box.Children.Add(row);
+                    var acts = Row(0, 0, 0, 0);
+                    var chk = Pill("Check-In ›", () => { if (LoadNodeConf() is { } c) OpenUrl(c.BaseUrl + "/api/life/view?tab=plan"); return Task.CompletedTask; }); chk.Margin = new(0, 0, 6, 0);
+                    AddChildren(acts, chk, Pill("Undo", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_undo" }, 60); await RefreshStateAsync(); }));
+                    box.Children.Add(DockPair(acts, Dock.Right, Lbl($"Synced {appl.Count} items to Calendar & Reminders", Muted, 12.5)));
                 }
                 _pageStack.Children.Add(CardBox(box));
             }
@@ -323,14 +321,10 @@ public sealed partial class MainWindow {
             _pageStack.Children.Add(Section("Active Now"));
             foreach (var t in sessions[1]) {
                 var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.DisplayTitle, Fg, 13.5, true));
-                var badges = Row(0, 4, 0, 0); badges.Children.Add(Chip(t.Badge, Fg, HoverBg));
-                if (t.Device.Length > 0) { var d = Chip(t.Device, Fg, HoverBg); d.Margin = new(6, 0, 0, 0); badges.Children.Add(d); }
-                if (t.Project.Length > 0 && !t.Project.Equals(t.DisplayTitle, StringComparison.OrdinalIgnoreCase)) { var p = Chip(t.Project, Muted, HoverBg); p.Margin = new(6, 0, 0, 0); p.MaxWidth = 150; badges.Children.Add(p); }
-                info.Children.Add(badges);
                 var sub = t.Title != t.DisplayTitle ? t.Title : "";
                 var outcome = new[] { sub, t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);
-                if (outcome != null) info.Children.Add(Lbl(Regex.Replace(outcome, @"\s+", " "), Muted, 12, m: new(0, 4, 0, 0)));
-                if (t.ProofStrip is { Line.Length: > 0 } proof) { var pl = Lbl(proof.Line, proof.Warn ? Alert : Faint, 11.5, m: new(0, 3, 0, 0)); pl.ToolTip = proof.Help; info.Children.Add(pl); }
+                if (outcome != null) info.Children.Add(Lbl(Regex.Replace(outcome, @"\s+", " "), Muted, 12, m: new(0, 2, 0, 0)));
+                info.Children.Add(Lbl(RowMeta(t), Faint, 11.5, m: new(0, 2, 0, 0)));
                 var spin = Spinner(); spin.VerticalAlignment = VerticalAlignment.Top; spin.Margin = new(0, 3, 0, 0);
                 var b = Plain(DockPair(spin, Dock.Left, info), () => OpenTaskAsync(t.Id), pad: new(10, 8, 10, 8), radius: 12);
                 b.ToolTip = t.DisplayTitle; AutomationProperties.SetName(b, t.DisplayTitle); _pageStack.Children.Add(b);
@@ -358,10 +352,8 @@ public sealed partial class MainWindow {
                 top.Children.Add(Lbl(a.Name, Fg, 13, true));
                 var chip = Chip(a.Status, a.Status is "running" or "active" ? Good : Muted, HoverBg); chip.Margin = new(8, 0, 0, 0); top.Children.Add(chip);
                 col.Children.Add(top);
-                col.Children.Add(Lbl((a.LastRunAt > 0 ? $"Last run {Ago(_now, a.LastRunAt)}" : "Standing by") + (a.PendingEvents > 0 ? $" · {a.PendingEvents} queued" : "") + (a.IntervalHours > 0 ? $" · every {a.IntervalHours}h" : ""), Faint, 11.5, m: new(0, 2, 0, 0)));
-                var act = a.Id == "consolidation_manager"
-                    ? Pill(_managerBusy ? "Running…" : "Run now", async () => { if (_managerBusy) return; _managerBusy = true; RenderPage(); try { await ApiAsync("POST", "/api/knowledge/consolidate", new JsonObject(), 120); } finally { _managerBusy = false; await RefreshStateAsync(); } })
-                    : Pill("Activity ›", () => ShowPageAsync("knowledge"));
+                col.Children.Add(Lbl((a.LastRunAt > 0 ? $"Last pass {Ago(_now, a.LastRunAt)}" : "Watching live") + (a.PendingEvents > 0 ? $" · {a.PendingEvents} queued" : ""), Faint, 11.5, m: new(0, 2, 0, 0)));
+                var act = Pill("Activity ›", () => { OpenAuthed("/api/knowledge/view?tab=agents"); return Task.CompletedTask; });
                 svcRows.Children.Add(new Border { Padding = new(12, 9, 12, 9), Child = DockPair(act, Dock.Right, col) });
             }
             _pageStack.Children.Add(CardBox(svcRows));
@@ -459,7 +451,7 @@ public sealed partial class MainWindow {
         if (!show) return;
         if (!_subRailOpen) {
             _subRail.Width = 44;
-            var btn = Pill($"{_subagents.Count}", () => { _subRailOpen = true; RenderSubRail(); return Task.CompletedTask; }, true);
+            var btn = Pill($"{_subagents.Count}", () => { _subRailOpen = true; RenderSubRail(); return Task.CompletedTask; });
             btn.ToolTip = $"Show {_subagents.Count} subagent(s)"; btn.Margin = new(6, 12, 6, 0);
             _subStack.Children.Add(btn);
             return;
@@ -491,7 +483,7 @@ public sealed partial class MainWindow {
             head.Children.Add(Lbl(sub.Name.Length > 0 ? sub.Name : "Subagent", Fg, 13, true, new(0, 0, 6, 0)));
             if (sub.Status.Length > 0) head.Children.Add(StatusChip(sub.Status));
             card.Children.Add(head);
-            var live = new[] { sub.Activity, sub.Summary, sub.Prompt }.FirstOrDefault(x => !IsGen(x)) ?? (sub.Status == "done" ? "Finished — click for history" : "Working…");
+            var live = new[] { sub.Activity, sub.Summary, sub.Prompt }.FirstOrDefault(x => !IsGen(x)) ?? (sub.Status == "done" ? "Finished" : "Working…");
             card.Children.Add(new TextBlock { Text = live, Foreground = Muted, FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 52, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 0, 0, 4) });
             var diffModel = (sub.Model.Length > 0 && sub.Model != (parent?.AgentModel ?? "")) || (sub.Effort.Length > 0 && sub.Effort != (parent?.AgentEffort ?? ""));
             var diffDev = sub.Device.Length > 0 && sub.Device != (parent?.Device ?? "");
@@ -509,57 +501,50 @@ public sealed partial class MainWindow {
         else if (_page == "rules") {
             var agentRules = _rules.Where(x => !x.IsExtension).ToList();
             var siteTweaks = _rules.Where(x => x.IsExtension).ToList();
-            _ruleAdd.Visibility = _rulesTab == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _ruleAdd.Visibility = _rulesTab == 0 && _showRuleAdd ? Visibility.Visible : Visibility.Collapsed;
             var rBar = new DockPanel { Margin = new(0, 10, 0, 4) };
-            AddDock(rBar, Dock.Right, ManagerButton());
+            var rightTools = Row(0, 0, 0, 0);
+            var mb = ManagerButton(); mb.Margin = new(0, 0, 6, 0); rightTools.Children.Add(mb);
+            if (_rulesTab == 0) rightTools.Children.Add(Pill(_showRuleAdd ? "Cancel" : "+ New", () => { _showRuleAdd = !_showRuleAdd; RenderPage(); return Task.CompletedTask; }, primary: !_showRuleAdd));
+            AddDock(rBar, Dock.Right, rightTools);
             var tabs = Row(0, 0, 0, 0);
             Button tabBtn(string title, int count, int idx) {
                 var active = _rulesTab == idx;
-                var b = Plain(Lbl(count > 0 ? $"{title} ({count})" : title, active ? Fg : Muted, 13, active), () => { _rulesTab = idx; _confirmRule = 0; RenderPage(); return Task.CompletedTask; }, () => active, new(12, 6, 12, 6), 14);
+                var b = Plain(Lbl(count > 0 ? $"{title} ({count})" : title, active ? Fg : Muted, 13, active), () => { _rulesTab = idx; _confirmRule = 0; if (idx != 0) _showRuleAdd = false; RenderPage(); return Task.CompletedTask; }, () => active, new(12, 6, 12, 6), 14);
                 b.Margin = new(0, 0, 6, 0); return b;
             }
-            AddChildren(tabs, tabBtn("Agent rules", agentRules.Count, 0), tabBtn("Meta-extension", siteTweaks.Count, 1));
+            AddChildren(tabs, tabBtn("Rules", agentRules.Count, 0), tabBtn("Meta", siteTweaks.Count, 1));
             rBar.Children.Add(tabs); _pageStack.Children.Add(rBar);
             if (_showManager) _pageStack.Children.Add(ManagerPanel());
             var activeList = _rulesTab == 0 ? agentRules : siteTweaks;
             if (activeList.Count == 0) _pageStack.Children.Add(Lbl(_rulesTab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet.", Faint, 13.5, m: new(2, 16, 0, 0)));
             foreach (var g in activeList.GroupBy(x => x.Scope).OrderBy(x => x.Key, StringComparer.Ordinal)) {
-                _pageStack.Children.Add(Section(ScopeName(g.Key)));
+                _pageStack.Children.Add(Section(ScopeName(g.Key), g.Count()));
                 var rows = new StackPanel();
                 foreach (var r in g) {
                     if (rows.Children.Count > 0) rows.Children.Add(Hair());
                     var sure = _confirmRule == r.Id;
                     var del = Remove(sure, "Remove rule", async () => { if (sure) { _confirmRule = 0; await ApiAsync("DELETE", $"/api/rules/{r.Id}"); await RefreshStateAsync(); } else { _confirmRule = r.Id; RenderPage(); } });
-                    var notUseful = Quiet("Not useful", () => OverrideRuleAsync(r.Id));
-                    notUseful.ToolTip = "Flag rule as noisy or not useful"; notUseful.Margin = new(6, 1, 2, 0); notUseful.VerticalAlignment = VerticalAlignment.Top;
                     var id = Lbl($"R{r.Id}", Faint, 11.5, m: new(10, 3, 4, 0)); id.VerticalAlignment = VerticalAlignment.Top;
-                    var row = new DockPanel { Margin = new(14, 11, 8, 11) }; AddDock(row, Dock.Right, del); AddDock(row, Dock.Right, notUseful); AddDock(row, Dock.Right, id);
+                    var row = new DockPanel { Margin = new(14, 11, 8, 11) }; AddDock(row, Dock.Right, del); AddDock(row, Dock.Right, id);
                     var body = new StackPanel(); body.Children.Add(new TextBlock { Text = r.Text, FontSize = 14, TextWrapping = TextWrapping.Wrap, LineHeight = 21 });
-                    if (r.CheckCmd.Length > 0) {   // an executable rule: its check command proves it was followed
-                        var exe = Chip("Executable", Good, GoodBg); exe.Margin = new(10, 2, 0, 0); exe.VerticalAlignment = VerticalAlignment.Top; AddDock(row, Dock.Right, exe);
-                        body.Children.Add(new TextBlock { Text = r.CheckCmd, FontFamily = Mono, FontSize = 11.5, Foreground = Faint, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 4, 0, 0) });
-                    }
-                    if (r.WhenJson.Length > 0) {
-                        var tr = Chip("Triggered", Muted, HoverBg); tr.Margin = new(6, 2, 0, 0); tr.VerticalAlignment = VerticalAlignment.Top; AddDock(row, Dock.Right, tr);
-                    }
-                    var meta = new WrapPanel { Margin = new(0, 6, 0, 0) };
+                    if (r.CheckCmd.Length > 0) body.Children.Add(new TextBlock { Text = r.CheckCmd, FontFamily = Mono, FontSize = 11.5, Foreground = Faint, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 4, 0, 0) });
+                    var meta = new WrapPanel { Margin = new(0, 5, 0, 0) };
+                    var exp = Math.Max(r.Exposures, r.Hits);
+                    var flags = string.Join(" · ", new[] { r.CheckCmd.Length > 0 ? "check script" : "", r.WhenJson.Length > 0 ? "triggered" : "", r.EnforcementMode == "negative_guardrail" ? "guardrail" : "", r.Noisy ? (r.Overrides > 0 ? $"noisy ({r.Overrides})" : "noisy") : "", r.Fails > 0 ? $"{r.Fails} fail{(r.Fails == 1 ? "" : "s")}" : "" }.Where(x => x.Length > 0));
+                    if (flags.Length > 0) meta.Children.Add(Lbl(flags, r.Fails > 0 ? Alert : r.Noisy ? Honey : Faint, 11.5, m: new(0, 2, 10, 2)));
                     var refsOpen = _openRefs.Contains(r.Id);
                     if (r.CodeRefs is { Count: > 0 } refs) {
                         var refBtn = Plain(Lbl($"{refs.Count} file{(refs.Count == 1 ? "" : "s")} {(refsOpen ? "▴" : "▾")}", refsOpen ? Fg : Muted, 11.5, true),
-                            () => { if (!_openRefs.Add(r.Id)) _openRefs.Remove(r.Id); RenderPage(); return Task.CompletedTask; }, () => refsOpen, new(8, 2, 8, 2), 9);
-                        refBtn.ToolTip = refsOpen ? "Hide linked files" : "Show linked files"; refBtn.Margin = new(0, 0, 6, 4); meta.Children.Add(refBtn);
+                            () => { if (!_openRefs.Add(r.Id)) _openRefs.Remove(r.Id); RenderPage(); return Task.CompletedTask; }, () => refsOpen, new(7, 2, 7, 2), 6);
+                        refBtn.Margin = new(0, 0, 6, 2); meta.Children.Add(refBtn);
                     }
-                    void addChip(string txt, Brush fg, Brush bg, string? tip = null) { var c = Chip(txt, fg, bg); c.Margin = new(0, 0, 6, 4); if (tip != null) c.ToolTip = tip; meta.Children.Add(c); }
-                    var exp = Math.Max(r.Exposures, r.Hits);
-                    if (r.Noisy) addChip(r.Overrides > 0 ? $"noisy · {r.Overrides} override{(r.Overrides == 1 ? "" : "s")}" : "noisy", Honey, HoneyBg, $"Flagged as not useful {r.Overrides} time{(r.Overrides == 1 ? "" : "s")}");
-                    if (r.EnforcementMode == "negative_guardrail") addChip("guardrail", Muted, HoverBg, "Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias");
                     var uKey = $"rule:{r.Id}"; var uOpen = _usageKey == uKey;
                     if (r.Acks > 0 || exp > 0) {
-                        var lbl = r.Acks > 0 ? $"{r.Acks} ack{(r.Acks == 1 ? "" : "s")} · {exp} shown" : $"0 acks · {exp} shown";
-                        var ub = Plain(Lbl(lbl + (uOpen ? " ▴" : " ▾"), uOpen ? Fg : (r.Acks > 0 ? Muted : (r.UnusedNoise ? Honey : Faint)), 11.5, uOpen), () => ToggleUsageAsync("rule", r.Id), () => uOpen, new(8, 2, 8, 2), 9);
-                        ub.ToolTip = "Inspect sessions where this rule was shown or acknowledged"; ub.Margin = new(0, 0, 6, 4); meta.Children.Add(ub);
-                    } else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) addChip("unused", Faint, HoverBg, "No recorded rule exposures or acknowledgments yet");
-                    if (r.Fails > 0) addChip($"{r.Fails} fail{(r.Fails == 1 ? "" : "s")}", Alert, AlertBg);
+                        var lbl = r.Acks > 0 ? $"{r.Acks} ack{(r.Acks == 1 ? "" : "s")} · {exp} shown" : $"{exp} shown";
+                        var ub = Plain(Lbl(lbl + (uOpen ? " ▴" : " ▾"), uOpen ? Fg : (r.Acks > 0 ? Muted : (r.UnusedNoise ? Honey : Faint)), 11.5, uOpen), () => ToggleUsageAsync("rule", r.Id), () => uOpen, new(7, 2, 7, 2), 6);
+                        ub.ToolTip = "Inspect usage history"; ub.Margin = new(0, 0, 6, 2); meta.Children.Add(ub);
+                    } else if (!r.IsExtension && r.CheckCmd.Length == 0 && r.Fails == 0) meta.Children.Add(Lbl("unused", Faint, 11.5, m: new(0, 2, 6, 2)));
                     if (meta.Children.Count > 0) body.Children.Add(meta);
                     if (refsOpen && r.CodeRefs is { Count: > 0 } openList) {
                         var refList = new StackPanel { Margin = new(0, 4, 0, 0) };
@@ -570,19 +555,30 @@ public sealed partial class MainWindow {
                         }
                         body.Children.Add(refList);
                     }
-                    if (uOpen) body.Children.Add(UsageDrawer(uKey));
+                    if (uOpen) {
+                        var drawerBox = new StackPanel();
+                        var flagRow = Row(0, 6, 0, 0); flagRow.Children.Add(Quiet("Not useful", () => OverrideRuleAsync(r.Id)));
+                        drawerBox.Children.Add(flagRow); drawerBox.Children.Add(UsageDrawer(uKey));
+                        body.Children.Add(drawerBox);
+                    }
                     row.Children.Add(body); rows.Children.Add(row);
                 }
                 _pageStack.Children.Add(CardBox(rows));
             }
         } else if (_page == "knowledge") {
-            var bar = new DockPanel { Margin = new(0, 10, 0, 6) };
-            AddDock(bar, Dock.Right, Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }, primary: true));
-            var mb = ManagerButton(); mb.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, mb);
-            var lob = Pill("Life OS", () => { _dataTab = _dataTab == "life_os" ? "all" : "life_os"; RenderPage(); return Task.CompletedTask; }, primary: _dataTab == "life_os"); lob.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Right, lob);
-            if (_dataTab != "all") { var back = Pill("← Knowledge Base", () => { _dataTab = "all"; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }); back.Margin = new(0, 0, 8, 0); AddDock(bar, Dock.Left, back); }
-            var kbSearch = new TextBox { Text = _kbQuery, Background = Card, Foreground = Fg, CaretBrush = Fg, BorderBrush = Line, BorderThickness = new(1), Padding = new(10, 6, 10, 6), Margin = new(0, 0, 10, 0), ToolTip = "Search Knowledge Base" };
-            bar.Children.Add(kbSearch);
+            var bar = new DockPanel { Margin = new(0, 10, 0, 8) };
+            var right = Row(0, 0, 0, 0);
+            var mb = ManagerButton(); mb.Margin = new(0, 0, 6, 0); right.Children.Add(mb);
+            right.Children.Add(Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }));
+            AddDock(bar, Dock.Right, right);
+            var seg = Row(0, 0, 0, 0);
+            Button kbTab(string label, string id) {
+                var on = _dataTab == id;
+                var b = Plain(Lbl(label, on ? Fg : Muted, 12.5, on), () => { _dataTab = id; _kbOpenId = ""; RenderPage(); return Task.CompletedTask; }, () => on, new(11, 5, 11, 5), 7);
+                b.Margin = new(0, 0, 2, 0); return b;
+            }
+            AddChildren(seg, kbTab("Knowledge", "all"), kbTab("Planner", "planner"), kbTab("Life OS", "life_os"), kbTab($"Logins ({_creds.Count})", "vault"));
+            bar.Children.Add(CardBox(new Border { Padding = new(2), Child = seg }));
             _pageStack.Children.Add(bar);
             if (_showManager) _pageStack.Children.Add(ManagerPanel());
             if (_showLearn) {
@@ -629,16 +625,15 @@ public sealed partial class MainWindow {
             var kbBody = new StackPanel();
             void renderKbBody() {
                 kbBody.Children.Clear();
-                if (_dataTab == "all" || _dataTab == "life_os") {
-                    var isLo = _dataTab == "life_os";
+                if (_dataTab is "all" or "life_os" or "planner") {
+                    var (title, btnLbl, path) = _dataTab switch {
+                        "planner" => ("Life Planner", "Open interactive Life Planner", "/api/life/view?tab=plan"),
+                        "life_os" => ("Life OS", "Open interactive Life OS", "/api/life/view"),
+                        _ => ("Knowledge Base", "Open interactive Knowledge Base", "/api/knowledge/view"),
+                    };
                     var head = new DockPanel { Margin = new(0, 8, 0, 8) };
-                    AddDock(head, Dock.Right, Pill(isLo ? "Open interactive Life OS" : "Open interactive Knowledge Base", () => { OpenAuthed(isLo ? "/api/life/view" : "/api/knowledge/view"); return Task.CompletedTask; }, primary: true));
-                    head.Children.Add(Section(isLo ? "Life OS" : "Knowledge Base")); kbBody.Children.Add(head);
-                    kbBody.Children.Add(Lbl(isLo ? "Interactive Goal Graph, Prerequisite Knowledge Tree & Quizzes, and Weekly Calendar/Action Queue." : "Auto-ranked Knowledge Base with inline editing, pinning, contact merging, and live Always-On services.", Muted, 13, m: new(4, 2, 0, 10)));
-                    if (!isLo) {
-                        var vbtn = Pill($"Saved Logins ({_creds.Count})", () => { _dataTab = "vault"; RenderPage(); return Task.CompletedTask; });
-                        kbBody.Children.Add(vbtn);
-                    }
+                    AddDock(head, Dock.Right, Pill(btnLbl, () => { OpenAuthed(path); return Task.CompletedTask; }, primary: true));
+                    head.Children.Add(Section(title)); kbBody.Children.Add(head);
                 } else if (_dataTab == "vault") {
                     var vh = new DockPanel { Margin = new(0, 8, 0, 4) };
                     AddDock(vh, Dock.Right, Pill(_showAddLogin ? "Cancel" : "+ Add login", () => { _showAddLogin = !_showAddLogin; renderKbBody(); return Task.CompletedTask; }));
@@ -660,7 +655,7 @@ public sealed partial class MainWindow {
                             }, primary: true));
                         vrows.Children.Add(form);
                     }
-                    if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet. Add a login so agents can sign in blindly without seeing your password.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
+                    if (_creds.Count == 0 && !_showAddLogin) vrows.Children.Add(new TextBlock { Text = "No saved website logins yet.", Foreground = Faint, FontSize = 12.5, Margin = new(14, 11, 14, 11), TextWrapping = TextWrapping.Wrap });
                     else if (_creds.Count > 0) {
                         var listPanel = new StackPanel();
                         void fillCreds() {
@@ -689,57 +684,54 @@ public sealed partial class MainWindow {
                     _dataTab = "all"; renderKbBody(); return;
                 }
             }
-            kbSearch.TextChanged += (_, _) => { _kbQuery = kbSearch.Text; renderKbBody(); };
             renderKbBody();
             _pageStack.Children.Add(kbBody);
         } else if (_page == "apps") {
             _pageStack.Children.Add(Section("Installed apps & add-ons"));
-            _pageStack.Children.Add(new TextBlock { Text = "Agents automatically discover and install add-ons when a request needs them.", Foreground = Faint, FontSize = 12.5, Margin = new(4, 0, 4, 8) });
             var rows = new StackPanel();
             foreach (var a in _apps) {
                 if (rows.Children.Count > 0) rows.Children.Add(Hair());
                 var sure = _confirmApp == a.Slug;
                 var acts = Row(0, 0, 0, 0);
-                acts.Children.Add(Pill("Open", () => { OpenAuthed($"/app/{a.Slug}"); return Task.CompletedTask; }, true));
+                acts.Children.Add(Pill("Open", () => { OpenAuthed($"/app/{a.Slug}"); return Task.CompletedTask; }));
                 var del = Remove(sure, "Remove app", async () => { if (sure) { _confirmApp = ""; await ApiAsync("DELETE", $"/api/apps/{a.Slug}"); await RefreshStateAsync(); } else { _confirmApp = a.Slug; RenderPage(); } });
                 del.Margin = new(8, 0, 0, 0); del.VerticalAlignment = VerticalAlignment.Center; acts.Children.Add(del);
                 rows.Children.Add(Listing(a.Title.Length > 0 ? a.Title : a.Slug, a.Description, acts));
             }
-            if (_apps.Count == 0) rows.Children.Add(Lbl("No apps or add-ons yet. Ask Hive to build an app or enable a capability.", Faint, 13.5, m: new(14, 14, 14, 14)));
+            if (_apps.Count == 0) rows.Children.Add(Lbl("Nothing installed yet.", Faint, 13.5, m: new(14, 14, 14, 14)));
             _pageStack.Children.Add(CardBox(rows));
         } else if (_page == "devices") {
             if (_pairTicket.Length == 0) _ = LoadPairTicketAsync(false);
             _pageStack.Children.Add(Section("Connect another device"));
-            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } return Task.CompletedTask; }, primary: true);
+            var copyBtn = Pill("Copy link", () => { if (_pairTicket.Length > 0) { Clipboard.SetText(_pairTicket); SetStatus("Copied pairing link to clipboard."); } return Task.CompletedTask; });
             copyBtn.IsEnabled = _pairTicket.Length > 0;
             var newBtn = Pill("New code", () => LoadPairTicketAsync(true)); newBtn.Margin = new(8, 0, 0, 0);
             var pairBtns = Row(0, 0, 0, 0); pairBtns.Children.Add(copyBtn); pairBtns.Children.Add(newBtn);
             var pairText = new StackPanel { Margin = new(0, 10, 12, 10) };
-            AddChildren(pairText, Lbl("Peer-to-peer pairing link", Fg, 14, true), Lbl(_pairTicket.Length > 0 ? _pairTicket : "Starting P2P endpoint…", Faint, 11.5, m: new(0, 2, 0, 0)));
-            var ext = Listing("Browser extension", "Hive-Browser.zip for Chrome, Edge or Brave: unzip it, then Load unpacked.", Pill("Download", () => { OpenUrl(ExtensionUrl); return Task.CompletedTask; }));
+            AddChildren(pairText, Lbl("Pairing link", Fg, 14, true), Lbl(_pairTicket.Length > 0 ? _pairTicket : "Starting P2P endpoint…", Faint, 11.5, m: new(0, 2, 0, 0)));
+            var ext = Listing("Browser extension", "Chrome, Edge or Brave — unzip and Load unpacked.", Pill("Download", () => { OpenUrl(ExtensionUrl); return Task.CompletedTask; }));
             FrameworkElement ociRow;
             if (VmConnected) {
-                ociRow = Listing("24/7 Cloud VM", "Agents run on your connected cloud server even when this PC is asleep.", Chip("Connected", Good, GoodBg));
+                ociRow = Listing("24/7 Cloud VM", "Connected", Chip("Connected", Good, GoodBg));
             } else {
                 var ociBtn = Pill("Deploy to Oracle", () => {
                     if (_pairTicket.Length > 0) Clipboard.SetText(_pairTicket);
                     OpenUrl("https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip");
                     SetStatus("Pairing link copied — paste it in Oracle Resource Manager and click Create."); return Task.CompletedTask;
-                }, primary: true); ociBtn.IsEnabled = _pairTicket.Length > 0;
-                var retryBtn = Pill("Copy retry script", () => {
+                }); ociBtn.IsEnabled = _pairTicket.Length > 0;
+                var retryBtn = Pill("Retry script", () => {
                     Clipboard.SetText($"curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '{_pairTicket}'");
                     SetStatus("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens."); return Task.CompletedTask;
                 }); retryBtn.IsEnabled = _pairTicket.Length > 0; retryBtn.Margin = new(8, 0, 0, 0);
                 var ociBtns = Row(0, 0, 0, 0); ociBtns.Children.Add(ociBtn); ociBtns.Children.Add(retryBtn);
-                ociRow = Listing("24/7 Cloud VM (Free on Oracle)", "Zero SSH or firewall setup — auto-pairs over P2P. Use retry script in Oracle Cloud Shell if Free ARM is full.", ociBtns);
+                ociRow = Listing("24/7 Cloud VM (Free on Oracle)", "Optional always-on server over P2P.", ociBtns);
             }
             var pairCard = new StackPanel(); AddChildren(pairCard, new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(pairBtns, Dock.Right), pairText } }, Hair(), ociRow, Hair(), ext);
             _pageStack.Children.Add(CardBox(pairCard));
-            if (!VmConnected) _pageStack.Children.Add(new TextBlock { Text = "Tip: an old laptop left plugged in with Hive running keeps your agents working 24/7.", Foreground = Faint, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(10, 8, 10, 0) });
             _pageStack.Children.Add(Section("Hive Server"));
-            var srv = new StackPanel(); srv.Children.Add(Listing("Automatic server updates", "Hive Server updates itself automatically when idle.", Chip("Auto", Good, GoodBg)));
+            var srv = new StackPanel(); srv.Children.Add(Listing("Automatic server updates", "Updates automatically when idle.", Chip("Auto", Good, GoodBg)));
             srv.Children.Add(Hair());
-            srv.Children.Add(Listing("Developer / Full-Autonomy Mode", "Optional power-user mode: lets agents control apps & local tools automatically without confirmation popups.", Pill(_devMode ? "On" : "Enable", async () => { _devMode = !_devMode; await ApiAsync("POST", "/api/dev-mode", new JsonObject { ["enabled"] = _devMode }); RenderPage(); }, primary: _devMode)));
+            srv.Children.Add(Listing("Developer / Full-Autonomy Mode", _devMode ? "On · skips takeover confirmation popups" : "Off · asks before taking over mouse/keyboard", Pill(_devMode ? "Turn Off" : "Enable", async () => { _devMode = !_devMode; await ApiAsync("POST", "/api/dev-mode", new JsonObject { ["enabled"] = _devMode }); RenderPage(); })));
             if (_buildChanges.Count > 0) {
                 var notes = new StackPanel { Margin = new(14, 10, 14, 12) }; notes.Children.Add(Lbl(_buildNote, Faint, 11.5, true, new(0, 0, 0, 4)));
                 foreach (var c in _buildChanges) notes.Children.Add(new TextBlock { Text = "•  " + c, Foreground = Muted, FontSize = 13, LineHeight = 19, TextWrapping = TextWrapping.Wrap, Margin = new(0, 2, 0, 0) });
@@ -748,7 +740,7 @@ public sealed partial class MainWindow {
             _pageStack.Children.Add(CardBox(srv));
             _pageStack.Children.Add(Section("Voice dictation"));
             var voiceChip = !_voiceLoaded ? Chip("Checking…", Muted, HoverBg) : _voiceVmInstalled ? Chip("Server ready", Good, GoodBg) : Chip("Not installed on server", Muted, HoverBg);
-            var voiceDesc = _voiceModel.Length > 0 ? $"{_voiceModel} · Run on: {_voiceRunOn}" : "Speech-to-text across your devices";
+            var voiceDesc = _voiceModel.Length > 0 ? $"{_voiceModel} · Run on: {_voiceRunOn}" : "Speech-to-text";
             var runBtns = Row(0, 0, 0, 0);
             foreach (var (val, lbl) in new[] { ("auto", "Auto"), ("local", "This PC"), ("vm", "Server"), ("mobile", "Phone") }) {
                 var on = _voiceRunOn == val;
@@ -760,18 +752,17 @@ public sealed partial class MainWindow {
                 new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(runBtns, Dock.Right), Lbl("Run on", Fg, 13.5) } });
             _pageStack.Children.Add(CardBox(voiceCard));
             _pageStack.Children.Add(Section("Life Planner"));
-            var lpMode = Str(_lifePlanner, "mode") is { Length: > 0 } lm ? lm : "propose"; var lpRun = Flag(_lifePlanner, "running");
+            var lpMode = Str(_lifePlanner, "mode") is { Length: > 0 } lm ? lm : "propose";
             var lpBtns = Row(0, 0, 0, 0);
             foreach (var (val, lbl) in new[] { ("off", "Off"), ("propose", "Propose"), ("auto", "Auto-sync") }) {
                 var on = lpMode == val;
                 var lb = Plain(Lbl(lbl, on ? Honey : Muted, 12.5, on), async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_config", mode = val }); await RefreshStateAsync(); }, () => on, new(10, 5, 10, 5), 14);
                 lb.Margin = new(4, 0, 0, 0); lpBtns.Children.Add(lb);
             }
-            var lpDay = Pill(lpRun ? "Planning…" : "Plan day", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_run", horizon = "day" }); await RefreshStateAsync(); }); lpDay.IsEnabled = !lpRun; lpDay.Margin = new(8, 0, 0, 0); lpBtns.Children.Add(lpDay);
-            var lpWeek = Pill("Plan week", async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_run", horizon = "week" }); await RefreshStateAsync(); }, lpMode != "off"); lpWeek.IsEnabled = !lpRun; lpWeek.Margin = new(6, 0, 0, 0); lpBtns.Children.Add(lpWeek);
-            _pageStack.Children.Add(CardBox(new StackPanel { Children = { Listing("Day & Week Planner", "Weekly plan on Sundays · daily check-ins into Apple Calendar (Hive) & Reminders.", Chip(lpRun ? "Planning…" : lpMode, lpMode == "off" ? Muted : Good, lpMode == "off" ? HoverBg : GoodBg)), Hair(), new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(lpBtns, Dock.Right), Lbl("Mode", Fg, 13.5) } } } }));
+            var openLp = Pill("Open Planner ›", () => { OpenAuthed("/api/life/view?tab=plan"); return Task.CompletedTask; }); openLp.Margin = new(8, 0, 0, 0); lpBtns.Children.Add(openLp);
+            _pageStack.Children.Add(CardBox(new StackPanel { Children = { new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(lpBtns, Dock.Right), Lbl("Apple Calendar & Reminders", Fg, 13.5) } } } }));
             if (_harnesses.Count > 0) {
-                var connect = Pill("Connect all", ConnectAllHarnessesAsync, true); connect.Margin = new(0, 8, 0, 0);
+                var connect = Pill("Connect all", ConnectAllHarnessesAsync); connect.Margin = new(0, 8, 0, 0);
                 _pageStack.Children.Add(DockPair(connect, Dock.Right, Section("Connected coding harnesses")));
                 var rows = new StackPanel();
                 foreach (var h in _harnesses) {
@@ -802,9 +793,9 @@ public sealed partial class MainWindow {
                 var box = new StackPanel { Margin = new(14, 12, 14, 12) };
                 var right = Row(0, 0, 0, 0);
                 if (p.SignedIn) {
-                    if (p.IsDefault) right.Children.Add(Chip("Default", Honey, HoneyBg)); else right.Children.Add(Pill("Set default", () => SetDefaultProviderAsync(p.Id)));
-                    var ok = Chip("Signed in", Good, GoodBg); ok.Margin = new(8, 0, 0, 0); right.Children.Add(ok);
-                } else if (p.Installed && p.Detail != "Checking…") right.Children.Add(Pill(p.Pending ? "Retry" : "Sign in", () => LoginProviderAsync(p.Id), true));
+                    if (p.IsDefault) right.Children.Add(Chip("Default", Honey, HoneyBg));
+                    else { right.Children.Add(Pill("Set default", () => SetDefaultProviderAsync(p.Id))); var ok = Chip("Signed in", Good, GoodBg); ok.Margin = new(8, 0, 0, 0); right.Children.Add(ok); }
+                } else if (p.Installed && p.Detail != "Checking…") right.Children.Add(Pill(p.Pending ? "Retry" : "Sign in", () => LoginProviderAsync(p.Id)));
                 var names = new StackPanel(); AddChildren(names, Lbl(p.Label, Fg, 14, true), Lbl(p.Detail, Faint, 12, m: new(0, 2, 0, 0)));
                 box.Children.Add(DockPair(right, Dock.Right, names));
                 if (p.Pending) {
@@ -823,8 +814,6 @@ public sealed partial class MainWindow {
                 rows.Children.Add(box);
             }
             _pageStack.Children.Add(CardBox(rows));
-            var share = CardBox(new DockPanel { Height = 52, Margin = new(14, 0, 14, 0), Children = { Docked(Pill("Connect", ConnectAllHarnessesAsync), Dock.Right), Lbl("Share Hive’s rules and Knowledge Base with local CLIs", Fg, 14) } });
-            share.Margin = new(0, 12, 0, 0); _pageStack.Children.Add(share);
         }
     }
 

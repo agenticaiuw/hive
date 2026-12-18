@@ -24,8 +24,9 @@ private struct RuleUsageSheet: View {
             else if events.isEmpty { Text("No detailed usage context recorded yet.").font(inter(12.5)).foregroundStyle(Ink.faint) }
             else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(events.prefix(40)) { ev in
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(events.prefix(40).enumerated()), id: \.element.id) { idx, ev in
+                            if idx > 0 { Hair() }
                             HStack(alignment: .top, spacing: 8) {
                                 let ok = ev.kind == "ack" || ev.kind == "check" || ev.kind == "influence", bad = ev.kind == "fail"
                                 Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
@@ -39,7 +40,7 @@ private struct RuleUsageSheet: View {
                                 }
                                 Spacer(minLength: 4)
                                 if ev.taskId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
-                            }.padding(9).background(Ink.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
+                            }.padding(.vertical, 9)
                         }
                     }
                 }
@@ -68,6 +69,7 @@ struct RulesPage: View {
     @State private var expandedRefs: Set<Int> = []
     @State private var sortBy = "default"
     @State private var showComposer = false
+    @State private var showAutoAllows = false
     @State private var inspectedRule: RuleItem? = nil
     private static let sortModes: [(id: String, label: String)] = [
         ("default", "Default"), ("shown", "Most shown"), ("acked", "Most acked"),
@@ -165,70 +167,38 @@ struct RulesPage: View {
         }.buttonStyle(HandPlain())
     }
 
-    @ViewBuilder private func ruleMetaLeft(_ r: RuleItem, _ trigs: [String], _ refsOpen: Bool) -> some View {
-        ForEach(trigs, id: \.self) { t in
-            let isCheck = t == "check script", help = isCheck ? r.checkCmd : (t == "always" ? "Applies on every prompt in scope" : r.whenJson)
-            let tag = Tag(text: t, color: isCheck ? Ink.good : Ink.muted, fill: isCheck ? Ink.goodBg : Ink.hover).truncationMode(.middle).help(help)
-            if t.hasPrefix("path: ") || t.hasPrefix("kw: ") { tag } else { tag.fixedSize() }
-        }
-        if !r.codeRefs.isEmpty {
-            Button { if refsOpen { expandedRefs.remove(r.id) } else { expandedRefs.insert(r.id) } } label: {
-                HStack(spacing: 4) { Text("\(r.codeRefs.count) file\(r.codeRefs.count == 1 ? "" : "s")"); Image(systemName: refsOpen ? "chevron.up" : "chevron.down").font(.system(size: 8.5, weight: .semibold)) }
-                    .font(inter(11.5, .semibold)).foregroundStyle(refsOpen ? Ink.text : Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(refsOpen ? Ink.on : Ink.hover, in: Capsule()).contentShape(Capsule())
-            }.buttonStyle(HandPlain()).fixedSize().help(refsOpen ? "Hide linked files" : "Show linked files")
-        }
-    }
-
-    @ViewBuilder private func ruleMetaRight(_ r: RuleItem, _ hasCheck: Bool) -> some View {
-        let exp = max(r.exposures, r.hits)
-        if r.noisy {
-            Tag(text: r.overrides > 0 ? "noisy · \(r.overrides) override\(r.overrides == 1 ? "" : "s")" : "noisy", color: Ink.honey, fill: Ink.honeyBg)
-                .fixedSize().help("Flagged as not useful \(r.overrides) time\(r.overrides == 1 ? "" : "s")")
-        }
-        if r.isGuardrail {
-            Tag(text: "guardrail", color: Ink.muted, fill: Ink.hover).fixedSize()
-                .help("Negative guardrail — protected from zero-ack pruning due to Silent-Compliance Bias")
-        }
-        let usageOpen = inspectedRule?.id == r.id
-        if r.acks > 0 || exp > 0 {
-            let lbl = r.acks > 0 ? "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown" : "0 acks · \(exp) shown"
-            let fg = r.acks > 0 ? Ink.muted : (r.unusedNoise ? Ink.honey : Ink.faint), bg = usageOpen ? Ink.on : (r.acks == 0 && r.unusedNoise ? Ink.honeyBg : Ink.hover)
-            Button { inspectedRule = r; s.loadUsage(kind: "rule", id: r.id) } label: {
-                Tag(text: lbl + " ›", color: usageOpen ? Ink.text : fg, fill: bg).fixedSize()
-            }.buttonStyle(HandPlain()).help("Inspect sessions where this rule was shown or acknowledged")
-        } else if !r.isExtension && !hasCheck && r.fails == 0 {
-            Button { inspectedRule = r; s.loadUsage(kind: "rule", id: r.id) } label: {
-                Text("unused").font(inter(11, .medium)).foregroundStyle(Ink.faint).padding(.horizontal, 7).padding(.vertical, 2)
-                    .overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
-            }.buttonStyle(HandPlain()).help("No recorded rule exposures or acknowledgments yet")
-        }
-        if r.fails > 0 {
-            Tag(text: "\(r.fails) fail\(r.fails == 1 ? "" : "s")", color: Ink.alert, fill: Ink.alertBg).fixedSize().help("Failed \(r.fails) time\(r.fails == 1 ? "" : "s")")
-        }
-    }
-
     private func ruleCard(_ r: RuleItem) -> some View {
-        let trigs = r.triggers, hasCheck = !r.checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let refs = r.codeRefs, refsOpen = expandedRefs.contains(r.id), hasLeft = !trigs.isEmpty || !refs.isEmpty
-        let hasRight = r.noisy || r.isGuardrail || r.acks > 0 || max(r.exposures, r.hits) > 0 || r.fails > 0 || (!r.isExtension && !hasCheck)
+        let trigs = r.triggers.filter { $0 != "always" }, hasCheck = !r.checkCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let refs = r.codeRefs, refsOpen = expandedRefs.contains(r.id)
+        let exp = max(r.exposures, r.hits), usageOpen = inspectedRule?.id == r.id
+        let flags = (trigs + [r.isGuardrail ? "guardrail" : "", r.noisy ? (r.overrides > 0 ? "noisy (\(r.overrides))" : "noisy") : "", r.fails > 0 ? "\(r.fails) fail\(r.fails == 1 ? "" : "s")" : ""]).filter { !$0.isEmpty }.joined(separator: " · ")
+        let usageLabel: String = (r.acks > 0 || exp > 0)
+            ? (r.acks > 0 ? "\(r.acks) ack\(r.acks == 1 ? "" : "s") · \(exp) shown ›" : "\(exp) shown ›")
+            : (!r.isExtension && !hasCheck && r.fails == 0 ? "unused" : "")
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("R\(r.id)").font(mono(11)).foregroundStyle(Ink.faint).fixedSize()
-                Text(IdeStore.scopeName(r.scope)).font(mono(11)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
-                    .padding(.horizontal, 7).padding(.vertical, 2).background(Ink.hover, in: Capsule())
                 Spacer(minLength: 4)
-                RuleNotUsefulButton { s.overrideRule(r.id) }.fixedSize()
                 DeleteButton(armed: confirm == r.id) { if confirm == r.id { s.deleteRule(r.id); confirm = nil } else { confirm = r.id } }.fixedSize()
             }
             Text(r.text).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
-            if hasLeft || hasRight {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 5) { ruleMetaLeft(r, trigs, refsOpen); Spacer(minLength: 4); ruleMetaRight(r, hasCheck) }
-                    VStack(alignment: .leading, spacing: 5) {
-                        if hasLeft { HStack(spacing: 5) { ruleMetaLeft(r, trigs, refsOpen) } }
-                        if hasRight { HStack(spacing: 5) { ruleMetaRight(r, hasCheck) } }
+            if !flags.isEmpty || !refs.isEmpty || !usageLabel.isEmpty {
+                HStack(spacing: 8) {
+                    if !flags.isEmpty {
+                        Text(flags).font(inter(11.5)).foregroundStyle(r.fails > 0 ? Ink.alert : r.noisy ? Ink.honey : Ink.faint).lineLimit(1).truncationMode(.tail)
+                    }
+                    if !refs.isEmpty {
+                        Button { if refsOpen { expandedRefs.remove(r.id) } else { expandedRefs.insert(r.id) } } label: {
+                            Text("\(refs.count) file\(refs.count == 1 ? "" : "s") \(refsOpen ? "▴" : "▾")").font(inter(11.5, .medium)).foregroundStyle(refsOpen ? Ink.text : Ink.muted)
+                        }.buttonStyle(HandPlain()).fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    if !usageLabel.isEmpty {
+                        Button { inspectedRule = r; s.loadUsage(kind: "rule", id: r.id) } label: {
+                            Text(usageLabel).font(inter(11.5, .medium)).foregroundStyle(usageOpen ? Ink.text : (r.acks == 0 && r.unusedNoise ? Ink.honey : Ink.muted))
+                                .padding(.horizontal, 7).padding(.vertical, 2).background(usageOpen ? Ink.on : Ink.hover, in: RoundedRectangle(cornerRadius: 6))
+                        }.buttonStyle(HandPlain()).fixedSize().help("Inspect sessions where this rule was shown or acknowledged")
                     }
                 }
             }
@@ -301,23 +271,26 @@ struct RulesPage: View {
             }
             if tab == 0 && !s.autoAllows.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    SectionLabel(text: "Auto-approved permissions", count: s.autoAllows.count).padding(.leading, -6)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(s.autoAllows) { item in
-                                HStack(spacing: 6) {
-                                    Text(Self.allowLabel(item.title)).font(inter(12, .medium)).foregroundStyle(Ink.text)
-                                    if !item.scope.isEmpty { Text(item.scope).font(mono(10.5)).foregroundStyle(Ink.faint) }
-                                    Button("Ask again ×") { s.revokeAutoAllow(item.id) }
-                                        .buttonStyle(HandPlain()).font(inter(11, .medium)).foregroundStyle(Ink.honey)
-                                        .padding(.horizontal, 6).padding(.vertical, 2).background(Ink.honeyBg, in: Capsule())
-                                }
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                    Button { showAutoAllows.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text("Auto-approved permissions · \(s.autoAllows.count)").font(inter(12, .medium)).foregroundStyle(Ink.muted)
+                            Image(systemName: showAutoAllows ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
+                        }.padding(.vertical, 4).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain())
+                    if showAutoAllows {
+                        Card {
+                            ForEach(Array(s.autoAllows.enumerated()), id: \.element.id) { i, item in
+                                if i > 0 { Hair() }
+                                HStack(spacing: 8) {
+                                    Text(Self.allowLabel(item.title)).font(inter(12.5, .medium)).foregroundStyle(Ink.text)
+                                    if !item.scope.isEmpty { Text(item.scope).font(mono(11)).foregroundStyle(Ink.faint) }
+                                    Spacer()
+                                    Button("Ask again") { s.revokeAutoAllow(item.id) }.buttonStyle(Pill())
+                                }.padding(.horizontal, 12).padding(.vertical, 8)
                             }
                         }
                     }
-                }.padding(.bottom, 10)
+                }.padding(.bottom, 8)
             }
             if groups.isEmpty {
                 Text(!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No matching rules." : (tab == 0 ? "No agent rules yet." : "No browser Meta-extensions yet."))
@@ -428,7 +401,7 @@ struct AgentsPage: View {
                         let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
                         Text("Tomorrow ready · \(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).lineLimit(1)
                         Spacer()
-                        Button("Review ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill(primary: true))
+                        Button("Review ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; showPlanner = true }.buttonStyle(Pill())
                         Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
                     } else if showApplied {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
@@ -463,6 +436,11 @@ struct AgentsPage: View {
         }
     }
 
+    private func rowMeta(_ t: TaskItem, includeDevice: Bool = true) -> String {
+        let proj = !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame ? t.project : ""
+        return [t.harness, includeDevice ? t.device : "", proj].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     private func digestRow(_ t: TaskItem, paused: Bool) -> some View {
         let preview = [t.outcome, paused ? t.need : "", paused ? t.progress : ""].first { !$0.isEmpty } ?? ""
         return HStack(spacing: 8) {
@@ -471,16 +449,14 @@ struct AgentsPage: View {
                     HStack(spacing: 8) {
                         Text(t.displayTitle).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
                         Spacer(minLength: 6)
-                        Tag(text: t.harness).fixedSize()
-                        if !t.device.isEmpty { Tag(text: t.device).fixedSize() }
-                        if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project).fixedSize() }
+                        Text(rowMeta(t)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                         Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                     }
                     if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             if paused {
-                Button("Resume") { s.resumeTask(t.id) }.buttonStyle(Pill(primary: true)).help("Resume agent")
+                Button("Resume") { s.resumeTask(t.id) }.buttonStyle(Pill()).help("Resume agent")
                 Button("Done") { s.settleTask(t.id) }.buttonStyle(Pill()).help("Mark finished")
             }
         }.padding(.horizontal, 10)
@@ -490,10 +466,10 @@ struct AgentsPage: View {
         let preview = [t.outcome, t.progress, t.quote].first { !$0.isEmpty } ?? ""
         return HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) { Circle().fill(Ink.good).frame(width: 7, height: 7); Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Spacer(minLength: 4); Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint) }
                     if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
-                    HStack(spacing: 6) { Tag(text: "Done", color: Ink.good, fill: Ink.goodBg).fixedSize(); Tag(text: t.harness).fixedSize(); if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project) } }
+                    Text(rowMeta(t, includeDevice: false)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                 }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             Button { s.markReviewed(t) } label: { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Mark reviewed")
@@ -522,11 +498,7 @@ struct AgentsPage: View {
                 } else if !line.isEmpty {
                     Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
                 }
-                HStack(spacing: 6) {
-                    Tag(text: t.harness).fixedSize()
-                    if !t.device.isEmpty { Tag(text: t.device, color: Ink.text, fill: Ink.hover).fixedSize() }
-                    if !t.project.isEmpty && t.project.caseInsensitiveCompare(t.displayTitle) != .orderedSame { Tag(text: t.project) }
-                }
+                Text(rowMeta(t)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
             }
             .multilineTextAlignment(.leading).padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
             .background(errCard ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
@@ -566,18 +538,29 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
+    private func kbSegment(_ title: String, active: Bool, count: Int = 0, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 5) {
+                Text(title).font(inter(12.5, active ? .semibold : .medium)).foregroundStyle(active ? Ink.text : Ink.muted)
+                if count > 0 { Text("\(count)").font(inter(11)).foregroundStyle(Ink.faint) }
+            }
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(active ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+        }.buttonStyle(HandPlain())
+    }
     var body: some View {
-        PageColumn(maxWidth: 1080) {
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button("Knowledge") { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == nil))
-                Button("Planner") { s.lifeViewTab = "plan"; category = "planner"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "planner")).help("Interactive Calendar & Reminders Life Planner")
-                Button("Life OS") { s.lifeViewTab = "goals"; category = "life_os"; s.lifeViewRev += 1 }.buttonStyle(Pill(primary: category == "life_os")).help("Goal Graph, Knowledge Tree & Quizzes, and Action Queue")
-                Button("Saved Logins · \(s.credentials.count)") { category = "vault" }.buttonStyle(Pill(primary: category == "vault"))
+                HStack(spacing: 2) {
+                    kbSegment("Knowledge", active: category == nil) { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }
+                    kbSegment("Planner", active: category == "planner") { s.lifeViewTab = "plan"; category = "planner"; s.lifeViewRev += 1 }
+                    kbSegment("Life OS", active: category == "life_os") { s.lifeViewTab = "goals"; category = "life_os"; s.lifeViewRev += 1 }
+                    kbSegment("Logins", active: category == "vault", count: s.credentials.count) { category = "vault" }
+                }.padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                 Spacer()
-                Button { showLearn.toggle() } label: {
-                    HStack(spacing: 6) { Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold)); Text("Index My Life") }
-                }.buttonStyle(Pill(primary: true)).help("Index your recurring defaults, playbooks, and habits so agents can act from 1-sentence commands")
-            }.padding(.bottom, 8)
+                Button("Index My Life") { showLearn.toggle() }.buttonStyle(Pill()).help("Index recurring defaults, playbooks, and habits")
+            }.padding(.horizontal, 18).padding(.vertical, 8)
+            Hair()
             if showLearn {
                 let syncOn = s.knowledgeHealth?.indexLifeEnabled ?? true
                 Card {
@@ -642,79 +625,81 @@ struct KnowledgePage: View {
                             Button("Close") { showLearn = false }.buttonStyle(Pill())
                         }
                     }.padding(14)
-                }.padding(.bottom, 8)
+                }.padding(.horizontal, 18).padding(.top, 10)
             }
             if category == "vault" {
-                HStack {
-                    SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
-                    Spacer()
-                    Button(showAddLogin ? "Cancel" : "+ Add login") { showAddLogin.toggle() }.buttonStyle(Pill())
-                }
-                Card {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Circle().fill(s.macPasswordSaved ? Ink.good : Ink.faint).frame(width: 7, height: 7)
-                                    Text("Mac login password").font(inter(14, .medium))
-                                }
-                                Text(s.macPasswordSaved ? "Saved locally in macOS Keychain — agents can blind-type it for macOS prompts without seeing it." : "Save in macOS Keychain so agents can authenticate macOS prompts blindly.").font(inter(12)).foregroundStyle(Ink.muted)
-                            }
-                            Spacer()
-                            Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
-                            if s.macPasswordSaved { Button("Remove") { s.deleteMacPassword() }.buttonStyle(Pill()) }
-                        }.padding(.horizontal, 14).padding(.vertical, 11)
-                        if showMacPw {
-                            Hair()
-                            HStack(spacing: 8) {
-                                SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                Button("Save to Keychain") { let pw = macPw; macPw = ""; if s.saveMacPassword(pw) { showMacPw = false } }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
-                            }.padding(.horizontal, 14).padding(.vertical, 10)
-                        }
-                        if showAddLogin {
-                            Hair()
-                            VStack(spacing: 8) {
-                                HStack(spacing: 8) {
-                                    TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                    TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                }
-                                HStack(spacing: 8) {
-                                    SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                    Button(savingLogin ? "Saving…" : "Save login") {
-                                        let (st, us, pw) = (loginSite, loginUser, loginPass); savingLogin = true; loginPass = ""
-                                        Task { if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }; savingLogin = false }
-                                    }.buttonStyle(Pill(primary: true)).disabled(savingLogin || loginSite.trimmingCharacters(in: .whitespaces).isEmpty || loginPass.isEmpty)
-                                }
-                            }.padding(.horizontal, 14).padding(.vertical, 10)
-                        }
-                        if !s.credentials.isEmpty {
-                            let cq = credQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let matched = cq.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(cq) || $0.username.lowercased().contains(cq) || $0.label.lowercased().contains(cq) }
-                            Hair()
-                            HStack(spacing: 8) {
-                                TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                            }.padding(.horizontal, 14).padding(.vertical, 9)
-                            ForEach(matched.prefix(80)) { c in
-                                Hair()
-                                HStack(spacing: 12) {
-                                    if c.kind == "card" { Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading); Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted); Spacer() }
-                                    else {
-                                        Text(c.site).font(inter(14, .medium)).frame(width: 210, alignment: .leading).lineLimit(1)
-                                        Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted).lineLimit(1)
-                                        Spacer()
-                                        DeleteButton(armed: confirmCred == c.id) { if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id } }
+                PageColumn(maxWidth: 880) {
+                    HStack {
+                        SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
+                        Spacer()
+                        Button(showAddLogin ? "Cancel" : "+ Add login") { showAddLogin.toggle() }.buttonStyle(Pill())
+                    }
+                    Card {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Circle().fill(s.macPasswordSaved ? Ink.good : Ink.faint).frame(width: 7, height: 7)
+                                        Text("Mac login password").font(inter(14, .medium))
                                     }
+                                    Text(s.macPasswordSaved ? "Saved in macOS Keychain for blind authentication." : "Save in macOS Keychain for blind authentication.").font(inter(12)).foregroundStyle(Ink.muted)
+                                }
+                                Spacer()
+                                Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
+                                if s.macPasswordSaved { Button("Remove") { s.deleteMacPassword() }.buttonStyle(Pill()) }
+                            }.padding(.horizontal, 14).padding(.vertical, 11)
+                            if showMacPw {
+                                Hair()
+                                HStack(spacing: 8) {
+                                    SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    Button("Save to Keychain") { let pw = macPw; macPw = ""; if s.saveMacPassword(pw) { showMacPw = false } }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
+                                }.padding(.horizontal, 14).padding(.vertical, 10)
+                            }
+                            if showAddLogin {
+                                Hair()
+                                VStack(spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    }
+                                    HStack(spacing: 8) {
+                                        SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        Button(savingLogin ? "Saving…" : "Save login") {
+                                            let (st, us, pw) = (loginSite, loginUser, loginPass); savingLogin = true; loginPass = ""
+                                            Task { if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }; savingLogin = false }
+                                        }.buttonStyle(Pill(primary: true)).disabled(savingLogin || loginSite.trimmingCharacters(in: .whitespaces).isEmpty || loginPass.isEmpty)
+                                    }
+                                }.padding(.horizontal, 14).padding(.vertical, 10)
+                            }
+                            if !s.credentials.isEmpty {
+                                let cq = credQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                let matched = cq.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(cq) || $0.username.lowercased().contains(cq) || $0.label.lowercased().contains(cq) }
+                                Hair()
+                                HStack(spacing: 8) {
+                                    TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
                                 }.padding(.horizontal, 14).padding(.vertical, 9)
+                                ForEach(matched.prefix(80)) { c in
+                                    Hair()
+                                    HStack(spacing: 12) {
+                                        if c.kind == "card" { Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading); Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted); Spacer() }
+                                        else {
+                                            Text(c.site).font(inter(14, .medium)).frame(width: 210, alignment: .leading).lineLimit(1)
+                                            Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted).lineLimit(1)
+                                            Spacer()
+                                            DeleteButton(armed: confirmCred == c.id) { if confirmCred == c.id { s.removeCredential(c); confirmCred = nil } else { confirmCred = c.id } }
+                                        }
+                                    }.padding(.horizontal, 14).padding(.vertical, 9)
+                                }
                             }
                         }
                     }
                 }
             } else {
                 ZStack {
-                    TaskDashboard(id: (category == "life_os" || category == "planner") ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading).frame(minHeight: 680)
+                    TaskDashboard(id: (category == "life_os" || category == "planner") ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading)
                     if lifeLoading { Spinner() }
-                }.background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
@@ -741,12 +726,13 @@ struct AppsPage: View {
                     if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3) }
                     if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
                     if preview && !a.howToUse.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("How to use after installing").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint).padding(.top, 3)
-                            ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
-                                Text("\(idx + 1). \(step)").font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
+                        DisclosureGroup("How to use") {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
+                                    Text("\(idx + 1). \(step)").font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }.padding(.top, 4)
+                        }.font(inter(11.5, .medium)).foregroundStyle(Ink.faint)
                     }
                 }
                 Spacer(minLength: 8)
@@ -762,11 +748,11 @@ struct AppsPage: View {
                 Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
             }
             Card {
-                if s.apps.isEmpty { note("Nothing installed yet. Ask Hive to build an app, or pick one from the Marketplace.") }
+                if s.apps.isEmpty { note("Nothing installed yet.") }
                 ForEach(Array(s.apps.enumerated()), id: \.element.id) { i, a in
                     if i > 0 { Hair() }
                     row(a) {
-                        Button("Open") { s.openApp(a.slug) }.buttonStyle(Pill(primary: true))
+                        Button("Open") { s.openApp(a.slug) }.buttonStyle(Pill())
                         if a.tweakable { Button("Tweak with Agent") { s.tweakApp(a.slug) }.buttonStyle(Pill()) }
                         Button("Share / Export") { s.exportApp(a.slug) }.buttonStyle(Pill())
                         DeleteButton(armed: confirm == a.slug) { if confirm == a.slug { s.deleteApp(a.slug); confirm = nil } else { confirm = a.slug } }
@@ -778,8 +764,6 @@ struct AppsPage: View {
                 Spacer()
                 FilterField(prompt: "Search interfaces and add-ons…", text: $query)
             }.padding(.top, 14)
-            Text("Interfaces and add-ons people have shared. Agents look here before building one from scratch.")
-                .font(inter(12.5)).foregroundStyle(Ink.faint).padding(.bottom, 8)
             Card {
                 let found = s.market ?? []
                 if found.isEmpty { note(s.market == nil ? "Looking…" : "Nothing matches yet.") }
@@ -830,21 +814,21 @@ struct DevicesPage: View {
         PageColumn {
             SectionLabel(text: "Connect another device").padding(.leading, -6)
             Card {
-                devRow("link", "Peer-to-peer pairing link", s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket, monoDetail: true) {
-                    Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
+                devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Starting P2P endpoint…" : s.pairTicket, monoDetail: true) {
+                    Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
                     Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
                 }
                 Hair()
                 if s.vmConnected {
-                    devRow("cloud", "24/7 Cloud VM", "Agents run on your connected cloud server even when your laptop is asleep.") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
+                    devRow("cloud", "24/7 Cloud VM", "Connected") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
                 } else {
-                    devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Zero SSH or firewall setup — copies your link and auto-pairs over P2P. If Free ARM is full, use the auto-retry script in Oracle Cloud Shell.") {
+                    devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Optional always-on server over P2P.") {
                         Button("Deploy to Oracle") {
                             s.copyPairTicket()
                             if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
                             s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
-                        }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
-                        Button("Copy retry script") {
+                        }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                        Button("Retry script") {
                             NSPasteboard.general.clearContents(); NSPasteboard.general.setString("curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '\(s.pairTicket)'", forType: .string)
                             s.flash("Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.")
                         }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
@@ -854,9 +838,8 @@ struct DevicesPage: View {
             SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
             Card {
                 let localReady = VoiceEngine.shared.localReady, vmReady = voice.vmInstalled == true, ready = localReady || vmReady
-                let statusText = localReady ? (vmReady ? "Local & Server ready" : "Local Parakeet ready") : (vmReady ? "Server Parakeet ready" : "Local model not installed")
+                let statusText = localReady ? (vmReady ? "Local & Server ready" : "Local ready") : (vmReady ? "Server ready" : "Model not installed")
                 let routeControls = HStack(spacing: 6) {
-                    Text("Run on:").font(inter(12)).foregroundStyle(Ink.faint)
                     filterPill("Local", active: voice.runOn == "local") { saveVoice(runOn: "local") }.disabled(savingVoice)
                     filterPill("Server", active: voice.runOn == "vm") { saveVoice(runOn: "vm") }.disabled(savingVoice)
                     Button { saveVoice(autoPaste: !voice.autoPaste) } label: {
@@ -870,7 +853,7 @@ struct DevicesPage: View {
                     Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) { Text("Parakeet dictation").font(inter(14, .medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
-                        Text("\(statusText) · Route: \(voice.runOn == "vm" ? "Server" : voice.runOn == "local" ? "Local" : "Auto")").font(inter(12)).foregroundStyle(Ink.faint)
+                        Text(statusText).font(inter(12)).foregroundStyle(Ink.faint)
                     }
                 }
                 ViewThatFits(in: .horizontal) {
@@ -881,21 +864,19 @@ struct DevicesPage: View {
             SectionLabel(text: "Life Planner").padding(.leading, -6)
             Card {
                 let lp = s.lifePlanner
-                let badge = lp.running ? "Planning…" : lp.mode == "auto" ? "Auto-sync" : lp.mode == "off" ? "Off" : "Propose"
-                let sub = lp.lastError.isEmpty ? "Weekly plan on Sundays · daily check-ins into Apple Calendar (Hive) & Reminders" + (lp.lastRunAt > 0 ? " · Last plan \(IdeStore.ago(s.now, lp.lastRunAt))" : "") : lp.lastError
+                let sub = lp.lastError.isEmpty ? (lp.lastRunAt > 0 ? "Last plan \(IdeStore.ago(s.now, lp.lastRunAt))" : "Apple Calendar & Reminders") : lp.lastError
                 let info = HStack(spacing: 12) {
                     Image(systemName: "calendar.badge.clock").font(.system(size: 15)).foregroundStyle(lp.mode == "off" ? Ink.muted : Ink.honey).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) { Text("Day & Week Planner").font(inter(14, .medium)); Tag(text: badge, color: lp.mode == "off" ? Ink.faint : Ink.good, fill: lp.mode == "off" ? Ink.hover : Ink.goodBg) }
-                        Text(sub).font(inter(12)).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).fixedSize(horizontal: false, vertical: true)
+                        Text("Apple Calendar & Reminders").font(inter(14, .medium))
+                        Text(sub).font(inter(12)).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).lineLimit(2)
                     }
                 }
                 let ctls = HStack(spacing: 6) {
                     filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
                     filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
                     filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
-                    Button(lp.running ? "Planning…" : "Plan day") { s.runLifePlanner("day") }.buttonStyle(Pill()).disabled(lp.running)
-                    Button("Plan week") { s.runLifePlanner("week") }.buttonStyle(Pill(primary: lp.mode != "off")).disabled(lp.running)
+                    Button("Open Planner ›") { s.lifeViewTab = "plan"; s.searchResult = "planner"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
                     if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
                 }
                 ViewThatFits(in: .horizontal) {
@@ -905,13 +886,12 @@ struct DevicesPage: View {
             }
             SectionLabel(text: "Permissions & Developer Mode").padding(.leading, -6)
             Card {
-                devRow("wrench.and.screwdriver", "Developer / Full-Autonomy Mode", s.developerMode ? "On: agents control apps & local tools without confirmation popups (⌃⌥⎋ always reclaims control)." : "Off by default. Optional power-user mode to skip takeover confirmation popups.") {
-                    Tag(text: s.developerMode ? "On" : "Off", color: s.developerMode ? Ink.good : Ink.faint, fill: s.developerMode ? Ink.goodBg : Ink.hover)
-                    Button(s.developerMode ? "Turn Off" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill(primary: !s.developerMode))
+                devRow("wrench.and.screwdriver", "Developer / Full-Autonomy Mode", s.developerMode ? "On · ⌃⌥⎋ always reclaims control" : "Off · asks before taking over mouse/keyboard") {
+                    Button(s.developerMode ? "Turn Off" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill())
                 }
                 Hair()
                 let missing: [(String, String)] = [(!s.tccAx ? ("Accessibility", "Privacy_Accessibility") : nil), (!s.tccScreen ? ("Screen Recording", "Privacy_ScreenCapture") : nil), (!s.tccFda ? ("Full Disk Access", "Privacy_AllFiles") : nil)].compactMap { $0 }
-                devRow("checkmark.shield", "Mac Permissions", missing.isEmpty ? "Accessibility, Screen Recording, and Full Disk Access are all granted." : "Missing: \(missing.map(\.0).joined(separator: ", ")). macOS requires toggling each switch once in System Settings.") {
+                devRow("checkmark.shield", "Mac Permissions", missing.isEmpty ? "Accessibility, Screen Recording & Full Disk Access granted" : "Missing: \(missing.map(\.0).joined(separator: ", "))") {
                     if let first = missing.first {
                         Tag(text: "\(3 - missing.count)/3", color: Ink.honey, fill: Ink.hover)
                         Button("Enable \(first.0)") { s.openPrivacyPane(first.1) }.buttonStyle(Pill(primary: true))
@@ -923,16 +903,16 @@ struct DevicesPage: View {
             SectionLabel(text: "Browser extension").padding(.leading, -6)
             Card {
                 let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.seen > s.now - 90_000 && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
-                devRow("safari", "Safari", safariConnected ? "Connected and ready for background agent browsing." : "Built into Hive — turn on once in Safari Settings; connects automatically.") {
+                devRow("safari", "Safari", safariConnected ? "Connected" : "Bundled in Hive — turn on once in Safari Settings.") {
                     if safariConnected { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
-                    else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill(primary: true)) }
+                    else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }
                 }
                 Hair()
-                devRow("globe", "Chrome, Edge, or Brave", "Bundled inside Hive — click Set Up, then Load unpacked (connects automatically).") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
+                devRow("globe", "Chrome, Edge, or Brave", "Load unpacked from bundled extension folder.") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
             }
             SectionLabel(text: "Hive Server").padding(.leading, -6)
             Card {
-                devRow("server.rack", "Automatic server updates", "Hive Server updates itself automatically when idle.") { Tag(text: "Auto", color: Ink.good, fill: Ink.goodBg) }
+                devRow("server.rack", "Automatic server updates", "Updates automatically when idle") { Tag(text: "Auto", color: Ink.good, fill: Ink.goodBg) }
                 if !s.buildChanges.isEmpty {
                     Hair()
                     VStack(alignment: .leading, spacing: 6) {
@@ -946,14 +926,6 @@ struct DevicesPage: View {
                     }.padding(.horizontal, 14).padding(.vertical, 12)
                 }
             }
-            if !s.vmConnected {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Image(systemName: "powerplug").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Ink.honey)
-                    Text("Runs locally by default (Zero VM) — leave Hive on an old plugged-in laptop for 24/7 zero-block agents.").font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
-                .background(Ink.honeyBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 14)).padding(.top, 10)
-            }
             if !s.harnesses.isEmpty {
                 HStack(alignment: .firstTextBaseline) {
                     SectionLabel(text: "Connected coding harnesses").padding(.leading, -6)
@@ -963,7 +935,7 @@ struct DevicesPage: View {
                             if s.connectingHarnesses { Spinner() }
                             Text(s.connectingHarnesses ? "Connecting…" : "Connect all")
                         }
-                    }.buttonStyle(Pill(primary: true)).disabled(s.connectingHarnesses)
+                    }.buttonStyle(Pill()).disabled(s.connectingHarnesses)
                 }
                 if !s.connectingHarnesses && !s.connectResult.isEmpty {
                     Text(s.connectResult).font(inter(12.5, .medium)).foregroundStyle(s.connectFailed ? Ink.alert : Ink.good)
@@ -1020,10 +992,12 @@ struct AccountsPage: View {
                             Spacer()
                             if p.signedIn {
                                 if p.isDefault { Tag(text: "Default", color: Ink.honey, fill: Ink.honeyBg) }
-                                else { Button("Set default") { s.setDefaultProvider(p.id) }.buttonStyle(Pill()) }
-                                Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg)
+                                else {
+                                    Button("Set default") { s.setDefaultProvider(p.id) }.buttonStyle(Pill())
+                                    Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg)
+                                }
                             } else if p.installed && p.detail != "Checking…" {
-                                Button(p.pending ? "Retry" : "Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill(primary: true))
+                                Button(p.pending ? "Retry" : "Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill())
                             }
                         }
                         if p.pending {
@@ -1046,27 +1020,6 @@ struct AccountsPage: View {
                     }.padding(.horizontal, 14).padding(.vertical, 12)
                 }
             }
-            Card {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Automatically shares Hive’s rules & tasks with your local coding tools").font(inter(14)).fixedSize(horizontal: false, vertical: true)
-                        if !s.connectingHarnesses && !s.connectResult.isEmpty {
-                            Text(s.connectResult).font(inter(12.5, .medium)).foregroundStyle(s.connectFailed ? Ink.alert : Ink.good)
-                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        }
-                    }
-                    Spacer()
-                    if synced && !s.connectingHarnesses { Tag(text: "Connected ✓", color: Ink.good, fill: Ink.goodBg) }
-                    Button { s.scanHarnesses(connect: "all") } label: {
-                        HStack(spacing: 6) {
-                            if s.connectingHarnesses { Spinner() }
-                            Text(s.connectingHarnesses ? "Connecting…" : synced ? "Re-sync" : "Connect")
-                        }
-                    }.buttonStyle(Pill()).disabled(s.connectingHarnesses)
-                }.padding(.horizontal, 14).padding(.vertical, 11).frame(minHeight: 52)
-            }.padding(.top, 12)
-        }.onAppear { s.scanHarnesses() }   // Hive connects installed tools on startup; this shows whether they still are
+        }
     }
-    // Every coding tool installed on this Mac already gets Hive's rules and tasks.
-    private var synced: Bool { let local = s.harnesses.filter(\.installed); return !local.isEmpty && local.allSatisfy(\.mcp) }
 }
