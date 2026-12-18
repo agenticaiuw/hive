@@ -372,7 +372,7 @@ struct AgentsPage: View {
         .sheet(isPresented: $showPlanner) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("Life Planner").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
+                    Text("Life Coach").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
                     Spacer()
                     Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill())
                 }.padding(.horizontal, 14).frame(height: 38)
@@ -389,7 +389,7 @@ struct AgentsPage: View {
         let lp = s.lifePlanner, pending = lp.pendingItems, applied = lp.appliedItems
         let showApplied = !applied.isEmpty && lp.appliedAt > hidReceiptAt && (s.now - lp.appliedAt) < 86_400_000
         if lp.mode != "off" && (lp.running || !pending.isEmpty || showApplied) {
-            SectionLabel(text: "Life Planner")
+            SectionLabel(text: "Life Coach")
             Card {
                 HStack(spacing: 10) {
                     Image(systemName: "calendar").font(.system(size: 13.5)).foregroundStyle(Ink.honey)
@@ -873,7 +873,7 @@ struct DevicesPage: View {
                     VStack(alignment: .leading, spacing: 10) { voiceInfo; routeControls.padding(.leading, 36) }
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }
-            SectionLabel(text: "Life Planner").padding(.leading, -6)
+            SectionLabel(text: "Life Coach").padding(.leading, -6)
             Card {
                 let lp = s.lifePlanner
                 let sub = lp.lastError.isEmpty ? (lp.lastRunAt > 0 ? "Last plan \(IdeStore.ago(s.now, lp.lastRunAt))" : "Apple Calendar & Reminders") : lp.lastError
@@ -888,7 +888,7 @@ struct DevicesPage: View {
                     filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
                     filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
                     filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
-                    Button("Open Planner ›") { s.lifeViewTab = "plan"; s.searchResult = "planner"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
+                    Button("Open Coach ›") { s.lifeViewTab = "plan"; s.searchResult = "planner"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
                     if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
                 }
                 ViewThatFits(in: .horizontal) {

@@ -4,9 +4,10 @@
 use crate::{db::now, hive::{runner, Hive}, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 static PLANNER_RUNNING: AtomicBool = AtomicBool::new(false);
+static PENDING_STEER: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn list_kind(hive: &Hive, kind: &str, limit: i64) -> Vec<Value> {
     hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where kind=? and status not in ('deleted','archived') order by updated desc, id desc limit ?", args!(kind, limit))
@@ -119,24 +120,43 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
             if !PLANNER_RUNNING.swap(true, Ordering::SeqCst) { hive.bump(); let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, ""); }); }
             json!({"ok": true, "running": true})
         }
-        "planner_steer" => {
-            let inst = s(&body["instruction"]).trim().to_string();
-            if inst.is_empty() { return Err("Tell Life Planner what to change.".into()); }
-            if body["remember"].as_bool() != Some(false) { let _ = add_planner_pref(hive, &inst, "always"); }
+        "planner_steer" | "coach_turn" => {
+            let inst = { let a = s(&body["instruction"]); if a.trim().is_empty() { s(&body["message"]) } else { a } }.trim().to_string();
+            if inst.is_empty() { return Err("Tell your Life Coach what's on your mind.".into()); }
+            // Always remember by default (zero manual Remember toggle); LLM also distills permanent/seasonal/override into life_coach_model.
+            let _ = add_planner_pref(hive, &inst, "always");
+            crate::db::manager::emit_event(hive, "coach_feedback", "life_coach", 0, &short(&inst, 200));
             let hz = s(&body["horizon"]).trim().to_ascii_lowercase();
-            if !PLANNER_RUNNING.swap(true, Ordering::SeqCst) { hive.bump(); let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, &inst); }); }
-            json!({"ok": true, "running": true})
+            if !PLANNER_RUNNING.swap(true, Ordering::SeqCst) {
+                hive.bump();
+                let h = hive.clone();
+                std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, &inst); });
+                json!({"ok": true, "running": true, "queued": false})
+            } else {
+                queue_pending_steer(hz, inst);
+                hive.bump();
+                json!({"ok": true, "running": true, "queued": true})
+            }
         }
+        "coach_investigate" => {
+            let (dom, q) = (s(&body["domain"]).trim().to_string(), s(&body["question"]).trim().to_string());
+            if q.is_empty() { return Err("Missing research question.".into()); }
+            let prompt = format!("Targeted Life Coach lookup for domain '{}': investigate and verify the answer using my local files/notes/browser/web tools, then save concise verified facts to Hive Knowledge Base (`memory` or `objects`) so Life Coach can use them immediately:\n\n{}", if dom.is_empty() { "personal" } else { &dom }, q);
+            let started = hive.start_direct_session(&json!({"title": format!("Life Coach Lookup: {}", short(if dom.is_empty() { &q } else { &dom }, 44)), "prompt": prompt, "node": "life_os"}))?;
+            json!({"ok": true, "task_id": started["id"]})
+        }
+        "coach_model_delete" => { delete_coach_model_item(hive, &s(&body["id"]))?; json!({"ok": true}) }
+        "coach_add_reminder" => add_coach_reminder(hive, body)?,
         "planner_update_items" => update_plan_items(hive, body)?,
         "planner_pref" => match s(&body["action"]).trim() {
             "delete" => { delete_planner_pref(hive, &s(&body["id"]))?; json!({"ok": true}) }
             _ => { let p = add_planner_pref(hive, &s(&body["text"]), &s(&body["scope"]))?; json!({"ok": true, "pref": p}) }
         },
-        "planner_checkin" => checkin_plan_item(hive, &s(&body["item_id"]), &s(&body["outcome"]))?,
+        "planner_checkin" => checkin_plan_item(hive, &s(&body["item_id"]), &s(&body["outcome"]), &s(&body["obstacle"]))?,
         "planner_sync_proofs" => sync_planner_proofs(hive)?,
         "planner_verify_devices" => {
-            let prompt = "Read-only closed-loop check for today's Life Plan: check my iPhone Apple Health / workouts & sleep (`phone_*`) and Mac Focus Fortress / Screen Time activity (`mac_input`/`mac_shell`) without stealing focus unless needed, then record a brief `life_signal` summary of today's real activity and sleep so Life Planner Check-In reflects reality.";
-            let started = hive.start_direct_session(&json!({"title": "Life Planner Device Check", "prompt": prompt, "node": "life_os"}))?;
+            let prompt = "Read-only closed-loop check for today's Life Coach check-in: check my iPhone Apple Health / workouts & sleep (`phone_*`) and Mac Focus Fortress / Screen Time activity (`mac_input`/`mac_shell`) without stealing focus unless needed, then record a brief `life_signal` summary of today's real activity and sleep so Life Coach reflects reality.";
+            let started = hive.start_direct_session(&json!({"title": "Life Coach Device Check", "prompt": prompt, "node": "life_os"}))?;
             json!({"ok": true, "task_id": started["id"]})
         }
         "planner_apply" => apply_life_plan(hive, ids().as_deref())?,
@@ -219,6 +239,107 @@ pub fn delete_planner_pref(hive: &Hive, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn queue_pending_steer(hz: String, inst: String) {
+    let mut g = PENDING_STEER.lock().unwrap();
+    match g.as_mut() {
+        Some((prev_hz, prev_inst)) => {
+            if !hz.is_empty() { *prev_hz = hz; }
+            prev_inst.push_str("\n\n");
+            prev_inst.push_str(&inst);
+        }
+        None => *g = Some((hz, inst)),
+    }
+}
+
+pub fn coach_model(hive: &Hive) -> Value {
+    let mut d = hive.db.get("select data_json from objects where kind='life_coach_model' and status!='deleted' order by id desc limit 1", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    for k in ["items", "thread", "last_saved", "last_gaps"] { if !d[k].is_array() { d[k] = json!([]); } }
+    d
+}
+
+fn save_coach_model(hive: &Hive, data: &Value) -> Result<(), String> {
+    let pay = json!({"kind":"life_coach_model","scope":"","status":"open","title":"Life Coach Model","data":data});
+    match hive.db.get("select id from objects where kind='life_coach_model' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64()) {
+        Some(id) => { ops::update_object(hive, id, &pay)?; }
+        None => { ops::put_object(hive, &pay)?; }
+    }
+    Ok(())
+}
+
+pub fn apply_coach_memory_ops(hive: &Hive, ops_list: &[Value]) -> Vec<Value> {
+    let mut model = coach_model(hive);
+    let mut items = model["items"].as_array().cloned().unwrap_or_default();
+    let mut saved = Vec::new();
+    let ts = now();
+    for (idx, op) in ops_list.iter().enumerate() {
+        let (kind, scope, layer, title, detail) = (s(&op["op"]), s(&op["scope"]), s(&op["layer"]), s(&op["title"]).trim().to_string(), s(&op["detail"]).trim().to_string());
+        let sup = s(&op["supersedes_id"]).trim().to_string();
+        if !sup.is_empty() { items.retain(|x| s(&x["id"]) != sup); }
+        if kind == "invalidate" { if !title.is_empty() { items.retain(|x| title_overlap(&s(&x["title"]), &title) < 0.65); } continue; }
+        if scope == "override" || title.is_empty() { continue; }
+        let lay = match layer.as_str() { "priority" | "pattern" | "constraint" | "playbook" => layer.as_str(), _ => "priority" };
+        let sc = if scope == "seasonal" { "seasonal" } else { "permanent" };
+        let valid_until = s(&op["valid_until"]).trim().to_string();
+        let dom = s(&op["domain"]).trim().to_ascii_lowercase();
+        let cid = format!("cm-{ts}-{idx}");
+        items.retain(|x| !(s(&x["layer"]) == lay && (s(&x["title"]).eq_ignore_ascii_case(&title) || title_overlap(&s(&x["title"]), &title) >= 0.72)));
+        let entry = json!({"id": cid, "layer": lay, "scope": sc, "valid_until": valid_until, "domain": dom, "title": short(&title, 120), "detail": short(&detail, 360), "at": ts});
+        items.insert(0, entry.clone());
+        saved.push(json!({"id": cid, "title": short(&title, 80), "layer": lay, "scope": sc, "valid_until": valid_until}));
+        let mem_val = if detail.is_empty() { title.clone() } else { format!("{title}: {detail}") };
+        let _ = crate::memory::save_profile_with_origin(&hive.db, &format!("coach:{cid}"), &short(&mem_val, 500), &json!({"category": "life_coach", "source": "Life Coach"}));
+    }
+    items.truncate(60);
+    model["items"] = Value::Array(items);
+    model["last_saved"] = Value::Array(saved.clone());
+    let _ = save_coach_model(hive, &model);
+    saved
+}
+
+pub fn delete_coach_model_item(hive: &Hive, id: &str) -> Result<(), String> {
+    let mut model = coach_model(hive);
+    let w = id.trim();
+    if let Some(arr) = model["items"].as_array_mut() { arr.retain(|x| s(&x["id"]) != w); }
+    if let Some(arr) = model["last_saved"].as_array_mut() { arr.retain(|x| s(&x["id"]) != w); }
+    save_coach_model(hive, &model)?;
+    hive.bump();
+    Ok(())
+}
+
+pub fn add_coach_reminder(hive: &Hive, body: &Value) -> Result<Value, String> {
+    let title = s(&body["title"]).trim().to_string();
+    if title.is_empty() { return Err("Missing reminder title.".into()); }
+    let row = hive.db.get("select status, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).ok_or("No active plan.")?;
+    let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
+    let tz_off = s(&data["tz_offset"]);
+    let due_raw = { let d = s(&body["due"]); if d.trim().is_empty() { s(&data["target_day"]) } else { d } };
+    let nid = format!("rem-c{}", now());
+    let pillar = { let p = s(&body["pillar"]); if p.is_empty() { "health".into() } else { p } };
+    let arr = data["items"].as_array_mut().ok_or("Invalid plan items.")?;
+    arr.push(json!({"id": nid, "kind": "reminder", "title": short(&title, 64), "due": normalize_iso(&due_raw, &tz_off), "list": s(&body["list"]), "priority": 5, "pillar": pillar, "rationale": "Added from Life Coach", "notes": short(&s(&body["notes"]), 320), "block_id": "", "included": true, "status": "pending", "external_id": ""}));
+    let _ = save_plan_object(hive, "proposed", &data)?;
+    hive.bump();
+    Ok(json!({"ok": true, "id": nid}))
+}
+
+fn person_context_digest(hive: &Hive) -> Value {
+    let pp = hive.db.get("select data_json from objects where kind='person_profile' and status not in ('deleted','archived') order by updated desc limit 1", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    let bm = hive.db.get("select data_json from objects where kind='behavioral_model' and status not in ('deleted','archived') order by updated desc limit 1", &[])
+        .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
+    let sections: Vec<Value> = pp["sections"].as_array().into_iter().flatten().take(6)
+        .map(|sec| json!({"name": sec["name"], "summary": short(&s(&sec["summary"]), 1100)})).collect();
+    json!({
+        "owner": pp["owner"],
+        "life_goals_index": pp["life_goals_index"],
+        "profile_sections": sections,
+        "circadian": bm["circadian"],
+        "bottlenecks": bm["bottlenecks"],
+        "revealed_vs_stated": bm["revealed_vs_stated"],
+    })
+}
+
 pub fn planner_state(hive: &Hive) -> Value {
     let cfg = planner_config(hive);
     let plan = hive.db.get("select id, status, updated, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).map(|r| {
@@ -226,7 +347,8 @@ pub fn planner_state(hive: &Hive) -> Value {
         d["id"] = r["id"].clone(); d["status"] = r["status"].clone(); d["updated"] = r["updated"].clone();
         d
     });
-    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "prefs": planner_prefs(hive), "plan": plan})
+    let coach = coach_model(hive);
+    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "prefs": planner_prefs(hive), "coach": coach, "plan": plan})
 }
 
 pub fn normalize_iso(raw: &str, tz_off: &str) -> String {
@@ -262,9 +384,11 @@ pub fn maybe_run_planner(hive: &Arc<Hive>) -> bool {
     let (ts, last) = (now(), cfg["last_run_at"].as_i64().unwrap_or(0));
     let due_ms = cfg["interval_hours"].as_i64().unwrap_or(12).max(2) * 3_600_000;
     let idx_done = hive.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and lower(title) like 'index my life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
-    let prefs_upd = hive.db.get("select coalesce(max(updated),0) as t from objects where kind='life_planner_prefs' and status!='deleted'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
-    let prefs_stale = prefs_upd > last && ts.saturating_sub(prefs_upd) >= 15_000;
-    if last > 0 && ts.saturating_sub(last) < due_ms && !prefs_stale && !(idx_done > last && ts.saturating_sub(last) >= 4 * 3_600_000) { return false; }
+    // Never let an unguided background timer wipe out a freshly user-steered plan (within 12h),
+    // and never re-run just because prefs updated (coach_turn / planner_steer runs or queues directly).
+    let steered_at = planner_state(hive)["plan"]["steered_at"].as_i64().unwrap_or(0);
+    if steered_at > 0 && ts.saturating_sub(steered_at) < 12 * 3_600_000 { return false; }
+    if last > 0 && ts.saturating_sub(last) < due_ms && !(idx_done > last && ts.saturating_sub(last) >= 4 * 3_600_000) { return false; }
     let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, false, "", ""); });
     true
 }
@@ -370,6 +494,18 @@ fn run_planner_cycle_claimed(hive: &Arc<Hive>, force: bool, horizon_override: &s
     struct Guard<'a>(&'a Hive);
     impl Drop for Guard<'_> { fn drop(&mut self) { PLANNER_RUNNING.store(false, Ordering::SeqCst); self.0.bump(); } }
     let _g = Guard(hive); hive.bump();
+    let (mut cur_hz, mut cur_steer, mut last_res) = (horizon_override.to_string(), steer_instruction.to_string(), json!({"ok": false}));
+    for _ in 0..4 {
+        last_res = run_planner_cycle_once(hive, force || !cur_steer.is_empty(), &cur_hz, &cur_steer);
+        if let Some((nhz, ninst)) = PENDING_STEER.lock().unwrap().take() {
+            cur_hz = nhz; cur_steer = ninst; hive.bump(); continue;
+        }
+        break;
+    }
+    last_res
+}
+
+fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str, steer_instruction: &str) -> Value {
     let cfg = planner_config(hive);
     if !force && s(&cfg["mode"]) == "off" { return json!({"ok": false, "skipped": "off"}); }
     let Ok(eng) = hive.resolve_engine("") else { let _ = save_planner_config(hive, &json!({"last_error":"No AI provider signed in."})); return json!({"ok":false}); };
@@ -397,56 +533,90 @@ fn run_planner_cycle_claimed(hive: &Arc<Hive>, force: bool, horizon_override: &s
     }
     skip_titles.truncate(40);
     let snap = snapshot(hive);
-    let brief = crate::db::brief::compile_context_brief(hive, "", "", Some(2200));
+    let brief = crate::db::brief::compile_context_brief(hive, "", "", Some(2600));
+    let person_ctx = person_context_digest(hive);
+    let cmodel = coach_model(hive);
     let contacts = hive.db.all("select title as name, substr(value,1,140) as info from memory where tier='contact' and coalesce(archived_at,0)=0 order by coalesce(acks,0) desc, updated desc limit 24", &[]);
     let learning: Vec<Value> = snap["knowledge"].as_array().into_iter().flatten().take(14).map(|k| json!({"title": k["title"], "scope": k["scope"], "mastery": k["data"]["mastery"]})).collect();
-    let bal_opps = balance_opportunities(snap["opportunities"].as_array().map(Vec::as_slice).unwrap_or(&[]), 4, 20);
+    let bal_opps = balance_opportunities(snap["opportunities"].as_array().map(Vec::as_slice).unwrap_or(&[]), 3, 18);
     let prefs = planner_prefs(hive);
     let history = planner_history(hive);
     let hints = slippage_hints(&history);
     let local_hr = local_now.get(11..13).and_then(|h| h.parse::<i64>().ok()).unwrap_or(18);
     let target_day = if horizon_override == "today" || (horizon_override.is_empty() && local_hr < 11) { next_local_day(&local_now, &tz_off, 0) } else { next_local_day(&local_now, &tz_off, 1) };
+    let active_model_items: Vec<Value> = cmodel["items"].as_array().into_iter().flatten()
+        .filter(|m| { let vu = s(&m["valid_until"]); vu.is_empty() || vu >= target_day }).cloned().collect();
+    let recent_thread: Vec<Value> = cmodel["thread"].as_array().into_iter().flatten().take(6).cloned().collect();
     let horizon = if horizon_override == "week" || horizon_override == "horizon" || (horizon_override.is_empty() && weekday > 0 && weekday == cfg["weekly_day"].as_i64().unwrap_or(1)) { "horizon" } else { "tomorrow" };
-    let schema = json!({"type":"object","additionalProperties":false,"required":["summary","daily_budget_note","horizon_days","blocks","reminders"],"properties":{
+    let schema = json!({"type":"object","additionalProperties":false,"required":["coach_reply","should_update_plan","memory_ops","playbook_card","research_gaps","summary","daily_budget_note","horizon_days","blocks","reminders"],"properties":{
+        "coach_reply":{"type":"string"}, "should_update_plan":{"type":"boolean"},
+        "memory_ops":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["op","layer","scope","valid_until","domain","title","detail","supersedes_id"],"properties":{"op":{"type":"string","enum":["add","invalidate"]},"layer":{"type":"string","enum":["priority","pattern","constraint","playbook"]},"scope":{"type":"string","enum":["permanent","seasonal","override"]},"valid_until":{"type":"string"},"domain":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"supersedes_id":{"type":"string"}}}},
+        "playbook_card":{"type":"object","additionalProperties":false,"required":["title","summary","steps","suggested_reminders"],"properties":{"title":{"type":"string"},"summary":{"type":"string"},"steps":{"type":"array","items":{"type":"string"}},"suggested_reminders":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","due","notes","pillar"],"properties":{"title":{"type":"string"},"due":{"type":"string"},"notes":{"type":"string"},"pillar":{"type":"string"}}}}}},
+        "research_gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","question"],"properties":{"domain":{"type":"string"},"question":{"type":"string"}}}},
         "summary":{"type":"string"}, "daily_budget_note":{"type":"string"},
         "horizon_days":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["date","theme","focus"],"properties":{"date":{"type":"string"},"theme":{"type":"string"},"focus":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","pillar","notes"],"properties":{"title":{"type":"string"},"pillar":{"type":"string","enum":["health","meals_sleep","club","projects","learning","social","admin"]},"notes":{"type":"string"}}}}}}},
         "blocks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","start","end","pillar","rationale","notes","reminder_titles"],"properties":{"title":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"pillar":{"type":"string","enum":["health","meals_sleep","club","projects","learning","social","admin"]},"rationale":{"type":"string"},"notes":{"type":"string"},"reminder_titles":{"type":"array","items":{"type":"string"}}}}},
         "reminders":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","due","list","priority","pillar","rationale","notes"],"properties":{"title":{"type":"string"},"due":{"type":"string"},"list":{"type":"string"},"priority":{"type":"integer"},"pillar":{"type":"string","enum":["health","meals_sleep","club","projects","learning","social","admin"]},"rationale":{"type":"string"},"notes":{"type":"string"}}}}
     }});
-    let steer_head = if steer_instruction.trim().is_empty() {
-        String::new()
-    } else {
-        format!("HIGHEST-PRIORITY OWNER REVISION INSTRUCTION (MUST OBEY LITERALLY — DROP or MODIFY any contradicting items from `previous_plan_items` or `balanced_opportunities`):\n\"\"\"\n{}\n\"\"\"\n\n", steer_instruction.trim())
-    };
-    let prompt = format!("{steer_head}You are Hive's calm Personal Life Planner using a 2-rhythm model (NEVER overwhelm the owner with multi-day hour-by-hour micromanagement):\n0. **OBEY `planner_preferences` AND `steer_instruction` ABOVE ALL ELSE:** If the owner said a meeting/team/activity is paused for a break, REMOVE IT completely from blocks, reminders, and horizon_days. If the owner asked for more time on specific topics (learning, podcasts, long-term strategy, explicit friend names, shorter realistic durations for small tasks), make those concrete changes visibly in BOTH `{target_day}` blocks AND `horizon_days`.\n1. **`horizon_days` (Next 4–5 Days High-Level Focus, NO hourly times):** Emit 4–5 upcoming dates starting from `{target_day}` with a 2–3 word `theme` and ONLY 2–4 crisp high-level `focus` items per day (3–7 words each, concrete detail inside `notes`) spanning real priorities (`owner_notes_highest_priority`, `club`, `projects`, `learning`, `health`, `social`). Respect seasonal breaks in `planner_preferences` and keep `admin` to at most 1 lightweight focus item.\n2. **`blocks` (SINGLE DAY ONLY — `{target_day}`):** Plan ONLY `{target_day}` (the night-before schedule for tomorrow) with 5–8 clean, breathable blocks: realistic lunch/dinner (meal idea + estimated spend in `notes`), sleep wind-down anchor, solo movement, and 2–3 priority blocks drawn from `{target_day}`'s horizon focus (max 1 short consolidated `admin` block). Size every block realistically (never stretch a 15-minute chore into 3 hours) and put explicit concrete actions and specific people names from `contacts` in `notes`. For each block, populate `reminder_titles` with the exact titles from `reminders` that belong inside that time block (empty `[]` if none). Zero overlap with `existing_events`; emit ISO-8601 WITH seconds and exact `tz_offset` strictly on `{target_day}` (and optional wind-down past midnight).\n3. **`reminders` (3–6 ultra-crisp 3–6 word action titles):** Short scannable action titles — put the concrete cue -> first action inside `notes`, NEVER long titles.\n4. **Learn from `planner_preferences`, `steer_instruction`, and `slippage_hints`:** Never repeat corrected assumptions or time slots that consistently slipped. Keep `summary` under 140 chars and `daily_budget_note` under 90 chars.");
-    let input = json!({"now_ms": now(), "local_now": local_now, "target_day": target_day, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "steer_instruction": steer_instruction, "planner_preferences": prefs, "slippage_hints": hints, "checkin_history": history.iter().take(12).collect::<Vec<_>>(), "owner_notes_highest_priority": list_kind(hive, "note", 15), "personal_brief": brief["brief_text"], "goals": snap["goals"], "signals": snap["signals"], "learning_tree": learning, "contacts": contacts, "balanced_opportunities": bal_opps, "action_defaults": list_kind(hive, "action_default", 24), "existing_events": events_v, "existing_reminders": reminders_v, "previous_plan_items": if steer_instruction.is_empty() { json!([]) } else { prev["items"].clone() }, "skip_titles": skip_titles}).to_string();
-    match runner::plan(&eng, hive.repo.as_deref().unwrap_or(&hive.state), &hive.state, runner::PlanOpts { prompt: &prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 150, read_only: true }) {
+    let steer_head = if steer_instruction.trim().is_empty() { String::new() } else { format!("LATEST OWNER MESSAGE TO LIFE COACH (HIGHEST PRIORITY — ANSWER DIRECTLY IN `coach_reply` AND OBEY EVERY CONSTRAINT LITERALLY):\n\"\"\"\n{}\n\"\"\"\n\n", steer_instruction.trim()) };
+    let prompt = format!("{steer_head}You are Hive's holistic Personal Life Coach (grounded in Motivational Interviewing, WOOP/coping planning, and COM-B real-world constraints — calendar blocks & reminders are downstream outputs of coaching, NOT the whole relationship):\n0. **DEEP KNOWLEDGE & LITERAL OBEDIENCE:** Read `person_profile`, `behavioral_model` (circadian window, bottlenecks, revealed-vs-stated gaps), `coach_model`, `recent_thread`, and `HARD_OWNER_RULES` carefully! NEVER violate ANY duration, timing, removal, or focus constraint from `steer_instruction` or `HARD_OWNER_RULES` (e.g. if the owner said a task takes 15-20 min instead of 1h15m, or bills take 1 min on phone, or a team is paused, or they want specific workout splits / music / books / journaling / speaking practice / active blocks through their real late-evening chronotype up to sleep anchor, OBEY EVERY ONE visibly!).\n1. **`coach_reply` (warm, concise, autonomy-supportive, <= 650 chars):** Answer the owner's actual questions directly (e.g. how to eat enough calories on appetite-suppressing medication while saving money with groceries/cooking, how to slow down to deeply learn architectures, how to build speaking confidence, what you updated in their plan). Never scold or use controlling 'you must' language; focus on low-friction practical steps and guilt-free bounce-back.\n2. **`memory_ops` (automatic bi-temporal memory — zero toggle):** Extract durable facts/priorities/weaknesses/if-then coping rules/real-world constraints from the owner's message (`permanent` = standing rules/goals/weaknesses/venue hours/medication/budget; `seasonal` = time-bounded break/term with `valid_until` YYYY-MM-DD; `override` = today/tomorrow only, not persisted). Use `invalidate` when superseding an outdated rule.\n3. **`playbook_card` (optional actionable real-world guide):** When the owner asks about a logistics/lifestyle challenge (eating more on a budget, grocery staples, workout split, study protocol, speaking practice), populate `playbook_card` with 3-5 crisp actionable `steps` and optional 1-click `suggested_reminders` (otherwise set `title:\"\"`).\n4. **`research_gaps`:** Whenever the owner asks for real-world or personal facts missing from the provided context (e.g. local gym winter break closing hours, specific counselor/medical portal notes, full unindexed book list), emit concise `{{domain, question}}` items so Hive can look them up via Index My Life rather than guessing!\n5. **Schedule & Horizon (`should_update_plan`):** Set `should_update_plan: true` on initial generation or whenever the owner requested/implied plan changes (set `false` ONLY for pure Q&A where the current plan shouldn't be touched). When updating: emit 4-5 `horizon_days` (high-level themes + 2-4 crisp focus items, NO hourly times) AND 5-8 breathable `blocks` strictly for `{target_day}` (plus wind-down into early next morning if matching circadian rhythm) with specific concrete titles/notes (specify exact workout type/split, real book/music/study focus, realistic short admin slots, and if-then coping fallback in `notes`), plus 3-6 ultra-crisp 3-6 word `reminders` linked via `reminder_titles`. Zero overlap with `existing_events`; ISO-8601 WITH seconds and exact `tz_offset`.");
+    let input = json!({"now_ms": now(), "local_now": local_now, "target_day": target_day, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "steer_instruction": steer_instruction, "HARD_OWNER_RULES": prefs, "coach_model": active_model_items, "recent_thread": recent_thread, "person_profile": person_ctx, "slippage_hints": hints, "checkin_history": history.iter().take(12).collect::<Vec<_>>(), "owner_notes_highest_priority": list_kind(hive, "note", 15), "personal_brief": brief["brief_text"], "goals": snap["goals"], "signals": snap["signals"], "learning_tree": learning, "contacts": contacts, "balanced_opportunities": bal_opps, "action_defaults": list_kind(hive, "action_default", 24), "existing_events": events_v, "existing_reminders": reminders_v, "previous_plan_items": prev["items"].clone(), "skip_titles": skip_titles}).to_string();
+    match runner::plan(&eng, hive.repo.as_deref().unwrap_or(&hive.state), &hive.state, runner::PlanOpts { prompt: &prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 180, read_only: true }) {
         Ok((plan, _)) => {
-            let mut items = Vec::new();
-            for (i, b) in plan["blocks"].as_array().into_iter().flatten().take(10).enumerate() {
-                let (title, start, end) = (s(&b["title"]).trim().to_string(), normalize_iso(&s(&b["start"]), &tz_off), normalize_iso(&s(&b["end"]), &tz_off));
-                if !title.is_empty() && !start.is_empty() && !end.is_empty() {
-                    let rts: Vec<String> = b["reminder_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(|x| x.trim().to_string())).filter(|x| !x.is_empty()).collect();
-                    items.push(json!({"id": format!("cal-{}", i + 1), "kind": "calendar", "title": short(&title, 72), "start": start, "end": end, "calendar": "Hive", "pillar": s(&b["pillar"]), "category": s(&b["pillar"]), "rationale": short(&s(&b["rationale"]), 160), "notes": short(&s(&b["notes"]), 320), "reminder_titles": rts, "reminder_ids": [], "included": true, "status": "pending", "external_id": ""}));
-                }
-            }
-            resolve_overlaps(&mut items, events_v.as_array().map(Vec::as_slice).unwrap_or(&[]), &tz_off);
-            for (i, r) in plan["reminders"].as_array().into_iter().flatten().take(8).enumerate() {
-                let title = s(&r["title"]).trim().to_string();
-                if title.is_empty() { continue; }
-                let due = { let d = s(&r["due"]); if d.trim().is_empty() { String::new() } else { normalize_iso(&d, &tz_off) } };
-                items.push(json!({"id": format!("rem-{}", i + 1), "kind": "reminder", "title": short(&title, 64), "due": due, "list": s(&r["list"]).trim(), "priority": r["priority"].as_i64().unwrap_or(5).clamp(0, 9), "pillar": s(&r["pillar"]), "rationale": short(&s(&r["rationale"]), 160), "notes": short(&s(&r["notes"]), 320), "block_id": "", "included": true, "status": "pending", "external_id": ""}));
-            }
-            link_blocks_and_reminders(&mut items);
-            let hdays: Vec<Value> = plan["horizon_days"].as_array().into_iter().flatten().take(7).enumerate().map(|(di, d)| {
-                let focus: Vec<Value> = d["focus"].as_array().into_iter().flatten().take(5).enumerate().map(|(fi, f)| json!({"id": format!("f-{di}-{fi}"), "title": short(&s(&f["title"]), 72), "pillar": s(&f["pillar"]), "notes": short(&s(&f["notes"]), 240)})).collect();
-                json!({"date": s(&d["date"]), "theme": short(&s(&d["theme"]), 36), "focus": focus})
-            }).collect();
             let ts = now();
-            let _ = save_plan_object(hive, "proposed", &json!({"horizon": horizon, "target_day": target_day, "summary": short(&s(&plan["summary"]), 180), "daily_budget_note": short(&s(&plan["daily_budget_note"]), 110), "tz": tz, "tz_offset": tz_off, "local_now": local_now, "generated_at": ts, "applied_at": 0, "horizon_days": hdays, "items": items, "existing_events": events_v, "existing_reminders": reminders_v, "completed_reminders": done_rems_v, "dismissed_titles": skip_titles}));
+            let reply_txt = short(&s(&plan["coach_reply"]), 900);
+            let saved_mem = apply_coach_memory_ops(hive, plan["memory_ops"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+            let gaps: Vec<Value> = plan["research_gaps"].as_array().into_iter().flatten().take(4).filter_map(|g| {
+                let (d, q) = (s(&g["domain"]).trim().to_string(), s(&g["question"]).trim().to_string());
+                if q.is_empty() { return None; }
+                crate::db::manager::emit_event(hive, "index_gap", &d, 0, &q);
+                Some(json!({"domain": if d.is_empty() { "personal".into() } else { d }, "question": short(&q, 180)}))
+            }).collect();
+            let pb_title = s(&plan["playbook_card"]["title"]).trim().to_string();
+            let playbook = if pb_title.is_empty() { Value::Null } else { plan["playbook_card"].clone() };
+            let mut cm = coach_model(hive);
+            if !reply_txt.is_empty() || !steer_instruction.is_empty() {
+                let mut th = cm["thread"].as_array().cloned().unwrap_or_default();
+                th.insert(0, json!({"at": ts, "user": short(steer_instruction.trim(), 600), "coach": reply_txt, "saved": saved_mem, "playbook": playbook, "gaps": gaps}));
+                th.truncate(12);
+                cm["thread"] = Value::Array(th);
+            }
+            cm["last_reply"] = json!(reply_txt);
+            cm["last_playbook"] = playbook;
+            cm["last_gaps"] = Value::Array(gaps);
+            cm["last_at"] = json!(ts);
+            let _ = save_coach_model(hive, &cm);
+            let has_prev = prev["items"].as_array().is_some_and(|a| !a.is_empty());
+            let should_upd = plan["should_update_plan"].as_bool().unwrap_or(true) || !has_prev;
+            let mut count = 0usize;
+            if should_upd {
+                let mut items = Vec::new();
+                for (i, b) in plan["blocks"].as_array().into_iter().flatten().take(10).enumerate() {
+                    let (title, start, end) = (s(&b["title"]).trim().to_string(), normalize_iso(&s(&b["start"]), &tz_off), normalize_iso(&s(&b["end"]), &tz_off));
+                    if !title.is_empty() && !start.is_empty() && !end.is_empty() {
+                        let rts: Vec<String> = b["reminder_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(|x| x.trim().to_string())).filter(|x| !x.is_empty()).collect();
+                        items.push(json!({"id": format!("cal-{}", i + 1), "kind": "calendar", "title": short(&title, 72), "start": start, "end": end, "calendar": "Hive", "pillar": s(&b["pillar"]), "category": s(&b["pillar"]), "rationale": short(&s(&b["rationale"]), 160), "notes": short(&s(&b["notes"]), 320), "reminder_titles": rts, "reminder_ids": [], "included": true, "status": "pending", "external_id": ""}));
+                    }
+                }
+                resolve_overlaps(&mut items, events_v.as_array().map(Vec::as_slice).unwrap_or(&[]), &tz_off);
+                for (i, r) in plan["reminders"].as_array().into_iter().flatten().take(8).enumerate() {
+                    let title = s(&r["title"]).trim().to_string();
+                    if title.is_empty() { continue; }
+                    let due = { let d = s(&r["due"]); if d.trim().is_empty() { String::new() } else { normalize_iso(&d, &tz_off) } };
+                    items.push(json!({"id": format!("rem-{}", i + 1), "kind": "reminder", "title": short(&title, 64), "due": due, "list": s(&r["list"]).trim(), "priority": r["priority"].as_i64().unwrap_or(5).clamp(0, 9), "pillar": s(&r["pillar"]), "rationale": short(&s(&r["rationale"]), 160), "notes": short(&s(&r["notes"]), 320), "block_id": "", "included": true, "status": "pending", "external_id": ""}));
+                }
+                link_blocks_and_reminders(&mut items);
+                let hdays: Vec<Value> = plan["horizon_days"].as_array().into_iter().flatten().take(7).enumerate().map(|(di, d)| {
+                    let focus: Vec<Value> = d["focus"].as_array().into_iter().flatten().take(5).enumerate().map(|(fi, f)| json!({"id": format!("f-{di}-{fi}"), "title": short(&s(&f["title"]), 72), "pillar": s(&f["pillar"]), "notes": short(&s(&f["notes"]), 240)})).collect();
+                    json!({"date": s(&d["date"]), "theme": short(&s(&d["theme"]), 36), "focus": focus})
+                }).collect();
+                count = items.len();
+                let steered_at = if !steer_instruction.trim().is_empty() { ts } else { prev["steered_at"].as_i64().unwrap_or(0) };
+                let _ = save_plan_object(hive, "proposed", &json!({"horizon": horizon, "target_day": target_day, "summary": short(&s(&plan["summary"]), 180), "daily_budget_note": short(&s(&plan["daily_budget_note"]), 110), "tz": tz, "tz_offset": tz_off, "local_now": local_now, "generated_at": ts, "steered_at": steered_at, "applied_at": 0, "horizon_days": hdays, "items": items, "existing_events": events_v, "existing_reminders": reminders_v, "completed_reminders": done_rems_v, "dismissed_titles": skip_titles}));
+                if s(&cfg["mode"]) == "auto" && steer_instruction.is_empty() && !items.is_empty() { let _ = apply_life_plan(hive, None); }
+            }
             let _ = save_planner_config(hive, &json!({"last_run_at": ts, "last_error": ""}));
-            if s(&cfg["mode"]) == "auto" && steer_instruction.is_empty() && !items.is_empty() { let _ = apply_life_plan(hive, None); }
-            json!({"ok": true, "count": items.len()})
+            json!({"ok": true, "count": count, "updated_plan": should_upd})
         }
         Err(e) => { let _ = save_planner_config(hive, &json!({"last_error": e})); json!({"ok": false, "error": e}) }
     }
@@ -472,15 +642,20 @@ pub fn update_plan_items(hive: &Hive, body: &Value) -> Result<Value, String> {
     Ok(json!({"ok": true}))
 }
 
-pub fn checkin_plan_item(hive: &Hive, item_id: &str, outcome: &str) -> Result<Value, String> {
+pub fn checkin_plan_item(hive: &Hive, item_id: &str, outcome: &str, obstacle: &str) -> Result<Value, String> {
     let oc = match outcome.trim() { "done" | "partial" | "moved" => outcome.trim(), _ => return Err("Use done, partial, or moved.".into()) };
     let row = hive.db.get("select status, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).ok_or("No active Life Plan.")?;
     let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
     let mut matched = None;
+    let obs = obstacle.trim();
     for it in data["items"].as_array_mut().into_iter().flatten() {
-        if s(&it["id"]) == item_id.trim() { it["checkin"] = json!(oc); it["checkin_at"] = json!(now()); matched = Some(it.clone()); }
+        if s(&it["id"]) == item_id.trim() {
+            it["checkin"] = json!(oc); it["checkin_at"] = json!(now());
+            if !obs.is_empty() { it["obstacle"] = json!(short(obs, 60)); }
+            matched = Some(it.clone());
+        }
     }
-    if let Some(it) = matched { record_checkin_history(hive, &it, oc, "manual"); }
+    if let Some(it) = matched { record_checkin_history(hive, &it, oc, if obs.is_empty() { "manual" } else { obs }); }
     let _ = save_plan_object(hive, &s(&row["status"]), &data)?;
     hive.bump();
     Ok(json!({"ok": true, "outcome": oc}))
@@ -671,7 +846,7 @@ mod tests {
         assert_eq!(planner_prefs(&hive).len(), 1);
         delete_planner_pref(&hive, &s(&pref["id"])).unwrap();
         assert_eq!(planner_prefs(&hive).len(), 0);
-        checkin_plan_item(&hive, "cal-1", "done").unwrap();
+        checkin_plan_item(&hive, "cal-1", "done", "").unwrap();
         // Slippage feedback loop learns recurring moved/partial slots and feeds hints into future plans.
         let hist = vec![
             json!({"pillar":"health","start_hour":19,"outcome":"moved"}),
@@ -700,5 +875,19 @@ mod tests {
         let saved_p = add_planner_pref(&hive, &long_pref, "always").unwrap();
         assert!(s(&saved_p["text"]).len() > 260);
         assert!(!crate::memory::search(&hive.db, "visit friends Chicago podcast", "profile", 4).is_empty());
+        // Automatic bi-temporal coach memory skips one-day overrides, saves permanent/seasonal, and supports 1-click Undo.
+        let saved = apply_coach_memory_ops(&hive, &[
+            json!({"op":"add","layer":"constraint","scope":"permanent","valid_until":"","domain":"health","title":"Nick gym closes 9pm","detail":"Plan workouts by 7:30pm","supersedes_id":""}),
+            json!({"op":"add","layer":"priority","scope":"override","valid_until":"2026-12-18","domain":"health","title":"Skip legs today","detail":"Sore knee","supersedes_id":""}),
+        ]);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(coach_model(&hive)["items"].as_array().unwrap().len(), 1);
+        delete_coach_model_item(&hive, &s(&saved[0]["id"])).unwrap();
+        assert!(coach_model(&hive)["items"].as_array().unwrap().is_empty());
+        // Concurrent steering queues instead of dropping when a cycle is already running.
+        queue_pending_steer("tomorrow".into(), "Keep podcast upload to 20 min".into());
+        queue_pending_steer("".into(), "Add grocery prep ideas".into());
+        let queued = PENDING_STEER.lock().unwrap().take().unwrap();
+        assert!(queued.1.contains("20 min") && queued.1.contains("grocery prep"));
     }
 }

@@ -1071,7 +1071,7 @@ extension IdeStore {
     func setLifePlannerMode(_ mode: String) {
         Task {
             if let r = await api("POST", "/api/life/action", body: ["kind": "planner_config", "mode": mode]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-            flash("Life Planner: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
+            flash("Life Coach: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
             refreshState()
         }
     }
