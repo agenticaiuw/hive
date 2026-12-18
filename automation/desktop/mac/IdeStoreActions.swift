@@ -51,7 +51,10 @@ extension IdeStore {
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
-        resetRemoteChat(); direct = fresh || (id == nil && inFolder); dashboard = !fresh && !inFolder
+        resetRemoteChat(); direct = fresh || (id == nil && inFolder)
+        let targetTask = id.flatMap { tid in tasks.first { $0.id == tid } }
+        let hasWs = targetTask.map { $0.hasView || ($0.status == "needs" && !$0.effectiveNeedsIsError) } ?? false
+        sessionTab = (fresh || inFolder) ? .activity : (hasWs ? .workspace : .tasks)
         suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }

@@ -49,6 +49,12 @@ struct Workspace: View {
                     }
                     if s.inFolder, let plan = s.auditPlan {
                         CodebaseAuditView(plan: plan, s: s)
+                    } else if s.sessionTab == .tasks && !s.inFolder {
+                        if let t = s.task {
+                            SessionTasksView(t: t, s: s)
+                        } else {
+                            AgentsPage(s: s)
+                        }
                     } else if s.dashboard && !s.inFolder {
                         if let t = s.task {
                             ObjectiveDashboardView(t: t, s: s).id(t.id)
@@ -94,12 +100,32 @@ struct Workspace: View {
 // A task's live view: the agent's own HTML (Hive's Design Kit and SDK already lead it), shown locked down. Hive's token
 // never enters the page: stored media and Hive's font load through `hive-view:`, which this app answers itself, and the
 // page's controls talk back through the "hive" message handler. No other network, no navigation, nothing stored.
+private final class CachedSchemePayload: NSObject {
+    let statusCode: Int
+    let headers: [String: String]
+    let data: Data
+    init(statusCode: Int, headers: [String: String], data: Data) {
+        self.statusCode = statusCode; self.headers = headers; self.data = data
+    }
+}
+
 struct TaskDashboard: NSViewRepresentable {
     let id: Int
     let version: Int64
     @Binding var loading: Bool
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src hive-view: http://127.0.0.1:* http://localhost:*; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
+    private static let mediaCache: NSCache<NSString, CachedSchemePayload> = {
+        let c = NSCache<NSString, CachedSchemePayload>()
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+    private static let mediaSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 30
+        return URLSession(configuration: cfg)
+    }()
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
@@ -115,21 +141,39 @@ struct TaskDashboard: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.show(id, version, in: view) }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
-        private var shown = "", html = Data(), task = 0
+        private var shown = "", html = Data(), task = 0, loadedTask = Int.min
         private var navigation: WKNavigation?
+        private var revealTask: Task<Void, Never>?
         private var fetching = Set<ObjectIdentifier>()
         private let loading: Binding<Bool>
         init(loading: Binding<Bool>) { self.loading = loading }
+        private func reveal(_ webView: WKWebView) {
+            revealTask?.cancel(); revealTask = nil
+            loading.wrappedValue = false
+            guard webView.alphaValue < 0.99 else { return }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.10
+                webView.animator().alphaValue = 1
+            }
+        }
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
+            let isFirst = html.isEmpty || id != loadedTask
+            if isFirst { loading.wrappedValue = true }
             Task {
                 let path = id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
                 let result = await IdeStore.shared.apiData("GET", path)
                 guard key == shown else { return }
-                guard let data = result else { loading.wrappedValue = false; return }
-                guard data != html else { return }
-                html = data; view.alphaValue = 0; loading.wrappedValue = true
+                guard let data = result else { reveal(view); return }
+                guard data != html || id != loadedTask else { reveal(view); return }
+                html = data; loadedTask = id
+                if isFirst { view.alphaValue = 0; loading.wrappedValue = true }
                 navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: TaskDashboard.base)
+                revealTask?.cancel()
+                revealTask = Task {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if !Task.isCancelled { reveal(view) }
+                }
             }
         }
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -137,39 +181,51 @@ struct TaskDashboard: NSViewRepresentable {
             let src = (m["sourceTask"] as? NSNumber)?.intValue ?? 0
             IdeStore.shared.viewMessage(src > 0 ? src : task, type, m["body"] as? [String: Any] ?? [:])
         }
-        // Only Hive's stored files, embedded task views, and font, fetched here with Hive's token; video range requests pass straight through.
+        // Only Hive's stored files, embedded task views, and font, fetched here with Hive's token; immutable media caches in RAM while range requests stream straight through.
         func webView(_ webView: WKWebView, start schemeTask: WKURLSchemeTask) {
             guard let url = schemeTask.request.url,
                   (url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view"))),
                   !url.path.contains(".."),
                   let node = IdeStore.shared.node, let source = URL(string: node.base + url.path) else { return schemeTask.didFailWithError(URLError(.fileDoesNotExist)) }
+            let range = schemeTask.request.value(forHTTPHeaderField: "Range")
+            let cacheable = range == nil && (url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2")
+            let cacheKey = "\(node.base)\(url.path)" as NSString
+            if cacheable, let hit = TaskDashboard.mediaCache.object(forKey: cacheKey),
+               let answer = HTTPURLResponse(url: url, statusCode: hit.statusCode, httpVersion: nil, headerFields: hit.headers) {
+                schemeTask.didReceive(answer); schemeTask.didReceive(hit.data); schemeTask.didFinish(); return
+            }
             var request = URLRequest(url: source); request.setValue("Bearer \(node.token)", forHTTPHeaderField: "Authorization")
-            request.setValue(schemeTask.request.value(forHTTPHeaderField: "Range"), forHTTPHeaderField: "Range")
+            request.setValue(range, forHTTPHeaderField: "Range")
             let key = ObjectIdentifier(schemeTask); fetching.insert(key)
             Task {
-                let got = try? await URLSession.shared.data(for: request)
+                let got = try? await TaskDashboard.mediaSession.data(for: request)
                 guard fetching.remove(key) != nil else { return }   // the page stopped waiting; answering now would throw
-                guard let (data, response) = got, let http = response as? HTTPURLResponse,
-                      let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: nil, headerFields: http.allHeaderFields as? [String: String]) else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
+                guard let (data, response) = got, let http = response as? HTTPURLResponse else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
+                let hdrs = http.allHeaderFields as? [String: String] ?? [:]
+                if cacheable && http.statusCode == 200 && data.count <= 16 * 1024 * 1024 {
+                    TaskDashboard.mediaCache.setObject(CachedSchemePayload(statusCode: http.statusCode, headers: hdrs, data: data), forKey: cacheKey, cost: data.count)
+                }
+                guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: nil, headerFields: hdrs) else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
                 schemeTask.didReceive(answer); schemeTask.didReceive(data); schemeTask.didFinish()
             }
         }
         func webView(_ webView: WKWebView, stop schemeTask: WKURLSchemeTask) { fetching.remove(ObjectIdentifier(schemeTask)) }
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            if navigation === self.navigation { reveal(webView) }
+        }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if navigation === self.navigation { loading.wrappedValue = false }
+            if navigation === self.navigation { reveal(webView) }
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if navigation === self.navigation { reveal(webView) }
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard navigation === self.navigation else { return }
-            loading.wrappedValue = false
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
-                webView.animator().alphaValue = 1
-            }
+            if navigation === self.navigation { reveal(webView) }
         }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url else { return .cancel }
             if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
-            return url.scheme == "about" || (url.scheme == TaskDashboard.base.scheme && url.path == "/") ? .allow : .cancel
+            return url.scheme == "about" || (url.scheme == TaskDashboard.base.scheme && (url.path == "/" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view")))) ? .allow : .cancel
         }
     }
 }
@@ -342,64 +398,123 @@ struct ObjectiveDashboardView: View {
     let t: TaskItem
     @State private var loading = true
     @State private var showSpinner = false
-    @State private var showSessionTasks = false
     @ObservedObject var s: IdeStore
+    private var latestActivityLine: String {
+        for e in s.log.reversed() where ["agent", "done", "needs you"].contains(e.who) {
+            let txt = IdeStore.summary(e.text)
+            if !txt.isEmpty { return txt }
+        }
+        for cand in [t.lastLog, t.outcome, t.progress] {
+            let txt = IdeStore.summary(cand)
+            if !txt.isEmpty { return txt }
+        }
+        return ""
+    }
     var body: some View {
-        let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
         let proof = t.proofStrip
-        let stCode: Int64 = t.status == "needs" ? 1 : (t.status == "done" ? 2 : (t.status == "working" ? 3 : 4))
-        let viewKey: Int64 = t.hasView ? (t.viewRev > 0 ? (t.viewRev * 8 + stCode) : t.updated) : (t.updated &+ s.catchupRev &* 13 &+ stCode)
+        let latest = latestActivityLine
+        let needsChoice = t.status == "needs" && !t.effectiveNeedsIsError
+        let showLiveView = t.hasView || needsChoice
+        let needsBit: Int64 = needsChoice ? 1 : 0
+        let viewKey: Int64 = (t.viewRev > 0 ? t.viewRev : 1) * 2 + needsBit
+        let dotColor: Color = t.status == "done" ? Ink.good : (t.status == "working" || t.status == "needs" ? Ink.honey : Ink.faint)
         VStack(spacing: 0) {
-            TaskDashboard(id: t.hasView ? t.id : -2, version: viewKey, loading: $loading)
-                .background(Ink.bg)
-                .overlay { if showSpinner { Spinner() } }
-                .task(id: loading) {
-                    showSpinner = false
-                    if loading {
-                        try? await Task.sleep(for: .milliseconds(150))
-                        if !Task.isCancelled { showSpinner = true }
+            if showLiveView {
+                TaskDashboard(id: t.id, version: viewKey, loading: $loading)
+                    .background(Ink.bg)
+                    .overlay { if showSpinner { Spinner() } }
+                    .task(id: loading) {
+                        showSpinner = false
+                        if loading {
+                            try? await Task.sleep(for: .milliseconds(150))
+                            if !Task.isCancelled { showSpinner = true }
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !proof.line.isEmpty || sessionTasks.count > 1 {
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 10) {
+                    Text("No visual Workspace for this session").font(inter(14, .semibold)).foregroundStyle(Ink.text)
+                    Text("Tasks and deliverables live in Tasks; raw execution logs live in Activity.").font(inter(12.5)).foregroundStyle(Ink.faint)
+                    Button("Open Tasks ›") { s.sessionTab = .tasks }.buttonStyle(Pill()).padding(.top, 4)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
+            }
+            if !latest.isEmpty || !proof.line.isEmpty {
                 Hair()
                 HStack(spacing: 10) {
+                    if !latest.isEmpty {
+                        Button { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } } label: {
+                            HStack(spacing: 7) {
+                                Circle().fill(dotColor).frame(width: 6, height: 6)
+                                Text(latest).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail)
+                                Text("Activity ›").font(inter(11.5, .medium)).foregroundStyle(Ink.faint).fixedSize()
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor().help("Open full Activity log")
+                    }
+                    Spacer(minLength: 8)
                     if !proof.line.isEmpty {
                         Text(proof.line).font(inter(11.5).monospacedDigit())
                             .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
-                            .lineLimit(1).truncationMode(.tail).help(proof.help)
+                            .lineLimit(1).truncationMode(.tail).fixedSize(horizontal: latest.isEmpty ? false : true, vertical: false).help(proof.help)
                     }
-                    Spacer(minLength: 8)
-                    if sessionTasks.count > 1 {
-                        Button { showSessionTasks.toggle() } label: {
-                            Text("Session tasks (\(sessionTasks.count)) \(showSessionTasks ? "▾" : "▴")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
-                        }.buttonStyle(HandPlain()).fixedSize()
-                    }
-                }.padding(.horizontal, 16).frame(height: 30).background(Ink.bg)
-            }
-            if showSessionTasks && sessionTasks.count > 1 {
-                Hair()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(sessionTasks) { item in
-                            let done = item.status == "done"
-                            HStack(spacing: 8) {
-                                Button { s.settleTask(item.id) } label: {
-                                    Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
-                                        .foregroundStyle(done ? Ink.good : Ink.faint)
-                                }.disabled(done).buttonStyle(HandPlain())
-                                Button { s.open(task: item.id) } label: {
-                                    HStack {
-                                        Text(item.title).font(inter(12.5, .medium)).foregroundStyle(done ? Ink.muted : Ink.text).lineLimit(1)
-                                        Spacer()
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(HandPlain())
-                            }.padding(.horizontal, 16).padding(.vertical, 6).background(item.id == t.id ? Ink.on : Color.clear)
-                        }
-                    }
-                }.frame(maxHeight: 150).background(Ink.card)
+                }.padding(.horizontal, 16).frame(height: 32).background(Ink.bg)
             }
         }
+    }
+}
+
+struct SessionTasksView: View {
+    let t: TaskItem
+    @ObservedObject var s: IdeStore
+    var body: some View {
+        let all = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
+        let open = all.filter { $0.status != "done" && $0.status != "dropped" }
+        let done = all.filter { $0.status == "done" }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("\(open.count) open · \(done.count) done").font(inter(12.5, .medium).monospacedDigit()).foregroundStyle(Ink.muted)
+                    Spacer()
+                }.padding(.bottom, 12)
+                if !open.isEmpty {
+                    SectionLabel(text: "In progress", count: open.count)
+                    ForEach(Array(open.enumerated()), id: \.element.id) { i, item in
+                        if i > 0 { Hair() }
+                        taskRow(item)
+                    }
+                }
+                if !done.isEmpty {
+                    SectionLabel(text: "Completed", count: done.count).padding(.top, open.isEmpty ? 0 : 18)
+                    ForEach(Array(done.enumerated()), id: \.element.id) { i, item in
+                        if i > 0 { Hair() }
+                        taskRow(item)
+                    }
+                }
+            }.frame(maxWidth: 780).padding(.horizontal, 28).padding(.vertical, 20).frame(maxWidth: .infinity)
+        }.background(Ink.bg)
+    }
+    private func taskRow(_ item: TaskItem) -> some View {
+        let isDone = item.status == "done"
+        let detail = IdeStore.summary(isDone ? item.outcome : (item.progress.isEmpty ? item.need : item.progress))
+        return HStack(alignment: .top, spacing: 10) {
+            Button { s.settleTask(item.id) } label: {
+                Image(systemName: isDone ? "checkmark.circle.fill" : "circle").font(.system(size: 15))
+                    .foregroundStyle(isDone ? Ink.good : Ink.faint).padding(.top, 2)
+            }.disabled(isDone).buttonStyle(HandPlain()).handCursor()
+            Button { s.open(task: item.id); s.sessionTab = .tasks } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(item.title).font(inter(13.5, .medium)).foregroundStyle(isDone ? Ink.muted : Ink.text).lineLimit(2).multilineTextAlignment(.leading)
+                        Spacer(minLength: 6)
+                        TaskStatus(t: item)
+                        if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint) }
+                    }
+                    if !detail.isEmpty {
+                        Text(detail).font(inter(12.5)).foregroundStyle(Ink.faint).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+        }.padding(.vertical, 10).padding(.horizontal, 8)
+            .background(item.id == t.id ? Ink.card.opacity(0.65) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 final class QuoteAttachmentCell: NSTextAttachmentCell {

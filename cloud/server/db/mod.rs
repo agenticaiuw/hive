@@ -350,3 +350,4 @@ pub mod manager;
 pub mod memory;
 pub mod ops;
 pub mod planner_view;
+pub mod view_guard;

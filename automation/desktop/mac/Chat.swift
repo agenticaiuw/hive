@@ -571,8 +571,16 @@ struct ChatView: View {
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                if s.selectedChat == nil && s.hasOlder {
-                    if s.loadingOlder { Spinner().accessibilityLabel("Loading earlier messages") }
+                if s.hasOlder {
+                    HStack {
+                        Spacer()
+                        if s.loadingOlder {
+                            HStack(spacing: 6) { Spinner(); Text("Loading earlier activity…").font(inter(12)).foregroundStyle(Ink.faint) }
+                        } else if s.selectedChat != nil {
+                            Button("Load earlier activity") { s.loadOlder() }.buttonStyle(Pill())
+                        }
+                        Spacer()
+                    }.padding(.bottom, 4)
                 }
                 ForEach(list) { row in
                     Group { switch row {
@@ -637,15 +645,15 @@ struct ChatView: View {
           .onAppear { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
         }
         .overlay {
-            if list.isEmpty && !s.waiting {
+            if list.isEmpty {
                 VStack(spacing: 10) {
                     if s.loadingChat {
                         Spinner()
-                        Text("Loading session history…").font(inter(13)).foregroundStyle(Ink.faint)
+                        Text("Loading activity…").font(inter(13)).foregroundStyle(Ink.faint)
                     } else if !s.chatError.isEmpty {
                         Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                         Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
-                    } else {
+                    } else if !s.waiting {
                         Logo(size: 52)
                         if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
                         else if s.direct {

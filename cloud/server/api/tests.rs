@@ -588,7 +588,8 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
 
     // Multi-task external sessions keep a stable founding session_title and inherit the session's live Workspace across follow-up prompts.
     let s1 = hive.add_task(0, &json!({"title":"Neural Network Codec","mode":"external","agent":"antigravity:conv-1"}));
-    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<svg></svg><button onclick=\"hive.action({kind:'x'})\">Go</button>","enforce":true})).status, 200);
+    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<svg><rect width='10' height='10'/></svg><button onclick=\"hive.action({kind:'x'})\">Go</button>","enforce":true})).status, 200);
+    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<h2>Status Report</h2><p>Finished backend refactor and checked tests.</p><button>Refresh</button>","enforce":true})).status, 400);
     let s2 = hive.add_task(0, &json!({"title":"Fix muffled audio","mode":"external","agent":"antigravity:conv-1"}));
     let st_tasks = json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().cloned().unwrap_or_default();
     let t2 = st_tasks.iter().find(|t| t["id"] == s2).unwrap();
@@ -954,18 +955,17 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let hlog = hv["log"].as_array().unwrap();
     assert!(hlog.iter().any(|r| r["who"] == "owner" && r["text"] == "Review CSS"));
     assert!(hlog.iter().any(|r| r["who"] == "worker" && r["text"] == "Found 3 unused rules."));
-    // Finished tasks automatically serve a Session Summary HTML dashboard (and prepend a summary banner above custom views).
+    // Finished tasks without a real visual Workspace keep has_view=0 (no synthetic prose report); custom Workspaces stay clean without a redundant Session Complete banner.
     let dreq = hive.db.run("insert into requests(at,node,text) values(1,'mac','Ship fix')", &[]);
     let dtid = hive.add_task(dreq, &json!({"title":"Ship fix","quote":"Ship fix","nodes":["vm"]}));
     hive.db.run("update tasks set status='done', outcome='Shipped fix and verified 92 tests.' where id=?", args!(dtid));
-    let (vs, vv) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
-    assert_eq!(vs, 200);
-    assert!(vv["html"].as_str().unwrap().contains("Completed in this session") && vv["html"].as_str().unwrap().contains("Shipped fix and verified 92 tests."));
-    let _ = ops::set_task_view(&hive, dtid, "<div class=\"hive-stage\">Custom Chart</div><button>Go</button>", &json!({}));
+    let (vs, _) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
+    assert_eq!(vs, 404);
+    let _ = ops::set_task_view(&hive, dtid, "<svg><rect width='40' height='20'/></svg><button>Go</button>", &json!({}));
     let (vs2, vv2) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
     assert_eq!(vs2, 200);
     let html2 = vv2["html"].as_str().unwrap();
-    assert!(html2.contains("Session Complete") && html2.contains("Custom Chart"));
+    assert!(!html2.contains("Session Complete") && html2.contains("<rect"));
     // Structured exponential retry backoff, Antigravity model/effort resolution without flag conflict, and config switch waking queued tasks.
     assert_eq!(crate::hive::Hive::backoff_retry_secs(1), 300);
     assert_eq!(crate::hive::Hive::backoff_retry_secs(3), 1800);

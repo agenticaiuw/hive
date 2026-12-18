@@ -65,15 +65,27 @@ pub fn snapshot(hive: &Hive) -> Value {
             json!({"id":r["id"],"scope":r["scope"],"title":r["title"],"data":d,"summary_text":summary_text,"pinned":pin,"hidden":hid,"score":score,"updated":r["updated"]})
         }).collect();
     sort_by_score(&mut defaults);
+    let hidden_kinds = "('action_default','hive_event','ui_drafts','manager_status','approval_allow','index_life_config','life_planner_config','hive_config','compiled_brief')";
+    let object_kinds: Vec<Value> = hive.db.all(&format!("select kind, count(*) as count from objects where status not in ('deleted','archived') and kind not in {hidden_kinds} group by kind order by count desc, kind asc"), &[]);
+    let total_objects: i64 = object_kinds.iter().filter_map(|r| r["count"].as_i64()).sum();
+    let map_obj = |r: Value| {
+        let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+        let summary_text = [human_val(&d["summary"], 0), human_val(&d["rationale"], 0), human_val(&d["text"], 0), human_val(&d["items_or_params"], 0), human_val(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+        json!({"id":r["id"],"kind":r["kind"],"scope":r["scope"],"status":r["status"],"title":r["title"],"summary_text":short(&summary_text,220),"data":d,"origin":d["_origin"],"updated":r["updated"]})
+    };
+    let mut objects: Vec<Value> = hive.db.all(&format!("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind!='transcript' and kind not in {hidden_kinds} order by updated desc, id desc limit 260"), &[]).into_iter().map(&map_obj).collect();
+    objects.extend(hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind='transcript' order by updated desc, id desc limit 40", &[]).into_iter().map(&map_obj));
     let health = manager::health_report(hive);
     let brief = json!({"personal": crate::db::brief::compile_context_brief(hive, "", "", None), "workspace": crate::db::brief::compile_context_brief(hive, "/workspace", "", None)});
     json!({
         "summary": {
             "total_contacts": contacts.len(), "total_defaults": defaults.len(),
             "total_profiles": profiles.len(), "playbooks": playbooks.len(),
+            "total_objects": total_objects,
             "open_decisions": health["open_decisions"].as_array().map(Vec::len).unwrap_or(0)
         },
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
+        "objects": objects, "object_kinds": object_kinds,
         "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief
     })
 }
@@ -119,6 +131,12 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
         }
         "merge_contacts" => memory::merge_contacts(&hive.db, body["keep_id"].as_i64().unwrap_or(0), body["drop_id"].as_i64().unwrap_or(0))?,
         "archive_memory" => memory::archive_row(&hive.db, body["id"].as_i64().unwrap_or(0), 0, "owner archived")?,
+        "archive_object" => {
+            let oid = body["id"].as_i64().unwrap_or(0);
+            if oid <= 0 { return Err("Give a valid object id.".into()); }
+            hive.db.run("update objects set status='archived', updated=? where id=?", args!(crate::db::now(), oid));
+            json!({"ok": true})
+        }
         "restore" => manager::restore_item(hive, &s(&body["item_kind"]), body["id"].as_i64().unwrap_or(0))?,
         "resolve_decision" => manager::resolve_decision(hive, body["id"].as_i64().unwrap_or(0), &s(&body["choice"]))?,
         "consolidate" => manager::run_manager_cycle(hive),
@@ -136,7 +154,7 @@ const KB_HTML: &str = include_str!("../../../product-design/web/knowledge.html")
 
 pub fn render_html(snap: &Value, initial_tab: &str) -> String {
     let tab = match initial_tab.trim() {
-        "people" | "defaults" | "prefs" | "playbooks" | "brief" | "agents" => initial_tab.trim(),
+        "people" | "defaults" | "prefs" | "playbooks" | "data" | "brief" | "agents" => initial_tab.trim(),
         _ => "overview",
     };
     let init = serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
@@ -157,11 +175,21 @@ mod tests {
         hive.db.run("insert into memory(tier,key,title,value,meta,updated) values('contact','Mom (Lin)','Mother','Calls',?,1)", args!(json!({"org":"Chen Family (North District)"}).to_string()));
         memory::save_contact(&hive.db, &json!({"name":"Random Call","relation":"Call contact","notes":"FaceTime contact · Outgoing audio call."})).unwrap();
         ops::put_object(&hive, &json!({"kind":"action_default","scope":"travel","title":"Flight Defaults","data":{"items_or_params":{"airline":"EVA Air","seat":"window"},"platform":"Web"}})).unwrap();
+        let opp_id = ops::put_object(&hive, &json!({"kind":"opportunity","scope":"travel","title":"Book winter return flight","data":{"rationale":"Prices rising"}})).unwrap()["id"].as_i64().unwrap();
+        let _ = ops::put_object(&hive, &json!({"kind":"person_profile","scope":"owner","title":"Owner Profile","data":{"summary":"Systems engineer"}})).unwrap();
         let cyc = manager::run_manager_cycle(&hive);
         assert_eq!(cyc["hygiene"]["contacts_merged"].as_u64(), Some(1));
         assert!(cyc["hygiene"]["orgs_unified"].as_u64().unwrap_or(0) >= 1);
         let snap = snapshot(&hive);
         assert_eq!(snap["contacts"].as_array().unwrap().len(), 4);
+        assert!(snap["objects"].as_array().unwrap().iter().any(|o| o["kind"] == "opportunity" && o["title"] == "Book winter return flight"));
+        assert!(snap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "person_profile"));
+        let cm = snap["always_on"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap();
+        assert!(cm["history"][0]["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["kind"] == "opportunity")));
+        let arch = handle_action(&hive, &json!({"kind":"archive_object","id":opp_id})).unwrap();
+        assert!(!arch["snapshot"]["objects"].as_array().unwrap().iter().any(|o| o["id"] == opp_id));
+        let sync_prompt = hive_protocol::rules::personal_audit_prompt(&json!({"mode":"sync","since_ms":1000}));
+        assert!(sync_prompt.contains("NEVER list active coding sessions") && sync_prompt.contains("ONE single missing data source"));
         let def = snap["defaults"].as_array().unwrap().iter().find(|d| s(&d["title"]) == "Flight Defaults").unwrap();
         assert!(s(&def["summary_text"]).contains("EVA Air") && !s(&def["summary_text"]).contains("[object Object]"));
         let sis = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["email"]) == "alex@example.com").unwrap();
@@ -175,7 +203,8 @@ mod tests {
         assert!(s(&sis2["value"]).contains("Email"));
         assert!(ed["snapshot"]["always_on"].as_array().unwrap().iter().any(|a| a["id"] == "consolidation_manager" && a["last_run_at"].as_i64().unwrap_or(0) > 0));
         let html = render_html(&ed["snapshot"], "overview");
-        assert!(html.contains("Always-On") && html.contains("Merge") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("kb-amt") && !html.contains("[object Object]") && html.contains("tab='overview'"));
+        assert!(html.contains("Always-On") && html.contains("All Data") && html.contains("Merge") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("kb-amt") && !html.contains("[object Object]") && html.contains("tab='overview'"));
         assert!(render_html(&ed["snapshot"], "agents").contains("tab='agents'"));
+        assert!(render_html(&ed["snapshot"], "data").contains("tab='data'"));
     }
 }

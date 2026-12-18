@@ -92,7 +92,7 @@ fn file_res(req: &Req, path: &std::path::Path, name: &str) -> std::io::Result<Re
     let mut body = vec![0; (end - start) as usize];
     file.seek(SeekFrom::Start(start))?;
     file.read_exact(&mut body)?;
-    let res = Res::new(if span.is_some() { 206 } else { 200 }, mime(name), body).header("Accept-Ranges", "bytes").header("Content-Disposition", &format!("inline; filename=\"{name}\""));
+    let res = Res::new(if span.is_some() { 206 } else { 200 }, mime(name), body).header("Accept-Ranges", "bytes").header("Cache-Control", "private, max-age=3600, immutable").header("Content-Disposition", &format!("inline; filename=\"{name}\""));
     Ok(if span.is_some() { res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1)) } else { res })
 }
 fn phone_token_matches(hive: &Hive, candidate: &str) -> bool {
@@ -486,7 +486,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
                 (select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,
                 t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
-                coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
+                coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id and status='failed') else 0 end as tool_errors,
@@ -579,28 +579,54 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let tid = id(2);
             let mut task = hive.db.get("select t.*, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
             let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
-            if let Some(ref mut t) = task { let st = if s(&t["agent_role"]) == "external" && !s(&t["project"]).trim().is_empty() { s(&t["project"]).trim().to_string() } else { hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"])) }; if !st.is_empty() { t["session_title"] = json!(st); } }
+            if let Some(ref mut t) = task {
+                if let Some(m) = t.as_object_mut() { m.remove("view_html"); }
+                let st = if s(&t["agent_role"]) == "external" && !s(&t["project"]).trim().is_empty() { s(&t["project"]).trim().to_string() } else { hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"])) };
+                if !st.is_empty() { t["session_title"] = json!(st); }
+            }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
-            let after = id_q(&req, "after");
-            let mut log = if req.q("session") == "1" {
+            let (after, before, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), req.q("all") == "1", req.q("session") == "1");
+            let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
+            let mut has_older = false;
+            let local_rows = if is_sess && before == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
                 let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-                local_session_transcript(std::path::Path::new(&home), &aname, tid, after).unwrap_or_else(|| {
-                    if aid > 0 {
-                        hive.db.all("select * from log where id>?2 and (task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 10000", args!(aid, after))
-                    } else {
-                        hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 10000", args!(tid, after))
-                    }
-                })
+                local_session_transcript(std::path::Path::new(&home), &aname, tid, after)
+            } else { None };
+            let mut log = if let Some(mut lr) = local_rows {
+                if !all && after == 0 && lr.len() > lim as usize { has_older = true; lr.drain(..lr.len() - lim as usize); }
+                lr
             } else {
-                hive.db.all("select * from log where id>?2 and (task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 10000", args!(tid, after))
+                let scope_sql = if is_sess && aid > 0 { "(task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%'))" } else { "(task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%'))" };
+                let scope_id = if is_sess && aid > 0 { aid } else { tid };
+                if before > 0 {
+                    let mut rows = hive.db.all(&format!("select * from log where id<?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?3"), args!(scope_id, before, lim + 1));
+                    if rows.len() > lim as usize { has_older = true; rows.truncate(lim as usize); }
+                    rows.reverse(); rows
+                } else if after == 0 && !all {
+                    let mut rows = hive.db.all(&format!("select * from log where {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?2"), args!(scope_id, lim + 1));
+                    if rows.len() > lim as usize { has_older = true; rows.truncate(lim as usize); }
+                    rows.reverse(); rows
+                } else {
+                    hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id asc limit ?3"), args!(scope_id, after, lim))
+                }
             };
+            let mut sub_rows = if is_sess && aid > 0 {
+                hive.db.all("select id, at, who, text from log where who='subagent' and task_id in (select id from tasks where agent_id=?) order by id desc limit 80", args!(aid))
+            } else {
+                hive.db.all("select id, at, who, text from log where who='subagent' and task_id=? order by id desc limit 80", args!(tid))
+            };
+            sub_rows.reverse();
+            for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
-            let subagents = task_subagents(hive, task.as_ref(), &log, &nodes);
-            let tail = req.q("tail").parse::<usize>().ok().unwrap_or(if after == 0 && req.q("all") != "1" { 250 } else { usize::MAX });
-            if log.len() > tail { log.drain(..log.len() - tail); }
-            for row in &mut log { if s(&row["who"]) == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } } hive_protocol::compact_log_row(row); }
-            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"log":log}))
+            let subagents = task_subagents(hive, task.as_ref(), &sub_rows, &nodes);
+            for row in &mut log {
+                let w = s(&row["who"]);
+                if w == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } }
+                else if !all && matches!(w.as_str(), "session input" | "model input") { let t = s(&row["text"]); if t.len() > 2000 { row["text"] = json!(format!("{}…", hive_protocol::short(&t, 2000))); } }
+                hive_protocol::compact_log_row(row);
+            }
+            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"log":log,"has_older":has_older}))
         }
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),
         ("POST", ["api", "tasks", _, "config"]) => match hive.update_task_config(id(2), &b) {
@@ -676,7 +702,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
         // The agent's own page (plus automatic Session Summary / Decision Panel), locked down to Hive's files, font, and task state.
         ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, why, need, coalesce(needs_is_error,0) as needs_is_error, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
-            Some(r) if !s(&r["view_html"]).trim().is_empty() || s(&r["status"]) == "done" || (s(&r["status"]) == "needs" && !ops::is_needs_error_row(&r)) => {
+            Some(r) if !s(&r["view_html"]).trim().is_empty() || (s(&r["status"]) == "needs" && !ops::is_needs_error_row(&r)) => {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                 let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
                 let raw_html = crate::db::catchup_view::task_view_with_summary(hive, &r);

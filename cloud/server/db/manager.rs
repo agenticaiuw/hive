@@ -114,6 +114,24 @@ fn format_pass_summary(sum: &Value) -> String {
     if p.is_empty() { let tot = h["backfill"]["total_memory"].as_i64().unwrap_or(0); if tot > 0 { format!("All clean · {tot} memories checked") } else { "All clean".into() } } else { p.join(" · ") }
 }
 
+fn backfill_pass_changes(hive: &Hive, pass_at: i64) -> Vec<Value> {
+    if pass_at <= 0 { return Vec::new(); }
+    let (lo, hi) = (pass_at.saturating_sub(120_000), pass_at.saturating_add(15_000));
+    let mut out = Vec::new();
+    for r in hive.db.all("select id, kind, scope, title, coalesce(json_extract(data_json,'$.rationale'),'') as rat, coalesce(json_extract(data_json,'$.summary'),'') as sum, coalesce(json_extract(data_json,'$.event_kind'),'') as ek from objects where updated between ? and ? and status!='deleted' and kind in ('action_default','opportunity','manager_decision','hive_event','compiled_brief') order by updated desc limit 24", args!(lo, hi)) {
+        let (id, kind, scope, title) = (r["id"].as_i64().unwrap_or(0), s(&r["kind"]), s(&r["scope"]), s(&r["title"]));
+        match kind.as_str() {
+            "action_default" => out.push(json!({"kind":"action_default","label":"Default","id":id,"title":title,"detail":scope,"tab":"defaults","open_key":format!("o:{id}")})),
+            "opportunity" => out.push(json!({"kind":"opportunity","label":"Opportunity","id":id,"title":title,"detail":s(&r["rat"]),"tab":"data","obj_kind":"opportunity","open_key":format!("x:{id}")})),
+            "manager_decision" => out.push(json!({"kind":"decision","label":"Decision","id":id,"title":title,"detail":s(&r["sum"]),"tab":"agents","open_key":format!("d:{id}")})),
+            "hive_event" if s(&r["ek"]) == "index_gap" => out.push(json!({"kind":"index_gap","label":"Index gap","id":id,"title":if scope.is_empty() { title } else { scope },"detail":s(&r["sum"]),"tab":"agents"})),
+            "compiled_brief" => out.push(json!({"kind":"brief","label":"Brief","id":0,"title":"Session Brief refreshed","detail":scope,"tab":"brief"})),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn always_on_agents(hive: &Hive) -> Value {
     let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     let ms = hive.db.get("select data_json from objects where kind='manager_status' and status!='deleted' order by id desc limit 1", &[])
@@ -128,7 +146,10 @@ pub fn always_on_agents(hive: &Hive) -> Value {
         else if il["enabled"] == true { ("watching", "Live · Watching", 0, String::new()) }
         else { ("paused", "Paused", 0, String::new()) };
     let history: Vec<Value> = ms["history"].as_array().into_iter().flatten().map(|h| {
-        json!({"at": h["at"], "summary_text": format_pass_summary(&h["summary"]), "llm_error": s(&h["summary"]["llm_error"])})
+        let at = h["at"].as_i64().unwrap_or(0);
+        let stored = h["summary"]["changes"].as_array().cloned().unwrap_or_default();
+        let changes = if !stored.is_empty() { stored } else { backfill_pass_changes(hive, at) };
+        json!({"at": at, "summary_text": format_pass_summary(&h["summary"]), "llm_error": s(&h["summary"]["llm_error"]), "changes": changes})
     }).collect();
     json!([
         {"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run { "consolidating" } else { "watching" },"status_label":if cm_run { "Consolidating…" } else { "Live · Watching" },"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"summary":format_pass_summary(&ms["last_summary"]),"last_summary":ms["last_summary"],"history":history},
@@ -208,6 +229,7 @@ fn upsert_decision(hive: &Hive, d: &Value) -> bool {
 /// Deterministically apply a structured Ambient Manager synthesis/hygiene plan (bi-temporal soft-archive + undo).
 pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
     let (mut sm, mut am, mut co, mut rr, mut dc, mut ad, mut ud, mut ig) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut changes: Vec<Value> = Vec::new();
     for m in plan["synthesize_memories"].as_array().into_iter().flatten().filter(|m| m["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {
         let (key, cat, val, reason) = (s(&m["key"]), s(&m["category"]), s(&m["value"]), s(&m["reason"]));
         let ids: Vec<i64> = m["source_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0).collect();
@@ -230,12 +252,17 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
             for &id in &ids {
                 if id != win_id && crate::memory::archive_row(&hive.db, id, win_id, &format!("synthesized into {key}")).is_ok() { am += 1; }
             }
+            changes.push(json!({"kind":"memory","label":"Synthesized","id":win_id,"title":key.trim(),"detail":short(&ctx,140),"tab":"prefs","open_key":format!("m:{win_id}")}));
             sm += 1;
         }
     }
     for m in plan["archive_memory"].as_array().into_iter().flatten().filter(|m| m["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {
         let (id, sup) = (m["id"].as_i64().unwrap_or(0), m["superseded_by"].as_i64().unwrap_or(0).max(0));
-        if id > 0 && id != sup && crate::memory::archive_row(&hive.db, id, sup, &s(&m["reason"])).is_ok() { am += 1; }
+        let mkey = hive.db.get("select key from memory where id=?", args!(id)).map(|r| s(&r["key"])).unwrap_or_default();
+        if id > 0 && id != sup && crate::memory::archive_row(&hive.db, id, sup, &s(&m["reason"])).is_ok() {
+            changes.push(json!({"kind":"archived","label":"Archived","id":id,"title":if mkey.is_empty(){format!("Memory #{id}")}else{mkey},"detail":short(&s(&m["reason"]),140),"tab":"agents"}));
+            am += 1;
+        }
     }
     for obj in plan["consolidate_objects"].as_array().into_iter().flatten().filter(|o| o["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {
         let (kind, title, summary) = (s(&obj["target_kind"]), s(&obj["title"]), s(&obj["summary"]));
@@ -262,19 +289,31 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
                     co += 1;
                 }
             }
+            changes.push(json!({"kind":"object","label":"Consolidated","id":new_id,"title":short(title.trim(),100),"detail":short(&summary,140),"tab":"data","obj_kind":kind.trim(),"open_key":format!("x:{new_id}")}));
         }
     }
     for r in plan["retire_dup_rules"].as_array().into_iter().flatten().filter(|r| r["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {
         let (id, sup) = (r["id"].as_i64().unwrap_or(0), r["superseded_by"].as_i64().unwrap_or(0));
-        if id > 0 && id != sup && hive.db.get("select 1 from rules where id=? and active=1", args!(id)).is_some() {
-            hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(now(), sup, id));
-            rr += 1;
+        if id > 0 && id != sup {
+            if let Some(row) = hive.db.get("select text from rules where id=? and active=1", args!(id)) {
+                hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(now(), sup, id));
+                changes.push(json!({"kind":"rule","label":"Rule retired","id":id,"title":short(&s(&row["text"]),100),"detail":short(&s(&r["reason"]),120),"tab":"agents"}));
+                rr += 1;
+            }
         }
     }
-    for d in plan["decisions"].as_array().into_iter().flatten() { if upsert_decision(hive, d) { dc += 1; } }
+    for d in plan["decisions"].as_array().into_iter().flatten() {
+        if upsert_decision(hive, d) {
+            changes.push(json!({"kind":"decision","label":"Decision","id":0,"title":short(&s(&d["title"]),100),"detail":short(&s(&d["summary"]),140),"tab":"agents"}));
+            dc += 1;
+        }
+    }
     for a in plan["advisories"].as_array().into_iter().flatten() {
         let (tid, txt) = (a["task_id"].as_i64().unwrap_or(0), s(&a["text"]));
-        if tid > 0 && !txt.trim().is_empty() && hive.message_task(tid, 0, &format!("Ambient Manager advisory: {}", short(txt.trim(), 280)), "hive-manager").is_ok() { ad += 1; }
+        if tid > 0 && !txt.trim().is_empty() && hive.message_task(tid, 0, &format!("Ambient Manager advisory: {}", short(txt.trim(), 280)), "hive-manager").is_ok() {
+            changes.push(json!({"kind":"advisory","label":"Advisory","id":tid,"title":short(txt.trim(),120),"detail":"","tab":"agents","task_id":tid}));
+            ad += 1;
+        }
     }
     for u in plan["upsert_action_defaults"].as_array().into_iter().flatten().filter(|u| u["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {
         let (title, scope) = (s(&u["title"]), s(&u["domain"]).trim().to_ascii_lowercase());
@@ -284,20 +323,34 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
             Some(eid) => ops::update_object(hive, eid, &payload),
             None => ops::put_object(hive, &payload),
         };
-        if res.is_ok() { ud += 1; }
+        if let Ok(saved) = res {
+            let oid = saved["id"].as_i64().unwrap_or(0);
+            changes.push(json!({"kind":"action_default","label":"Default","id":oid,"title":short(title.trim(),100),"detail":short(&s(&u["reason"]),140),"tab":"defaults","open_key":format!("o:{oid}")}));
+            ud += 1;
+        }
     }
     for g in plan["index_gaps"].as_array().into_iter().flatten() {
         let (dom, focus) = (s(&g["domain"]).trim().to_string(), s(&g["focus"]).trim().to_string());
         if focus.is_empty() { continue; }
         let dup = hive.db.get("select 1 from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' and lower(scope)=lower(?) limit 1", args!(dom.clone())).is_some();
-        if !dup { emit_event(hive, "index_gap", &dom, 0, &focus); ig += 1; }
+        if !dup {
+            emit_event(hive, "index_gap", &dom, 0, &focus);
+            changes.push(json!({"kind":"index_gap","label":"Index gap","id":0,"title":if dom.is_empty(){"General".into()}else{dom},"detail":short(&focus,160),"tab":"agents"}));
+            ig += 1;
+        }
     }
     let mut op = 0usize;
     for p in plan["propose_opportunities"].as_array().into_iter().flatten().filter(|p| p["confidence"].as_f64().unwrap_or(0.0) >= 0.80) {
         let (title, scope) = (s(&p["title"]), s(&p["domain"]).trim().to_ascii_lowercase());
         if title.trim().is_empty() { continue; }
         let payload = json!({"kind":"opportunity","scope":scope,"status":"open","title":short(title.trim(),120),"source":"Proposed by Ambient Manager","context":short(&s(&p["rationale"]),200),"data":{"action_kind":s(&p["action_kind"]),"priority":p["priority"].as_i64().unwrap_or(60),"rationale":s(&p["rationale"]),"why_now":s(&p["why_now"]),"draft":p["draft"]}});
-        if hive.db.get("select id from objects where kind='opportunity' and status not in ('deleted','dismissed') and lower(title)=lower(?) limit 1", args!(title.trim())).is_none() && ops::put_object(hive, &payload).is_ok() { op += 1; }
+        if hive.db.get("select id from objects where kind='opportunity' and status not in ('deleted','dismissed') and lower(title)=lower(?) limit 1", args!(title.trim())).is_none() {
+            if let Ok(saved) = ops::put_object(hive, &payload) {
+                let oid = saved["id"].as_i64().unwrap_or(0);
+                changes.push(json!({"kind":"opportunity","label":"Opportunity","id":oid,"title":short(title.trim(),100),"detail":short(&s(&p["rationale"]),140),"tab":"data","obj_kind":"opportunity","open_key":format!("x:{oid}")}));
+                op += 1;
+            }
+        }
     }
     let mut brief_updated = false;
     let syn_brief = s(&plan["compiled_personal_brief"]);
@@ -306,10 +359,11 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
         if cur["manual_override"] != true {
             let mids: Vec<i64> = cur["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
             brief_updated = crate::db::brief::save_compiled_brief(hive, "personal", &syn_brief, &s(&cur["rev"]), &mids, false).is_ok();
+            if brief_updated { changes.push(json!({"kind":"brief","label":"Brief","id":0,"title":"Session Brief refreshed","detail":format!("{} tokens", cur["token_estimate"]),"tab":"brief"})); }
         }
     }
     if sm + am + co + rr + dc + ad + ud + ig + op > 0 || brief_updated { hive.bump(); }
-    json!({"synthesized_memories": sm, "archived_memories": am, "consolidated_objects": co, "retired_rules": rr, "decisions_created": dc, "advisories_sent": ad, "upserted_defaults": ud, "index_gaps": ig, "opportunities_proposed": op, "brief_compiled": brief_updated})
+    json!({"synthesized_memories": sm, "archived_memories": am, "consolidated_objects": co, "retired_rules": rr, "decisions_created": dc, "advisories_sent": ad, "upserted_defaults": ud, "index_gaps": ig, "opportunities_proposed": op, "brief_compiled": brief_updated, "changes": changes})
 }
 
 pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
@@ -347,7 +401,7 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
     match runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
         Ok((plan, _)) => {
             let applied = apply_manager_plan(hive, &plan);
-            for k in ["synthesized_memories", "archived_memories", "consolidated_objects", "retired_rules", "decisions_created", "advisories_sent", "upserted_defaults", "index_gaps", "opportunities_proposed", "brief_compiled"] { out[k] = applied[k].clone(); }
+            for k in ["synthesized_memories", "archived_memories", "consolidated_objects", "retired_rules", "decisions_created", "advisories_sent", "upserted_defaults", "index_gaps", "opportunities_proposed", "brief_compiled", "changes"] { out[k] = applied[k].clone(); }
         }
         Err(e) => { out["llm_error"] = json!(short(&e, 180)); }
     }

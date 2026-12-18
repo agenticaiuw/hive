@@ -202,13 +202,24 @@ struct TopBar: View {
             if let t, !s.inFolder {
                 let q = s.catchupQueue
                 let idx = q.firstIndex { $0.id == t.id || (t.agentId > 0 && $0.agentId == t.agentId) }
+                if t.status == "working" || t.status == "open" {
+                    Button { s.pauseTask(t.id) } label: {
+                        HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
+                            .frame(minWidth: 64)
+                    }.buttonStyle(Pill()).fixedSize().help("Pause this agent (keep its progress to resume later)")
+                } else if t.status == "idle" {
+                    Button { s.resumeTask(t.id) } label: {
+                        HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
+                            .frame(minWidth: 64)
+                    }.buttonStyle(Pill()).fixedSize().help("Resume this paused agent")
+                }
                 if q.count > 1 {
                     let prevId = idx.flatMap { $0 > 0 ? q[$0 - 1].id : nil }
                     let nextId = idx.flatMap { $0 + 1 < q.count ? q[$0 + 1].id : nil } ?? q.first(where: { $0.id != t.id })?.id
                     HStack(spacing: 2) {
                         Button { if let p = prevId { s.open(task: p) } } label: { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
                             .buttonStyle(HandPlain()).disabled(prevId == nil).foregroundStyle(prevId == nil ? Ink.faint : Ink.muted)
-                        Text("\((idx ?? 0) + 1)/\(q.count)").font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.faint).padding(.horizontal, 2)
+                        Text("\((idx ?? 0) + 1)/\(q.count)").font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.faint).frame(minWidth: 26)
                         Button { if let n = nextId { s.open(task: n) } } label: { Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
                             .buttonStyle(HandPlain()).disabled(nextId == nil).foregroundStyle(nextId == nil ? Ink.faint : Ink.muted)
                     }.padding(.horizontal, 4).padding(.vertical, 2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
@@ -216,20 +227,15 @@ struct TopBar: View {
                 if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
                     let hasNext = q.contains { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }
                     let cta = t.status == "done" ? (hasNext ? "Reviewed & Next ✓" : "Reviewed ✓") : (hasNext ? "Caught up & Next ✓" : "Caught up ✓")
-                    Button(cta) { s.markCaughtUp(t, advance: true) }.buttonStyle(Pill(primary: true)).help("Mark caught up and move to the next session")
+                    Button { s.markCaughtUp(t, advance: true) } label: {
+                        Text(cta).frame(minWidth: 126)
+                    }.buttonStyle(Pill(primary: true)).fixedSize().help("Mark caught up and move to the next session")
                 }
-                if t.status == "working" || t.status == "open" {
-                    Button { s.pauseTask(t.id) } label: {
-                        HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
-                    }.buttonStyle(Pill()).help("Pause this agent (keep its progress to resume later)")
-                } else if t.status == "idle" {
-                    Button { s.resumeTask(t.id) } label: {
-                        HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
-                    }.buttonStyle(Pill()).help("Resume this paused agent")
-                }
+                let taskCnt = s.sessions.first { $0.id == t.groupKey }?.tasks.count ?? 1
                 HStack(spacing: 2) {
-                    tabButton("Workspace", on: s.dashboard) { s.dashboard = true }
-                    tabButton("Activity", on: !s.dashboard) { s.dashboard = false; if s.log.isEmpty { s.refreshChat() } }
+                    tabButton("Workspace", on: s.sessionTab == .workspace) { s.sessionTab = .workspace }
+                    tabButton("Tasks", on: s.sessionTab == .tasks, count: taskCnt) { s.sessionTab = .tasks }
+                    tabButton("Activity", on: s.sessionTab == .activity) { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
             if s.inFolder {

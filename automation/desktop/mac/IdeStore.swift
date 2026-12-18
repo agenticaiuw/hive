@@ -65,8 +65,13 @@ final class IdeStore: ObservableObject {
     var vmConnected: Bool {
         Self.isVmConnected(nodeServer: Self.config("node")["server"] as? String ?? "", statusServer: serverAddress, serverOnline: serverOnline, nodes: nodes, now: now)
     }
+    enum SessionTab: String { case workspace, tasks, activity }
     @Published var direct = false      // writing the first message of a new Direct Session
-    @Published var dashboard = true    // Home defaults to Live Objective Board; objectives default to Persistent Dashboard
+    @Published var sessionTab: SessionTab = .workspace
+    var dashboard: Bool {
+        get { sessionTab == .workspace }
+        set { sessionTab = newValue ? .workspace : .activity }
+    }
     @Published var page = Page.agents
     @Published var providers: [ProviderInfo] = [
         .init(id: "codex", label: "Codex", detail: "Checking…"),
@@ -623,6 +628,7 @@ final class IdeStore: ObservableObject {
                 if selectedChat == target { loadingChat = false }
             }
             var got: [[String: Any]]? = nil
+            var serverHasOlder: Bool? = nil
             var usedLocal = false, nextOffset: UInt64 = prevOffset, resetLocal = false
             if let tid = target, tryLocal {
                 let bin = Self.hiveBin
@@ -638,6 +644,7 @@ final class IdeStore: ObservableObject {
             }
             if !usedLocal, let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
                 got = resp["log"] as? [[String: Any]]
+                serverHasOlder = resp["has_older"] as? Bool
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
                 if selectedChat == tid && subs != subagents { subagents = subs }
                 if selectedChat == tid && inspectedSubagent != nil { refreshInspectedSubagent() }
@@ -656,7 +663,7 @@ final class IdeStore: ObservableObject {
                 if usedLocal { rawLocalActive = true; rawLocalOffset = nextOffset }
                 if !rawActive || rawTarget != target || after == 0 || resetLocal {
                     rawRows = rows; rawTarget = target; rawActive = true
-                    hasOlder = target == nil && rows.count >= 25
+                    hasOlder = serverHasOlder ?? (target == nil && rows.count >= 25)
                 } else if !rows.isEmpty {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
@@ -670,13 +677,24 @@ final class IdeStore: ObservableObject {
     }
 
     func loadOlder() {
-        guard selectedChat == nil && hasOlder && !loadingOlder,
+        guard hasOlder && !loadingOlder,
               let oldest = rawRows.first?["id"] as? Int, oldest > 0 else { return }
-        let folder = chatFolder, folderQuery = chatFolderQuery
+        let target = selectedChat, folder = chatFolder, folderQuery = chatFolderQuery
         loadingOlder = true
         Task {
             defer { loadingOlder = false }
-            if let rows = await api("GET", "/api/orchestrator?page=recent&before=\(oldest)\(folderQuery)") as? [[String: Any]],
+            if let tid = target {
+                if let resp = await api("GET", "/api/tasks/\(tid)?session=1&before=\(oldest)&tail=120", timeout: 30) as? [String: Any],
+                   let rows = resp["log"] as? [[String: Any]], selectedChat == tid {
+                    hasOlder = (resp["has_older"] as? Bool) ?? false
+                    if !rows.isEmpty {
+                        let seen = Set(rawRows.compactMap { $0["id"] as? Int })
+                        let fresh = rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }
+                        rawRows.insert(contentsOf: fresh, at: 0)
+                        applyLog(target: tid, folder: folder)
+                    }
+                }
+            } else if let rows = await api("GET", "/api/orchestrator?page=recent&before=\(oldest)\(folderQuery)") as? [[String: Any]],
                selectedChat == nil && chatFolder == folder {
                 hasOlder = rows.count >= 25
                 if !rows.isEmpty {

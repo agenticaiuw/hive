@@ -303,14 +303,6 @@ final class QuickBar: ObservableObject {
         }
     }
 
-    // Save Note: the thought goes straight into Idea Space (no agent) and the bar gets out of the way at once.
-    func saveNote() {
-        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        text = ""; hide()
-        Task { if !(await IdeStore.shared.saveNote(q)) { text = q } }
-    }
-
     func openTask(_ id: Int) {
         hide(); IdeStore.shared.open(task: id)
         (NSApp.delegate as? AppDelegate)?.showDesktopWindow()
@@ -324,7 +316,7 @@ struct QuickBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Logo(size: 24)
-                QuickTextField(text: $b.text, placeholder: "Ask Hive, or jot a note…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
+                QuickTextField(text: $b.text, placeholder: "Ask Hive anything…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
                 IconButton(icon: "camera", help: "Take Screenshot", on: b.screenshot != nil) { b.captureScreen() }
                 VoiceMic(target: .quickBar)
@@ -333,10 +325,6 @@ struct QuickBarView: View {
                 } else {
                     let blank = b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let canSend = !blank || b.screenshot != nil
-                    Button { b.saveNote() } label: {
-                        Text("Save Note").font(inter(12.5, .semibold)).foregroundStyle(blank ? Ink.faint : Ink.text)
-                            .padding(.horizontal, 11).frame(height: 28).background(Ink.hover, in: Capsule()).contentShape(Capsule())
-                    }.buttonStyle(HandPlain()).disabled(blank).keyboardShortcut(.return, modifiers: .command).help("Save to Idea Space without asking an agent (⌘↩)")
                     Button { b.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
                             .frame(width: 28, height: 28).background(canSend ? Ink.honey : Ink.on, in: Circle())

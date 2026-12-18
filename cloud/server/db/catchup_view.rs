@@ -94,8 +94,6 @@ pub fn memory_influences_map(hive: &Hive) -> HashMap<i64, Vec<Value>> {
     out
 }
 
-fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
-
 pub fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarify: &Value, has_custom: bool) -> String {
     let opts = clarify["options"].as_array().cloned().unwrap_or_default();
     let cq = s(&clarify["question"]);
@@ -109,7 +107,7 @@ if(nEl&&window.hive?.draft){{const sv=window.hive.draft('decision:'+D.tid);if(sv
 if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];window.hive.viz.graph(vEl,{{nodes,edges:D.options.map((_,i)=>['ask','o'+i,'']),selected:'o'+sel,onSelect:n=>{{const m=/^o(\d+)$/.exec(n.id);if(m){{sel=+m[1];paint();}}}}}});}}else{{vEl.style.display='none';}}
 function paint(){{if(!D.options.length){{oEl.style.display='none';gEl.textContent='Send reply';return;}}oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');}}
 oEl.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;sel=+b.dataset.i;paint();}};
-gEl.onclick=()=>{{const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;if(!choice){{nEl.focus();return;}}window.hive?.clearDraft?.('decision:'+D.tid);gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';window.hive?.action?.({{kind:'clarify',direct:true,option_index:o?sel:null,choice,detail:o?.detail||'',note}});}};
+gEl.onclick=async()=>{{const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;if(!choice){{nEl.focus();return;}}const r=await window.hive?.action?.({{kind:'clarify',option_index:o?sel:null,choice,detail:o?.detail||'',note}});if(r?.cancelled)return;window.hive?.clearDraft?.('decision:'+D.tid);gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';}};
 const tg=document.getElementById('hd-tg');if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};paint();}})();</script>"#,
         toggle = if has_custom { r#"<button type="button" id="hd-tg" style="min-height:26px;padding:0 10px;font-size:12px">Hide</button>"# } else { "" }
     )
@@ -133,28 +131,7 @@ pub fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
         let panel = render_decision_view(tid, &s(&r["title"]), &s(&r["why"]), &s(&r["need"]), &clarify, !custom.trim().is_empty());
         return if custom.trim().is_empty() { panel } else { format!("{panel}\n{custom}") };
     }
-    if status != "done" { return custom; }
-    let outcome = { let o = s(&r["outcome"]); if !o.trim().is_empty() { o } else { s(&r["progress"]) } };
-    let siblings = if aid > 0 { hive.db.all("select id,title,status,outcome from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id desc limit 24", args!(aid)) } else { vec![r.clone()] };
-    let diff = hive.db.get("select text from log where task_id=? and who='diff' order by id desc limit 1", args!(tid)).map(|x| s(&x["text"])).unwrap_or_default();
-    let checks = hive.db.get("select count(*) as n from log where task_id=? and who='check' and lower(text) like 'pass%'", args!(tid)).and_then(|x| x["n"].as_i64()).unwrap_or(0);
-    let done_cnt = siblings.iter().filter(|x| s(&x["status"]) == "done").count().max(1);
-    if !custom.trim().is_empty() {
-        if outcome.trim().is_empty() { return custom; }
-        let meta = [if done_cnt > 1 { format!("{done_cnt} deliverables") } else { String::new() }, diff, if checks > 0 { format!("{checks} checks passed") } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-        return format!(r#"<details style="margin:0 0 12px;padding:10px 14px;border-radius:12px;background:var(--surface,#1c1815);border:1px solid var(--line,rgba(255,244,224,.12))"><summary style="cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none"><b style="color:var(--good,#4ec985);font-size:12px">Session Complete</b><span style="color:var(--fg);font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{short_out}</span>{meta_tag}</summary><p style="margin:8px 0 0;font-size:13px;line-height:1.5;color:var(--muted);white-space:pre-wrap">{full_out}</p></details>{custom}"#,
-            short_out = esc_html(&short(outcome.trim(), 140)),
-            meta_tag = if meta.is_empty() { String::new() } else { format!(r#"<small style="color:var(--muted);white-space:nowrap">{}</small>"#, esc_html(&meta)) },
-            full_out = esc_html(outcome.trim()));
-    }
-    let files: Vec<String> = hive.db.all("select distinct text from log where task_id=? and who='files' order by id desc limit 24", args!(tid)).into_iter().map(|x| s(&x["text"])).collect();
-    let items: Vec<Value> = siblings.iter().map(|x| json!({"id":x["id"],"title":s(&x["title"]),"status":s(&x["status"]),"outcome":s(&x["outcome"])})).collect();
-    let meta = [format!("{done_cnt} deliverable{}", if done_cnt == 1 { "" } else { "s" }), diff, if checks > 0 { format!("{checks} checks passed") } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-    let init = serde_json::to_string(&json!({"items":items,"files":files,"outcome":outcome})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
-    format!(r#"<div style="display:flex;align-items:center;gap:10px;padding:10px 0 12px;border-bottom:1px solid var(--line);margin-bottom:12px"><span style="width:7px;height:7px;border-radius:50%;background:var(--good)"></span><strong style="font-size:14px">{title}</strong><span style="margin-left:auto;font-size:12px;color:var(--muted)">{meta}</span></div><div class="hive-split"><div class="hive-stage"><div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--faint);margin:0 0 8px">Completed in this session</div><div id="ss-list" class="hive-matrix"></div>{files_html}</div><div class="hive-inspector" id="ss-det"><strong>{title}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">{out}</p></div></div><script>const S={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),L=document.getElementById('ss-list'),D=document.getElementById('ss-det');L.innerHTML=S.items.map((x,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(x.title)}}</span><small style="color:var(--good)">${{E(x.status)}}</small></button>`).join('');L.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const x=S.items[+b.dataset.i];D.innerHTML=`<strong>${{E(x.title)}}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">${{E(x.outcome||'Completed.')}}</p>`;}};</script>"#,
-        meta = esc_html(&meta),
-        files_html = if files.is_empty() { String::new() } else { format!(r#"<div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--faint);margin:14px 0 6px">Files touched</div><div style="font-size:12px;color:var(--muted);line-height:1.6">{}</div>"#, files.iter().map(|f| esc_html(f)).collect::<Vec<_>>().join("<br>")) },
-        title = esc_html(&s(&r["title"])), out = esc_html(if outcome.trim().is_empty() { "Completed." } else { outcome.trim() }))
+    custom
 }
 
 fn harness_label(task: &Value) -> String {

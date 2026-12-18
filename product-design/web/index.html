@@ -195,6 +195,12 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .proof { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:12.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
 .proof.card { margin:0 0 10px; padding:9px 14px; border-radius:14px; }
 .proof.warn { color:var(--alert); }
+.ws-live { display:flex; align-items:center; gap:8px; width:100%; margin:0 0 10px; padding:8px 14px; border-radius:12px; background:var(--surface); border:1px solid var(--line); color:var(--muted); font-size:12.5px; text-align:left; cursor:pointer; transition:border-color .12s, color .12s; }
+.ws-live:hover { border-color:var(--line-strong); color:var(--fg); }
+.ws-live i { width:6px; height:6px; border-radius:50%; flex:none; background:var(--faint); }
+.ws-live i.working, .ws-live i.needs { background:var(--honey); } .ws-live i.done { background:var(--good); }
+.ws-live span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ws-live small { flex:none; color:var(--faint); font-size:11.5px; }
 .obj-sum { margin:6px 0 0; font-size:12.5px; color:var(--muted); line-height:1.45; }
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
@@ -242,16 +248,16 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
     <nav id="nav"><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="devices">Devices</button></nav>
     <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
-    <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Activity</button></div>
     <nav class="end" id="actions">
+      <button id="pause-btn" class="btn" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
+      <button id="resume-btn" class="btn" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
       <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px">
         <button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button>
-        <span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;font-variant-numeric:tabular-nums"></span>
+        <span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span>
         <button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button>
       </div>
-      <button id="review-btn" class="btn primary" hidden onclick="markCaughtUp(chat,true)">Caught up ✓</button>
-      <button id="pause-btn" class="btn" hidden onclick="pauseTask()">Pause</button>
-      <button id="resume-btn" class="btn" hidden onclick="resumeTask()">Resume</button>
+      <button id="review-btn" class="btn primary" hidden style="min-width:136px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
+      <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks">Tasks<b id="tasks-cnt" hidden></b></button><button class="tab" data-pane="chat">Activity</button></div>
       <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
         <button id="drop" class="tab" hidden>Drop</button>
         <button id="open-folder" class="tab" hidden>Open Folder</button>
@@ -376,7 +382,9 @@ const metaLine = t => { const ttl = sessionTitle(t).toLowerCase(); return [harne
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
   view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; subagents = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = ''; gen++;
-  panes[id] = freshAgent ? 'chat' : mode;
+  const targetT = id ? byId.get(id) : null;
+  const defMode = mode === 'dashboard' && targetT && !targetT.has_view && !(targetT.status === 'needs' && !isNeedsError(targetT)) ? 'tasks' : mode;
+  panes[id] = freshAgent ? 'chat' : defMode;
   $('#dash').classList.remove('ready');
   const pb = $('#prompt'); if (pb) { pb.value = loadDraft(draftKey()); grow(); }
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); renderSubRail(); await refresh(true);
@@ -422,6 +430,8 @@ function renderTop() {
   if (showCuBtn) $('#review-btn').textContent = t.status === 'done' ? (hasNext ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (hasNext ? 'Caught up & Next ✓' : 'Caught up ✓');
   $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
   $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
+  const tc = $('#tasks-cnt'), sCount = chat && t ? siblings(t).length : 0;
+  if (tc) { tc.hidden = !sCount; tc.textContent = sCount; }
   $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
   $('#harness').textContent = t ? harness(t) : '';
   $('#history').hidden = !!chat;
@@ -438,7 +448,7 @@ function renderTop() {
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
   for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || view === 'knowledge');
-  const showIframe = view === 'chat' && !!chat && p === 'dashboard';
+  const showIframe = view === 'chat' && !!chat && p === 'dashboard' && !!(t?.has_view || (t?.status === 'needs' && !isErr));
   $('#canvas').hidden = !showIframe;
   $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
   document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === p); b.setAttribute('aria-pressed', b.dataset.pane === p); });
@@ -585,7 +595,7 @@ function message(r) {
 function renderChat(stick) {
   renderSubRail();
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  let html = list.map(message).join('');
+  let html = (chat && older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder()">Load earlier activity</button></div>' : '') + list.map(message).join('');
   const waiting = chat ? task()?.status === 'working' : !!state.planning;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting) {
@@ -614,34 +624,35 @@ async function loadChat(stick) {
         if (res.receipt?.context_inject && !t.context_inject) t.context_inject = res.receipt.context_inject;
       }
     }
-    if (!chat && !after) older = got.length >= 25;
+    if (!after) older = chat ? Boolean(res?.has_older) : got.length >= 25;
     if (got.length) {
       const seen = new Set(rows.map(r => r.id));
       rows.push(...got.filter(r => !seen.has(r.id)));
     }
-    if (pane() === 'dashboard') renderObjectiveDash(); else renderChat(stick);
+    if (pane() === 'dashboard') renderObjectiveDash(); else if (pane() === 'tasks') renderSessionTasks(); else renderChat(stick);
   } catch (e) { if (g === gen && pane() === 'chat' && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
   finally { busy = false; }
-  if (g === gen && pane() === 'chat') loadOlder();
+  if (g === gen && pane() === 'chat' && !chat) loadOlder();
 }
 
 // Fetch previous pages near the top and keep the same content in view.
 async function loadOlder() {
   const el = $('#scroll');
-  if (pane() !== 'chat' || view !== 'chat' || chat || !older || busy || !rows.length || el.scrollTop > 160) return;
+  if (pane() !== 'chat' || view !== 'chat' || !older || busy || !rows.length || (!chat && el.scrollTop > 160)) return;
   busy = true; const g = gen;
   try {
-    const got = await api(`/api/orchestrator?page=recent&before=${rows[0].id}`);
+    const res = chat ? await api(`/api/tasks/${chat}?session=1&before=${rows[0].id}&tail=120`) : await api(`/api/orchestrator?page=recent&before=${rows[0].id}`);
+    const got = chat ? (res.log || []) : res;
     if (g === gen) {
       const height = el.scrollHeight, offset = el.scrollTop;
-      older = got.length >= 25;
+      older = chat ? Boolean(res.has_older) : got.length >= 25;
       const seen = new Set(rows.map(r => r.id));
       rows.unshift(...got.filter(r => !seen.has(r.id)));
       renderChat(false);
       el.scrollTop = offset + el.scrollHeight - height;
     }
   } catch { older = false; } finally { busy = false; }
-  if (g === gen && el.scrollHeight <= el.clientHeight) loadOlder();
+  if (g === gen && !chat && el.scrollHeight <= el.clientHeight) loadOlder();
 }
 $('#scroll').onscroll = () => loadOlder();
 
@@ -988,18 +999,38 @@ function renderSubRail() {
     return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${ds || dd ? `<div class="sub-card-top">${ds ? `<i class="badge">${esc(ds)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
   }).join('')}</div>`;
 }
+function latestActivityText(t) {
+  const clean = raw => String(raw || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>_~]+/g, ' ').replace(/\s+/g, ' ').trim();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (!['agent', 'done', 'needs you'].includes(r?.who)) continue;
+    const s = clean(r.text);
+    if (s && !s.startsWith('{')) return s;
+  }
+  return clean(t?.last_log || t?.outcome || t?.progress || '');
+}
+function renderSessionTasks() {
+  renderSubRail();
+  const t = task();
+  if (!t) return paint('<div class="empty">Loading tasks…</div>');
+  const ts = siblings(t), open = ts.filter(x => x.status !== 'done' && x.status !== 'dropped'), done = ts.filter(x => x.status === 'done');
+  const row = x => {
+    const detail = x.status === 'done' ? x.outcome : (x.progress || x.need || '');
+    return `<div class="row session"><input type="checkbox" aria-label="Mark task done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id});setPane('tasks')"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
+  };
+  paint(`<div class="sub-note">${open.length} open · ${done.length} done</div>`
+    + (open.length ? `<div class="label">In progress</div><div class="card">${open.map(row).join('')}</div>` : '')
+    + (done.length ? `<div class="label">Completed</div><div class="card">${done.map(row).join('')}</div>` : ''));
+}
 function renderObjectiveDash() {
   renderSubRail();
-  const t = task(), now = state.now || Date.now();
-  if (!t) return paint('<div class="empty">Loading objective…</div>');
-  const ts = siblings(t), row = x => {
-    const detail = x.id === chat && !t.has_view ? '' : x.outcome || x.progress;
-    return `<div class="row session"><input type="checkbox" aria-label="Mark task #${x.id} done"${x.status === 'done' ? ' checked disabled' : ''} onchange="markDone(this,${x.id})"><button onclick="openChat(${x.id})"><span><strong>${esc(x.title)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</span><small>#${x.id}</small><i class="pill ${x.status}">${esc(STATUS[x.status] || x.status)}</i></button></div>`;
-  };
-  const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
+  const t = task();
+  if (!t) return paint('<div class="empty">Loading workspace…</div>');
+  const proof = taskProof(t), latest = latestActivityText(t), hasWs = !!(t.has_view || (t.status === 'needs' && !isNeedsError(t)));
+  const emptyWs = hasWs ? '' : `<div class="empty"><div><div style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px">No visual Workspace for this session</div><div style="font-size:12.5px;color:var(--faint);margin-bottom:12px">Tasks and deliverables live in Tasks; execution logs live in Activity.</div><button class="btn" onclick="setPane('tasks')">Open Tasks ›</button></div></div>`;
+  const liveStrip = latest ? `<button type="button" class="ws-live" onclick="setPane('chat')"><i class="${esc(t.status || '')}"></i><span>${esc(latest)}</span><small>Activity ›</small></button>` : '';
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
-  if (t.has_view) return paint(proofBar + checklist);
-  paint(proofBar);
+  paint(emptyWs + liveStrip + proofBar);
 }
 // Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
 function renderApps() {
@@ -1041,15 +1072,20 @@ async function tweakApp(btn, slug) {
 // A task's own live view, reloaded only when the agent publishes a new one; the person's own tweaks are saved without a reload.
 function loadDash() {
   const t = task(); if (!t) return;
-  const useView = !!t.has_view;
-  const sig = useView ? `v:${t.view_rev || t.updated || 0}:${t.status || ''}` : `c:${t.updated || 0}:${t.checked_at || 0}:${t.status || ''}`;
+  const hasWs = !!(t.has_view || (t.status === 'needs' && !isNeedsError(t)));
+  if (!hasWs) { dashAt = ''; return; }
+  const sig = `v:${t.id}:${t.view_rev || 1}:${t.status === 'needs' ? 1 : 0}`;
   if (sig === dashAt) return;
+  const prev = $('#dash');
+  const sameTask = dashAt.startsWith(`v:${t.id}:`);
   dashAt = sig;
-  const frame = $('#dash').cloneNode(false);
-  frame.classList.remove('ready');
-  frame.onload = () => frame.classList.add('ready');
-  frame.src = useView ? `/api/tasks/${chat}/view` : `/api/tasks/${chat}/catchup/view?embed=1`;
-  $('#dash').replaceWith(frame);
+  const frame = prev.cloneNode(false);
+  if (!sameTask) frame.classList.remove('ready'); else frame.classList.add('ready');
+  const show = () => frame.classList.add('ready');
+  frame.onload = show;
+  setTimeout(show, 350);
+  frame.src = `/api/tasks/${chat}/view`;
+  prev.replaceWith(frame);
 }
 // The view's frame is sandboxed and cannot reach Hive itself: what the person does in it comes here and goes on to its task's agent.
 addEventListener('message', e => {
@@ -1082,6 +1118,10 @@ async function refresh(stick) {
       renderObjectiveDash();
       loadDash();
       return loadChat(false);
+    }
+    if (pane() === 'tasks') {
+      if (!chat) return renderHome();
+      return renderSessionTasks();
     }
     return loadChat(stick);
   }

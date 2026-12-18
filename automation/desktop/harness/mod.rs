@@ -842,13 +842,14 @@ pub mod hook {
             if (is_done_end(e, &tname) || is_commit) && hook_state::has_flag(&state_path, session, "ws_dirty") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
                 if let Ok(tasks) = hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None) {
                     let arr = tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    let arg_tid = tool_roots(e).iter().find_map(|r| r["task"].as_i64().or_else(|| r["Arguments"]["task"].as_i64())).unwrap_or(0);
-                    let tid = if arg_tid > 0 { arg_tid } else { arr.first().and_then(|t| t["id"].as_i64()).unwrap_or(0) };
-                    if tid > 0 {
-                        hook_state::set_flag(&state_path, session, "ws_nudged");
-                        let verb = if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) { "Hive Workspace is stale (you edited files since the last update): refresh" } else { "Hive Workspace required: publish" };
-                        let cli = if cfg!(target_os = "macos") { format!(" (or `/Applications/Hive.app/Contents/MacOS/hive view {tid} <file.html>`)") } else { format!(" (or `hive view {tid} <file.html>`)") };
-                        return Some(deny_pretool(agy, format!("{verb} the live interactive HTML Workspace via `ui(action=\"task_view\", task={tid}, url=... | idiom=..., controls=..., html=...)` with domain-native interactive UI or live localhost app embed directly relevant to the work (NEVER put task completion checklists, 'Verified' lists, or test-count cards here — task completion belongs strictly in the Tasks tab via `end_task`; retry to skip for pure backend/tiny fixes){cli}.")));
+                    let has_existing_view = arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true);
+                    if has_existing_view {
+                        let arg_tid = tool_roots(e).iter().find_map(|r| r["task"].as_i64().or_else(|| r["Arguments"]["task"].as_i64())).unwrap_or(0);
+                        let tid = if arg_tid > 0 { arg_tid } else { arr.first().and_then(|t| t["id"].as_i64()).unwrap_or(0) };
+                        if tid > 0 {
+                            hook_state::set_flag(&state_path, session, "ws_nudged");
+                            return Some(deny_pretool(agy, format!("Hive Workspace is stale (you edited files since updating this session's visual Workspace): refresh it via `ui(action=\"task_view\", task={tid}, ...)` if visual/interactive state changed, call `ui(action=\"clear_view\", task={tid})` if no visual Workspace is needed, or retry to keep as-is.")));
+                        }
                     }
                 }
             }
@@ -1431,8 +1432,7 @@ pub mod hook {
             let hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":77,"has_view":0}]) } else { json!([]) });
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
             let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
-            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace required"));
-            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "never coerce a fake Workspace when session has no custom view");
             let sh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":78,"has_view":1}]) } else { json!([]) });
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none());
             assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));

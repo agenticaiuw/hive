@@ -700,8 +700,7 @@ impl Hive {
         let cooldown_ms = cfg["cooldown_mins"].as_i64().unwrap_or(120).clamp(10, 1440) * 60_000;
         let elapsed = ts.saturating_sub(last);
         let gaps = self.db.all("select id, scope, json_extract(data_json,'$.summary') as summary from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' order by id desc limit 5", &[]);
-        let fresh_act = self.db.get("select 1 from objects where kind='note' and updated>? limit 1", args!(last)).is_some()
-            || self.db.get("select 1 from tasks where status='done' and updated>? and coalesce(title,'') not like 'Index My Life%' limit 1", args!(last)).is_some();
+        let fresh_act = self.db.get("select 1 from objects where kind in ('note','life_signal','calendar_sync') and updated>? limit 1", args!(last)).is_some();
         if elapsed < interval_ms && ((gaps.is_empty() && !fresh_act) || elapsed < cooldown_ms) { return None; }
         let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
         let started = self.start_direct_session(&json!({
@@ -798,9 +797,11 @@ impl Hive {
         }
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
+        let was_needs = s(&task["status"]) == "needs";
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
             self.db.run("update agents set status='working', updated=? where id=?", args!(now(), agent));
-            self.db.run("update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')", args!(now(), task_id));
+            let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
+            self.db.run(sql, args!(now(), task_id));
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run(
                 "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",
@@ -814,10 +815,8 @@ impl Hive {
             return Ok(());
         }
         if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued") {
-            self.db.run(
-                "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?",
-                args!(now(), task_id),
-            );
+            let sql = if was_needs { "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, updated=? where id=?" };
+            self.db.run(sql, args!(now(), task_id));
         }
         if a["task_id"] != task["id"] {
             self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), task_id));

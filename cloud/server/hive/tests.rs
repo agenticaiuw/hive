@@ -1004,7 +1004,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
     let (_, msg25, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
     assert!(msg25.contains("25 tool calls since your last Workspace refresh"));
-    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<div class='hive-kpis'><button>ok</button></div><svg></svg>"}), p_aid, p_tid);
+    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<svg><rect width='20' height='20'/></svg><button>ok</button>"}), p_aid, p_tid);
     assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
     // API 400 / INVALID_ARGUMENT clears corrupted provider thread and auto-recovers cleanly (up to 2 attempts, then stops).
     let a400_tid = hive.add_task(p_req, &json!({"title":"Subagent 400 recovery","quote":"work","nodes":["vm"]}));

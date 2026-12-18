@@ -715,7 +715,7 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return vec![]; }
     let filter = if open_only { " and t.status in ('open','working','queued','needs','idle')" } else { "" };
-    let sql = format!("select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, coalesce(t.needs_is_error,0) as needs_is_error, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by case when t.status in ('done','dropped') then 1 else 0 end asc, t.id desc limit 120");
+    let sql = format!("select t.id, t.request_id, t.project, t.title, t.quote, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.outcome, t.why, t.need, coalesce(t.needs_is_error,0) as needs_is_error, t.updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(a.name,'') as agent_name, case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view, coalesce(t.view_rev,0) as view_rev, t.nodes, coalesce(t.mode,'worker') as mode from tasks t join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and {SESSION_NAME_SQL}{filter} order by case when t.status in ('done','dropped') then 1 else 0 end asc, t.id desc limit 120");
     let mut rows = hive.db.all(&sql, args!(raw, bare));
     for row in &mut rows {
         let deps = hive.task_deps(row); row["blocked_by"] = json!(hive.unresolved_deps(&deps)); row["depends_on_ids"] = json!(deps);
@@ -732,32 +732,20 @@ pub fn list_sessions(hive: &Hive) -> Vec<Value> {
     hive.db.all("select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role from tasks t left join agents a on a.id=t.agent_id where t.status in ('working','open','queued','needs','idle') and coalesce(t.quote,'')!='Imported session' order by t.updated desc limit 50", &[])
 }
 
-pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, everything runs inline; dark theme only — use var(--bg)/var(--surface)/var(--fg), never light/white backgrounds):
+pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, dark theme only using var(--bg)/var(--surface)/var(--fg)):
+Workspace Purpose (SPECS.md): Visual direct-manipulation artifact or live app embed (side-by-side images/media, before/after audio/video players, interactive diagrams/graphs/timelines/trimmers, visual option comparisons). NEVER build text status reports, architecture prose cards, or task checklists — those live in the Tasks tab. Skip task_view completely if the task has no visual artifact.
+Budget: <= 240 uncollapsed words total, <= 45 words per paragraph/bullet; put specs, logs, paths, and rationales inside collapsed <details> (details-on-demand).
 Tokens: --bg --surface --surface-2 --line --line-strong --fg --muted --faint --honey --good --alert
-Layout: .hive-bar (filters/actions), .hive-kpis > .hive-kpi[data-status="ok|warn|fail"] (.k + .v), .hive-split (.hive-stage + .hive-inspector), .hive-matrix > .hive-cell[data-status="ok|warn|fail|open"], .hive-prog > i, .hive-clip (draggable), .hive-trim (range handles)
-Visualizers (zero-dependency interactive SVG/HTML):
+Layout: .hive-bar, .hive-kpis > .hive-kpi[data-status="ok|warn|fail"], .hive-split (.hive-stage + .hive-inspector), .hive-matrix > .hive-cell, .hive-prog > i, .hive-clip (draggable), .hive-trim (range handles)
+Visualizers (zero-dependency inline SVG/HTML):
 - hive.viz.graph(el, { nodes: [{id, label, sub, status}], edges: [[from, to, label]], selected, onSelect })
 - hive.viz.timeline(el, { items: [{id, label, track, start, end, status, detail}], onSelect })
 - hive.viz.chart(el, { type: 'bar'|'line', data: [{label, value, display, status, detail}], onSelect })
-Custom visuals: inline <svg>, <canvas>, draggable .hive-clip timelines, <video>/<audio> from /api/files/<id>.
-Steering: local view filters/tabs use local JS + hive.setState(patch); controls calling hive.action({ kind, label, ...values }) prompt the agent (style as .primary with an explicit verb). For owner decisions/choices, build visual comparison cards + inline SVG diagrams directly inside the Workspace wired to hive.action({ kind: 'clarify', direct: true, option_index, choice, detail }) so the owner chooses in 1 click without leaving the Workspace."#;
+Media & Controls: <img>/<video>/<audio> from /api/files/<id>, inline <svg>/<canvas>. Keep view/tab/preview toggles local JS + hive.setState(patch); call hive.action({ kind, label, ...values }) ONLY on clearly labeled buttons that send an instruction to the agent (Hive always confirms first)."#;
 
-/// Deterministic structural gate for agent-authored task workspaces (blocks broken external CDNs, malformed tags, and flat static text/table dumps).
+/// Deterministic DOM-structural gate for agent-authored task workspaces.
 pub fn validate_task_view(html: &str) -> Result<(), String> {
-    let low = html.to_ascii_lowercase();
-    if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http"))
-        || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http")))
-    {
-        return Err("Workspace rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS, inline <svg>/<canvas>, or Hive's built-in `hive.viz.{graph,timeline,chart}` (call ui(action=\"kit_guide\")).".into());
-    }
-    for tag in ["script", "style", "svg"] {
-        let open = low.matches(&format!("<{tag}")).count();
-        let close = low.matches(&format!("</{tag}>")).count();
-        if open != close {
-            return Err(format!("Workspace rejected: mismatched <{tag}> tags ({open} open vs {close} close). Fix markup and republish."));
-        }
-    }
-    Ok(())
+    crate::db::view_guard::validate_task_view(html)
 }
 
 /// Publish a task's live view. A given `state` replaces what the view's controls start from (e.g. this task's clips).
@@ -790,7 +778,7 @@ pub fn set_task_view_checked(hive: &Hive, task_id: i64, html: &str, state: &Valu
         }
     }
     hive.bump();
-    Ok(format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view)."))
+    Ok(if html.trim().is_empty() { format!("Cleared HTML Workspace for task #{task_id}.") } else { format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view).") })
 }
 
 /// What the person has set in a task view's controls, after laying `patch` (if any) over it. The merge is one
