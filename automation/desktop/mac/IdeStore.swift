@@ -32,6 +32,11 @@ final class IdeStore: ObservableObject {
     @Published var busyNudgeIds: Set<Int> = []
     @Published var reviewedDone: [Int: Int64] = [:]
     @Published var lifeViewRev: Int64 = 0
+    @Published var catchupTaskId: Int? = nil
+    @Published var catchupRev: Int64 = 0
+    var uiDrafts: [String: String] = [:]
+    var draftSaveTasks: [String: Task<Void, Never>] = [:]
+    var suppressingDraftSave = false
     var lifeViewTab = "goals"
     var kbViewTab = "overview"
     @Published var idea = ""
@@ -69,7 +74,31 @@ final class IdeStore: ObservableObject {
         .init(id: "antigravity", label: "Antigravity", detail: "Checking…"),
     ]
     @Published var authCodes: [String: String] = [:]
-    @Published var input = ""
+    @Published var input = "" {
+        didSet {
+            guard !suppressingDraftSave, input != oldValue else { return }
+            saveDraft(activeDraftKey, input)
+        }
+    }
+    var activeDraftKey: String {
+        if let id = selectedChat { return "chat:\(id)" }
+        if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
+        return "chat:new"
+    }
+    func draft(for key: String) -> String { uiDrafts[key] ?? "" }
+    func saveDraft(_ key: String, _ text: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { uiDrafts.removeValue(forKey: k) } else { uiDrafts[k] = text }
+        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+        guard syncSelection else { return }
+        draftSaveTasks[k]?.cancel()
+        draftSaveTasks[k] = Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            _ = await api("POST", "/api/drafts", body: ["key": k, "text": text])
+        }
+    }
     @Published var lifePlanner = LifePlannerState()
     var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
@@ -216,7 +245,18 @@ final class IdeStore: ObservableObject {
         self.syncSelection = startPolling
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
+        uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
+        suppressingDraftSave = true; input = uiDrafts[activeDraftKey] ?? ""; suppressingDraftSave = false
         guard startPolling else { return }
+        Task {
+            if let remote = await api("GET", "/api/drafts") as? [String: String] {
+                for (k, v) in remote where (uiDrafts[k] ?? "").isEmpty && !v.isEmpty { uiDrafts[k] = v }
+                defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+                if input.isEmpty, let restored = uiDrafts[activeDraftKey], !restored.isEmpty {
+                    suppressingDraftSave = true; input = restored; suppressingDraftSave = false
+                }
+            }
+        }
         Task {
             let revision = selectionRevision
             let response = await api("GET", "/api/memory?tier=profile&key=chat.selection") as? [String: Any]
@@ -422,7 +462,10 @@ final class IdeStore: ObservableObject {
                             },
                             needsIsError: r["needs_is_error"] as? Bool,
                             isSystemService: (r["is_system_service"] as? Bool) ?? false,
-                            reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0
+                            reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
+                            checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
+                            checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,
+                            unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0
                         )
                     }
                     if next != tasks { tasks = next }

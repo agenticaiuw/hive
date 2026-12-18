@@ -10,7 +10,12 @@ extension IdeStore {
     // Moving between chats and pages.
     func openHive() { show(.agents) }
     func open(task id: Int) {
+        catchupTaskId = nil
         openSession(id)
+    }
+    func openCatchup(_ id: Int) {
+        catchupTaskId = id
+        catchupRev += 1
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {
         page = .chat; selectedChat = id
@@ -18,6 +23,7 @@ extension IdeStore {
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
         resetRemoteChat(); direct = fresh || (id == nil && inFolder); dashboard = !fresh && !inFolder
+        suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
         refreshChat()
@@ -546,11 +552,30 @@ extension IdeStore {
     // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
     func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
+        if type == "draft", let key = body["key"] as? String {
+            saveDraft(key, body["text"] as? String ?? "")
+            return
+        }
         if type == "openNative", let target = body["target"] as? String {
-            if target.hasPrefix("hive://task/"), let tid = Int(target.dropFirst("hive://task/".count)), tid > 0 { open(task: tid); return }
+            if target == "hive://catchup-close" { catchupTaskId = nil; refreshState(); return }
+            if target.hasPrefix("hive://task/"), let tid = Int(target.dropFirst("hive://task/".count)), tid > 0 { catchupTaskId = nil; open(task: tid); return }
             if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
+        }
+        if task == -2 {
+            let tid = (body["task_id"] as? NSNumber)?.intValue ?? catchupTaskId ?? 0
+            guard tid > 0, type == "action" else { return }
+            Task {
+                if let r = await api("POST", "/api/tasks/\(tid)/catchup/action", body: body, timeout: 30) as? [String: Any] {
+                    if r["close"] as? Bool == true { catchupTaskId = nil }
+                    else if let nid = (r["next_task_id"] as? NSNumber)?.intValue, nid > 0 { catchupTaskId = nid; catchupRev += 1 }
+                    else if let snap = r["snapshot"] as? [String: Any], let sid = (snap["task_id"] as? NSNumber)?.intValue, sid > 0 { catchupTaskId = sid; catchupRev += 1 }
+                    else { catchupRev += 1 }
+                } else { catchupRev += 1 }
+                refreshState()
+            }
+            return
         }
         if task == -1 || task == 0 {
             let ep = task == -1 ? "/api/knowledge/action" : "/api/life/action"

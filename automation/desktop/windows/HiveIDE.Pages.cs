@@ -320,14 +320,19 @@ public sealed partial class MainWindow {
         if (sessions[1].Any() || running.Count > 0) {
             _pageStack.Children.Add(Section("Active Now"));
             foreach (var t in sessions[1]) {
-                var info = new StackPanel { Margin = new(8, 0, 0, 0) }; info.Children.Add(Lbl(t.DisplayTitle, Fg, 13.5, true));
+                var info = new StackPanel { Margin = new(8, 0, 0, 0) };
+                var titleRow = Row(0, 0, 0, 0); titleRow.Children.Add(Lbl(t.DisplayTitle, Fg, 13.5, true));
+                if (t.UnreadUpdates > 0) titleRow.Children.Add(Lbl($"{t.UnreadUpdates} new", Honey, 11, true, new(8, 2, 0, 0)));
+                info.Children.Add(titleRow);
                 var sub = t.Title != t.DisplayTitle ? t.Title : "";
                 var outcome = new[] { sub, t.Progress, t.LastLog, t.Outcome, t.Quote }.FirstOrDefault(x => x.Length > 0);
                 if (outcome != null) info.Children.Add(Lbl(Regex.Replace(outcome, @"\s+", " "), Muted, 12, m: new(0, 2, 0, 0)));
                 info.Children.Add(Lbl(RowMeta(t), Faint, 11.5, m: new(0, 2, 0, 0)));
                 var spin = Spinner(); spin.VerticalAlignment = VerticalAlignment.Top; spin.Margin = new(0, 3, 0, 0);
-                var b = Plain(DockPair(spin, Dock.Left, info), () => OpenTaskAsync(t.Id), pad: new(10, 8, 10, 8), radius: 12);
-                b.ToolTip = t.DisplayTitle; AutomationProperties.SetName(b, t.DisplayTitle); _pageStack.Children.Add(b);
+                var b = Plain(DockPair(spin, Dock.Left, info), () => { OpenAuthed($"/api/tasks/{t.Id}/catchup/view"); return Task.CompletedTask; }, pad: new(10, 8, 10, 8), radius: 12);
+                b.ToolTip = "Catch up on progress since last check"; AutomationProperties.SetName(b, t.DisplayTitle);
+                var openWs = Pill("↗", () => OpenTaskAsync(t.Id)); openWs.ToolTip = "Open full Workspace";
+                _pageStack.Children.Add(DockPair(openWs, Dock.Right, b));
             }
             foreach (var l in running) _pageStack.Children.Add(Plain(DockPair(Spinner(), Dock.Left, Lbl(l.Title, Fg, 13.5, true, new(8, 0, 0, 0))), () => OpenLocal(l), pad: new(10, 8, 10, 8), radius: 12));
         }
@@ -338,8 +343,11 @@ public sealed partial class MainWindow {
             _pageStack.Children.Add(Section("Ready to Review"));
             var revRows = new StackPanel { Margin = new(4) };
             foreach (var t in readyToReview) {
+                var acts = Row(0, 0, 0, 0);
+                var cu = Pill("Catch-Up ›", () => { OpenAuthed($"/api/tasks/{t.Id}/catchup/view"); return Task.CompletedTask; }); cu.Margin = new(0, 0, 6, 0);
                 var chk = Pill("✓", async () => { await ApiAsync("POST", $"/api/tasks/{t.Id}/review", new { reviewed = true }); await RefreshStateAsync(); });
-                revRows.Children.Add(DockPair(chk, Dock.Right, taskRow(t, Ago(_now, t.Updated))));
+                AddChildren(acts, cu, chk);
+                revRows.Children.Add(DockPair(acts, Dock.Right, taskRow(t, Ago(_now, t.Updated))));
             }
             _pageStack.Children.Add(CardBox(revRows));
         }
