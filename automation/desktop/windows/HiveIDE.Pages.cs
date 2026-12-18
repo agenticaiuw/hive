@@ -119,7 +119,7 @@ public sealed partial class MainWindow {
         var search = nav("Ctrl+K", IcoSearch, SearchAsync); search.ToolTip = "Search (Ctrl+K)"; AutomationProperties.SetName(search, "Search");
         if (task != null) {
             if (task.Status is "working" or "open") { var pb = Pill("Pause", () => PauseTaskAsync(task.Id)); pb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(pb); }
-            else if (task.Status is "idle" or "queued") { var rb = Primary("Resume", () => ResumeTaskAsync(task.Id)); rb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(rb); }
+            else if (task.Status is "idle" or "queued") { var rb = Pill("Resume", () => ResumeTaskAsync(task.Id), primary: true); rb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(rb); }
             var panes = Row(2, 2, 2, 2);
             AddChildren(panes, Plain("Workspace", () => { RenderWorkspace(); return Task.CompletedTask; }, () => _dashboard, radius: 14),
                 Plain("Activity", ShowActivity, () => !_dashboard, radius: 14));
