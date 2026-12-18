@@ -27,11 +27,6 @@ final class HivePhone: XCTestCase {
         NotificationCenter.default.removeObserver(obs)
         if UIApplication.shared.applicationState != .active { XCUIApplication(bundleIdentifier: Bundle.main.bundleIdentifier ?? "").activate() }
         let probe = ProcessInfo.processInfo.environment["HIVE_PROBE"] != nil
-        var opened: URL?
-        NotificationCenter.default.addObserver(forName: Tailnet.changed, object: nil, queue: .main) { _ in
-            guard let u = Tailnet.shared.loginURL, u != opened, !probe, !Runner.locked(), UIApplication.shared.applicationState == .background else { return }
-            opened = u; XCUIDevice.shared.system.open(u)
-        }
         Link.shared.calls = Runner.shared.handle
         if probe { Probe.icon() }
         while true { _ = RunLoop.main.run(mode: .default, before: .distantFuture) }
@@ -61,18 +56,17 @@ final class HivePhone: XCTestCase {
         func front() -> String? { (call("GET", "/wda/activeAppInfo")["value"] as? [String: Any])?["bundleId"] as? String }
         func note(_ s: String) { let a = XCTAttachment(string: Probe.log(s, "smoke")); a.name = s; a.lifetime = .keepAlways; add(a) }
         Dashboard.show(); Dashboard.preview(); spin(2); note("started by xcodebuild")
-        let p = Pairing.checked(["url": "ws://hive.example.ts.net/phone/device", "token": String(repeating: "t", count: 40)])
-        XCTAssertEqual(p?.dashboard.absoluteString, "http://hive.example.ts.net/")
-        XCTAssertNil(Pairing.checked(["url": "ws://hive.example.com/phone/device", "token": String(repeating: "t", count: 40)]))
-        let status = try JSONSerialization.jsonObject(with: Data(#"{"BackendState":"Running","Peer":{"nodekey:a":{"HostName":"hive","DNSName":"hive.tail1234.ts.net.","TailscaleIPs":["100.101.1.2"],"Online":true},"nodekey:b":{"HostName":"hive-app","DNSName":"hive-app.tail1234.ts.net.","Online":true},"nodekey:c":{"HostName":"hive-old","DNSName":"","TailscaleIPs":["100.101.1.3"],"Online":true},"nodekey:d":{"HostName":"hive-2","DNSName":"hive-2.tail1234.ts.net.","Online":false},"nodekey:e":{"HostName":"laptop","DNSName":"laptop.tail1234.ts.net.","Online":true}}}"#.utf8)) as? [String: Any] ?? [:]
-        XCTAssertEqual(Tailnet.hives(in: status), ["hive.tail1234.ts.net", "100.101.1.3"])
-        XCTAssertEqual(Tailnet.hiveTargets(in: status), [["hive.tail1234.ts.net", "100.101.1.2"], ["100.101.1.3"]])
-        XCTAssertEqual(Tailnet.offlineHives(in: status), ["hive-2"])
-        let noMagic = try JSONSerialization.jsonObject(with: Data(#"{"BackendState":"Running","CurrentTailnet":{"MagicDNSEnabled":false},"Peer":{"nodekey:a":{"HostName":"hive","DNSName":"hive.tail1234.ts.net.","TailscaleIPs":["100.101.1.2"],"Online":true},"nodekey:b":{"HostName":"hive-browser-1234","DNSName":"hive-browser-1234.tail1234.ts.net.","TailscaleIPs":["100.101.1.9"],"Online":true}}}"#.utf8)) as? [String: Any] ?? [:]
-        XCTAssertEqual(Tailnet.hives(in: noMagic), ["100.101.1.2"])
-        let savedHost = "hive-2.tail1234.ts.net"
-        XCTAssertEqual(Tailnet.hives(in: status, savedHost: savedHost), [savedHost])
-        XCTAssertNotNil(Pairing.checked(["url": "ws://hive.tail1234.ts.net/phone/device", "token": String(repeating: "t", count: 40)]))
+        let eid = String(repeating: "a", count: 64), tok = String(repeating: "t", count: 40)
+        XCTAssertEqual(Pairing.parseTicket("hive://\(eid)#secret123456"), Ticket(endpointId: eid, code: "secret123456"))
+        XCTAssertEqual(Pairing.parseTicket("hive://\(eid)?code=abc"), Ticket(endpointId: eid, code: "abc"))
+        XCTAssertEqual(Pairing.parseTicket("iroh://\(eid.uppercased())"), Ticket(endpointId: eid, code: ""))
+        XCTAssertNil(Pairing.parseTicket("http://127.0.0.1:8790"))
+        XCTAssertNil(Pairing.parseTicket("hive://short#code"))
+        let p = Pairing.checked(["endpoint_id": eid, "token": tok])
+        XCTAssertEqual(p?.endpointId, eid)
+        XCTAssertEqual(p?.label, "iroh:aaaaaaaa…")
+        XCTAssertNotNil(Pairing.checked(["url": "iroh://\(eid)", "token": tok]))
+        XCTAssertNil(Pairing.checked(["url": "ws://hive.example.com/phone/device", "token": tok]))
         let sid = call("GET", "/status")["sessionId"] as? String ?? ""
         XCTAssertFalse(sid.isEmpty)
         XCTAssertGreaterThan((Data(base64Encoded: call("GET", "/screenshot")["value"] as? String ?? "") ?? Data()).count, 24)

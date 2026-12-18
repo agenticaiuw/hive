@@ -57,13 +57,31 @@ fn main() {
             }
             return println!("Restored Hive backup. Restart Hive Server if running.");
         }
+        Some("join") => {
+            let Some(ticket) = args.get(1) else {
+                die("usage: hive-server join <hive://endpoint#code> [name]".into());
+            };
+            let name = args.get(2).cloned().unwrap_or_else(|| "cloud-vm".into());
+            if let Err(e) = join_worker(&state, ticket, &name) {
+                die(format!("join failed: {e}"));
+            }
+            return say("Hive VM worker configured and auto-pairing over Iroh P2P.");
+        }
+        Some("worker") => {
+            if let Err(e) = run_worker(&state) {
+                die(format!("worker failed: {e}"));
+            }
+            return;
+        }
         Some("ui") => {
-            if hive_server::setup::window(&state, &INSTALL, &|u| {
+            if let hive_server::setup::Closed::Elsewhere(ticket) = hive_server::setup::window(&state, &INSTALL, &|u| {
                 use std::io::Write;
                 println!("{u}");
                 std::io::stdout().flush().ok();
-            }) == hive_server::setup::Closed::Elsewhere
-            {
+            }) {
+                use std::io::Write;
+                println!("TICKET {ticket}");
+                std::io::stdout().flush().ok();
                 std::process::exit(3);
             }
             return;
@@ -77,8 +95,8 @@ fn main() {
             say("Hive Server is setting up this computer as your server…\n");
             match hive_server::setup::run(&state, &hive_server::setup::Terminal::new(), &INSTALL) {
                 Ok(link) => say(&format!(
-                    "\nHive Server is running.\nDashboard: {link}\nTailnet: {}",
-                    hive_server::tailnet::address(&state).unwrap_or_default()
+                    "\nHive Server is running.\nDashboard: {link}\nP2P ID: {}",
+                    hive_server::p2p::address(&state).unwrap_or_default()
                 )),
                 Err(e) => die(if cfg!(target_os = "linux") && e.starts_with("Couldn't make") {
                     format!("\n{e}. Run as root: sudo ./hive-server")
@@ -96,8 +114,8 @@ fn main() {
         &say,
     ) {
         Ok(hive) => {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            eprintln!("Hive is at {}", hive_server::tailnet::address(&state).unwrap_or_default());
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            eprintln!("Hive P2P is at {}", hive_server::p2p::address(&state).unwrap_or_default());
             hive.join().ok();
         }
         Err(e) => eprintln!("{e}"),
@@ -144,7 +162,7 @@ fn install(state: &Path) -> Result<(), String> {
         if !(ok("chown", &["-R", "hive:hive", &dir]) && ok("chmod", &["700", &dir])) {
             return Err(format!("Couldn't chown {dir}"));
         }
-        std::fs::write("/etc/systemd/system/hive-server.service", format!("[Unit]\nDescription=Hive's server\nAfter=network-online.target\n\n[Service]\nUser=hive\nEnvironment=HIVE_STATE={dir} HOME={dir}\nExecStart={} run\nRestart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n\n[Install]\nWantedBy=multi-user.target\n", exe.display())).map_err(|e| format!("Run as root: {e}"))?;
+        std::fs::write("/etc/systemd/system/hive-server.service", format!("[Unit]\nDescription=Hive's server\nAfter=network-online.target\n\n[Service]\nUser=hive\nEnvironment=HIVE_STATE={dir} HOME={dir}\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart={} run\nRestart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n\n[Install]\nWantedBy=multi-user.target\n", exe.display())).map_err(|e| format!("Run as root: {e}"))?;
         if !(ok("systemctl", &["daemon-reload"])
             && ok("systemctl", &["enable", "hive-server"])
             && ok("systemctl", &["restart", "hive-server"]))
@@ -187,4 +205,138 @@ fn install(state: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn worker_conf_path(state: &Path) -> PathBuf { state.join("worker.json") }
+
+fn save_join_ticket(state: &Path, ticket: &str, name: &str) -> Result<serde_json::Value, String> {
+    let parsed = hive_protocol::p2p::parse_ticket(ticket).ok_or("Invalid Hive pairing link (expected hive://<id>#<code>).")?;
+    if parsed.code.as_deref().unwrap_or("").len() < 12 { return Err("Pairing link is missing its pairing code (#<code>).".into()); }
+    let name = if name.trim().is_empty() { "cloud-vm" } else { name.trim() };
+    let v = serde_json::json!({ "ticket": ticket.trim(), "server": format!("iroh://{}", parsed.endpoint_id), "name": name, "id": hive_protocol::stable_id("vm") });
+    hive_protocol::write_private_atomic(&worker_conf_path(state), v.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+fn exchange_worker_pair(base: &str, state: &Path, ticket: &str, name: &str, id: &str) -> Result<String, String> {
+    let parsed = hive_protocol::p2p::parse_ticket(ticket).ok_or("Invalid pairing ticket.")?;
+    let code = parsed.code.ok_or("Pairing ticket missing code.")?;
+    let r = ureq::post(&format!("{base}/api/pair"))
+        .timeout(std::time::Duration::from_secs(15))
+        .set("content-type", "application/json")
+        .send_string(&serde_json::json!({ "code": code, "kind": "vm", "name": name }).to_string());
+    let body = match r {
+        Ok(res) => res.into_string().unwrap_or_default(),
+        Err(ureq::Error::Status(_, res)) => res.into_string().unwrap_or_default(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let tok = v["token"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| v["error"].as_str().unwrap_or("pair failed").to_string())?.to_string();
+    let saved = serde_json::json!({ "server": format!("iroh://{}", parsed.endpoint_id), "token": tok, "name": name, "id": id });
+    hive_protocol::write_private_atomic(&worker_conf_path(state), saved.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(tok)
+}
+
+fn join_worker(state: &Path, ticket: &str, name: &str) -> Result<(), String> {
+    let v = save_join_ticket(state, ticket, name)?;
+    let id = v["id"].as_str().unwrap_or("vm-1");
+    if let Ok(proxy) = hive_protocol::p2p::start_proxy(Some(state.join("worker-p2p.key")), ticket, "127.0.0.1:0") {
+        let _ = exchange_worker_pair(&format!("http://127.0.0.1:{}", proxy.port), state, ticket, name, id);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let exe = state.join("bin/hive-server");
+        if let Some(p) = exe.parent() { std::fs::create_dir_all(p).ok(); }
+        if let Ok(me) = std::env::current_exe() { if me != exe { let _ = std::fs::copy(&me, &exe); } }
+        let dir = state.to_string_lossy();
+        std::fs::write("/etc/systemd/system/hive-vm.service", format!("[Unit]\nDescription=Hive Cloud VM Worker\nAfter=network-online.target\n[Service]\nEnvironment=HIVE_STATE={dir} HOME=/root\nExecStart={} worker\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n", exe.display())).map_err(|e| format!("Run as root: {e}"))?;
+        let ok = |a: &[&str]| Command::new("systemctl").args(a).status().is_ok_and(|s| s.success());
+        if !(ok(&["daemon-reload"]) && ok(&["enable", "hive-vm"]) && ok(&["restart", "hive-vm"])) {
+            return Err("systemd couldn't start hive-vm".into());
+        }
+    }
+    Ok(())
+}
+
+fn run_worker(state: &Path) -> Result<(), String> {
+    let raw = std::fs::read(worker_conf_path(state)).map_err(|_| "Not paired yet. Run: hive-server join <hive://...#code>".to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let (server, name, id) = (v["server"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("cloud-vm").to_string(), v["id"].as_str().unwrap_or("vm-1").to_string());
+    let peer = v["ticket"].as_str().filter(|s| !s.is_empty()).unwrap_or(&server);
+    let _proxy = hive_protocol::p2p::start_proxy(Some(state.join("worker-p2p.key")), peer, "127.0.0.1:0")?;
+    let base = format!("http://127.0.0.1:{}", _proxy.port);
+    let token = if let Some(t) = v["token"].as_str().filter(|s| !s.is_empty()) {
+        t.to_string()
+    } else {
+        let ticket = v["ticket"].as_str().ok_or("Missing pairing ticket or token.")?;
+        loop {
+            match exchange_worker_pair(&base, state, ticket, &name, &id) {
+                Ok(t) => break t,
+                Err(e) => { eprintln!("Waiting to pair with Hive over Iroh ({e})…"); std::thread::sleep(std::time::Duration::from_secs(10)); }
+            }
+        }
+    };
+    let tools = vec![
+        hive_protocol::tool("shell", "Run a shell command on this cloud VM.", serde_json::json!({"command":hive_protocol::s("Command"),"timeout":hive_protocol::n("Seconds, default 120")}), &["command"]),
+        hive_protocol::tool("get_file", "Read a file from this cloud VM.", serde_json::json!({"path":hive_protocol::s("Path")}), &["path"]),
+        hive_protocol::tool("put_file", "Write a base64-encoded file to this cloud VM.", serde_json::json!({"path":hive_protocol::s("Path"),"data":hive_protocol::s("Base64 bytes")}), &["path", "data"]),
+        hive_protocol::tool("sync_repo", "Apply a packed git workspace snapshot onto this cloud VM.", serde_json::json!({"path":hive_protocol::s("Target directory"),"snapshot":{"type":"object"}}), &["path", "snapshot"]),
+    ];
+    let package = if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "aarch64") { "hive-server-linux-aarch64" } else { "hive-server-linux-x86_64" }
+    } else { "" };
+    hive_protocol::run(hive_protocol::Conf { server: base, token, id }, hive_protocol::Node { kind: "vm", name, notes: "Cloud VM worker paired peer-to-peer over Iroh.".into(), tools, package }, handle_vm_tool)
+}
+
+fn handle_vm_tool(tool: &str, a: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let st = |k: &str| a[k].as_str().unwrap_or("");
+    match tool {
+        "shell" => {
+            let c = if cfg!(windows) { let mut p = Command::new("cmd"); p.args(["/C", st("command")]); p } else { let mut p = Command::new("sh"); p.args(["-lc", st("command")]); p };
+            let (ok, out, err) = hive_protocol::run_timed_cmd(c, a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800))?;
+            let text = format!("{out}{err}");
+            let tail: String = text.chars().rev().take(20000).collect::<String>().chars().rev().collect();
+            Ok(serde_json::json!({ "text": format!("exit {}\n{tail}", if ok { 0 } else { 1 }) }))
+        }
+        "get_file" => {
+            let data = std::fs::read(st("path")).map_err(|e| format!("read {}: {e}", st("path")))?;
+            Ok(serde_json::json!({ "data": hive_protocol::b64::encode(&data), "name": Path::new(st("path")).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()) }))
+        }
+        "put_file" => {
+            let data = hive_protocol::b64::decode(st("data")).ok_or("invalid base64")?;
+            if let Some(p) = Path::new(st("path")).parent() { std::fs::create_dir_all(p).ok(); }
+            std::fs::write(st("path"), &data).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "text": format!("Wrote {} bytes.", data.len()) }))
+        }
+        "sync_repo" => hive_protocol::sync::apply(Path::new(st("path")), &a["snapshot"]),
+        _ => Err(format!("unknown vm tool {tool}")),
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    #[test]
+    fn join_validates_exchanges_ticket_and_handles_vm_tools() {
+        let dir = std::env::temp_dir().join(format!("hive-vm-join-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(save_join_ticket(&dir, "bad", "vm").is_err());
+        let peer = "a".repeat(64);
+        let tkt = format!("hive://{peer}#secretcode1234");
+        assert!(save_join_ticket(&dir, &format!("hive://{peer}"), "vm").is_err());
+        let saved = save_join_ticket(&dir, &tkt, "oracle-vm").unwrap();
+        assert_eq!(saved["server"], format!("iroh://{peer}"));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || hive_server::http::serve_listener(l, std::sync::Arc::new(|_| hive_server::http::Res::json(&serde_json::json!({"token":"tok-vm-ok"})))));
+        let tok = exchange_worker_pair(&format!("http://{addr}"), &dir, &tkt, "oracle-vm", "vm-1").unwrap();
+        assert_eq!(tok, "tok-vm-ok");
+        let after: serde_json::Value = serde_json::from_slice(&std::fs::read(worker_conf_path(&dir)).unwrap()).unwrap();
+        assert_eq!((after["token"].as_str(), after.get("ticket")), (Some("tok-vm-ok"), None));
+        let f = dir.join("hello.txt");
+        handle_vm_tool("put_file", &serde_json::json!({"path": f, "data": hive_protocol::b64::encode(b"hi vm")})).unwrap();
+        assert_eq!(handle_vm_tool("get_file", &serde_json::json!({"path": f})).unwrap()["data"], hive_protocol::b64::encode(b"hi vm"));
+        assert!(handle_vm_tool("shell", &serde_json::json!({"command": "echo hive-ok"})).unwrap()["text"].as_str().unwrap().contains("hive-ok"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

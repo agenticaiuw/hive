@@ -1,4 +1,4 @@
-//! VM helpers: screen capture, Tier 0 encrypted credentials, self-reinstall, first-run onboarding, and SQLite backup.
+//! VM helpers: screen capture, encrypted credentials vault, self-reinstall, first-run onboarding, and SQLite backup.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,12 +39,11 @@ pub fn type_card_field(label: &str, field: &str) -> Result<String, String> {
 }
 
 fn run_cmd(prog: &str, args: &[&str], dir: &Path, envs: &[(&str, &str)]) -> (bool, String) {
-    match Command::new(prog).args(args).envs(envs.iter().copied()).current_dir(dir).output() {
-        Ok(o) => (
-            o.status.success(),
-            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        ),
-        Err(e) => (false, e.to_string()),
+    let mut c = Command::new(prog);
+    c.args(args).envs(envs.iter().copied()).current_dir(dir);
+    match hive_protocol::run_timed_cmd(c, 300) {
+        Ok((ok, out, err)) => (ok, format!("{out}{err}")),
+        Err(e) => (false, e),
     }
 }
 
@@ -61,9 +60,33 @@ pub fn head_sha(repo: &Path) -> String {
     }
 }
 
+pub fn repo_behind_main(repo: &Path) -> bool {
+    let (ok_b, b) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
+    let (_, dirty) = run_cmd("git", &["status", "--porcelain"], repo, &[]);
+    if !ok_b || b.trim() != "main" || !dirty.trim().is_empty() { return false; }
+    let (ok_f, _) = run_cmd("git", &["fetch", "--quiet", "origin", "main"], repo, &[]);
+    let (ok_c, out) = run_cmd("git", &["rev-list", "--count", "HEAD..origin/main"], repo, &[]);
+    ok_f && ok_c && out.trim().parse::<u64>().unwrap_or(0) > 0
+}
+
 pub struct Reinstall {
     pub commit: String,
+    pub previous: String,
+    pub changes: Vec<String>,
     pub message: String,
+}
+
+pub fn recent_changes(repo: &Path, since: &str, limit: usize) -> Vec<String> {
+    let range = if !since.is_empty() && since != head_sha(repo) {
+        format!("{since}..HEAD")
+    } else {
+        "HEAD".into()
+    };
+    let (ok, out) = run_cmd("git", &["log", "--no-merges", "--pretty=format:%s", "-n", &limit.to_string(), &range], repo, &[]);
+    if !ok {
+        return vec![];
+    }
+    out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
 fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
@@ -109,6 +132,7 @@ fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
 }
 
 pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
+    let previous = head_sha(repo);
     let mut note = String::new();
     if pull {
         let (ok_b, b_out) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
@@ -125,17 +149,47 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
         }
     }
     let commit = head_sha(repo);
+    let changes = recent_changes(repo, &previous, 8);
+    let (mut ok, mut clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    if !ok && clip_out.contains("is not installed for the toolchain") {
+        let _ = run_cmd("rustup", &["component", "add", "clippy"], repo, &[]);
+        (ok, clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
+    }
+    if !ok {
+        return Err(format!("Clippy dead-code gate failed:\n{}", tail(&clip_out, 3000)));
+    }
     let (ok, test_out) = run_cargo(&["test", "--workspace"], repo);
     if !ok {
         return Err(format!("Tests failed:\n{}", tail(&test_out, 4000)));
     }
+    if repo.join(".github/privacy.test.mjs").exists() {
+        let (ok, p_out) = run_cmd("node", &["--test", ".github/privacy.test.mjs"], repo, &[]);
+        if !ok {
+            return Err(format!("Privacy gate failed:\n{}", tail(&p_out, 2000)));
+        }
+    }
+    let bin = repo.join("target/release/hive-server");
+    let prev_bin = repo.join("target/release/hive-server.prev");
+    if bin.exists() {
+        let _ = std::fs::copy(&bin, &prev_bin);
+    }
     let (ok, build_out) = run_cargo(&["build", "--release", "-p", "hive-server"], repo);
     if !ok {
-        return Err(format!("Build failed:\n{}", tail(&build_out, 4000)));
+        if prev_bin.exists() { let _ = std::fs::copy(&prev_bin, &bin); }
+        return Err(format!("Build failed (previous binary preserved):\n{}", tail(&build_out, 4000)));
     }
+    let summary = if changes.is_empty() {
+        String::new()
+    } else if previous != commit && !previous.is_empty() {
+        format!("\nWhat changed ({previous} → {commit}):\n- {}", changes.join("\n- "))
+    } else {
+        format!("\nLatest changes in this build ({commit}):\n- {}", changes.iter().take(5).cloned().collect::<Vec<_>>().join("\n- "))
+    };
     Ok(Reinstall {
         commit: commit.clone(),
-        message: format!("Verified workspace tests and built at {commit}{note}. Restarting Hive server."),
+        previous,
+        changes,
+        message: format!("Verified workspace tests and rebuilt Hive ({commit}){note}.{summary}\nRestarting Hive server."),
     })
 }
 
@@ -170,206 +224,6 @@ pub fn restart_server() {
     });
 }
 
-#[allow(dead_code)]
-pub fn reinstall(repo: &Path) -> Result<Reinstall, String> {
-    let res = reinstall_build(repo, false)?;
-    restart_server();
-    Ok(res)
-}
-
-pub mod cred {
-    use serde_json::{json, Value};
-    use std::io::{BufRead, Write};
-    use std::process::{Command, Stdio};
-
-    const DIR: &str = "/var/lib/hive-credentials";
-    const NAME: &str = "hive-logins";
-    fn store() -> String {
-        format!("{DIR}/store.cred")
-    }
-    fn s(v: &Value) -> &str {
-        v.as_str().unwrap_or("").trim()
-    }
-    fn is_card(v: &Value) -> bool {
-        s(&v["kind"]) == "card"
-    }
-
-    fn host(url: &str) -> String {
-        let t = url.trim().to_lowercase();
-        let h = t.split_once("://").map(|(_, r)| r).unwrap_or(&t).split(['/', '?', '#']).next().unwrap_or("");
-        h.rsplit('@').next().unwrap_or(h).split(':').next().unwrap_or("").into()
-    }
-
-    fn load() -> Result<Vec<Value>, String> {
-        if !std::path::Path::new(&store()).exists() {
-            return Ok(vec![]);
-        }
-        let o = Command::new("systemd-creds")
-            .args(["decrypt", &format!("--name={NAME}"), &store(), "-"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("couldn't open credentials: {}", String::from_utf8_lossy(&o.stderr).trim()));
-        }
-        serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())
-    }
-
-    fn save(entries: &[Value]) -> Result<(), String> {
-        std::fs::create_dir_all(DIR).and_then(|_| private(DIR, 0o700)).map_err(|e| e.to_string())?;
-        let part = format!("{}.part", store());
-        let mut c = Command::new("systemd-creds")
-            .args(["encrypt", &format!("--name={NAME}"), "-", &part])
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        c.stdin
-            .take()
-            .unwrap()
-            .write_all(serde_json::to_string(entries).unwrap().as_bytes())
-            .map_err(|e| e.to_string())?;
-        if !c.wait().is_ok_and(|st| st.success()) {
-            return Err("systemd-creds couldn't encrypt".into());
-        }
-        std::fs::rename(&part, store()).and_then(|_| private(&store(), 0o600)).map_err(|e| e.to_string())
-    }
-
-    pub fn pick(site: &str, username: &str) -> Result<Value, String> {
-        select(&load()?, site, username)
-    }
-    pub fn pick_card(label: &str, field: &str) -> Result<String, String> {
-        select_card(&load()?, label, field)
-    }
-
-    fn select(entries: &[Value], site: &str, username: &str) -> Result<Value, String> {
-        let h = host(site);
-        if h.is_empty() {
-            return Err("Give the login's site.".into());
-        }
-        let found: Vec<&Value> = entries
-            .iter()
-            .filter(|l| {
-                !is_card(l) && host(s(&l["url"])) == h && (username.is_empty() || s(&l["username"]) == username)
-            })
-            .collect();
-        match found.len() {
-            1 => Ok(found[0].clone()),
-            0 => Err(format!("No saved login for {site}")),
-            _ => Err(format!("{site} has several logins; give username.")),
-        }
-    }
-
-    fn select_card(entries: &[Value], label: &str, field: &str) -> Result<String, String> {
-        let (field, label) = (field.trim().to_ascii_lowercase(), label.trim());
-        if !matches!(field.as_str(), "number" | "exp" | "cvv" | "zip" | "cardholder") {
-            return Err("Card field must be: number, exp, cvv, zip, cardholder.".into());
-        }
-        let cards: Vec<&Value> = entries
-            .iter()
-            .filter(|e| is_card(e) && (label.is_empty() || s(&e["label"]).eq_ignore_ascii_case(label)))
-            .collect();
-        let card = match cards.len() {
-            1 => cards[0],
-            0 => return Err(format!("No saved payment card '{}'", if label.is_empty() { "(any)" } else { label })),
-            _ => return Err("Several saved cards; give label.".into()),
-        };
-        let val = s(&card[&field]);
-        if val.is_empty() {
-            Err(format!("Saved card has no {field}."))
-        } else {
-            Ok(val.into())
-        }
-    }
-
-    fn prompt_secret(prompt: &str) -> String {
-        eprint!("{prompt}");
-        let echo = |on: &str| {
-            Command::new("stty").arg(on).stdin(Stdio::inherit()).stderr(Stdio::null()).status().ok();
-        };
-        echo("-echo");
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line).ok();
-        echo("echo");
-        eprintln!();
-        line.trim_end_matches(['\r', '\n']).trim().into()
-    }
-
-    pub fn main(args: &[String]) -> Result<(), String> {
-        let arg = |i: usize| args.get(i).map(|a| a.trim()).unwrap_or("");
-        match arg(0) {
-            "list" => {
-                let entries = load()?;
-                for l in entries.iter().filter(|e| !is_card(e)) {
-                    println!("{}\t{}", host(s(&l["url"])), s(&l["username"]));
-                }
-                for c in entries.iter().filter(|e| is_card(e)) {
-                    println!("card:{}\t{} ****{}", s(&c["label"]), s(&c["brand"]), s(&c["last4"]));
-                }
-            }
-            "add" if !arg(1).is_empty() => {
-                let pw = prompt_secret(&format!("Password for {} at {}: ", arg(2), host(arg(1))));
-                if pw.is_empty() { return Err("no password given".into()); }
-                let mut e: Vec<Value> = load()?.into_iter().filter(|l| !(!is_card(l) && host(s(&l["url"])) == host(arg(1)) && s(&l["username"]) == arg(2))).collect();
-                e.push(json!({"kind":"login","title":host(arg(1)),"url":arg(1),"username":arg(2),"password":pw}));
-                save(&e)?;
-                println!("Saved login for {}.", host(arg(1)));
-            }
-            "add-card" if !arg(1).is_empty() => {
-                let (label, brand) = (arg(1), if arg(2).is_empty() { "card" } else { arg(2) });
-                let num: String = prompt_secret(&format!("Card number for {label}: ")).chars().filter(|c| c.is_ascii_digit()).collect();
-                if num.len() < 12 { return Err("card number too short".into()); }
-                let last4 = num[num.len() - 4..].to_string();
-                let (exp, cvv, zip, holder) = (prompt_secret("Expiry (MM/YY): "), prompt_secret("CVV: "), prompt_secret("Billing ZIP: "), prompt_secret("Cardholder: "));
-                let mut e: Vec<Value> = load()?.into_iter().filter(|e| !(is_card(e) && s(&e["label"]).eq_ignore_ascii_case(label))).collect();
-                e.push(json!({"kind":"card","label":label,"brand":brand,"last4":last4,"number":num,"exp":exp,"cvv":cvv,"zip":zip,"cardholder":holder}));
-                save(&e)?;
-                println!("Saved card '{label}' ({brand} ****{last4}).");
-            }
-            "remove" if !arg(1).is_empty() => {
-                let e = load()?;
-                let k: Vec<Value> = e.iter().filter(|l| !(!is_card(l) && host(s(&l["url"])) == host(arg(1)) && (arg(2).is_empty() || s(&l["username"]) == arg(2)))).cloned().collect();
-                save(&k)?;
-                println!("Removed {} login(s).", e.len() - k.len());
-            }
-            "remove-card" if !arg(1).is_empty() => {
-                let e = load()?;
-                let k: Vec<Value> = e.iter().filter(|x| !(is_card(x) && s(&x["label"]).eq_ignore_ascii_case(arg(1)))).cloned().collect();
-                save(&k)?;
-                println!("Removed {} card(s).", e.len() - k.len());
-            }
-            _ => return Err("usage: hive-cred list | add <site> [user] | remove <site> [user] | add-card <label> [brand] | remove-card <label>".into()),
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn private(path: &str, mode: u32) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-    }
-    #[cfg(not(unix))]
-    fn private(_: &str, _: u32) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn selects_only_the_requested_host_and_login() {
-            let logins = vec![
-                serde_json::json!({"url":"login.example.com","username":"a","password":"test"}),
-                serde_json::json!({"url":"login.example.com","username":"b","password":"test2"}),
-                serde_json::json!({"kind":"card","label":"personal","brand":"visa","last4":"4242","number":"4242424242424242","exp":"12/29","cvv":"123","zip":"53703","cardholder":"Owner"}),
-            ];
-            assert!(super::select(&logins, "example.com", "a").is_err());
-            assert!(super::select(&logins, "evil.login.example.com", "a").is_err());
-            assert!(super::select(&logins, "login.example.com", "").is_err());
-            assert_eq!(super::select(&logins, "https://login.example.com/", "b").unwrap()["password"], "test2");
-            assert_eq!(super::select_card(&logins, "personal", "exp").unwrap(), "12/29");
-            assert!(super::select_card(&logins, "personal", "unknown").is_err());
-        }
-    }
-}
-
 pub mod setup {
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -401,22 +255,59 @@ pub mod setup {
         normalize_engine(&std::fs::read_to_string(state.join("engine")).unwrap_or_default()).unwrap_or("codex").into()
     }
 
+    const WINDOWS_CLI_EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
+
+    fn is_cli_file(path: &Path) -> bool {
+        if cfg!(windows) {
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            if !WINDOWS_CLI_EXTENSIONS.iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+                return false;
+            }
+        }
+        path.is_file()
+    }
+
+    fn saved_cli(path: PathBuf) -> Option<PathBuf> {
+        if is_cli_file(&path) {
+            return Some(path);
+        }
+        // Older Windows setups may have saved the shell shim from a mixed CLI install.
+        if cfg!(windows) && path.is_file() {
+            return WINDOWS_CLI_EXTENSIONS.into_iter().map(|ext| path.with_extension(ext)).find(|p| is_cli_file(p));
+        }
+        None
+    }
+
+    pub fn pick_newer_cli(managed: Option<PathBuf>, system: Option<PathBuf>) -> Option<PathBuf> {
+        match (managed, system) {
+            (Some(m), Some(s)) => {
+                let mt = |p: &Path| std::fs::metadata(p).and_then(|x| x.modified()).ok();
+                if mt(&s) > mt(&m) { Some(s) } else { Some(m) }
+            }
+            (Some(m), None) => Some(m),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
+
     pub fn find_bin(state: &Path, name: &str) -> Option<PathBuf> {
         let cli = if name == "antigravity" { "agy" } else { name };
         let b = exe(&state.join("bin"), cli);
-        if b.is_file() {
-            return Some(b);
+        let managed = b.is_file().then_some(b);
+        let sys = installed(cli);
+        if let Some(p) = pick_newer_cli(managed, sys) {
+            return Some(p);
         }
         if name == engine(state) {
             if let Some(p) = std::fs::read_to_string(state.join("engine-bin"))
                 .ok()
                 .map(|s| PathBuf::from(s.trim()))
-                .filter(|p| p.is_file())
+                .and_then(saved_cli)
             {
                 return Some(p);
             }
         }
-        installed(cli)
+        None
     }
 
     pub fn engine_bin(state: &Path, name: &str) -> PathBuf {
@@ -462,9 +353,19 @@ pub mod setup {
         c
     }
 
+    fn discovered_cli(output: &str) -> Option<PathBuf> {
+        let mut paths = output.lines().map(|line| PathBuf::from(line.trim()));
+        if cfg!(windows) {
+            // `where.exe` lists shell shims alongside Windows launchers.
+            paths.find(|path| is_cli_file(path))
+        } else {
+            paths.next().filter(|path| path.is_file())
+        }
+    }
+
     fn installed(name: &str) -> Option<PathBuf> {
         let h = home();
-        let mut places = if cfg!(windows) {
+        let places = if cfg!(windows) {
             vec![h.join(format!(".local/bin/{name}.exe")), h.join(format!("AppData/Roaming/npm/{name}.cmd"))]
         } else {
             vec![
@@ -475,18 +376,43 @@ pub mod setup {
             ]
         };
         let shell = if cfg!(windows) {
-            Command::new("where").arg(name).output()
+            Command::new("where.exe").arg(name).output()
         } else {
             Command::new(std::env::var("SHELL").unwrap_or("/bin/zsh".into()))
                 .args(["-lc", &format!("command -v {name}")])
                 .output()
         };
-        if let Some(p) =
-            shell.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| PathBuf::from(l.trim())))
-        {
-            places.insert(0, p);
+        shell.ok()
+            .and_then(|output| discovered_cli(&String::from_utf8_lossy(&output.stdout)))
+            .or_else(|| places.into_iter().find(|path| is_cli_file(path)))
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn windows_cli_uses_the_batch_launcher_after_shell_shims() {
+        let state = std::env::temp_dir().join(format!("hive cli {}", crate::api::random(12)));
+        std::fs::create_dir(&state).unwrap();
+        let posix = state.join("codex");
+        let powershell = state.join("codex.ps1");
+        let launcher = state.join("codex.cmd");
+        let marker = state.join("engine-bin");
+        std::fs::write(&posix, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&powershell, "Write-Output 'PowerShell shim'\n").unwrap();
+        std::fs::write(&launcher, "@echo off\r\necho hive-cli-fixture\r\n").unwrap();
+        std::fs::write(&marker, posix.to_str().unwrap()).unwrap();
+
+        let listing = format!("{}\r\n{}\r\n{}\r\n", posix.display(), powershell.display(), launcher.display());
+        assert_eq!(discovered_cli(&listing), Some(launcher.clone()));
+        let recovered = find_bin(&state, "codex").expect("saved shell shim has a Windows launcher");
+        assert_eq!(recovered, launcher);
+        let output = no_window(&mut Command::new(recovered)).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hive-cli-fixture");
+
+        for file in [posix, powershell, launcher, marker] {
+            std::fs::remove_file(file).unwrap();
         }
-        places.into_iter().find(|p| p.is_file())
+        std::fs::remove_dir(state).unwrap();
     }
 
     fn found(name: &str) -> Option<(Option<PathBuf>, String)> {
@@ -538,26 +464,22 @@ pub mod setup {
             }
             sign_in_codex(state, ui)?;
         }
-        crate::tailnet::get(state, &download_step(ui, "Tailscale"))?;
         ui.show(json!({ "step": "starting" }));
         install(state)?;
         let mut failing = 0;
-        for _ in 0..3600 {
-            let v = crate::tailnet::status(state);
+        for _ in 0..120 {
+            let v = crate::p2p::status(state);
             if v["address"].is_string() {
                 return Ok(dashboard());
             }
-            match crate::tailnet::why(state) {
-                Some(e) if failing > 60 => return Err(e),
+            match crate::p2p::why(state) {
+                Some(e) if failing > 20 => return Err(e),
                 Some(_) => failing += 1,
                 None => failing = 0,
             }
-            if let Some(u) = v["login"].as_str() {
-                ui.show(json!({ "step": "tailscale", "url": u }));
-            }
             std::thread::sleep(Duration::from_millis(500));
         }
-        Err("Tailscale sign-in didn't finish. Open Hive Server again to carry on.".into())
+        Ok(dashboard())
     }
 
     fn download_step<'a>(ui: &'a dyn Ui, label: &str) -> impl Fn(u64, Option<u64>) + 'a {
@@ -565,121 +487,86 @@ pub mod setup {
         move |done, total| ui.show(json!({ "step": "download", "label": label, "done": done, "total": total }))
     }
 
-    pub(crate) fn get_codex(state: &Path, ui: &dyn Ui) -> Result<PathBuf, String> {
-        let (bin, arch) = (state.join("bin"), if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" });
-        let target = match std::env::consts::OS {
-            "macos" => format!("{arch}-apple-darwin.tar.gz"),
-            "windows" => format!("{arch}-pc-windows-msvc.exe"),
-            _ => format!("{arch}-unknown-linux-musl.tar.gz"),
-        };
-        let show = download_step(ui, "Codex");
-        fetch(
-            &bin,
-            "codex",
-            &format!("https://github.com/openai/codex/releases/latest/download/codex-{target}"),
-            None,
-            &show,
-        )
+    pub(crate) fn version_needs_update(current_out: &str, latest_tag: &str) -> bool {
+        let norm = |s: &str| s.split(|c: char| !c.is_ascii_digit() && c != '.').filter(|p| p.contains('.')).last().unwrap_or("").trim_matches('.').to_string();
+        let (cur, want) = (norm(current_out), norm(latest_tag));
+        !want.is_empty() && cur != want
     }
 
-    fn get_claude(state: &Path, ui: &dyn Ui) -> Result<PathBuf, String> {
+    pub(crate) fn update_managed_clis(state: &Path) {
         let bin = state.join("bin");
-        if exe(&bin, "claude").exists() {
-            return Ok(exe(&bin, "claude"));
+        let managed = |n: &str| { let p = exe(&bin, n); p.is_file() && !std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) };
+        let cur_ver = |p: &Path| Command::new(p).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let http_str = |u: &str| ureq::get(u).set("User-Agent", "hive").timeout(Duration::from_secs(20)).call().ok().and_then(|r| r.into_string().ok());
+        if managed("codex") {
+            let p = exe(&bin, "codex");
+            let tag = http_str("https://api.github.com/repos/openai/codex/releases/latest").and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["tag_name"].as_str().map(String::from)).unwrap_or_default();
+            if version_needs_update(&cur_ver(&p), &tag) { let _ = fetch_codex(&bin, true, &|_, _| {}); }
         }
-        let base = "https://downloads.claude.ai/claude-code-releases";
-        let get = |u: &str| {
-            ureq::get(u)
-                .timeout(Duration::from_secs(60))
-                .call()
-                .map_err(|e| e.to_string())?
-                .into_string()
-                .map_err(|e| e.to_string())
-        };
-        let ver = get(&format!("{base}/latest"))?.trim().to_string();
-        let man: Value =
-            serde_json::from_str(&get(&format!("{base}/{ver}/manifest.json"))?).map_err(|e| e.to_string())?;
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-        let plat = match std::env::consts::OS {
-            "macos" => format!("darwin-{arch}"),
-            "windows" => format!("win32-{arch}"),
-            _ => format!("linux-{arch}"),
-        };
-        let (sum, name) = (
-            man["platforms"][&plat]["checksum"].as_str().unwrap_or(""),
-            man["platforms"][&plat]["binary"].as_str().unwrap_or("claude"),
-        );
-        if sum.len() != 64 {
-            return Err(format!("no Claude Code build for {plat}"));
+        if managed("claude") {
+            let p = exe(&bin, "claude");
+            if let Some(ver) = http_str("https://downloads.claude.ai/claude-code-releases/latest") {
+                if version_needs_update(&cur_ver(&p), ver.trim()) { let _ = fetch_claude(&bin, true, &|_, _| {}); }
+            }
         }
-        fetch(&bin, "claude", &format!("{base}/{ver}/{plat}/{name}"), Some(sum), &download_step(ui, "Claude Code"))
     }
 
-    pub fn fetch(
-        bin: &Path,
-        name: &str,
-        url: &str,
-        sha256: Option<&str>,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<PathBuf, String> {
+    fn fetch_codex(bin: &Path, replace: bool, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+        let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+        let target = match std::env::consts::OS { "macos" => format!("{arch}-apple-darwin.tar.gz"), "windows" => format!("{arch}-pc-windows-msvc.exe"), _ => format!("{arch}-unknown-linux-musl.tar.gz") };
+        fetch_opt(bin, "codex", &format!("https://github.com/openai/codex/releases/latest/download/codex-{target}"), None, replace, progress)
+    }
+
+    fn fetch_claude(bin: &Path, replace: bool, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+        if !replace && exe(bin, "claude").exists() { return Ok(exe(bin, "claude")); }
+        let base = "https://downloads.claude.ai/claude-code-releases";
+        let get = |u: &str| ureq::get(u).timeout(Duration::from_secs(60)).call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string());
+        let ver = get(&format!("{base}/latest"))?.trim().to_string();
+        let man: Value = serde_json::from_str(&get(&format!("{base}/{ver}/manifest.json"))?).map_err(|e| e.to_string())?;
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let plat = match std::env::consts::OS { "macos" => format!("darwin-{arch}"), "windows" => format!("win32-{arch}"), _ => format!("linux-{arch}") };
+        let (sum, name) = (man["platforms"][&plat]["checksum"].as_str().unwrap_or(""), man["platforms"][&plat]["binary"].as_str().unwrap_or("claude"));
+        if sum.len() != 64 { return Err(format!("no Claude Code build for {plat}")); }
+        fetch_opt(bin, "claude", &format!("{base}/{ver}/{plat}/{name}"), Some(sum), replace, progress)
+    }
+
+    pub(crate) fn get_codex(state: &Path, ui: &dyn Ui) -> Result<PathBuf, String> { fetch_codex(&state.join("bin"), false, &download_step(ui, "Codex")) }
+    fn get_claude(state: &Path, ui: &dyn Ui) -> Result<PathBuf, String> { fetch_claude(&state.join("bin"), false, &download_step(ui, "Claude Code")) }
+
+    pub fn fetch(bin: &Path, name: &str, url: &str, sha256: Option<&str>, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+        fetch_opt(bin, name, url, sha256, false, progress)
+    }
+
+    fn fetch_opt(bin: &Path, name: &str, url: &str, sha256: Option<&str>, replace: bool, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
         use sha2::Digest;
         let exe = exe(bin, name);
-        if exe.exists() {
-            return Ok(exe);
-        }
+        if !replace && exe.exists() { return Ok(exe); }
         let part = bin.join(format!("{name}.part"));
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(30))
-            .timeout_read(Duration::from_secs(60))
-            .build();
-        let r = agent.get(url).call().map_err(|e| format!("Couldn't download {name}: {e}"))?;
+        let r = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(60)).build().get(url).call().map_err(|e| format!("Couldn't download {name}: {e}"))?;
         let size = r.header("content-length").and_then(|n| n.parse::<u64>().ok());
-        let (mut file, mut from, mut buf, mut done, mut hash, mut shown) = (
-            std::fs::File::create(&part).map_err(|e| e.to_string())?,
-            r.into_reader(),
-            vec![0u8; 1 << 16],
-            0u64,
-            sha2::Sha256::new(),
-            u64::MAX,
-        );
+        let (mut file, mut from, mut buf, mut done, mut hash, mut shown) = (std::fs::File::create(&part).map_err(|e| e.to_string())?, r.into_reader(), vec![0u8; 1 << 16], 0u64, sha2::Sha256::new(), u64::MAX);
         loop {
             let n = from.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             hash.update(&buf[..n]);
             done += n as u64;
-            if done >> 20 != shown {
-                shown = done >> 20;
-                progress(done, size);
-            }
+            if done >> 20 != shown { shown = done >> 20; progress(done, size); }
         }
         let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if sha256.is_some_and(|w| w != got) {
-            std::fs::remove_file(&part).ok();
-            return Err("checksum mismatch".into());
-        }
+        if sha256.is_some_and(|w| w != got) { std::fs::remove_file(&part).ok(); return Err("checksum mismatch".into()); }
+        let staged = bin.join(format!("{name}.new"));
         if url.ends_with("gz") {
             let unpack = bin.join(format!("{name}.unpack"));
             std::fs::create_dir_all(&unpack).ok();
             Command::new("tar").arg("-xzf").arg(&part).arg("-C").arg(&unpack).status().map_err(|e| e.to_string())?;
-            let inner = std::fs::read_dir(&unpack)
-                .ok()
-                .and_then(|mut d| d.next())
-                .and_then(|e| e.ok())
-                .ok_or("empty archive")?;
-            std::fs::rename(inner.path(), &exe).map_err(|e| e.to_string())?;
+            let inner = std::fs::read_dir(&unpack).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).ok_or("empty archive")?;
+            std::fs::rename(inner.path(), &staged).map_err(|e| e.to_string())?;
             std::fs::remove_dir_all(&unpack).ok();
             std::fs::remove_file(&part).ok();
-        } else {
-            std::fs::rename(&part, &exe).map_err(|e| e.to_string())?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).ok();
-        }
+        } else { std::fs::rename(&part, &staged).map_err(|e| e.to_string())?; }
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).ok(); }
+        std::fs::rename(&staged, &exe).map_err(|e| e.to_string())?;
         Ok(exe)
     }
 
@@ -804,7 +691,7 @@ pub mod setup {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         if probe_account(state, id).1 {
             Ok(())
         } else {
@@ -812,97 +699,46 @@ pub mod setup {
         }
     }
 
-    pub struct Terminal {
-        pasted: Mutex<Option<mpsc::Receiver<String>>>,
-        last: Mutex<String>,
-    }
-    impl Terminal {
-        pub fn new() -> Terminal {
-            Terminal { pasted: Mutex::new(None), last: Mutex::new(String::new()) }
-        }
-    }
+    pub struct Terminal { pasted: Mutex<Option<mpsc::Receiver<String>>>, last: Mutex<String> }
+    impl Default for Terminal { fn default() -> Self { Self::new() } }
+    impl Terminal { pub fn new() -> Terminal { Terminal { pasted: Mutex::new(None), last: Mutex::new(String::new()) } } }
     impl Ui for Terminal {
         fn show(&self, v: Value) {
             let mut last = self.last.lock().unwrap();
             let line = match (v["step"].as_str().unwrap_or(""), v["engine"].as_str()) {
-                ("download", _) => format!(
-                    "Downloading {} ({} MB)…",
-                    v["label"].as_str().unwrap_or(""),
-                    v["done"].as_u64().unwrap_or(0) >> 20
-                ),
-                ("signin", Some("codex")) if v["code"].is_string() => format!(
-                    "Sign in to ChatGPT: {} (code {})",
-                    v["url"].as_str().unwrap_or(""),
-                    v["code"].as_str().unwrap_or("")
-                ),
-                ("signin", Some("claude")) if v["url"].is_string() => {
-                    format!("Sign in to Claude: {}", v["url"].as_str().unwrap_or(""))
-                }
+                ("download", _) => format!("Downloading {} ({} MB)…", v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) >> 20),
+                ("signin", Some("codex")) if v["code"].is_string() => format!("Sign in to ChatGPT: {} (code {})", v["url"].as_str().unwrap_or(""), v["code"].as_str().unwrap_or("")),
+                ("signin", Some("claude")) if v["url"].is_string() => format!("Sign in to Claude: {}", v["url"].as_str().unwrap_or("")),
                 ("starting", _) => "Signed in. Starting Hive Server…".into(),
-                ("tailscale", _) => format!("Sign in to Tailscale: {}", v["url"].as_str().unwrap_or("")),
                 _ => return,
             };
-            if *last != line {
-                eprintln!("{line}");
-                *last = line;
-            }
+            if *last != line { eprintln!("{line}"); *last = line; }
         }
         fn engine(&self, _: &Value) -> String {
-            if let Ok(e) = std::env::var("HIVE_ENGINE") {
-                return if e == "claude" { e } else { "codex".into() };
-            }
+            if let Ok(e) = std::env::var("HIVE_ENGINE") { return if e == "claude" { e } else { "codex".into() }; }
             eprint!("Which AI? (1=Codex, 2=Claude): ");
-            let mut l = String::new();
-            let _ = std::io::stdin().read_line(&mut l);
-            if l.trim() == "2" {
-                "claude".into()
-            } else {
-                "codex".into()
-            }
+            let mut l = String::new(); let _ = std::io::stdin().read_line(&mut l);
+            if l.trim() == "2" { "claude".into() } else { "codex".into() }
         }
         fn pasted(&self) -> Option<String> {
-            self.pasted
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| {
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        for l in std::io::stdin().lock().lines().map_while(Result::ok) {
-                            if !l.trim().is_empty() {
-                                tx.send(l).ok();
-                            }
-                        }
-                    });
-                    rx
-                })
-                .try_recv()
-                .ok()
+            self.pasted.lock().unwrap().get_or_insert_with(|| {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || { for l in std::io::stdin().lock().lines().map_while(Result::ok) { if !l.trim().is_empty() { tx.send(l).ok(); } } });
+                rx
+            }).try_recv().ok()
         }
     }
-
     const PAGE: &str = include_str!("../../product-design/web/setup.html");
-    pub struct Window {
-        step: Mutex<Value>,
-        engine: (Mutex<Option<String>>, Condvar),
-        pasted: Mutex<Option<String>>,
-        token: String,
-        polled: Mutex<Instant>,
-    }
+    pub struct Window { step: Mutex<Value>, engine: (Mutex<Option<String>>, Condvar), pasted: Mutex<Option<String>>, token: String, polled: Mutex<Instant> }
     impl Ui for Window {
-        fn show(&self, v: Value) {
-            *self.step.lock().unwrap() = v;
-        }
+        fn show(&self, v: Value) { *self.step.lock().unwrap() = v; }
         fn engine(&self, found: &Value) -> String {
             self.show(json!({ "step": "choose", "found": found, "joinable": joinable() }));
             let mut g = self.engine.0.lock().unwrap();
-            while g.is_none() {
-                g = self.engine.1.wait(g).unwrap();
-            }
+            while g.is_none() { g = self.engine.1.wait(g).unwrap(); }
             g.take().unwrap()
         }
-        fn pasted(&self) -> Option<String> {
-            self.pasted.lock().unwrap().take()
-        }
+        fn pasted(&self) -> Option<String> { self.pasted.lock().unwrap().take() }
     }
 
     fn joinable() -> bool {
@@ -911,7 +747,7 @@ pub mod setup {
     #[derive(Debug, PartialEq)]
     pub enum Closed {
         Done,
-        Elsewhere,
+        Elsewhere(String),
     }
 
     pub fn window(
@@ -932,7 +768,7 @@ pub mod setup {
             move || {
                 let done = if ready(&state) { Ok(dashboard()) } else { run(&state, &*ui, install) };
                 ui.show(match done {
-                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::tailnet::address(&state), "app": joinable() }),
+                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::p2p::pair_ticket(&state, false).ok().and_then(|v| v["ticket"].as_str().map(String::from)).or_else(|| crate::p2p::address(&state)), "app": joinable() }),
                     Err(e) => json!({ "step": "error", "message": e }),
                 });
             }
@@ -985,7 +821,8 @@ pub mod setup {
                         Res::json(&json!({ "ok": true }))
                     }
                     ("POST", "/elsewhere") if joinable() && ui.step.lock().unwrap()["step"] == "choose" => {
-                        quit_tx.send(Closed::Elsewhere).ok();
+                        let ticket = req.json()["ticket"].as_str().unwrap_or("").trim().to_string();
+                        quit_tx.send(Closed::Elsewhere(ticket)).ok();
                         Res::json(&json!({ "ok": true }))
                     }
                     _ => Res::err(404, "not here"),
@@ -995,7 +832,7 @@ pub mod setup {
         std::thread::spawn(move || crate::http::serve(&format!("127.0.0.1:{port}"), handler).ok());
         opened(&format!("http://127.0.0.1:{port}/#{}", ui.token));
         while let Ok(why) = quit_rx.recv() {
-            if why == Closed::Elsewhere {
+            if matches!(why, Closed::Elsewhere(_)) {
                 return why;
             }
             let closed = Instant::now();
@@ -1012,7 +849,7 @@ pub mod setup {
         engine_bin(state, &e).exists()
             && (if e == "claude" { claude_signed_in(state) } else { codex_signed_in(state) })
             && state.join("engine").exists()
-            && crate::tailnet::address(state).is_some()
+            && crate::p2p::address(state).is_some()
     }
 
     pub fn dashboard() -> String {
@@ -1025,83 +862,108 @@ pub mod setup {
         info: Arc<Mutex<Value>>,
         stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
     }
-    fn cache() -> &'static Mutex<std::collections::HashMap<String, (bool, String, Instant)>> {
-        static C: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (bool, String, Instant)>>> =
-            std::sync::OnceLock::new();
+    #[derive(Clone)]
+    struct ProbeEntry { installed: bool, ok: bool, detail: String, at: Instant, refreshing: bool }
+    type ProbeCache = Mutex<std::collections::HashMap<(PathBuf, String), ProbeEntry>>;
+    const PROBE_TTL: Duration = Duration::from_secs(60);
+
+    fn cache() -> &'static ProbeCache {
+        static C: std::sync::OnceLock<ProbeCache> = std::sync::OnceLock::new();
         C.get_or_init(|| Mutex::new(Default::default()))
     }
     fn logins() -> &'static Mutex<std::collections::HashMap<String, PendingLogin>> {
-        static L: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingLogin>>> =
-            std::sync::OnceLock::new();
+        static L: std::sync::OnceLock<Mutex<std::collections::HashMap<String, PendingLogin>>> = std::sync::OnceLock::new();
         L.get_or_init(|| Mutex::new(Default::default()))
     }
-
     pub fn label(id: &str) -> &'static str {
-        match id {
-            "claude" => "Claude Code",
-            "antigravity" => "Antigravity",
-            _ => "Codex",
+        match id { "claude" => "Claude Code", "antigravity" => "Antigravity", _ => "Codex" }
+    }
+
+    fn probe_account_sync(state: &Path, id: &str) -> (bool, bool, String) {
+        static PROBE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _seq = PROBE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache().lock().unwrap().get(&(state.to_path_buf(), id.into())).cloned() {
+            if e.ok && e.at.elapsed() < PROBE_TTL { return (e.installed, e.ok, e.detail); }
         }
+        let res = if let Some(bin) = find_bin(state, id) {
+            let (ok, det) = match id {
+                "codex" => { let s = codex_signed_in(state); (s, if s { "Signed in on server".into() } else { "Not signed in".into() }) }
+                "claude" => {
+                    let o = no_window(Command::new(&bin).args(["auth", "status", "--json"]).envs(engine_env(state, "claude"))).stdin(Stdio::null()).output().ok();
+                    let v = o.as_ref().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+                    if v.as_ref().is_some_and(|v| v["loggedIn"] == true) {
+                        (true, format!("Signed in on server ({})", v.as_ref().and_then(|v| v["subscriptionType"].as_str()).unwrap_or("active")))
+                    } else { (false, "Not signed in".into()) }
+                }
+                "antigravity" => {
+                    let mut ok = false;
+                    #[cfg(test)]
+                    let skip_probe = !bin.starts_with(state);
+                    #[cfg(not(test))]
+                    let skip_probe = false;
+                    if !skip_probe {
+                        for attempt in 0..2 {
+                            let o = no_window(Command::new(&bin).arg("usage").env("BROWSER", "/usr/bin/false")).stdin(Stdio::null()).output().ok();
+                            let t = o.as_ref().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_ascii_lowercase()).unwrap_or_default();
+                            let auth_err = t.contains("please sign in") || t.contains("authentication required") || t.contains("not signed in") || t.contains("unauthenticated");
+                            if o.as_ref().is_some_and(|o| o.status.success()) && !auth_err { ok = true; break; }
+                            if auth_err || attempt == 1 { break; }
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }
+                    }
+                    (ok, if ok { "Signed in on server".into() } else { "Not signed in".into() })
+                }
+                _ => (false, "Unknown provider".into()),
+            };
+            (true, ok, det)
+        } else {
+            (false, false, "Not installed on server".into())
+        };
+        cache().lock().unwrap().insert((state.to_path_buf(), id.into()), ProbeEntry { installed: res.0, ok: res.1, detail: res.2.clone(), at: Instant::now(), refreshing: false });
+        res
     }
 
     pub fn probe_account(state: &Path, id: &str) -> (bool, bool, String) {
-        let Some(bin) = find_bin(state, id) else { return (false, false, "Not installed on server".into()) };
-        if let Some((ok, det, at)) = cache().lock().unwrap().get(id).cloned() {
-            if at.elapsed() < Duration::from_secs(12) {
-                return (true, ok, det);
-            }
+        if let Some(e) = cache().lock().unwrap().get(&(state.to_path_buf(), id.into())).cloned() {
+            let ttl = if e.ok { PROBE_TTL } else { Duration::from_secs(3) };
+            if e.at.elapsed() < ttl { return (e.installed, e.ok, e.detail); }
         }
-        let (ok, det) = match id {
-            "codex" => {
-                let s = codex_signed_in(state);
-                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
-            }
-            "claude" => {
-                let o =
-                    no_window(Command::new(&bin).args(["auth", "status", "--json"]).envs(engine_env(state, "claude")))
-                        .stdin(Stdio::null())
-                        .output()
-                        .ok();
-                let v = o.as_ref().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-                if v.as_ref().is_some_and(|v| v["loggedIn"] == true) {
-                    (
-                        true,
-                        format!(
-                            "Signed in on server ({})",
-                            v.as_ref().and_then(|v| v["subscriptionType"].as_str()).unwrap_or("active")
-                        ),
-                    )
-                } else {
-                    (false, "Not signed in".into())
-                }
-            }
-            "antigravity" => {
-                let o = no_window(Command::new(&bin).arg("usage")).stdin(Stdio::null()).output().ok();
-                let s = o.as_ref().is_some_and(|o| {
-                    let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-                        .to_ascii_lowercase();
-                    o.status.success() && !t.contains("please sign in") && !t.contains("authentication required")
-                });
-                (s, if s { "Signed in on server".into() } else { "Not signed in".into() })
-            }
-            _ => (false, "Unknown provider".into()),
+        probe_account_sync(state, id)
+    }
+
+    fn probe_account_swr(state: &Path, id: &str) -> (bool, bool, String) {
+        let cached = {
+            let mut g = cache().lock().unwrap();
+            g.get_mut(&(state.to_path_buf(), id.into())).map(|e| {
+                let spawn = e.at.elapsed() >= PROBE_TTL && !e.refreshing;
+                if spawn { e.refreshing = true; }
+                (e.installed, e.ok, e.detail.clone(), spawn)
+            })
         };
-        cache().lock().unwrap().insert(id.into(), (ok, det.clone(), Instant::now()));
-        (true, ok, det)
+        if let Some((inst, ok, det, spawn)) = cached {
+            if spawn {
+                let (st_c, id_c) = (state.to_path_buf(), id.to_string());
+                std::thread::spawn(move || { let _ = probe_account_sync(&st_c, &id_c); });
+            }
+            return (inst, ok, det);
+        }
+        probe_account_sync(state, id)
     }
 
     pub fn accounts_status(state: &Path) -> Value {
         let def = engine(state);
-        let accounts: Vec<Value> = ["codex", "claude", "antigravity"].iter().map(|id| {
-            let (installed, signed_in, detail) = probe_account(state, id);
-            let (default_model, default_effort) = crate::hive::provider_default(id).unwrap_or(("", ""));
-            let login = logins().lock().unwrap().get(*id).map(|s| s.info.lock().unwrap().clone())
-                .filter(|l| !(signed_in && l["state"] == "pending"));
-            json!({
-                "id": id, "label": label(id), "installed": installed, "signed_in": signed_in,
-                "default": def == *id, "default_model": default_model, "default_effort": default_effort,
-                "detail": detail, "login": login,
-            })
+        let probed: Vec<(&str, (bool, bool, String))> = std::thread::scope(|sc| {
+            ["codex", "claude", "antigravity"].into_iter()
+                .map(|id| (id, sc.spawn(move || probe_account_swr(state, id))))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(id, j)| (id, j.join().unwrap_or((false, false, "Probe failed".into()))))
+                .collect()
+        });
+        let accounts: Vec<Value> = probed.into_iter().map(|(id, (installed, signed_in, detail))| {
+            let (dm, de) = crate::hive::provider_default(id).unwrap_or(("", ""));
+            let login = logins().lock().unwrap().get(id).map(|s| s.info.lock().unwrap().clone()).filter(|l| !(signed_in && l["state"] == "pending"));
+            json!({"id": id, "label": label(id), "installed": installed, "signed_in": signed_in, "default": def == id, "default_model": dm, "default_effort": de, "detail": detail, "login": login})
         }).collect();
         json!({"default": def, "accounts": accounts})
     }
@@ -1129,7 +991,7 @@ pub mod setup {
     pub fn start_account_login(state: &Path, raw: &str) -> Result<Value, String> {
         let id = normalize_engine(raw).ok_or_else(|| format!("Unknown provider '{raw}'"))?;
         let bin = find_bin(state, id).ok_or_else(|| format!("{} is not installed on this Hive Server.", label(id)))?;
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         if probe_account(state, id).1 {
             return Ok(accounts_status(state));
         }
@@ -1156,7 +1018,7 @@ pub mod setup {
             }
             let _ = child.wait();
             in_c.lock().unwrap().take();
-            cache().lock().unwrap().remove(&id_c);
+            cache().lock().unwrap().remove(&(st_c.clone(), id_c.clone()));
             let ok = probe_account(&st_c, &id_c).1;
             let mut g = info_c.lock().unwrap();
             g["state"] = json!(if ok { "signed_in" } else { "failed" });
@@ -1193,17 +1055,17 @@ pub mod setup {
             return Err("Sign-in session ended; click Sign in again.".into());
         }
         std::thread::sleep(Duration::from_secs(2));
-        cache().lock().unwrap().remove(id);
+        cache().lock().unwrap().remove(&(state.to_path_buf(), id.into()));
         Ok(accounts_status(state))
     }
 }
 
 pub mod migrate {
-    use crate::db::{now, Db};
+    use crate::db::Db;
     use std::path::Path;
 
     pub fn export(db: &Db) -> Result<Vec<u8>, String> {
-        let snap = std::env::temp_dir().join(format!("hive-snap-{}-{}.db", std::process::id(), now()));
+        let snap = std::env::temp_dir().join(format!("hive-snap-{}.db", crate::hive::runner::unique_tag()));
         std::fs::remove_file(&snap).ok();
         db.vacuum_into(&snap)?;
         let bytes = std::fs::read(&snap).map_err(|e| format!("Couldn't read DB snapshot: {e}"));
@@ -1231,7 +1093,12 @@ pub mod migrate {
             return Err(format!("No Hive database in {}.", state.display()));
         }
         let bytes = export(&Db::open(&db_path.to_string_lossy()))?;
-        crate::private(dest, &bytes);
+        let target = if dest.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+            std::path::Path::new(".").join(dest)
+        } else {
+            dest.to_path_buf()
+        };
+        hive_protocol::write_private_atomic(&target, &bytes).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1253,6 +1120,14 @@ pub mod migrate {
             restore(&dir, &bytes).unwrap();
             let restored = Db::open(&dir.join("hive.db").to_string_lossy());
             assert_eq!(restored.get("select text from rules", &[]).unwrap()["text"], "Stay lean");
+            let (old_bin, new_bin) = (dir.join("old-codex"), dir.join("new-codex"));
+            std::fs::write(&old_bin, b"old").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&new_bin, b"new").unwrap();
+            assert_eq!(crate::setup::pick_newer_cli(Some(old_bin.clone()), Some(new_bin.clone())), Some(new_bin));
+            assert_eq!(crate::setup::pick_newer_cli(Some(old_bin.clone()), None), Some(old_bin));
+            assert!(crate::setup::version_needs_update("codex-cli 0.177.3\n", "rust-v0.177.4"));
+            assert!(!crate::setup::version_needs_update("codex-cli 0.177.4\n", "rust-v0.177.4"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

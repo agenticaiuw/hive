@@ -5,10 +5,13 @@
   "description": "This browser as a Hive device: Hive's agents can use it, the owner's site rules apply on every page, and any page can ask Hive.",
   "minimum_chrome_version": "135",
   "icons": { "16": "icon.png", "32": "icon.png", "48": "icon.png", "128": "icon.png" },
-  "permissions": ["alarms", "offscreen", "scripting", "storage", "tabs", "userScripts", "webNavigation"],
+  "permissions": ["alarms", "contextMenus", "offscreen", "scripting", "storage", "tabs", "userScripts", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
   "background": { "service_worker": "worker.js", "scripts": ["worker.js"], "type": "module" },
   "action": { "default_title": "Hive", "default_popup": "popup.html" },
-  "commands": { "_execute_action": { "suggested_key": { "default": "Alt+Shift+H", "mac": "MacCtrl+Shift+H" }, "description": "Ask Hive" } }
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+Shift+H", "mac": "MacCtrl+Shift+H" }, "description": "Ask Hive" },
+    "save-to-ideas": { "suggested_key": { "default": "Alt+Shift+S", "mac": "MacCtrl+Shift+S" }, "description": "Save to Hive Ideas" }
+  }
 }

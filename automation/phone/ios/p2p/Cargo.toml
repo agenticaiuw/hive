@@ -1,0 +1,18 @@
+[package]
+name = "hive-p2p-ios"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "hive_p2p"
+crate-type = ["staticlib"]
+
+[dependencies]
+hive-protocol = { path = "../../../../cloud", features = ["p2p"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
