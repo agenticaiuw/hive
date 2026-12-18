@@ -293,7 +293,7 @@ public sealed partial class MainWindow {
             var pend = items.Where(x => Str(x, "status") == "pending").ToList();
             var appl = items.Where(x => Str(x, "status") == "applied" && Str(x, "external_id").Length > 0).ToList();
             if (runningLp || pend.Count > 0 || (appl.Count > 0 && _now - Num(planObj, "applied_at") < 86_400_000)) {
-                _pageStack.Children.Add(Section("Life Planner"));
+                _pageStack.Children.Add(Section("Life Coach"));
                 var box = new StackPanel { Margin = new(14, 10, 14, 10) };
                 if (runningLp) box.Children.Add(Lbl("Preparing tomorrow & upcoming focus…", Muted, 13));
                 else if (pend.Count > 0) {
@@ -633,7 +633,7 @@ public sealed partial class MainWindow {
                 kbBody.Children.Clear();
                 if (_dataTab is "all" or "life_os" or "planner") {
                     var (title, btnLbl, path) = _dataTab switch {
-                        "planner" => ("Life Planner", "Open interactive Life Planner", "/api/life/view?tab=plan"),
+                        "planner" => ("Life Coach", "Open interactive Life Coach", "/api/life/view?tab=plan"),
                         "life_os" => ("Life OS", "Open interactive Life OS", "/api/life/view"),
                         _ => ("Knowledge Base", "Open interactive Knowledge Base", "/api/knowledge/view"),
                     };
@@ -757,7 +757,7 @@ public sealed partial class MainWindow {
             AddChildren(voiceCard, Listing("NVIDIA Parakeet voice", voiceDesc, voiceChip), Hair(),
                 new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(runBtns, Dock.Right), Lbl("Run on", Fg, 13.5) } });
             _pageStack.Children.Add(CardBox(voiceCard));
-            _pageStack.Children.Add(Section("Life Planner"));
+            _pageStack.Children.Add(Section("Life Coach"));
             var lpMode = Str(_lifePlanner, "mode") is { Length: > 0 } lm ? lm : "propose";
             var lpBtns = Row(0, 0, 0, 0);
             foreach (var (val, lbl) in new[] { ("off", "Off"), ("propose", "Propose"), ("auto", "Auto-sync") }) {
@@ -765,7 +765,7 @@ public sealed partial class MainWindow {
                 var lb = Plain(Lbl(lbl, on ? Honey : Muted, 12.5, on), async () => { await ApiAsync("POST", "/api/life/action", new { kind = "planner_config", mode = val }); await RefreshStateAsync(); }, () => on, new(10, 5, 10, 5), 14);
                 lb.Margin = new(4, 0, 0, 0); lpBtns.Children.Add(lb);
             }
-            var openLp = Pill("Open Planner ›", () => { OpenAuthed("/api/life/view?tab=plan"); return Task.CompletedTask; }); openLp.Margin = new(8, 0, 0, 0); lpBtns.Children.Add(openLp);
+            var openLp = Pill("Open Coach ›", () => { OpenAuthed("/api/life/view?tab=plan"); return Task.CompletedTask; }); openLp.Margin = new(8, 0, 0, 0); lpBtns.Children.Add(openLp);
             _pageStack.Children.Add(CardBox(new StackPanel { Children = { new DockPanel { Margin = new(14, 10, 14, 10), Children = { Docked(lpBtns, Dock.Right), Lbl("Apple Calendar & Reminders", Fg, 13.5) } } } }));
             if (_harnesses.Count > 0) {
                 var connect = Pill("Connect all", ConnectAllHarnessesAsync); connect.Margin = new(0, 8, 0, 0);

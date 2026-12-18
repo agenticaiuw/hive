@@ -26,6 +26,7 @@ create table if not exists files(id integer primary key, name text, size integer
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
 create index if not exists log_task_who on log(task_id, who, id);
+create index if not exists log_who_id on log(who, id desc);
 create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
 create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
@@ -52,7 +53,12 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-pub struct Db(Mutex<Connection>, AtomicU64);
+pub struct Db {
+    write: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    rr: AtomicU64,
+    tokens_rev: AtomicU64,
+}
 
 fn to_sql(v: &Value) -> Sql {
     match v {
@@ -148,7 +154,17 @@ impl Db {
         if needs_fts_mig {
             c.execute_batch("drop table if exists memory_fts; drop table if exists objects_fts; create virtual table memory_fts using fts5(tier unindexed, ref_id unindexed, key_or_host, body, tokenize='porter unicode61'); create virtual table objects_fts using fts5(kind unindexed, ref_id unindexed, scope, title, body, tokenize='porter unicode61');").ok();
         }
-        let db = Db(Mutex::new(c), AtomicU64::new(0));
+        let mut readers = Vec::new();
+        if path != ":memory:" && !path.is_empty() {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            for _ in 0..4 {
+                if let Ok(rc) = Connection::open_with_flags(path, flags) {
+                    rc.execute_batch("pragma busy_timeout=5000; pragma query_only=on; pragma temp_store=memory;").ok();
+                    readers.push(Mutex::new(rc));
+                }
+            }
+        }
+        let db = Db { write: Mutex::new(c), readers, rr: AtomicU64::new(0), tokens_rev: AtomicU64::new(0) };
         crate::memory::sync_fts(&db);
         if needs_fts_mig {
             for r in db.all("select id, kind, scope, title, data_json from objects where status not in ('deleted','archived')", &[]) {
@@ -193,12 +209,18 @@ impl Db {
     }
 
     pub fn tokens_rev(&self) -> u64 {
-        self.1.load(Ordering::Acquire)
+        self.tokens_rev.load(Ordering::Acquire)
     }
 
     pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {
-        let c = self.0.lock().unwrap();
-        let Ok(mut st) = c.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return vec![] };
+        let is_read = sql.trim_start().len() >= 6 && sql.trim_start()[..6].eq_ignore_ascii_case("select");
+        let guard = if is_read && !self.readers.is_empty() {
+            let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % self.readers.len();
+            self.readers[idx].lock().unwrap()
+        } else {
+            self.write.lock().unwrap()
+        };
+        let Ok(mut st) = guard.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return vec![] };
         let names: Vec<String> = st.column_names().map(String::from).collect();
         let out = match st.query_map(params_from_iter(args.iter().map(to_sql)), |r| {
             let mut m = Map::new();
@@ -221,12 +243,12 @@ impl Db {
     }
 
     pub fn run(&self, sql: &str, args: &[Value]) -> i64 {
-        let c = self.0.lock().unwrap();
+        let c = self.write.lock().unwrap();
         let Ok(mut st) = c.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return 0 };
         match st.execute(params_from_iter(args.iter().map(to_sql))) {
             Ok(_) => {
                 if sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"tokens")) {
-                    self.1.fetch_add(1, Ordering::Release);
+                    self.tokens_rev.fetch_add(1, Ordering::Release);
                 }
                 c.last_insert_rowid()
             }
@@ -238,7 +260,7 @@ impl Db {
     }
 
     pub fn vacuum_into(&self, path: &std::path::Path) -> Result<(), String> {
-        self.0
+        self.write
             .lock()
             .unwrap()
             .execute_batch(&format!("VACUUM INTO '{}'", path.to_string_lossy().replace('\'', "''")))

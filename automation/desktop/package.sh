@@ -43,6 +43,8 @@ if [ "$1" = "mac-install" ]; then
     /usr/bin/pluginkit -a "$dest/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
     /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
   fi
+  # Never interrupt an active voice dictation mid-sentence: wait cleanly while ~/.config/hive/dictating exists.
+  for _ in $(seq 1 45); do [ -f "$HOME/.config/hive/dictating" ] || break; sleep 1; done
   open -g -n "$dest" --args --replace --background
   if launchctl list app.hive.daemon >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/app.hive.daemon" >/dev/null 2>&1 || true
@@ -79,7 +81,7 @@ if [ -n "$CI" ]; then
 else
   swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/mac/*.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
-plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Hive</string><key>CFBundleURLSchemes</key><array><string>hive</string></array></dict></array><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSMicrophoneUsageDescription</key><string>Hive allows installed local voice add-ons to capture microphone input.</string><key>NSAppleEventsUsageDescription</key><string>Hive focuses the exact browser tab or app window when you click a rescue alert.</string>' >"$new/Contents/Info.plist"
+plist app.hive.mac HiveIDE APPL '<key>CFBundleIconFile</key><string>Hive</string><key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Hive</string><key>CFBundleURLSchemes</key><array><string>hive</string></array></dict></array><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSMicrophoneUsageDescription</key><string>Hive allows installed local voice add-ons to capture microphone input.</string><key>NSAppleEventsUsageDescription</key><string>Hive focuses the exact browser tab or app window when you click a rescue alert.</string>' >"$new/Contents/Info.plist"
 icon=product-design/icon.png
 mkdir "$tmp/Hive.iconset"
 for s in 16 32 128 256 512; do

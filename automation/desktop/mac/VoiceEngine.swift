@@ -41,43 +41,96 @@ private final class WarmParakeetWorker: @unchecked Sendable {
     private var ready = false
 
     private static let serveScript = """
-    import array, json, sys, wave, sherpa_onnx
+    import array, json, os, sys, wave, sherpa_onnx
     d = sys.argv[1]
     r = sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx",
         joiner=f"{d}/joiner.int8.onnx", tokens=f"{d}/tokens.txt",
         num_threads=4, provider="cpu", decoding_method="greedy_search", model_type="nemo_transducer"
     )
+    def join_chunks(parts):
+        out = []
+        for p in parts:
+            words = p.split()
+            if not words:
+                continue
+            if out:
+                best = 0
+                for k in range(min(4, len(out), len(words)), 0, -1):
+                    punc = ".,!?;:'" + chr(34)
+                    a = [w.strip(punc).lower() for w in out[-k:]]
+                    b = [w.strip(punc).lower() for w in words[:k]]
+                    if a == b:
+                        best = k
+                        break
+                words = words[best:]
+            out.extend(words)
+        return " ".join(out)
+    def load_samples(wav):
+        try:
+            with wave.open(wav, "rb") as w:
+                sr, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
+                raw = w.readframes(n) if n > 0 else b""
+            if raw:
+                pcm = array.array("h", raw)
+                return sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), max(1, ch))]
+        except Exception:
+            pass
+        # Fallback for audio interrupted before WAV header finalized (e.g. abrupt kill): 16 kHz mono s16le after 44B header.
+        data = open(wav, "rb").read()
+        if len(data) <= 44:
+            return 16000, []
+        body = data[44:len(data) - ((len(data) - 44) % 2)]
+        pcm = array.array("h", body)
+        return 16000, [x / 32768.0 for x in pcm]
     print("READY", flush=True)
     for line in sys.stdin:
         wav = line.strip()
         if not wav:
             continue
         try:
-            with wave.open(wav, "rb") as w:
-                sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())
-            pcm = array.array("h", raw)
-            s = r.create_stream()
-            s.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])
-            r.decode_stream(s)
-            print(json.dumps({"text": s.result.text.strip()}), flush=True)
+            sr, samples = load_samples(wav)
+            if not samples:
+                print(json.dumps({"text": ""}), flush=True)
+                continue
+            win = int(sr * 25.0)
+            step = int(sr * 24.6)
+            if len(samples) <= int(sr * 28.0):
+                s = r.create_stream()
+                s.accept_waveform(sr, samples)
+                r.decode_stream(s)
+                text = s.result.text.strip()
+            else:
+                parts = []
+                i = 0
+                while i < len(samples):
+                    seg = samples[i:i + win]
+                    if parts and len(seg) < int(sr * 0.2):
+                        break
+                    s = r.create_stream()
+                    s.accept_waveform(sr, seg)
+                    r.decode_stream(s)
+                    t = s.result.text.strip()
+                    if t:
+                        parts.append(t)
+                    if i + win >= len(samples):
+                        break
+                    i += step
+                text = join_chunks(parts)
+            print(json.dumps({"text": text}), flush=True)
         except Exception as e:
             print(json.dumps({"error": str(e)}), flush=True)
     """
 
-    func warmup() {
-        queue.async { [weak self] in
-            self?.ensureReadyLocked()
-        }
-    }
-
-    func shutdown() {
-        queue.async { [weak self] in
-            self?.resetLocked()
-        }
-    }
+    func warmup() { queue.async { [weak self] in self?.ensureReadyLocked() } }
+    func shutdown() { queue.async { [weak self] in self?.resetLocked() } }
 
     func transcribe(_ wavPath: String) async -> String? {
+        if let first = await transcribeOnce(wavPath) { return first }
+        return await transcribeOnce(wavPath)
+    }
+
+    private func transcribeOnce(_ wavPath: String) async -> String? {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
                 guard let self else { cont.resume(returning: nil); return }
@@ -110,14 +163,9 @@ private final class WarmParakeetWorker: @unchecked Sendable {
     }
 
     private func resetLocked() {
-        try? stdinHandle?.close()
-        try? stdoutHandle?.close()
+        try? stdinHandle?.close(); try? stdoutHandle?.close()
         if let p = proc, p.isRunning { p.terminate() }
-        proc = nil
-        stdinHandle = nil
-        stdoutHandle = nil
-        buffer.removeAll()
-        ready = false
+        proc = nil; stdinHandle = nil; stdoutHandle = nil; buffer.removeAll(); ready = false
     }
 
     private func readLineLocked() -> String? {
@@ -151,10 +199,11 @@ private final class WarmParakeetWorker: @unchecked Sendable {
         } else {
             return false
         }
-        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = errPipe
+        // Never attach an undrained stderr pipe: sherpa-onnx/ONNX runtime logs can fill 64 KB and deadlock the worker.
+        p.standardError = FileHandle.nullDevice
         p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
         do {
             try p.run()
@@ -182,86 +231,161 @@ final class VoiceEngine: ObservableObject {
     enum Target: String { case quickBar, composer, idea, superwhisper }
     enum Phase: Equatable {
         case starting, listening(Date), transcribing, installing, micDenied
-        case notice(String), done(String), manual(String)
-        var hidesClose: Bool {
-            switch self {
-            case .done, .starting, .transcribing: return true
-            default: return false
-            }
+        case notice(String), done(String), manual(String), retry(URL, Target)
+        var hidesClose: Bool { switch self { case .done, .starting, .transcribing: true; default: false } }
+    }
+    @Published private(set) var target: Target?
+    @Published private(set) var phase: Phase = .starting { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
+    @Published private(set) var lastTranscript: String = "" { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
+    @Published private(set) var escArmedUntil: Date? = nil
+    private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
+    private let recordingsDir = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings")
+    private let dictatingLockURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/dictating")
+    private let recoveryMarkerURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings/pending-recovery.path")
+    private let activeMarkerURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings/active.path")
+    private let warm = WarmParakeetWorker()
+    private var settings = VoiceSettings(), route: VoiceSettings.Route = .local
+    private var recorder: AVAudioRecorder?, activeWavURL: URL?, work: Task<Void, Never>?, process: Process?, pill: VoicePillPanel?
+    private var escClearTask: Task<Void, Never>?, installing = false, autoSubmitQuickBar = false
+    var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
+    var isActive: Bool { target != nil }
+    var isListening: Bool { if case .listening = phase { return true }; return false }
+    static func isCancelKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool { keyCode == 53 && flags.intersection([.command, .option, .control]).isEmpty }
+    enum EscapeOutcome: Equatable { case ignore, armConfirm, cancel }
+    static func escapeOutcome(listeningSeconds: Double?, transcribing: Bool, armed: Bool) -> EscapeOutcome {
+        if transcribing { return .ignore }
+        guard let sec = listeningSeconds else { return .cancel }
+        return (sec < 3.0 || armed) ? .cancel : .armConfirm
+    }
+    func handleEscape() -> Bool {
+        guard target != nil else { return false }
+        let sec: Double? = { if case .listening(let start) = phase { return Date().timeIntervalSince(start) }; return nil }()
+        let armed = escArmedUntil.map { $0 > Date() } ?? false
+        switch Self.escapeOutcome(listeningSeconds: sec, transcribing: phase == .transcribing, armed: armed) {
+        case .ignore: return false
+        case .armConfirm:
+            escArmedUntil = Date().addingTimeInterval(3.5)
+            escClearTask?.cancel()
+            escClearTask = Task { try? await Task.sleep(for: .seconds(3.6)); if !Task.isCancelled { escArmedUntil = nil } }
+            return false // Let Esc pass through to macOS (e.g., cancelling a screenshot crosshair) without losing speech.
+        case .cancel:
+            if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
+            return true
         }
     }
+    private init() { loadLastSavedTranscript() }
 
-    @Published private(set) var target: Target?
-    @Published private(set) var phase: Phase = .starting
-    @Published private(set) var lastTranscript: String = "" {
-        didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } }
+    private func loadLastSavedTranscript() {
+        let path = NSHomeDirectory() + "/.config/hive/transcripts.jsonl"
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8),
+              let lastLine = raw.split(whereSeparator: \.isNewline).last,
+              let data = String(lastLine).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = obj["text"] as? String, !text.isEmpty else { return }
+        lastTranscript = text
     }
-    private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
-    private let warm = WarmParakeetWorker()
-    private var settings = VoiceSettings()
-    private var route: VoiceSettings.Route = .local
-    private var recorder: AVAudioRecorder?
-    private var work: Task<Void, Never>?
-    private var process: Process?
-    private var pill: VoicePillPanel?
-    private var installing = false
-    var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
 
-    private init() {}
+    private func setDictatingLock(_ active: Bool) {
+        if active {
+            try? FileManager.default.createDirectory(at: dictatingLockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? "\(ProcessInfo.processInfo.processIdentifier)".write(to: dictatingLockURL, atomically: true, encoding: .utf8)
+        } else { try? FileManager.default.removeItem(at: dictatingLockURL) }
+    }
+
+    private func pruneOldRecordings(keeping: Set<String> = []) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: nil) else { return }
+        let wavs = files.filter { $0.lastPathComponent.hasPrefix("rec-") && $0.pathExtension == "wav" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for old in wavs.dropFirst(10) where !keeping.contains(old.path) {
+            try? fm.removeItem(at: old)
+        }
+    }
 
     func warmup() {
         if localReady { warm.warmup() }
+        recoverPendingRecordingIfAny()
+    }
+
+    private func recoverPendingRecordingIfAny() {
+        let fm = FileManager.default
+        var candidatePath: String?
+        for marker in [recoveryMarkerURL, activeMarkerURL] {
+            if let p = try? String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+                candidatePath = candidatePath ?? p
+            }
+            try? fm.removeItem(at: marker)
+        }
+        setDictatingLock(false)
+        guard let path = candidatePath, fm.fileExists(atPath: path),
+              let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int), size > 16_000 else { return }
+        let wav = URL(fileURLWithPath: path)
+        Task { [weak self] in
+            guard let self else { return }
+            let raw = await self.runTranscription(wav: wav)
+            let words = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !words.isEmpty else { return }
+            self.lastTranscript = words
+            self.saveTranscript(words, target: .superwhisper)
+            let ok = self.copy(words)
+            if self.target == nil {
+                self.target = .superwhisper
+                if self.pill == nil { self.pill = VoicePillPanel() }
+                self.pill?.show(for: .done(ok ? "Recovered dictation · Copied" : "Recovered dictation · Saved"))
+                self.finish(ok ? "Recovered dictation · Copied" : "Recovered dictation · Saved")
+            }
+        }
     }
 
     func shutdown() {
-        cancel()
-        warm.shutdown()
-    }
-
-    func toggle(_ destination: Target) {
-        if target == destination {
-            switch phase {
-            case .listening:
-                stopListeningAndTranscribe(destination)
-                return
-            case .starting, .transcribing, .installing: return
-            default: break
-            }
+        escClearTask?.cancel(); escArmedUntil = nil
+        if case .listening = phase, let wav = recorder?.url ?? activeWavURL {
+            recorder?.stop(); recorder = nil
+            try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
+            try? wav.path.write(to: recoveryMarkerURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false); warm.shutdown(); return
         }
+        cancel(); warm.shutdown()
+    }
+    func toggle(_ destination: Target) {
+        // Never discard an active dictation when tapping fn or clicking any mic button: finish & transcribe it.
+        if case .listening = phase, let active = target { stopListeningAndTranscribe(active); return }
+        if target != nil, phase == .starting || phase == .transcribing || phase == .installing { return }
         cancel()
         target = destination
-        if destination == .superwhisper {
-            if pill == nil { pill = VoicePillPanel() }
-            pill?.show(for: .starting)
-        }
+        if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
         work = Task { await start() }
     }
-
+    func finishQuickBarAndSubmit() {
+        guard target == .quickBar, isListening else { return }
+        autoSubmitQuickBar = true; stopListeningAndTranscribe(.quickBar)
+    }
     private func stopListeningAndTranscribe(_ destination: Target) {
         guard case .listening = phase else { return }
-        recorder?.stop()
-        phase = .transcribing
+        let wav = recorder?.url ?? activeWavURL
+        escClearTask?.cancel(); escArmedUntil = nil
+        recorder?.stop(); recorder = nil; phase = .transcribing
         work = Task {
-            try? await Task.sleep(for: .milliseconds(80))
-            await transcribe(destination)
+            for _ in 0..<6 {
+                if let p = wav?.path, ((try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? 0) > 44 { break }
+                try? await Task.sleep(for: .milliseconds(45))
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            await transcribe(destination, wav: wav)
         }
     }
-
-    func cancel() {
-        work?.cancel()
-        work = nil
-        if let process, process.isRunning { process.terminate() }
-        process = nil
-        recorder?.stop()
-        discardAudio()
-        target = nil
-        phase = .starting
-        pill?.hide()
+    func retry(_ wav: URL, destination: Target) {
+        work?.cancel(); target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing
+        if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .transcribing) }
+        work = Task { await transcribe(destination, wav: wav) }
     }
-
-    private func discardAudio() {
-        if let recorder { try? FileManager.default.removeItem(at: recorder.url) }
-        recorder = nil
+    func cancel() {
+        escClearTask?.cancel(); escClearTask = nil; escArmedUntil = nil; autoSubmitQuickBar = false
+        work?.cancel(); work = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil; recorder?.stop(); recorder = nil; activeWavURL = nil
+        try? FileManager.default.removeItem(at: activeMarkerURL)
+        setDictatingLock(false); target = nil; phase = .starting; pill?.hide()
     }
 
     private func start() async {
@@ -293,7 +417,9 @@ final class VoiceEngine: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         guard allowed else { phase = .micDenied; return }
-        let wav = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let wav = recordingsDir.appendingPathComponent("rec-\(nowMs).wav")
         let format = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000,
                       AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
         guard let mic = try? AVAudioRecorder(url: wav, settings: format), mic.prepareToRecord(), mic.record() else {
@@ -302,11 +428,14 @@ final class VoiceEngine: ObservableObject {
             return
         }
         recorder = mic
+        activeWavURL = wav
+        try? wav.path.write(to: activeMarkerURL, atomically: true, encoding: .utf8)
+        setDictatingLock(true)
+        pruneOldRecordings(keeping: [wav.path])
         phase = .listening(Date())
     }
 
-    private func transcribe(_ destination: Target) async {
-        guard !Task.isCancelled, let wav = recorder?.url else { return }
+    private func runTranscription(wav: URL) async -> String? {
         var output: String?
         let nonEmpty = { (s: String?) -> String? in
             let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -334,19 +463,38 @@ final class VoiceEngine: ObservableObject {
                 output = nonEmpty(await warm.transcribe(wav.path))
             }
         }
+        return output
+    }
+
+    private func transcribe(_ destination: Target, wav: URL?) async {
+        guard !Task.isCancelled, let wav else { return }
+        let output = await runTranscription(wav: wav)
         guard !Task.isCancelled else { return }
         process = nil
-        discardAudio()
-        guard let words = nonEmpty(output) else {
-            showNotice("No speech detected", dismissAfter: 5.0)
+        try? FileManager.default.removeItem(at: activeMarkerURL)
+        setDictatingLock(false)
+        let words = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if words.isEmpty {
+            let size = (try? FileManager.default.attributesOfItem(atPath: wav.path)[.size] as? Int) ?? 0
+            // Never delete recorded audio on failure: if >16 KB (~0.5s) was captured, offer 1-click Retry.
+            if size > 16_000 {
+                phase = .retry(wav, destination)
+            } else {
+                showNotice("No speech detected", dismissAfter: 5.0)
+            }
             return
         }
+        activeWavURL = nil
         lastTranscript = words
         saveTranscript(words, target: destination)
+        let submitQB = autoSubmitQuickBar; autoSubmitQuickBar = false
         switch destination {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
         case .idea: Self.append(words, to: &IdeStore.shared.idea)
-        case .quickBar: Self.append(words, to: &QuickBar.shared.text)
+        case .quickBar:
+            Self.append(words, to: &QuickBar.shared.text); target = nil
+            if submitQB { QuickBar.shared.send() }
+            return
         case .superwhisper: deliver(words); return
         }
         target = nil
@@ -511,6 +659,11 @@ final class VoiceEngine: ObservableObject {
 
     func copyManually(_ words: String) {
         if copy(words) {
+            if target == nil {
+                target = .superwhisper
+                if pill == nil { pill = VoicePillPanel() }
+                pill?.show(for: .done("Copied to clipboard"))
+            }
             finish("Copied to clipboard")
         }
     }
@@ -582,7 +735,9 @@ struct VoiceStatus: View {
                         let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
                         Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
                     }
-                    Text(pill ? "Listening · fn to finish" : "Listening")
+                    let armed = voice.escArmedUntil.map { $0 > Date() } ?? false
+                    Text(armed ? "Esc again to discard" : (pill ? "Listening · fn" : target == .quickBar ? "Listening · fn+Shift to send" : "Listening"))
+                        .foregroundStyle(armed ? Ink.honey : Ink.text)
                 case .transcribing:
                     Spinner()
                     Text("Transcribing…")
@@ -607,6 +762,9 @@ struct VoiceStatus: View {
                 case .manual(let words):
                     Text("Saved · Couldn’t copy").foregroundStyle(Ink.muted)
                     Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
+                case .retry(let wav, let dest):
+                    Text("Audio saved · Retry?").foregroundStyle(Ink.muted)
+                    Button("Retry") { voice.retry(wav, destination: dest) }.foregroundStyle(Ink.honey).fixedSize()
                 }
                 if !pill || !voice.phase.hidesClose {
                     Button { voice.cancel() } label: {
@@ -631,69 +789,31 @@ private final class VoicePillPanel: QuickBarPanel {
     private var didDrag = false
 
     init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 260, height: 44),
-                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        isFloatingPanel = true
-        becomesKeyOnlyIfNeeded = true
-        hidesOnDeactivate = false
-        isMovable = true
-        isMovableByWindowBackground = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        contentView = FirstClickHostingView(rootView: VoiceStatus(target: .superwhisper)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Ink.card, in: Capsule())
-            .overlay(Capsule().strokeBorder(Ink.strong))
-            .preferredColorScheme(.dark))
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 260, height: 44), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isFloatingPanel = true; becomesKeyOnlyIfNeeded = true; hidesOnDeactivate = false; isMovable = true; isMovableByWindowBackground = false
+        isOpaque = false; backgroundColor = .clear; hasShadow = true
+        contentView = FirstClickHostingView(rootView: VoiceStatus(target: .superwhisper).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong)).preferredColorScheme(.dark))
     }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
-        case .leftMouseDown:
-            dragDownScreen = NSEvent.mouseLocation
-            dragStartOrigin = frame.origin
-            didDrag = false
-            super.sendEvent(event)
+        case .leftMouseDown: dragDownScreen = NSEvent.mouseLocation; dragStartOrigin = frame.origin; didDrag = false; super.sendEvent(event)
         case .leftMouseDragged:
             if let down = dragDownScreen, let origin = dragStartOrigin {
-                let cur = NSEvent.mouseLocation
-                let dx = cur.x - down.x
-                let dy = cur.y - down.y
-                if didDrag || hypot(dx, dy) >= 3 {
-                    didDrag = true
-                    setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
-                    draggedCenter = NSPoint(x: frame.midX, y: frame.midY)
-                    return
-                }
+                let cur = NSEvent.mouseLocation, dx = cur.x - down.x, dy = cur.y - down.y
+                if didDrag || hypot(dx, dy) >= 3 { didDrag = true; setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy)); draggedCenter = NSPoint(x: frame.midX, y: frame.midY); return }
             }
             super.sendEvent(event)
         case .leftMouseUp:
-            let wasDrag = didDrag
-            dragDownScreen = nil
-            dragStartOrigin = nil
-            didDrag = false
+            let wasDrag = didDrag; dragDownScreen = nil; dragStartOrigin = nil; didDrag = false
             if wasDrag {
-                if let cancel = NSEvent.mouseEvent(
-                    with: .leftMouseUp,
-                    location: NSPoint(x: -1000, y: -1000),
-                    modifierFlags: event.modifierFlags,
-                    timestamp: event.timestamp,
-                    windowNumber: windowNumber,
-                    context: nil,
-                    eventNumber: event.eventNumber,
-                    clickCount: 1,
-                    pressure: 0
-                ) {
-                    super.sendEvent(cancel)
-                }
+                if let c = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: -1000, y: -1000), modifierFlags: event.modifierFlags, timestamp: event.timestamp, windowNumber: windowNumber, context: nil, eventNumber: event.eventNumber, clickCount: 1, pressure: 0) { super.sendEvent(c) }
                 return
             }
             super.sendEvent(event)
-        default:
-            super.sendEvent(event)
+        default: super.sendEvent(event)
         }
     }
 
@@ -701,7 +821,7 @@ private final class VoicePillPanel: QuickBarPanel {
         switch phase {
         case .starting, .transcribing:
             return NSSize(width: min(195, bounds.width - 32), height: 44)
-        case .listening:
+        case .listening, .retry:
             return NSSize(width: min(286, bounds.width - 32), height: 44)
         case .done(let label):
             return NSSize(width: min(label.count > 20 ? 280 : 215, bounds.width - 32), height: 44)

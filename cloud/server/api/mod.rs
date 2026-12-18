@@ -17,62 +17,30 @@ const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
 const ICON: &[u8] = include_bytes!("../../../product-design/icon.png");
 const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#14110f","theme_color":"#14110f","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
-fn s(v: &Value) -> String {
-    v.as_str().map(String::from).unwrap_or_default()
-}
-pub fn hash(t: &str) -> String {
-    Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
-}
-pub fn random(n: usize) -> String {
-    let mut b = vec![0u8; n];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).ok();
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-fn token(req: &Req) -> String {
-    req.headers
-        .get("authorization")
-        .and_then(|a| a.strip_prefix("Bearer "))
-        .map(String::from)
-        .or_else(|| req.cookie("hive"))
-        .unwrap_or_else(|| req.q("key").into())
-}
+fn s(v: &Value) -> String { v.as_str().map(String::from).unwrap_or_default() }
+pub fn hash(t: &str) -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() }
+pub fn random(n: usize) -> String { let mut b = vec![0u8; n]; ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).ok(); b.iter().map(|x| format!("{x:02x}")).collect() }
+fn token(req: &Req) -> String { req.headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(String::from).or_else(|| req.cookie("hive")).unwrap_or_else(|| req.q("key").into()) }
 fn with_token_cache<R>(hive: &Hive, f: impl FnOnce(&crate::hive::TokenCache) -> R) -> R {
     let rev = hive.db.tokens_rev();
     let mut tc = hive.token_cache.lock().unwrap();
     if tc.rev != rev {
-        tc.hashes.clear();
-        tc.file_keys.clear();
-        for r in hive.db.all("select hash from tokens", &[]) {
-            let h = s(&r["hash"]);
-            if !h.is_empty() {
-                tc.file_keys.insert(file_key(&h));
-                tc.hashes.insert(h);
-            }
-        }
+        tc.hashes.clear(); tc.file_keys.clear();
+        for r in hive.db.all("select hash from tokens", &[]) { let h = s(&r["hash"]); if !h.is_empty() { tc.file_keys.insert(file_key(&h)); tc.hashes.insert(h); } }
         tc.rev = rev;
     }
     f(&tc)
 }
-fn valid(hive: &Hive, t: &str) -> bool {
-    !t.is_empty() && with_token_cache(hive, |c| c.hashes.contains(&hash(t)))
-}
-fn authed(hive: &Hive, req: &Req) -> bool {
-    valid(hive, &token(req))
-}
-fn session_cookie(token: &str) -> String {
-    format!("hive={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
-}
+fn valid(hive: &Hive, t: &str) -> bool { !t.is_empty() && with_token_cache(hive, |c| c.hashes.contains(&hash(t))) }
+fn authed(hive: &Hive, req: &Req) -> bool { valid(hive, &token(req)) }
+fn session_cookie(token: &str) -> String { format!("hive={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000") }
 /// A read-only pass to Hive's stored files, derived from a sign-in and good for nothing else. A task view's sandboxed
 /// frame sends no cookie, so its `/api/files/` links carry this instead of Hive's token.
-fn file_key(token_hash: &str) -> String {
-    hash(&format!("files:{token_hash}"))
-}
+fn file_key(token_hash: &str) -> String { hash(&format!("files:{token_hash}")) }
 /// A task view or mini-app as served: Hive's Design Kit and SDK come first (so the page's own styles win), told which
 /// task or app this is and the state its controls were left in.
 fn with_kit(hive: &Hive, html: &str, mut about: Value) -> String {
-    if let Some(o) = about.as_object_mut() {
-        o.entry("drafts").or_insert_with(|| crate::db::catchup_view::get_drafts(&hive.db));
-    }
+    if let Some(o) = about.as_object_mut() { o.entry("drafts").or_insert_with(|| crate::db::catchup_view::get_drafts(&hive.db)); }
     format!("<!doctype html>{}{html}", KIT.replace("/*hive*/{}", &about.to_string().replace('<', "\\u003c")))
 }
 /// A stored file, or only the slice a `Range: bytes=a-b` request asks for, read from disk without loading the rest:
@@ -95,68 +63,28 @@ fn file_res(req: &Req, path: &std::path::Path, name: &str) -> std::io::Result<Re
     let res = Res::new(if span.is_some() { 206 } else { 200 }, mime(name), body).header("Accept-Ranges", "bytes").header("Cache-Control", "private, max-age=3600, immutable").header("Content-Disposition", &format!("inline; filename=\"{name}\""));
     Ok(if span.is_some() { res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1)) } else { res })
 }
-fn phone_token_matches(hive: &Hive, candidate: &str) -> bool {
-    let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default();
-    !k.is_empty() && !candidate.is_empty() && candidate == k
-}
-fn phones(hive: &Hive, req: &Req) -> bool {
-    phone_token_matches(hive, &token(req))
-}
-fn new_token(hive: &Hive, node: &str) -> String {
-    let t = random(24);
-    hive.db.run("insert into tokens(hash, node, at) values(?,?,?)", args!(hash(&t), node, now()));
-    t
-}
-
+fn phone_token_matches(hive: &Hive, candidate: &str) -> bool { let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default(); !k.is_empty() && !candidate.is_empty() && candidate == k }
+fn phones(hive: &Hive, req: &Req) -> bool { phone_token_matches(hive, &token(req)) }
+fn new_token(hive: &Hive, node: &str) -> String { let t = random(24); hive.db.run("insert into tokens(hash, node, at) values(?,?,?)", args!(hash(&t), node, now())); t }
 fn split_host_port(host: &str) -> Option<(&str, &str)> {
     match host.strip_prefix('[') {
-        Some(v6) => {
-            let (n, rest) = v6.split_once(']')?;
-            let p = match rest {
-                "" => "",
-                r if r.starts_with(':') && r.len() > 1 => &r[1..],
-                _ => return None,
-            };
-            Some((n, p))
-        }
-        None => match host.split_once(':') {
-            Some((_, "")) => None,
-            Some((n, p)) => Some((n, p)),
-            None => Some((host, "")),
-        },
+        Some(v6) => { let (n, rest) = v6.split_once(']')?; Some((n, match rest { "" => "", r if r.starts_with(':') && r.len() > 1 => &r[1..], _ => return None })) }
+        None => match host.split_once(':') { Some((_, "")) => None, Some((n, p)) => Some((n, p)), None => Some((host, "")) },
     }
 }
-
 fn owners(hive: &Hive, req: &Req) -> bool {
-    if !req.peer.starts_with("127.0.0.1") || req.headers.contains_key("x-forwarded-for") {
-        return false;
-    }
-    let Some((name, port)) = split_host_port(req.headers.get("host").map(String::as_str).unwrap_or("")) else {
-        return false;
-    };
-    ["127.0.0.1", "localhost", "::1"].contains(&name.to_ascii_lowercase().as_str())
-        && hive.local.rsplit(':').next() == Some(port)
+    if !req.peer.starts_with("127.0.0.1") || req.headers.contains_key("x-forwarded-for") { return false; }
+    let Some((name, port)) = split_host_port(req.headers.get("host").map(String::as_str).unwrap_or("")) else { return false };
+    ["127.0.0.1", "localhost", "::1"].contains(&name.to_ascii_lowercase().as_str()) && hive.local.rsplit(':').next() == Some(port)
 }
-
 fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
-    let id = crate::p2p::endpoint_id(&hive.state)
-        .ok_or_else(|| Res::err(409, "Hive Server P2P ID isn't ready yet; try again in a moment."))?;
+    let id = crate::p2p::endpoint_id(&hive.state).ok_or_else(|| Res::err(409, "Hive Server P2P ID isn't ready yet; try again in a moment."))?;
     let f = hive.state.join("phone-token");
-    let key = std::fs::read_to_string(&f).ok().filter(|k| k.len() >= 40).unwrap_or_else(|| {
-        let k = random(32);
-        let _ = hive_protocol::write_private_atomic(&f, k.as_bytes());
-        k
-    });
+    let key = std::fs::read_to_string(&f).ok().filter(|k| k.len() >= 40).unwrap_or_else(|| { let k = random(32); let _ = hive_protocol::write_private_atomic(&f, k.as_bytes()); k });
     hive.start_phone();
     Ok((format!("iroh://{id}"), key))
 }
-
-fn ok_or(r: Result<Value, String>, code: u16) -> Res {
-    match r {
-        Ok(v) => Res::json(&v),
-        Err(e) => Res::err(code, &e),
-    }
-}
+fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(code, &e) } }
 
 fn audit_folder(hive: &Hive, folder: &str, project: &str) -> Option<String> {
     let f = folder.trim();
@@ -259,33 +187,16 @@ fn rules_payload(hive: &Hive, rows: Vec<Value>, folder: &str, project: &str, inc
 
 fn safe_origin_and_host(req: &Req) -> bool {
     if let Some(host) = req.headers.get("host").map(String::as_str).filter(|h| !h.is_empty()) {
-        if host.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';') {
-            return false;
-        }
+        if host.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';') { return false; }
         let Some((name, port)) = split_host_port(host) else { return false };
-        if !port.is_empty() && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()) {
-            return false;
-        }
+        if !port.is_empty() && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()) { return false; }
         let low = name.to_ascii_lowercase();
-        let allowed_host = matches!(low.as_str(), "127.0.0.1" | "localhost" | "::1")
-            || (req.peer.starts_with("iroh:") && low == "hive");
-        if !allowed_host {
-            return false;
-        }
+        if !(matches!(low.as_str(), "127.0.0.1" | "localhost" | "::1") || (req.peer.starts_with("iroh:") && low == "hive")) { return false; }
     }
     if let Some(origin) = req.headers.get("origin").map(String::as_str).filter(|o| !o.is_empty()) {
         let low = origin.to_ascii_lowercase();
         let local_ok = |pre: &str| low.strip_prefix(pre).is_some_and(|r| r.is_empty() || r.starts_with(':') || r.starts_with('/'));
-        let ok = low == "null"
-            || local_ok("http://127.0.0.1")
-            || local_ok("http://localhost")
-            || local_ok("http://[::1]")
-            || low.starts_with("chrome-extension://")
-            || low.starts_with("safari-web-extension://")
-            || low.starts_with("moz-extension://");
-        if !ok {
-            return false;
-        }
+        if !(low == "null" || local_ok("http://127.0.0.1") || local_ok("http://localhost") || local_ok("http://[::1]") || low.starts_with("chrome-extension://") || low.starts_with("safari-web-extension://") || low.starts_with("moz-extension://")) { return false; }
     }
     true
 }
@@ -489,12 +400,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 return Res::new(304, "application/json", "").header("ETag", &etag);
             }
             let planning_folders = hive.planning_folders();
-            let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
+            let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,
                 coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
-                t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
+                substr(coalesce(t.outcome,''),1,600) as outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
                 (select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,
                 t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
                 coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
@@ -545,7 +456,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 "approvals": ops::list_approvals(hive, "pending"),
                 "auto_allows": ops::list_objects(hive, "approval_allow", "", "open", "", 40),
                 "rules": rules_payload(hive, all_active_rules(hive), "", "", refs),
-                "objects": ops::list_objects(hive, "", "", "", "", 60),
+                "objects": if req.q("full_objects") == "1" { ops::list_objects(hive, "", "", "", "", 60) } else { ops::list_objects(hive, "", "", "", "", 60).into_iter().map(|mut o| { if !matches!(s(&o["kind"]).as_str(), "note" | "nudge" | "approval_allow") { o["data"] = json!({"text": hive_protocol::short(&s(&o["summary"]), 200)}); } o }).collect() },
                 "notes": ops::list_objects(hive, "note", "", "", "", 120),
                 "nudges": ops::list_objects(hive, "nudge", "", "open", "", 6),
                 "object_kinds": ops::object_kinds_summary(hive),
@@ -596,10 +507,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if !st.is_empty() { t["session_title"] = json!(st); }
             }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
-            let (after, before, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), req.q("all") == "1", req.q("session") == "1");
+            let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
             let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
             let mut has_older = false;
-            let local_rows = if is_sess && before == 0 {
+            let local_rows = if is_sess && before == 0 && around == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
                 let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
                 local_session_transcript(std::path::Path::new(&home), &aname, tid, after)
@@ -610,7 +521,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 let scope_sql = if is_sess && aid > 0 { "(task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%'))" } else { "(task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%'))" };
                 let scope_id = if is_sess && aid > 0 { aid } else { tid };
-                if before > 0 {
+                if around > 0 {
+                    let half = (lim / 2).max(30);
+                    let mut pre = hive.db.all(&format!("select * from log where id<=?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?3"), args!(scope_id, around, half + 1));
+                    if pre.len() > half as usize { has_older = true; pre.truncate(half as usize); }
+                    pre.reverse();
+                    let post = hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id asc limit ?3"), args!(scope_id, around, half));
+                    pre.extend(post); pre
+                } else if before > 0 {
                     let mut rows = hive.db.all(&format!("select * from log where id<?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?3"), args!(scope_id, before, lim + 1));
                     if rows.len() > lim as usize { has_older = true; rows.truncate(lim as usize); }
                     rows.reverse(); rows
@@ -702,7 +620,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let tid = id(2);
                 if req.q("embed") == "1" { snap["embed"] = json!(true); }
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::catchup_view::render_catchup_html(&snap), json!({"home": format!("/api/tasks/{tid}/catchup")})))
-                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
+                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; media-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; font-src data: 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; form-action 'none'")
             }
             Err(e) => Res::err(404, &e),
         },
@@ -710,6 +628,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
+        ("GET", ["api", "tasks", _, "context"]) => task_context(hive, id(2), req.q("q"), req.q("limit").parse().unwrap_or(8)),
+        ("POST", ["api", "tasks", _, "publish-addon"]) => ok_or(ops::publish_sanitized_workspace(hive, id(2), &s(&b["title"]), &s(&b["description"])), 400),
         ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
         // The agent's own page (plus automatic Session Summary / Decision Panel), locked down to Hive's files, font, and task state.
         ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, why, need, coalesce(needs_is_error,0) as needs_is_error, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
@@ -722,7 +642,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
                 let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/drafts; form-action 'none'"))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
@@ -782,7 +702,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "apps", slug, "tweak"]) => ok_or(hive.tweak_app(slug), 404),
         ("GET", ["app", slug]) => match hive.db.get("select html, state_json from apps where slug=?", args!(slug)) {
             Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
-                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'"),
+                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"),
             None => Res::err(404, "No such app."),
         },
         ("GET", ["api", "drafts"]) => Res::json(&crate::db::catchup_view::get_drafts(&hive.db)),
@@ -882,6 +802,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
         ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
+        ("GET", ["api", "telemetry", "tools"]) => Res::json(&crate::db::kb_view::tool_telemetry(hive, req.q("tool"))),
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),
@@ -1194,21 +1115,17 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     }
 }
 
-fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
+pub(crate) fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
     let ok = raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://localhost:");
     if !ok || raw_url.contains('"') || raw_url.contains('<') || raw_url.contains('\'') || raw_url.contains('\n') {
         return Err("Live Workspace url must be a safe localhost URL (http://127.0.0.1:<port> or http://localhost:<port>).".into());
     }
     let has_plan = !plan_html.trim().is_empty();
     let label = raw_url.trim_start_matches("http://");
-    let tabs = if has_plan {
-        format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>")
-    } else {
-        format!("<span class=\"lbl\">Live App · {label}</span>")
-    };
+    let tabs = if has_plan { format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>") } else { format!("<span class=\"lbl\">Live App · {label}</span>") };
     let plan_div = if has_plan { format!("<div id=\"lp-plan\" hidden>{plan_html}</div>") } else { String::new() };
     Ok(format!(
-        "<style>.lp-bar{{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 46px);min-height:620px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<a class=\"end\" href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\"></iframe>{plan_div}<script>document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
+        "<style>body{{margin:0!important;padding:0!important;overflow:hidden}}.lp-bar{{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 42px);min-height:540px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<button type=\"button\" class=\"end\" id=\"lp-rel\">Reload</button><a href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\" allow=\"microphone; camera; clipboard-read; clipboard-write; fullscreen; display-capture\" allowfullscreen></iframe>{plan_div}<script>document.getElementById('lp-rel').onclick=()=>{{const f=document.getElementById('lp-live');if(f)f.src=f.src;}};document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
     ))
 }
 
@@ -1262,28 +1179,44 @@ pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
     srv
 }
 
-fn id_q(req: &Req, k: &str) -> i64 {
-    req.q(k).parse().unwrap_or(0)
+fn safe_ctx_row(v: &Value) -> bool {
+    let bad = |x: &str| matches!(x.trim().to_ascii_lowercase().as_str(), "vault" | "credential" | "credentials" | "secret" | "secrets" | "token" | "tokens" | "password");
+    if bad(&s(&v["tier"])) || bad(&s(&v["kind"])) { return false; }
+    let (k, t, raw) = (s(&v["key"]), s(&v["title"]), v.to_string());
+    let low_k = k.to_ascii_lowercase();
+    !low_k.contains("vault") && !low_k.contains("credential") && !crate::memory::looks_like_secret(&k, &raw) && !crate::memory::looks_like_secret(&t, &raw)
 }
+fn task_context(hive: &Hive, tid: i64, q: &str, limit: i64) -> Res {
+    let Some(task) = hive.db.get("select id, project, request_id from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    let (q, lim) = (q.trim(), limit.clamp(1, 20));
+    let folder = hive.db.get("select json_extract(context,'$.folder') as f from requests where id=?", args!(task["request_id"].as_i64().unwrap_or(0))).map(|r| s(&r["f"])).unwrap_or_default();
+    let contacts: Vec<Value> = if !q.is_empty() {
+        crate::memory::search(&hive.db, q, "contact", lim).into_iter().filter(safe_ctx_row).collect()
+    } else {
+        hive.db.all("select id, key as name, title as relationship, value as notes, meta from memory where tier='contact' and coalesce(archived_at,0)=0 order by updated desc limit ?", args!(lim))
+            .into_iter().map(|r| { let m: Value = serde_json::from_str(&s(&r["meta"])).unwrap_or(json!({})); json!({"id":r["id"],"name":r["name"],"relationship":r["relationship"],"notes":r["notes"],"email":m["email"],"phone":m["phone"],"org":m["org"]}) })
+            .filter(safe_ctx_row).collect()
+    };
+    let memory: Vec<Value> = if !q.is_empty() {
+        crate::memory::search(&hive.db, q, "", lim * 2).into_iter().filter(|r| s(&r["tier"]) != "contact" && safe_ctx_row(r)).take(lim as usize).collect()
+    } else {
+        hive.db.all("select id, tier, key, title, value from memory where tier in ('profile','playbook') and key!='chat.selection' and coalesce(archived_at,0)=0 order by updated desc limit ?", args!(lim))
+            .into_iter().filter(safe_ctx_row).collect()
+    };
+    let terms: Vec<String> = q.split_whitespace().map(|w| w.to_ascii_lowercase()).filter(|w| !w.is_empty()).collect();
+    let rules: Vec<Value> = ops::rules_for(hive, &[], "", "", &folder, &s(&task["project"])).into_iter()
+        .filter(|r| { let hay = format!("{} {}", s(&r["text"]), s(&r["scope"])).to_ascii_lowercase(); terms.is_empty() || terms.iter().any(|w| hay.contains(w)) })
+        .filter(safe_ctx_row).take(lim as usize).map(|r| json!({"id":r["id"],"text":r["text"],"scope":r["scope"]})).collect();
+    Res::json(&json!({"task_id":tid,"query":q,"contacts":contacts,"memory":memory,"rules":rules}))
+}
+
+fn id_q(req: &Req, k: &str) -> i64 { req.q(k).parse().unwrap_or(0) }
 fn mime(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "html" => "text/html; charset=utf-8",
-        "js" => "text/javascript",
-        "css" => "text/css",
-        "json" => "application/json",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "wav" => "audio/wav",
-        "txt" | "md" | "log" => "text/plain; charset=utf-8",
+        "html" => "text/html; charset=utf-8", "js" => "text/javascript", "css" => "text/css", "json" => "application/json",
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "svg" => "image/svg+xml", "webp" => "image/webp",
+        "pdf" => "application/pdf", "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm",
+        "mp3" => "audio/mpeg", "m4a" => "audio/mp4", "wav" => "audio/wav", "txt" | "md" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
