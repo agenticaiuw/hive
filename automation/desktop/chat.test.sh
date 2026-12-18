@@ -66,18 +66,30 @@ struct ChatTests {
         let top = ChatScrollPosition(offset: 100, content: 2000, viewport: 600)
         precondition(top.nearTop && !top.nearBottom, "Scrolling near the top should request older messages")
         var sent = 0
-        editor.submit = { sent += 1 }
+        var lastSent = ""
+        var allowSend = true
+        editor.submit = { text in
+            guard allowSend else { return false }
+            sent += 1; lastSent = text; return true
+        }
         editor.string = "first line"
         editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
-        func enter(_ modifiers: NSEvent.ModifierFlags) -> NSEvent {
-            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        func enter(_ modifiers: NSEvent.ModifierFlags, keyCode: UInt16 = 36) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: keyCode)!
         }
         editor.keyDown(with: enter(.shift))
         precondition(editor.string == "first line\n", "Shift+Enter must insert a newline")
         precondition(sent == 0, "Shift+Enter must not send")
+        allowSend = false
         editor.keyDown(with: enter([]))
-        precondition(sent == 1, "Enter must send once")
-        precondition(editor.string.isEmpty, "Enter must clear the native editor immediately")
+        precondition(sent == 0 && editor.string == "first line\n", "Enter must NOT clear text when send returns false")
+        allowSend = true
+        editor.keyDown(with: enter([]))
+        precondition(sent == 1 && lastSent == "first line\n", "Enter must pass live text and send once")
+        precondition(editor.string.isEmpty, "Enter must clear the native editor immediately after accepted send")
+        editor.string = "numpad send"
+        editor.keyDown(with: enter([], keyCode: 76))
+        precondition(sent == 2 && lastSent == "numpad send" && editor.string.isEmpty, "Numpad Enter must also send")
         let rows: [[String: Any]] = [
             ["who": "owner", "text": "Owner reply"],
             ["who": "orchestrator", "text": "Orchestrator instruction"],
@@ -257,6 +269,9 @@ struct ChatTests {
         precondition(first.isDoneReviewed(syncedDone), "Server-synced reviewedAt >= updated must mark done task reviewed across devices")
         let bgSync = TaskItem(id: 902, title: "Index My Life (Incremental Sync)", status: "done", project: "", need: "", updated: 5000)
         precondition(bgSync.isBackgroundService && !doneTask.isBackgroundService, "Incremental Index My Life sync runs must be flagged as background services so they stay out of Ready to Review")
+        first.selectedChat = 1077
+        first.loadedTask = TaskItem(id: 1077, title: "Older archived session", status: "done", project: "", need: "", updated: 4000)
+        precondition(first.task?.id == 1077 && first.task?.title == "Older archived session", "Opening an older session outside /api/state must resolve via loadedTask instead of falling back to Agents home")
         let deskBeh = AppDelegate.desktopCollectionBehavior(from: [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace])
         precondition(deskBeh.contains(.managed) && deskBeh.contains(.fullScreenPrimary) && !deskBeh.contains(.fullScreenAuxiliary) && !deskBeh.contains(.canJoinAllSpaces) && !deskBeh.contains(.moveToActiveSpace), "Main Hive window must stay on normal Desktop Spaces, never floating over fullscreen apps")
         // Clipboard image paste: screenshots & browser Copy Image attach as PNG, while rich-text/Excel/plain URLs stay text.
@@ -277,11 +292,23 @@ struct ChatTests {
         pb.clearContents(); pb.setString("https://example.com", forType: .string)
         precondition(!pasteBox.accepts(pb), "Plain web URL without file/image must not be intercepted as attachment")
         pb.releaseGlobally()
-        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry")
+        precondition(VoiceEngine.isCancelKey(keyCode: 53, flags: []) && !VoiceEngine.isCancelKey(keyCode: 53, flags: [.control, .option]) && !VoiceEngine.isCancelKey(keyCode: 36, flags: []), "Bare Esc must cancel dictation/QuickBar without clobbering Ctrl+Opt+Esc")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: 1.0, transcribing: false, armed: false) == .cancel, "Short <3s recording cancels immediately on Esc")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: false) == .armConfirm, "Long >=3s recording must NOT silently discard on first accidental Esc")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: true) == .cancel, "Second Esc within confirm window discards recording")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: true) == .ignore, "Esc must NEVER abort active transcription")
+        precondition(QuickBar.resolveFnShift(visible: false, quickBarListening: false, anyListening: false) == .openAndListen, "1st Fn+Shift opens QuickBar and listens")
+        precondition(QuickBar.resolveFnShift(visible: true, quickBarListening: true, anyListening: true) == .finishAndSubmit, "2nd Fn+Shift while QuickBar listens finishes and auto-submits")
+        precondition(QuickBar.resolveFnShift(visible: true, quickBarListening: false, anyListening: true) == .stopDictation, "Fn+Shift while other dictation records must stop dictation, never hide QuickBar")
+        precondition(QuickBar.resolveFnShift(visible: true, quickBarListening: false, anyListening: false) == .hide, "Fn+Shift when QuickBar is idle hides it")
+        let qbBody = QuickBar.sessionPayload(prompt: "What should I eat?", frontApp: "Safari", provider: "codex", model: "", effort: "high", mode: "build")
+        precondition(QuickBar.sessionEndpoint == "/api/sessions" && qbBody["prompt"] as? String == "What should I eat?" && qbBody["node"] as? String == "quickbar", "QuickBar must start a visible direct session via /api/sessions")
+        print("PASS: native Shift+Enter, Enter, worker inputs, attribution, new-worker link, rules layout, single-instance guard, built-in update prompt, take-back control, live dialogue, background relaunch, session isolation, vmConnected P2P routing, clean summaries, child dedup, subagents, file_change formatting, operational KB & rule telemetry, voice-first QuickBar & Esc cancel")
     }
 }
 SWIFT
 swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift && ! grep -q 'setActivationPolicy(.accessory)' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must stay a .regular single-window app so macOS never opens Hive over fullscreen Spaces" >&2; exit 1; }
 grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Start indexing' automation/desktop/mac/Pages.swift && ! grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Index My Life must use a single clean start action without depth tiers or boilerplate KB subtitles" >&2; exit 1; }
+! grep -q '\.sheet(' automation/desktop/mac/*.swift || { echo "FAIL: All Hive Desktop modals must use click-outside dismissible overlays (ModalBackdrop), never .sheet()" >&2; exit 1; }
 "$testdir/chat-tests"

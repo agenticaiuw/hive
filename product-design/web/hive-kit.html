@@ -72,6 +72,8 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
 .hive-confirm-preview small { display:block; margin-top:4px; color:var(--muted); font-size:12px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
 .hive-confirm-note { margin:0; color:var(--muted); font-size:12px; line-height:1.45; }
 .hive-confirm-acts { display:flex; justify-content:flex-end; gap:8px; margin-top:2px; }
+.hive-toast { position:fixed; right:16px; bottom:16px; z-index:9998; display:inline-flex; align-items:center; gap:7px; max-width:min(360px,calc(100vw - 32px)); padding:7px 12px; border-radius:999px; background:var(--surface); border:1px solid var(--line-strong); color:var(--fg); font:500 12px/1.3 var(--sans); box-shadow:0 8px 24px rgba(0,0,0,.52); pointer-events:none; opacity:0; transform:translateY(6px); transition:opacity .15s, transform .15s; }
+.hive-toast.on { opacity:1; transform:none; } .hive-toast i { width:6px; height:6px; border-radius:50%; background:var(--honey); flex:none; }
 </style>
 <script id="hive-sdk">
 // Hive SDK: the one door between this page and its agent. Controls call hive.action(...); ⌖ lets anyone point at a part and say what should change.
@@ -195,45 +197,129 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
   /*hive-viz-end*/
   const actLabel = p => String(p?.choice || p?.label || p?.title || p?.message || p?.text || p?.kind || 'run action').replace(/[_-]+/g, ' ').trim();
   const actDetail = p => String(p?.detail || p?.note || p?.reason || p?.summary || '').trim();
-  let confirmEl = null;
+  const isRisky = p => !about.home && p?.confirm !== false && !p?.direct && p?.kind !== 'point' && p?.kind !== 'clarify' && (p?.confirm === true || p?.destructive === true || p?.external === true || /\b(delete|remove|drop|wipe|reset|destroy|purge|erase|force|send_email|email|publish|deploy|push|pay|purchase|charge|post|tweet|external|install)\b/i.test(`${p?.kind || ''} ${p?.label || ''} ${p?.title || ''}`));
+  let confirmEl = null, toastEl = null, toastTimer = 0;
+  const showToast = msg => {
+    if (!document.body) return;
+    if (!toastEl) { toastEl = document.createElement('div'); toastEl.className = 'hive-toast'; toastEl.setAttribute('role', 'status'); toastEl.innerHTML = '<i></i><span></span>'; document.body.append(toastEl); }
+    toastEl.lastChild.textContent = String(msg || 'Sent to agent').slice(0, 72);
+    toastEl.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl?.classList.remove('on'), 2400);
+  };
   const confirmAct = (payload, run, cancel) => {
     confirmEl?.remove();
     const bg = confirmEl = document.createElement('div'); bg.className = 'hive-confirm-bg'; bg.setAttribute('role', 'dialog'); bg.setAttribute('aria-modal', 'true');
     const card = document.createElement('div'); card.className = 'hive-confirm';
-    const title = document.createElement('h3'); title.textContent = 'Send message to agent?';
-    const preview = document.createElement('div'); preview.className = 'hive-confirm-preview';
-    preview.textContent = actLabel(payload);
-    const det = actDetail(payload);
-    if (det && det !== preview.textContent) { const sm = document.createElement('small'); sm.textContent = det; preview.append(sm); }
-    const note = document.createElement('p'); note.className = 'hive-confirm-note'; note.textContent = 'This sends your selection to the active agent and wakes it up.';
-    const acts = document.createElement('div'); acts.className = 'hive-confirm-acts';
-    const no = document.createElement('button'); no.type = 'button'; no.textContent = 'Cancel';
-    const go = document.createElement('button'); go.type = 'button'; go.className = 'primary'; go.textContent = 'Send to agent';
-    const onKey = ev => { if (ev.key === 'Escape') { ev.preventDefault(); dismiss(); } else if (ev.key === 'Enter' && document.activeElement !== no) { ev.preventDefault(); approve(); } };
+    const title = document.createElement('h3'); title.textContent = 'Confirm action for agent?';
+    const preview = document.createElement('div'); preview.className = 'hive-confirm-preview'; preview.textContent = actLabel(payload);
+    const det = actDetail(payload); if (det && det !== preview.textContent) { const sm = document.createElement('small'); sm.textContent = det; preview.append(sm); }
+    const note = document.createElement('p'); note.className = 'hive-confirm-note'; note.textContent = 'This triggers a destructive or external action via your active agent.';
+    const acts = document.createElement('div'), no = document.createElement('button'), go = document.createElement('button');
+    acts.className = 'hive-confirm-acts'; no.type = go.type = 'button'; no.textContent = 'Cancel'; go.className = 'primary'; go.textContent = 'Confirm & send';
     const cleanup = () => { removeEventListener('keydown', onKey, true); bg.remove(); if (confirmEl === bg) confirmEl = null; };
-    const dismiss = () => { cleanup(); cancel?.(); };
-    const approve = () => { cleanup(); run(); };
-    no.onclick = dismiss;
-    go.onclick = approve;
-    bg.onclick = ev => { if (ev.target === bg) dismiss(); };
-    addEventListener('keydown', onKey, true);
-    acts.append(no, go); card.append(title, preview, note, acts); bg.append(card); document.body.append(bg);
-    go.focus();
+    const dismiss = () => { cleanup(); cancel?.(); }, approve = () => { cleanup(); run(); };
+    const onKey = ev => { if (ev.key === 'Escape') { ev.preventDefault(); dismiss(); } else if (ev.key === 'Enter' && document.activeElement !== no) { ev.preventDefault(); approve(); } };
+    no.onclick = dismiss; go.onclick = approve; bg.onclick = ev => { if (ev.target === bg) dismiss(); };
+    addEventListener('keydown', onKey, true); acts.append(no, go); card.append(title, preview, note, acts); bg.append(card); document.body.append(bg); go.focus();
   };
+  // Web & standalone Shadow DOM ⌖ Point-to-Edit (Mac native WKWebView uses its dual-world .defaultClient inspector + GPU snapshot crop).
+  let ptOn = false, ptRoot = null, ptBox = null, ptTag = null, ptPop = null, ptBtn = null;
+  const ptSel = el => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return '#' + el.id;
+    const out = [];
+    for (let cur = el; cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && out.length < 4; cur = cur.parentElement) {
+      if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) { out.unshift('#' + cur.id); break; }
+      let seg = cur.tagName.toLowerCase();
+      const cls = typeof cur.className === 'string' ? cur.className.trim().split(/\s+/).find(c => /^[a-z][\w-]{1,22}$/i.test(c)) : '';
+      if (cls) seg += '.' + cls;
+      const sibs = cur.parentElement ? [...cur.parentElement.children].filter(x => x.tagName === cur.tagName) : [];
+      if (sibs.length > 1) seg += `:nth-of-type(${sibs.indexOf(cur) + 1})`;
+      out.unshift(seg);
+    }
+    return out.join(' > ') || el.tagName.toLowerCase();
+  };
+  const ptMount = () => {
+    if (ptRoot) return ptRoot;
+    const host = document.createElement('div'); host.id = 'hive-pt-host'; host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+    ptRoot = host.attachShadow({ mode: 'closed' });
+    ptRoot.innerHTML = `<style>:host{font:12.5px/1.4 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;color:#f4efe4}.b{position:fixed;pointer-events:none;border:2px solid #ebb852;background:rgba(235,184,82,.1);border-radius:6px;display:none}.t{position:fixed;pointer-events:none;background:#191714;color:#f4efe4;border:1px solid #3f3932;border-radius:6px;padding:2px 7px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}.p{position:fixed;pointer-events:auto;width:276px;padding:11px;border-radius:12px;background:#191714;border:1px solid #3f3932;box-shadow:0 16px 40px rgba(0,0,0,.68);display:flex;flex-direction:column;gap:8px}.h{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#aaa193}.h b{color:#ebb852}.h code{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f4efe4;font:11px ui-monospace,Menlo,monospace}textarea{width:100%;min-height:54px;resize:none;padding:7px 9px;border-radius:8px;border:1px solid #3f3932;background:#11100e;color:#f4efe4;font:inherit;outline:0}textarea:focus{border-color:#ebb852}.r{display:flex;justify-content:flex-end;gap:6px}button{height:26px;padding:0 10px;border-radius:7px;border:1px solid #3f3932;background:#221f1b;color:#aaa193;font:500 12px inherit;cursor:pointer}button:hover{color:#f4efe4}button.go{border-color:transparent;background:#ebb852;color:#1d1404;font-weight:650}.fab{position:fixed;right:14px;bottom:14px;pointer-events:auto;width:30px;height:30px;padding:0;border-radius:999px;background:#191714;border:1px solid #3f3932;color:#aaa193;font-size:14px;opacity:.62;box-shadow:0 4px 14px rgba(0,0,0,.45)}.fab:hover,.fab.on{opacity:1;color:#ebb852;border-color:#ebb852;background:#221f1b}</style><div class="b"></div><div class="t"></div>`;
+    ptBox = ptRoot.querySelector('.b'); ptTag = ptRoot.querySelector('.t');
+    (document.documentElement || document.body).append(host);
+    return ptRoot;
+  };
+  const ptHidePop = () => { ptPop?.remove(); ptPop = null; };
+  const ptOpenPop = el => {
+    ptMount(); ptHidePop();
+    const r = el.getBoundingClientRect(), sel = ptSel(el);
+    const pop = ptPop = document.createElement('div'); pop.className = 'p';
+    pop.style.left = Math.max(10, Math.min(innerWidth - 286, r.left)) + 'px';
+    pop.style.top = Math.max(10, Math.min(innerHeight - 154, r.bottom + 8 > innerHeight - 150 ? Math.max(10, r.top - 144) : r.bottom + 8)) + 'px';
+    pop.innerHTML = `<div class="h"><b>⌖</b><code></code><button type="button" data-x>✕</button></div><textarea placeholder="What should the agent change?"></textarea><div class="r"><button type="button" data-x>Cancel</button><button type="button" class="go">Send</button></div>`;
+    pop.querySelector('code').textContent = sel;
+    const ta = pop.querySelector('textarea');
+    const submit = () => {
+      const prompt = ta.value.trim(); if (!prompt) { ta.focus(); return; }
+      ptHidePop(); setPoint(false);
+      hive.action({ kind: 'point', selector: sel, tag: el.tagName.toLowerCase(), text: (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().slice(0, 200), rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }, frameHref: location.href, prompt });
+    };
+    pop.querySelectorAll('[data-x]').forEach(b => b.onclick = ptHidePop);
+    pop.querySelector('.go').onclick = submit;
+    ta.onkeydown = ev => { if (ev.key === 'Escape') { ev.preventDefault(); ptHidePop(); } else if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); submit(); } };
+    ptRoot.append(pop); ta.focus();
+  };
+  const setPoint = on => {
+    const next = typeof on === 'boolean' ? on : !ptOn;
+    if (native) { ptOn = next; send('pointToggle', { on: typeof on === 'boolean' ? on : null }); return ptOn; }
+    ptOn = next; ptMount(); ptBtn?.classList.toggle('on', ptOn);
+    if (!ptOn) { ptBox.style.display = ptTag.style.display = 'none'; ptHidePop(); }
+    return ptOn;
+  };
+  if (!native && !about.home) {
+    addEventListener('pointermove', e => {
+      if (!ptOn || ptPop) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      if (!el || el.id === 'hive-pt-host') return;
+      ptMount(); const r = el.getBoundingClientRect();
+      Object.assign(ptBox.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+      ptTag.textContent = ptSel(el); Object.assign(ptTag.style, { display: 'block', left: Math.max(6, Math.min(innerWidth - 266, r.left)) + 'px', top: Math.max(6, r.top - 24) + 'px' });
+    }, true);
+    addEventListener('click', e => {
+      const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (!el || el.id === 'hive-pt-host' || (!ptOn && !e.altKey)) return;
+      e.preventDefault(); e.stopImmediatePropagation(); ptOpenPop(el);
+    }, true);
+    addEventListener('keydown', e => { if (e.key === 'Escape' && (ptPop || ptOn)) { e.preventDefault(); ptPop ? ptHidePop() : setPoint(false); } }, true);
+    addEventListener('message', e => { if (e.data?.type === 'hive:point') setPoint(e.data.on); });
+    if (about.task) {
+      const addFab = () => { if (ptBtn) return; ptMount(); ptBtn = document.createElement('button'); ptBtn.type = 'button'; ptBtn.className = 'fab'; ptBtn.textContent = '⌖'; ptBtn.title = 'Point to Edit (⌥Click)'; ptBtn.onclick = () => setPoint(); ptRoot.append(ptBtn); };
+      document.readyState === 'loading' ? addEventListener('DOMContentLoaded', addFab, { once: true }) : addFab();
+    }
+  }
   const hive = window.hive = {
     taskId: about.task || 0,
     state: about.state || {},
     action: payload => new Promise(res => {
       const p = payload || {};
-      const run = () => { const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer); res(send('action', Object.keys(state).length ? { ...p, state } : p)); };
-      if (about.home) { run(); } else { confirmAct(p, run, () => res({ cancelled: true })); }
+      const run = () => {
+        const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer);
+        if (!about.home && !p.silent && !p.direct) showToast(p.kind === 'point' ? 'Sent edit to agent' : `Sent · ${actLabel(p)}`);
+        res(send('action', Object.keys(state).length ? { ...p, state } : p));
+      };
+      if (isRisky(p)) { confirmAct(p, run, () => res({ cancelled: true })); } else { run(); }
     }),
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
     draft: key => String(drafts[String(key || '').trim()] || ''),
     saveDraft,
     clearDraft: key => { saveDraft(key, ''); flushDrafts(); },
     openNative: target => send('openNative', { kind: 'open_native', target }),
-    point: () => {},
+    point: setPoint,
+    toast: showToast,
+    context: {
+      query: (q = '', limit = 8) => !about.task ? Promise.resolve({ task_id: 0, query: String(q || ''), contacts: [], memory: [], rules: [] })
+        : fetch(`${home}/context?q=${encodeURIComponent(String(q || ''))}&limit=${Math.max(1, Math.min(20, Number(limit) || 8))}`)
+            .then(r => r.ok ? r.json() : { task_id: about.task, query: String(q || ''), contacts: [], memory: [], rules: [] })
+            .catch(() => ({ task_id: about.task, query: String(q || ''), contacts: [], memory: [], rules: [] })),
+    },
     viz,
   };
   addEventListener('pagehide', () => { save(); flushDrafts(); });

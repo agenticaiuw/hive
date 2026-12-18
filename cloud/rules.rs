@@ -16,20 +16,11 @@ fn rule_when_obj(r: &Value) -> Option<serde_json::Map<String, Value>> {
 pub fn format_rules_organized(rows: &[Value]) -> String {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for r in rows {
-        if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() {
-            continue;
-        }
+        if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() { continue; }
         let sc = crate::str_val(&r["scope"]);
-        let label = match sc.trim() {
-            "" => "global".into(),
-            v => v.into(),
-        };
+        let label = match sc.trim() { "" => "global".into(), v => v.into() };
         let line = format!("- R{} {}", r["id"], crate::str_val(&r["text"]));
-        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) {
-            list.push(line);
-        } else {
-            groups.push((label, vec![line]));
-        }
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) { list.push(line); } else { groups.push((label, vec![line])); }
     }
     groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
 }
@@ -1295,5 +1286,20 @@ mod tests {
         assert_eq!(canonical_scope_with_projects("project:omnicodec", &projs, &aliases).unwrap(), "folder:/Users/you/omni_codec");
         assert_eq!(canonical_scope_with_projects("folder:/Users/you/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/you/omni_codec/sub");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    #[kani::proof]
+    fn prove_protected_path_case_and_prefix_invariance() {
+        let prefixes = ["", "./", "sub/", "a/b/c/", r"win\dir\"];
+        let names = ["SPECS.md", "specs.md", "Specs.MD", "AGENTS.md", "agents.md", "Agents.Md"];
+        let safe = ["MY_SPECS.md", "SPECS.md.bak", "AGENTS.txt", "src/lib.rs"];
+        let (pi, ni, si): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
+        kani::assume(pi < prefixes.len() && ni < names.len() && si < safe.len());
+        assert!(super::is_protected_path(&format!("{}{}", prefixes[pi], names[ni])));
+        assert!(!super::is_protected_path(&format!("{}{}", prefixes[pi], safe[si])));
     }
 }

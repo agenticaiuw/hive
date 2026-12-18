@@ -40,7 +40,7 @@ input[type=checkbox]:checked::after { content:""; width:4px; height:8px; border:
 main { flex:1; min-width:0; display:flex; flex-direction:column; }
 .top, .top nav, #objective, #choices { display:flex; align-items:center; gap:6px; }
 .top { flex:none; padding:calc(12px + env(safe-area-inset-top)) 24px 12px; border-bottom:1px solid var(--line); }
-#home img { display:block; width:34px; border-radius:10px; margin-right:8px; }
+.hive-pill { gap:6px; padding:0 11px 0 8px; } .hive-pill img { display:block; width:20px; height:20px; border-radius:6px; flex:none; }
 #objective { flex:1; min-width:0; gap:10px; }
 .top h1, .session strong, .session small, .badge { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .top h1 { min-width:0; margin:0; font-size:16px; font-weight:600; }
@@ -56,8 +56,8 @@ main { flex:1; min-width:0; display:flex; flex-direction:column; }
 #spot .row { align-items:center; } #find { flex:1; min-width:0; font-size:16px; border:0; background:none; }
 #results { max-height:52dvh; overflow:auto; border-top:1px solid var(--line); }
 #results span, .session input + button span > *, .agent small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-#choices { margin:0 0 8px; } #choices > :is(select,input) { min-width:0; height:32px; border-radius:16px; border:1px solid var(--line-strong); background:var(--surface); font:500 13px var(--sans); color:var(--muted); padding:0 9px; text-overflow:ellipsis; }
-#s-folder { width:88px; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex:1; } #model { max-width:36%; }
+#choices { margin:0 0 8px; flex-wrap:wrap; } #choices > :is(select,input) { min-width:0; height:32px; border-radius:16px; border:1px solid var(--line-strong); background:var(--surface); font:500 13px var(--sans); color:var(--muted); padding:0 10px; text-overflow:ellipsis; }
+#s-folder { width:124px; min-width:118px; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex:1; } #model { max-width:36%; }
 .pill { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; background:var(--surface-2); color:var(--muted); }
 .pill.needs { background:var(--honey-surface); color:var(--honey); } .pill.needs.err { background:var(--alert-surface); color:var(--alert); } .pill.working { background:var(--honey-surface); color:var(--honey); } .pill.done { background:var(--good-surface); color:var(--good); }
 .pill:empty { display:none; } i.pill { font-style:normal; }
@@ -100,11 +100,11 @@ button.tag:hover { color:var(--fg); } .tag.ok { color:var(--good); } .tag.warn {
 .typing { display:flex; gap:5px; padding:4px 0 22px; } .typing i { width:7px; height:7px; border-radius:50%; background:var(--faint); animation:pulse 1.2s ease-in-out infinite; }
 .typing i:nth-child(2) { animation-delay:.2s; } .typing i:nth-child(3) { animation-delay:.4s; }
 
-#ask { flex:none; width:100%; max-width:780px; margin:0 auto; padding:10px 24px max(18px,env(safe-area-inset-bottom)); }
-#need { display:block; width:100%; min-width:0; max-width:100%; margin:0 0 8px; padding:12px 16px; border-radius:16px; font-size:13.5px; text-align:left; background:var(--surface); border:1px solid rgb(235 184 82 / .38); overflow:hidden; } #need.err { background:var(--alert-surface); border-color:var(--alert-border); }
-#need { max-height:24vh; overflow-y:auto; overflow-wrap:anywhere; }
-.box { display:flex; align-items:flex-end; gap:6px; padding:10px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
-.box textarea { flex:1; min-width:0; height:28px; max-height:200px; padding:2px 0; margin:4px 0; border:0; resize:none; background:none; font-size:16px; line-height:24px; }
+#ask { flex:none; width:100%; max-width:780px; margin:0 auto; padding:10px 24px max(18px,env(safe-area-inset-bottom)); display:flex; flex-direction:column; }
+#ask.top-composer { order:-1; padding:16px 24px 4px; } #ask.top-composer #choices { order:2; margin:8px 0 0; } #ask.top-composer:not(.open) #choices { display:none; }
+#need { display:block; width:100%; min-width:0; max-width:100%; margin:0 0 8px; padding:12px 16px; border-radius:16px; font-size:13.5px; text-align:left; background:var(--surface); border:1px solid rgb(235 184 82 / .38); overflow:hidden; max-height:24vh; overflow-y:auto; overflow-wrap:anywhere; } #need.err { background:var(--alert-surface); border-color:var(--alert-border); }
+.box { display:flex; align-items:flex-end; gap:6px; padding:8px 10px; border-radius:24px; background:var(--surface); border:1px solid var(--line-strong); box-shadow:0 24px 48px -28px rgb(0 0 0 / .8); cursor:text; }
+.box textarea { flex:1; min-width:0; min-height:36px; height:36px; max-height:200px; padding:6px 4px; margin:0; border:0; resize:none; background:none; font-size:15px; line-height:24px; }
 #attach, .mic { flex:none; width:36px; height:36px; padding:0; }
 #attach { font-size:20px; }
 .mic[aria-pressed=true] { background:var(--alert-surface); }
@@ -183,10 +183,11 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .obj-hero pre { white-space:pre-wrap; }
 .session input { flex:none; width:20px; height:20px; margin:0; accent-color:var(--honey); cursor:pointer; }
 .session input + button span > * { white-space:normal; }
-.acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; } .acts .btn, .label .btn { border-color:var(--line-strong); text-decoration:none; }
+.acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; } .acts .btn, .label .btn, .row .btn { border-color:var(--line-strong); text-decoration:none; }
 .changes { margin:0; padding:12px 18px 12px 36px; font-size:14px; color:var(--muted); overflow-wrap:anywhere; }
 .session { align-items:center; gap:10px; padding:0 16px; }
-.session:hover { background:var(--surface-2); } .session button:first-of-type { display:flex; align-items:center; flex:1; min-width:0; gap:10px; padding:13px 0; text-align:left; }
+.session:hover { background:var(--surface-2); } .session > button:not(.btn) { display:flex; flex-direction:column; align-items:stretch; flex:1; min-width:0; gap:3px; padding:11px 0; text-align:left; }
+.session-head { display:flex; align-items:center; gap:8px; width:100%; min-width:0; } .session-head strong { flex:1; min-width:0; font-size:13.5px; font-weight:550; }
 .session strong, .session small { display:block; font-weight:550; } .session small { font-weight:400; margin-top:2px; }
 .rule-card h3 { margin:0; font-size:14.5px; overflow-wrap:anywhere; } .badge { max-width:100%; }
 .obj-hero { padding:18px 20px; border-radius:16px; background:var(--surface); border:1px solid var(--line); }
@@ -205,10 +206,10 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .sub-note { margin:0 0 12px; padding:0 4px; font-size:13px; color:var(--faint); }
 
 .empty-note { margin:6px 2px; font-size:14px; color:var(--faint); text-wrap:balance; }
-#view > .acts { padding-top:18px; } #nav .count { background:var(--surface-3); color:var(--muted); }
-.agent { display:flex; flex-direction:column; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
+#view > .acts { padding-top:18px; } #nav .count { background:var(--surface-3); color:var(--muted); } #nav .count.urgent { background:var(--honey-surface); color:var(--honey); }
+.agent { display:flex; flex-direction:column; align-items:stretch; gap:3px; width:100%; margin:0 0 6px; padding:10px 12px; border-radius:12px; text-align:left; background:var(--surface); border:1px solid var(--line); transition:background-color .12s, border-color .12s; }
 .agent:hover { background:var(--surface-2); border-color:var(--line-strong); } .agent.needs { background:var(--surface); border-color:rgb(235 184 82 / .38); } .agent.needs.err { background:var(--alert-surface); border-color:var(--alert-border); }
-.agent > span { display:flex; align-items:center; gap:6px; min-width:0; } .agent b { flex:1; min-width:0; font-size:13.5px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.agent > span { display:flex; align-items:center; gap:6px; width:100%; min-width:0; } .agent b { flex:1; min-width:0; font-size:13.5px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .agent time { font-size:11.5px; color:var(--faint); } .agent small { font-size:12.5px; line-height:1.45; color:var(--muted); } .agent small.need { color:var(--honey); } .agent.working small { -webkit-line-clamp:1; }
 .digest { margin:24px 0 32px; border-top:1px solid var(--line); }
 .digest > summary { display:flex; align-items:center; gap:8px; padding:12px 2px; list-style:none; font-size:13px; color:var(--faint); } .digest > summary::-webkit-details-marker { display:none; }
@@ -223,9 +224,9 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .row b { width:100px; } .row:has(>svg) { flex-wrap:wrap; gap:8px; } .row:has(>svg) span { flex-basis:75%; }
 }
 @media (max-width:620px) {
-  #home { display:none; } #nav { flex:1; justify-content:space-between; }
+  #nav { flex:1; justify-content:space-between; overflow-x:auto; }
   #objective { flex:1 0 100%; gap:6px; } #objective h1 { flex:1; font-size:14px; }
-  .top, .top nav, #actions { gap:2px; row-gap:6px; } .top .tab { padding:0 6px; }
+  .top, .top nav, #actions { gap:2px; row-gap:6px; } .top .tab { padding:0 7px; font-size:12.5px; } .hive-pill img { width:18px; height:18px; }
   .approval input { font-size:16px; }
   #choices { flex-wrap:wrap; } #choices select { flex:1; } #choices > :is(select,input) { padding:0 5px; font-size:12px; }
   #s-folder:is(:focus,:not(:placeholder-shown)) { flex-basis:100%; font-size:16px; } #model { max-width:32%; }
@@ -240,43 +241,32 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 </head>
 <body>
 <dialog id="spot" aria-label="Search Hive">
-  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
+  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Memory" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
 </dialog>
 <main inert>
   <header class="top">
-    <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
-    <nav id="nav"><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="devices">Devices</button></nav>
-    <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
+    <nav id="nav"><button class="tab hive-pill" id="home" data-view="agents" aria-label="Hive"><img src="icon.png" alt=""><span>Hive</span><span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Memory</button><button class="tab" data-view="apps">Add-ons</button><button class="tab" data-view="devices">Settings</button></nav>
+    <div id="objective" hidden><button class="tab hive-pill" data-view="agents"><img src="icon.png" alt="">← Hive</button><h1 id="title"></h1><span id="status" class="pill"></span></div>
     <nav class="end" id="actions">
       <button id="pause-btn" class="btn" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="btn" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
-      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px">
-        <button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button>
-        <span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span>
-        <button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button>
-      </div>
-      <button id="review-btn" class="btn primary" hidden style="min-width:136px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
+      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
+      <button id="review-btn" class="btn primary" hidden style="min-width:110px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
       <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks">Tasks<b id="tasks-cnt" hidden></b></button><button class="tab" data-pane="chat">Activity</button></div>
-      <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
-        <button id="drop" class="tab" hidden>Drop</button>
-        <button id="open-folder" class="tab" hidden>Open Folder</button>
-        <button id="history" class="tab" onclick="go('chat',0,'chat')">Activity</button>
-        <button class="tab" data-view="apps">Apps</button>
-        <button class="tab" data-view="accounts">Accounts</button>
-      </div></details>
+      <details id="more" hidden><summary class="tab" aria-label="More">⋯</summary><div><button id="drop" class="tab" hidden>Retire</button><button id="open-folder" class="tab" hidden>Open Folder</button></div></details>
       <button class="tab" id="search" aria-label="Search" title="Search"><svg viewBox="0 0 16 16"><circle cx="6.7" cy="6.7" r="5"/><path d="m10.5 10.5 4 4"/></svg><kbd>⌘K</kbd></button>
     </nav>
   </header>
   <div id="bar" aria-live="polite"></div>
   <div id="stage"><div id="main-col"><button id="sub-rail-reopen" type="button" class="btn" onclick="toggleSubRail(true)" hidden></button>
   <div id="scroll">
-    <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts" title="Task workspace"></iframe></div>
+    <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="microphone; camera; clipboard-read; clipboard-write; fullscreen" allowfullscreen title="Task workspace"></iframe></div>
     <div class="col" id="view"></div>
   </div>
   <form id="ask">
     <div id="need" hidden></div>
-    <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
+    <div id="attachments"></div><div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" oninput="syncComposer()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" hidden onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
       <select id="provider" aria-label="Provider"><option value="">Provider</option></select><select id="effort" aria-label="Effort"><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select><select id="model" aria-label="Model"><option value="">Model</option></select>
     </div><input id="files" type="file" multiple hidden>
     <div class="box">
@@ -315,7 +305,7 @@ async function api(path, body, method) {
   return j;
 }
 
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'agents', chat = 0, catchupId = 0, freshAgent = false, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesTab = 'agent', rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, dataTab = 'kb_view', kbSubTab = 'overview', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, pairTicket = '', pairNote = '', build = null, dashAt = '', digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'agents', chat = 0, rows = [], subagents = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, appsTab = 'installed', dataTab = 'kb_view', kbSubTab = 'overview', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, pairTicket = '', pairNote = '', pairRevealed = false, build = null, dashAt = '', digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false;
 const DKEY = 'hive_ui_drafts_v1';
 let webDrafts = (() => { try { return JSON.parse(localStorage.getItem(DKEY) || '{}') || {}; } catch { return {}; } })();
 const draftTimers = Object.create(null);
@@ -336,21 +326,20 @@ api('/api/drafts').then(r => {
 }).catch(() => {});
 function catchupQueue() {
   const prio = st => st === 'needs' ? 0 : st === 'done' ? 2 : 1;
-  return sessions.filter(([t]) => !isBgSvc(t)).map(([t, list]) => {
-    const maxChk = Math.max(t.checked_at || 0, ...list.map(x => x.checked_at || 0));
-    const unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
-    const keep = t.status === 'done' ? !revDone.isReviewed(t)
-      : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk)
-      : ['working', 'open', 'queued'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
+  return sessions.filter(list => !isBgSvc(list[0])).map(list => {
+    const t = list[0], maxChk = Math.max(...list.map(x => x.checked_at || 0)), unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
+    const keep = t.status === 'done' ? !revDone.isReviewed(t) : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk) : ['working', 'open', 'queued'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
     return keep ? t : null;
   }).filter(Boolean).sort((a, b) => prio(a.status) - prio(b.status) || (b.updated || 0) - (a.updated || 0));
 }
 async function markCaughtUp(id, advance = true) {
-  const t = byId.get(id); if (!t) return;
+  const t = byId.get(id); if (!t || t.status === 'needs') return;
+  const nowTs = Date.now(), seenId = Math.max(t.latest_message || 0, rows[rows.length - 1]?.id || 0, t.checked_log_id || 0);
   if (t.status === 'done') revDone.mark(t);
+  for (const x of state.tasks || []) if (x.id === id || (t.agent_id > 0 && x.agent_id === t.agent_id)) { x.unread_updates = 0; x.checked_at = Math.max(x.checked_at || 0, nowTs); x.checked_log_id = Math.max(x.checked_log_id || 0, seenId); if (t.status === 'done') x.reviewed_at = Math.max(x.reviewed_at || 0, nowTs); }
   const q = catchupQueue(), nextLocal = q.find(x => x.id !== id && (!t.agent_id || x.agent_id !== t.agent_id))?.id || 0;
   try {
-    const r = await api(`/api/tasks/${id}/catchup/action`, { kind: 'mark_caught_up', also_review: t.status === 'done', advance });
+    const r = await api(`/api/tasks/${id}/catchup/action`, { kind: 'mark_caught_up', log_id: seenId, also_review: t.status === 'done', advance });
     await tick();
     if (advance) {
       if (r?.next_task_id && r.next_task_id !== id) return void openChat(r.next_task_id);
@@ -359,7 +348,16 @@ async function markCaughtUp(id, advance = true) {
     }
   } catch (err) { note(err.message); }
 }
-const busyNudges = new Set();
+async function retireTask(id) {
+  const t = byId.get(id); if (!t || !confirm(`Retire "${sessionTitle(t) || 'this agent'}"? This stops it and removes it from Needs You / Active Now.`)) return;
+  try { await api(`/api/tasks/${id}/drop`, {}); if (chat === id) await go('agents'); else await tick(); } catch (e) { note(e.message); }
+}
+function showFullText(title, body, openId = 0) {
+  const d = document.createElement('dialog'); d.style.cssText = 'max-width:520px;width:90vw;border:1px solid var(--line-strong);border-radius:14px;background:var(--surface);color:var(--fg);padding:16px';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><strong style="font-size:14px;flex:1">${esc(title || 'Summary')}</strong>${openId ? `<button class="btn" onclick="this.closest('dialog').close();openChat(${openId})">Open ›</button>` : ''}<button class="btn" onclick="this.closest('dialog').close()">Done</button></div><div style="font-size:13px;line-height:1.55;color:var(--muted);white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(body || '')}</div>`;
+  d.onclick = e => { if (e.target === d) d.close(); }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
+}
+function showFullOutcome(id) { const t = byId.get(id); if (t) showFullText(sessionTitle(t), t.outcome || t.progress || t.quote || '', id); }
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
@@ -373,7 +371,6 @@ function indexTasks() {
   byId = new Map(state.tasks.map(t => [t.id,t])); sessions = groupSessions(state.tasks);
 }
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
-const onHome = () => false;
 const isBgSvc = t => !!(t && (t.is_system_service || String(t.title || '').startsWith('Index My Life (Incremental')));
 const harness = t => ['Orchestrator','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
 const badge = t => { const ttl = sessionTitle(t).toLowerCase(); return `<i class="pill">${esc(harness(t))}</i>${t.device ? `<i class="badge">${esc(t.device)}</i>` : ''}${t.project && t.project.toLowerCase() !== ttl ? `<i class="badge">${esc(t.project)}</i>` : ''}`; };
@@ -381,10 +378,10 @@ const metaLine = t => { const ttl = sessionTitle(t).toLowerCase(); return [harne
 
 async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
-  view = v; chat = id; freshAgent = v === 'chat' && !id && mode === 'new'; rows = []; subagents = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = ''; gen++;
+  view = v; chat = id; rows = []; subagents = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = ''; gen++;
   const targetT = id ? byId.get(id) : null;
   const defMode = mode === 'dashboard' && targetT && !targetT.has_view && !(targetT.status === 'needs' && !isNeedsError(targetT)) ? 'tasks' : mode;
-  panes[id] = freshAgent ? 'chat' : defMode;
+  panes[id] = defMode;
   $('#dash').classList.remove('ready');
   const pb = $('#prompt'); if (pb) { pb.value = loadDraft(draftKey()); grow(); }
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); renderSubRail(); await refresh(true);
@@ -407,11 +404,19 @@ function groupSessions(tasks) {
   return [...groups.values()].map(ts => ts.sort((a,b) => rank(a) - rank(b) || recent(b) - recent(a))).sort(([a],[b]) => recent(b) - recent(a));
 }
 const siblings = t => t && sessions.find(ts => ts.includes(t)) || [];
+function syncComposer(forceOpen) {
+  const ask = $('#ask'), fld = ($('#s-folder')?.value || '').trim();
+  const hasVal = !!($('#prompt')?.value.trim() || files.count || fld);
+  const focused = ask?.contains(document.activeElement);
+  ask?.classList.toggle('open', view !== 'agents' || !!forceOpen || hasVal || focused);
+  if ($('#audit-btn')) $('#audit-btn').hidden = !!chat || !fld;
+}
 function renderTop() {
-  const t = chat ? task() : null, isHome = view === 'chat' && !chat, p = pane();
-  const count = (state.approvals || []).length + sessions.filter(([x]) => x.status === 'needs' || (!isBgSvc(x) && x.status === 'working')).length;
-  $('#count').hidden = !count; $('#count').textContent = count;
-  document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', !chat && b.dataset.view === view && (view !== 'chat' || p === 'dashboard')));
+  const t = chat ? task() : null, onHive = view === 'agents', p = pane();
+  const needsCnt = (state.approvals || []).length + sessions.filter(([x]) => x.status === 'needs').length;
+  const count = needsCnt + sessions.filter(([x]) => !isBgSvc(x) && x.status === 'working').length;
+  $('#count').hidden = !count; $('#count').textContent = count; $('#count').classList.toggle('urgent', needsCnt > 0);
+  document.querySelectorAll('#nav [data-view]').forEach(b => b.classList.toggle('on', !chat && b.dataset.view === view));
   $('#nav').hidden = !!chat; $('#objective').hidden = $('#panes').hidden = !chat;
   const q = chat && t ? catchupQueue() : [], qIdx = t ? q.findIndex(x => x.id === t.id || (t.agent_id > 0 && x.agent_id === t.agent_id)) : -1;
   const nav = $('#cu-nav');
@@ -424,30 +429,36 @@ function renderTop() {
       $('#cu-next').disabled = !nextId; $('#cu-next').onclick = () => nextId && openChat(nextId);
     }
   }
-  const showCuBtn = !!(chat && t && (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t))));
-  const hasNext = q.some(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id));
+  const nextId = qIdx >= 0 && qIdx + 1 < q.length ? q[qIdx + 1].id : (q.find(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id))?.id || 0);
+  const isNeeds = !!(chat && t && t.status === 'needs');
+  const showCuBtn = !!(chat && t && (isNeeds ? nextId > 0 : (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t)))));
   $('#review-btn').hidden = !showCuBtn;
-  if (showCuBtn) $('#review-btn').textContent = t.status === 'done' ? (hasNext ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (hasNext ? 'Caught up & Next ✓' : 'Caught up ✓');
+  if (showCuBtn) {
+    $('#review-btn').textContent = isNeeds ? 'Next ›' : t.status === 'done' ? (nextId ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (nextId ? 'Caught up & Next ✓' : 'Caught up ✓');
+    $('#review-btn').onclick = isNeeds ? () => openChat(nextId) : () => markCaughtUp(chat, true);
+  }
   $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
   $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
   const tc = $('#tasks-cnt'), sCount = chat && t ? siblings(t).length : 0;
   if (tc) { tc.hidden = !sCount; tc.textContent = sCount; }
   $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
-  $('#harness').textContent = t ? harness(t) : '';
-  $('#history').hidden = !!chat;
+  $('#title').title = t ? `${sessionTitle(t)} · ${harness(t)}` : '';
   const folder = t && state.projects?.find(x => x.slug === t.project)?.path;
   $('#open-folder').hidden = !folder;
-  $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('chat', 0, 'new'); };
+  $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('agents').then(() => { syncComposer(true); $('#prompt').focus(); }); };
   const nt = needsText(t), isErr = isNeedsError(t), curP = (t?.provider || t?.agent_kind || '').replace('agy', 'antigravity').replace('claude-agent', 'claude'), alts = accountList.filter(a => a.signed_in && a.id !== curP);
   $('#status').textContent = t ? (t.status === 'needs' ? (isErr ? 'Needs attention' : 'Choose') : STATUS[t.status] || '') : ''; $('#status').className = `pill ${t?.status || ''}${isErr ? ' err' : ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
+  $('#more').hidden = $('#drop').hidden && $('#open-folder').hidden;
   const hideInWs = p === 'dashboard' && !!t?.has_view && !isErr;
   $('#need').hidden = hideInWs || !nt || !(t?.status === 'needs' || (t?.status === 'queued' && t?.why)); $('#need').classList.toggle('err', isErr); if (!$('#need').hidden) $('#need').innerHTML = clarifyNeedsHtml(t, nt, esc, alts, p !== 'dashboard');
-  $('#ask').hidden = view !== 'chat'; $('#choices').hidden = !(isHome || chat); $('#s-folder').hidden = $('#audit-btn').hidden = !!chat; $('#view').hidden = false;
+  $('#ask').hidden = !(onHive || view === 'chat'); $('#ask').classList.toggle('top-composer', onHive);
+  $('#choices').hidden = !(onHive || chat); $('#s-folder').hidden = !!chat; $('#view').hidden = false;
+  syncComposer();
   if (chat && t) syncTaskPickers(t);
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
-  if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
-  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || view === 'knowledge');
+  if (onHive) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
+  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', ['screen', 'rules', 'knowledge', 'apps'].includes(view));
   const showIframe = view === 'chat' && !!chat && p === 'dashboard' && !!(t?.has_view || (t?.status === 'needs' && !isErr));
   $('#canvas').hidden = !showIframe;
   $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
@@ -473,7 +484,7 @@ function approvals(list, board = false) {
 }
 function renderBar() {
   const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '')
-    + (onHome() || view === 'agents' ? '' : approvals(state.approvals || []));
+    + (view === 'agents' ? '' : approvals(state.approvals || []));
   if (html !== barSig) $('#bar').innerHTML = barSig = html;
 }
 async function decide(btn, action, alwaysAllow = false) {
@@ -608,7 +619,6 @@ function renderChat(stick) {
 }
 
 async function loadChat(stick) {
-  if (!chat && freshAgent) { paint(auditPlan ? auditPlanHtml(auditPlan, esc) : '<div class="empty">Start a new agent</div>'); return; }
   if (busy) return; busy = true;
   const g = gen, after = rows.at(-1)?.id || 0;
   try {
@@ -680,17 +690,19 @@ function renderDevices() {
   const vmRow = hasVm
     ? `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM</span><i class="pill done">Connected</i></div>`
     : `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM (Free on Oracle)</span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="deployOracleVm()">Deploy to Oracle</button><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="copyOracleRetry()">Retry script</button></div>`;
-  const pair = `<div class="label">Connect another device</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Pairing link<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTicket || pairNote || 'Starting P2P endpoint…')}</small></span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><button class="btn" onclick="loadPairTicket(true)">New code</button></div>${vmRow}</div>`;
+  const pairTxt = pairTicket ? (pairRevealed ? pairTicket : 'hive://••••#••••') : (pairNote || 'Starting P2P endpoint…');
+  const pair = `<div class="label">Connect another device</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Pairing link<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTxt)}</small></span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="toggleRevealPair()">${pairRevealed ? 'Hide' : 'Reveal'}</button><button class="btn" onclick="loadPairTicket(true)">New code</button></div>${vmRow}</div>`;
   const devRow = `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Developer / Full-Autonomy Mode</span><button type="button" class="btn" onclick="toggleDevMode()">${state.developer_mode ? 'On · Disable' : 'Enable'}</button></div>`;
   const srv = `<div class="label">Hive Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Automatic server updates</span><i class="pill done">Auto</i></div>${devRow}</div>`;
   const ext = `<div class="label">Browser extension</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND.browser}</svg><span>Chrome, Edge &amp; Brave<small>Safari extension is bundled in the Mac &amp; iPhone apps.</small></span><a class="btn" href="https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip">Hive-Browser.zip</a></div></div>`;
   const devs = state.nodes.length ? '<div class="label">Connected devices</div><div class="card">' + state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') + '</div>' : '';
-  const log = build?.changes.length ? `<div class="label">${build.head}</div><div class="card"><ul class="changes">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>` : '';
+  const log = build?.changes.length ? `<div class="label">Version &amp; Changelog</div><div class="card"><details style="padding:10px 16px"><summary style="cursor:pointer;font-size:13px;color:var(--muted)">${esc(build.head)} · ${build.changes.length}</summary><ul class="changes" style="padding:8px 0 4px 20px">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></div>` : '';
   const harnesses = `<div class="label">Coding harnesses</div><div class="card"><div class="row"><span>${SOURCES.map(([,name]) => name).join(' · ')}<small><code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
   const lp = state.life_planner || {}, lpMode = lp.mode || 'propose', lpApplied = (lp.plan?.items || []).filter(i => i.status === 'applied' && i.external_id);
   const lpSub = lp.last_error ? `<small style="color:var(--alert)">${esc(lp.last_error)}</small>` : lp.last_run_at > 0 ? `<small>Last plan ${ago(now, lp.last_run_at)}</small>` : '';
-  const planner = `<div class="label">Life Planner</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/></svg><span>Apple Calendar &amp; Reminders${lpSub}</span><div class="voice-ctl"><button type="button" class="rules-pill${lpMode === 'off' ? ' on' : ''}" onclick="setPlannerMode('off')">Off</button><button type="button" class="rules-pill${lpMode === 'propose' ? ' on' : ''}" onclick="setPlannerMode('propose')">Propose</button><button type="button" class="rules-pill${lpMode === 'auto' ? ' on' : ''}" onclick="setPlannerMode('auto')">Auto-sync</button><button type="button" class="btn" onclick="openLifePlanner()">Open Planner ›</button>${lpApplied.length ? '<button type="button" class="btn" onclick="undoPlan()">Undo</button>' : ''}</div></div></div>`;
-  const html = pair + voice + planner + harnesses + ext + srv + log + devs;
+  const planner = `<div class="label">Life Coach</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/></svg><span>Apple Calendar &amp; Reminders${lpSub}</span><div class="voice-ctl"><button type="button" class="rules-pill${lpMode === 'off' ? ' on' : ''}" onclick="setPlannerMode('off')">Off</button><button type="button" class="rules-pill${lpMode === 'propose' ? ' on' : ''}" onclick="setPlannerMode('propose')">Propose</button><button type="button" class="rules-pill${lpMode === 'auto' ? ' on' : ''}" onclick="setPlannerMode('auto')">Auto-sync</button><button type="button" class="btn" onclick="openLifePlanner()">Open Coach ›</button>${lpApplied.length ? '<button type="button" class="btn" onclick="undoPlan()">Undo</button>' : ''}</div></div></div>`;
+  const accts = accountList.length ? '<div class="label">AI Accounts</div><div class="rules-grid">' + accountList.map(a => { const l = a.login, pending = l?.state === 'pending', btn = (act, lbl) => `<button class="btn" onclick="accounts('${act}','${a.id}')">${lbl}</button>`; const signIn = pending ? (l.url?.startsWith('https://') ? `<a class="btn" target="_blank" rel="noopener" href="${esc(l.url)}">Open sign-in</a>` : 'Signing in…') + esc(l.code) + (l.needs_code ? btn('code', 'Enter code') : '') : btn('login', 'Sign in'); return `<div class="rule-card"><b>${esc(a.label)}</b><p>${esc(l?.error || a.detail)}</p><div class="acts">${a.default ? '<i class="pill working">Default</i>' : ''}${!a.installed ? 'Not installed' : !a.signed_in ? signIn : !a.default ? btn('default', 'Set default') : ''}</div></div>`; }).join('') + '</div>' : '';
+  const html = accts + pair + voice + planner + harnesses + ext + srv + log + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
 }
 async function loadVoiceStatus() {
@@ -717,6 +729,7 @@ async function loadPairTicket(rotate = false) {
   } catch (e) { pairNote = e.message; }
   viewSig = null; if (view === 'devices') renderDevices();
 }
+function toggleRevealPair() { pairRevealed = !pairRevealed; viewSig = null; if (view === 'devices') renderDevices(); }
 function copyPairTicket() {
   if (!pairTicket) return;
   navigator.clipboard?.writeText(pairTicket).then(() => { const prev = pairNote; pairNote = 'Copied to clipboard.'; viewSig = null; renderDevices(); setTimeout(() => { pairNote = prev; viewSig = null; if (view === 'devices') renderDevices(); }, 2000); });
@@ -804,20 +817,20 @@ const scopeOrder = g => {
 };
 const refLabel = ref => ref.kind === 'tag' && Number(ref.line) > 0 ? `${ref.path}:${ref.line}` : String(ref.path || '');
 function ruleListHtml() {
-  const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === rulesTab && (rulesScope === null || rootScope(r.scope || '') === rulesScope || (r.scope || '') === rulesScope)
+  const q = rulesQuery.trim().toLowerCase(), groups = groupRules(extra.filter(r => ruleTab(r) === 'agent' && (rulesScope === null || rootScope(r.scope || '') === rulesScope || (r.scope || '') === rulesScope)
     && [r.text, r.scope, scopeName(r.scope), `R${r.id}`, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].some(v => String(v || '').toLowerCase().includes(q))));
   const scopes = scopeOrder(groups);
-  if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : (rulesTab === 'agent' ? 'No agent rules yet.' : 'No browser Meta-extensions yet.')}</div>`;
+  if (!scopes.length) return `<div class="empty">${q ? 'No matching rules.' : 'No agent rules yet.'}</div>`;
   return scopes.map(s => `<div class="label">${esc(scopeName(s))}<span class="count">${groups[s].length}</span></div><div class="rules-grid">`
     + sortRules(groups[s], rulesSort).map(r => {
-      const trigs = ruleTriggers(r), hits = Number(r.hits || 0), fails = Number(r.fails || 0), isTweak = ruleTab(r) === 'tweaks', hasCheck = !!String(r.check_cmd || '').trim();
+      const trigs = ruleTriggers(r), hits = Number(r.hits || 0), fails = Number(r.fails || 0), hasCheck = !!String(r.check_cmd || '').trim();
       const acks = Number(r.acks || 0), exposures = Math.max(Number(r.exposures || 0), hits), mode = String(r.enforcement_mode || 'active_guidance');
       const refs = Array.isArray(r.code_refs) ? r.code_refs.filter(x => x && x.path) : [], isOpen = expandedRefs.has(r.id), overrides = Number(r.overrides || 0);
       const trigText = trigs.filter(t => t !== 'always').join(' · ');
       const refsBtn = refs.length ? `<button type="button" class="ref-pill${isOpen ? ' on' : ''}" onclick="toggleRuleRefs(${r.id})">${esc(plural(refs.length, 'file'))} ${isOpen ? '▴' : '▾'}</button>` : '';
       const uOpen = usageKey === `rule:${r.id}`;
       const flags = [trigText, mode === 'negative_guardrail' ? 'guardrail' : '', r.noisy ? (overrides > 0 ? `noisy (${overrides})` : 'noisy') : '', fails > 0 ? plural(fails, 'fail') : ''].filter(Boolean).join(' · ');
-      const usageLbl = (acks > 0 || exposures > 0) ? (acks > 0 ? `${plural(acks, 'ack')} · ${exposures} shown` : `${exposures} shown`) : (!isTweak && !hasCheck && !fails ? 'unused' : '');
+      const usageLbl = (acks > 0 || exposures > 0) ? (acks > 0 ? `${plural(acks, 'ack')} · ${exposures} shown` : `${exposures} shown`) : (!hasCheck && !fails ? 'unused' : '');
       const usageBtn = usageLbl ? `<button type="button" class="ref-pill end${uOpen ? ' on' : ''}" onclick="toggleUsage('rule',${r.id})">${esc(usageLbl)} ›</button>` : '';
       const meta = flags || refsBtn || usageBtn ? `<div class="rule-meta">${flags ? `<small style="font-size:11.5px;color:${fails > 0 ? 'var(--alert)' : r.noisy ? 'var(--honey)' : 'var(--faint)'}">${esc(flags)}</small>` : ''}${refsBtn}${usageBtn}</div>` : '';
       const refsHtml = isOpen && refs.length ? `<div class="rule-refs">${refs.map(ref => { const lbl = refLabel(ref); return `<button type="button" class="rule-ref" data-copy="${esc(lbl)}" onclick="copyText(this,this.dataset.copy)"><span>${esc(lbl)}</span></button>`; }).join('')}</div>` : '';
@@ -828,16 +841,15 @@ function ruleListHtml() {
 function renderExtra(force = false) {
   let html = '';
   if (view === 'rules') {
-    const agent = extra.filter(r => ruleTab(r) === 'agent'), tweaks = extra.filter(r => ruleTab(r) === 'tweaks');
-    const list = rulesTab === 'agent' ? agent : tweaks, rGroups = groupRootRules(list), summary = scopeOrder(rGroups);
+    const list = extra.filter(r => ruleTab(r) === 'agent'), rGroups = groupRootRules(list), summary = scopeOrder(rGroups);
     if (rulesScope !== null && !(rulesScope in rGroups)) rulesScope = null;
     const addPrompt = rulesScope ? `Add a rule for ${scopeName(rulesScope)}` : 'Something Hive should always do';
     const sortSel = `<select aria-label="Sort rules" onchange="setRulesSort(this.value)" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:${rulesSort === 'default' ? 'var(--muted)' : 'var(--honey)'};font-size:12px">${RULE_SORTS.map(([id, lbl]) => `<option value="${id}"${rulesSort === id ? ' selected' : ''}>Sort: ${lbl}</option>`).join('')}</select>`;
-    const bar = `<div class="rules-bar" style="margin-bottom:${rulesAddOpen ? '10' : '4'}px"><div class="tabs" style="background:var(--surface);padding:2px;border-radius:8px;gap:2px"><button class="tab${rulesTab === 'agent' ? ' on' : ''}" onclick="setRulesTab('agent')">Rules${agent.length ? `<b>${agent.length}</b>` : ''}</button><button class="tab${rulesTab === 'tweaks' ? ' on' : ''}" onclick="setRulesTab('tweaks')">Meta${tweaks.length ? `<b>${tweaks.length}</b>` : ''}</button></div><div class="rules-tools"><label class="rules-find" style="width:190px"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label>${sortSel}${rulesTab === 'agent' ? `<button type="button" class="btn${rulesAddOpen ? '' : ' primary'}" onclick="toggleRulesAdd()">${rulesAddOpen ? 'Cancel' : '+ New'}</button>` : ''}</div></div>`;
-    const addBox = rulesTab === 'agent' && rulesAddOpen ? `<div class="add" style="padding:10px;border-radius:10px;background:var(--surface);border:1px solid var(--line);margin-bottom:10px"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
+    const bar = `<div class="rules-bar" style="margin-bottom:${rulesAddOpen ? '10' : '4'}px"><div class="label" style="padding:0">Rules<span class="count">${list.length}</span></div><div class="rules-tools"><label class="rules-find" style="width:190px"><input id="rule-find" value="${esc(rulesQuery)}" placeholder="Filter…" aria-label="Filter rules" oninput="setRulesQuery(this.value)"></label>${sortSel}<button type="button" class="btn${rulesAddOpen ? '' : ' primary'}" onclick="toggleRulesAdd()">${rulesAddOpen ? 'Cancel' : '+ New'}</button></div></div>`;
+    const addBox = rulesAddOpen ? `<div class="add" style="padding:10px;border-radius:10px;background:var(--surface);border:1px solid var(--line);margin-bottom:10px"><input id="rule" placeholder="${esc(addPrompt)}" aria-label="New rule" onkeydown="if(event.key==='Enter')addRule()"><input id="rule-check" placeholder="Check command (optional)" aria-label="Check command (optional)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')addRule()"><button class="btn primary" onclick="addRule()">Add</button></div>` : '';
     const rail = summary.length > 1 ? `<div style="display:flex;gap:16px;overflow-x:auto;border-bottom:1px solid var(--line);margin-bottom:10px;scrollbar-width:none"><button type="button" style="flex:none;background:none;border:0;padding:6px 0;font-size:12px;cursor:pointer;color:${rulesScope === null ? 'var(--honey)' : 'var(--faint)'};box-shadow:${rulesScope === null ? 'inset 0 -2px var(--honey)' : 'none'}" onclick="setRulesScope(null)">All <small style="opacity:.7">${list.length}</small></button>${summary.map(s => `<button type="button" style="flex:none;background:none;border:0;padding:6px 0;font-size:12px;cursor:pointer;color:${rulesScope === s ? 'var(--honey)' : 'var(--faint)'};box-shadow:${rulesScope === s ? 'inset 0 -2px var(--honey)' : 'none'}" onclick="setRulesScope(${JSON.stringify(s).replace(/"/g, '&quot;')})">${esc(scopeName(s))} <small style="opacity:.7">${rGroups[s].length}</small></button>`).join('')}</div>` : '';
     const inspRule = usageKey.startsWith('rule:') ? extra.find(r => r.id === +usageKey.slice(5)) : null;
-    html = bar + addBox + rail + (rulesTab === 'agent' ? autoAllowsHtml(state.auto_allows, esc) : '') + `<div id="rules-list">${ruleListHtml()}</div>` + usageDrawerHtml(inspRule, usageCache[usageKey], usageLoading, state.now || Date.now(), ago, scopeName, esc);
+    html = bar + addBox + rail + autoAllowsHtml(state.auto_allows, esc) + `<div id="rules-list">${ruleListHtml()}</div>` + usageDrawerHtml(inspRule, usageCache[usageKey], usageLoading, state.now || Date.now(), ago, scopeName, esc);
   } else {
     html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, kbSubTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
   }
@@ -870,27 +882,23 @@ function setLearnAi(k, v) { learnAi[k] = v; if (k === 'provider') learnAi.model 
 async function switchTaskProvider(tid, prov) { try { const r = await api(`/api/tasks/${tid}/config`, { provider: prov, resume: true }); note(r.resumed ? 'Switched — resuming now' : 'Updated'); await tick(); } catch (e) { note(e.message); } }
 async function toggleIndexContinuous(on) { try { const cfg = await api('/api/index-life/config', { enabled: !!on }); kbHealth = { ...(kbHealth || {}), index_life: cfg }; viewSig = null; renderExtra(true); } catch (e) { alert(e.message); } }
 async function toggleDevMode() { try { const r = await api('/api/dev-mode', { enabled: !state.developer_mode }); state.developer_mode = !!r.enabled; viewSig = null; if (view === 'devices') renderDevices(); } catch (e) { alert(e.message); } }
-function openLifeOS() { setDataTab(dataTab === 'life_os' ? 'all' : 'life_os'); }
 async function startLearn(btn) { if (btn) btn.disabled = true; try { const p = learnAi.provider || accountList.find(a => a.default && a.signed_in)?.id || provider.value || ''; const s = await api('/api/sessions', { title: 'Index My Life', node: 'dashboard', provider: p, model: learnAi.model || '', effort: learnAi.effort || '', personal_audit: { exclude: learnExclude, mode: 'full', focus: learnFocus.trim(), continuous: kbHealth?.index_life?.enabled ?? true } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 function toggleAddCred() { addCredOpen = !addCredOpen; viewSig = null; renderExtra(true); }
 function setCredQuery(q) { credQuery = q; viewSig = null; renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; viewSig = null; renderExtra(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
 async function delCred(btn, site, username) { if (!sure(btn)) return; await api('/api/credentials', { site, username }, 'DELETE').catch(e => alert(e.message)); creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; viewSig = null; renderExtra(); }
 async function delObj(btn, id) { if (!sure(btn)) return; await api(`/api/objects/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
-function setRulesTab(tab) { rulesTab = tab; rulesScope = null; if (tab !== 'agent') rulesAddOpen = false; viewSig = null; if (extra) renderExtra(); }
 function toggleRulesAdd() { rulesAddOpen = !rulesAddOpen; viewSig = null; if (extra) renderExtra(true); if (rulesAddOpen) $('#rule')?.focus(); }
 function setRulesScope(scope) { rulesScope = rulesScope === scope ? null : scope; viewSig = null; if (extra) renderExtra(); }
 function setRulesSort(sort) { rulesSort = sort; viewSig = null; if (extra) renderExtra(true); }
 function setRulesQuery(q) { rulesQuery = q; $('#rules-list').innerHTML = ruleListHtml(); }
 async function pauseTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/pause`, {}); note('Paused'); await tick(); } catch (e) { note(e.message); } }
 async function resumeTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/resume`, {}); note('Resumed'); await tick(); } catch (e) { note(e.message); } }
-async function actOpportunity(id, mode) { try { const r = await api('/api/life/action', { kind: 'life_act', id, mode }); note(mode === 'dismiss' ? 'Skipped' : 'Scheduled / applied'); await tick(); if (r?.task_id) go('chat', r.task_id); } catch (e) { note(e.message); } }
-const planDrop = new Set(); let planHidAt = 0;
-async function setPlannerMode(mode) { try { await api('/api/life/action', { kind: 'planner_config', mode }); note(`Life Planner: ${mode}`); await tick(); } catch (e) { note(e.message); } }
-async function runPlanner(horizon = '') { try { await api('/api/life/action', { kind: 'planner_run', horizon }); note(horizon === 'week' ? 'Planning your week…' : 'Planning Calendar & Reminders…'); await tick(); } catch (e) { note(e.message); } }
-function openLifePlanner() { dataTab = 'planner'; viewSig = null; go('knowledge'); }
+let planHidAt = 0;
+async function setPlannerMode(mode) { try { await api('/api/life/action', { kind: 'planner_config', mode }); note(`Life Coach: ${mode}`); await tick(); } catch (e) { note(e.message); } }
+function openLifePlanner() { dataTab = 'coach'; viewSig = null; go('coach'); }
 async function undoPlan() { try { const r = await api('/api/life/action', { kind: 'planner_undo' }); note(`Undid ${r.deleted || 0} synced items`); await tick(); } catch (e) { note(e.message); } }
-async function dismissPlan() { try { await api('/api/life/action', { kind: 'planner_dismiss' }); planDrop.clear(); await tick(); } catch (e) { note(e.message); } }
+async function dismissPlan() { try { await api('/api/life/action', { kind: 'planner_dismiss' }); await tick(); } catch (e) { note(e.message); } }
 function hidePlanReceipt(at) { planHidAt = at; viewSig = null; if (view === 'agents') renderHome(); }
 // Repaint the open view only when it changed and nobody is typing in it; the box that had focus keeps it.
 function paint(html) {
@@ -899,12 +907,34 @@ function paint(html) {
   $('#view').innerHTML = viewSig = html;
   if (inside) $(`#${inside}`)?.focus();
 }
+const taskRunAt = t => {
+  const direct = Number(t?.run_at || t?.resume_at || 0);
+  if (direct > 0) return direct;
+  const m = `${t?.progress || ''} ${t?.need || ''}`.match(/\b(?:in|after)\s+(\d+)\s*m\b/i);
+  return m && t?.updated ? Number(t.updated) + Number(m[1]) * 60000 : 0;
+};
+const isScheduled = (t, now = state.now || Date.now()) => {
+  if (!t || !PENDING.includes(t.status)) return false;
+  if (t.status === 'queued' && Number(t.run_at || t.resume_at || 0) > now) return true;
+  const p = `${t.progress || ''} ${t.need || ''}`;
+  return /\[scheduled\]/i.test(p) || (t.status === 'queued' && /\b(?:auto-retrying|auto-resuming|queued on always-on)/i.test(p));
+};
+const fmtSchedule = (t, now = state.now || Date.now()) => {
+  const at = taskRunAt(t), p = String(t?.progress || '').replace(/^\[(?:scheduled|queued)\]\s*/i, '').trim();
+  const rep = p.match(/repeats every [^)·]+/i)?.[0] || '';
+  if (at > now) {
+    const d = new Date(at), tm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const w = d.toDateString() === new Date(now).toDateString() ? `Runs ${tm}` : `Runs ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${tm}`;
+    return rep ? `${w} · ${rep}` : w;
+  }
+  return p || 'Scheduled';
+};
 function renderHome() {
-  const aps = state.approvals || [], needs = [], active = [], paused = [], done = [], now = state.now || Date.now();
+  const aps = state.approvals || [], needs = [], active = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
   for (const ts of sessions) {
     const t = ts[0];
     if (isBgSvc(t) && t.status !== 'needs') continue;
-    ({ needs, working: active, done }[t.status] || (waiting(t) ? paused : [])).push(ts);
+    ({ needs, working: active, done }[t.status] || (waiting(t) ? (isScheduled(t, now) ? scheduled : paused) : [])).push(ts);
   }
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
   const agent = ([t]) => {
@@ -914,60 +944,43 @@ function renderHome() {
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     const newTag = t.unread_updates > 0 ? `<small style="color:var(--honey);font-weight:500">${t.unread_updates} new</small>` : '';
-    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button></div>`;
+    return `<button class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" onclick="openChat(${t.id})" title="${esc(title)}"><span>${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button>`;
   };
-  const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${when(recent(t))}</button>`
-    + (waiting(t) ? `<button class="btn" onclick="resumeTask(${t.id})">Resume</button><button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
+  const digestRow = ([t], sched = false) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head"><strong>${esc(sessionTitle(t))}</strong>${sched ? `<i class="pill working">${esc(fmtSchedule(t, now))}</i>` : ''}${when(recent(t))}</span>${!sched && t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}<small style="color:var(--faint)">${esc(metaLine(t))}</small></button>`
+    + (waiting(t) ? `<button class="btn" onclick="resumeTask(${t.id})">${sched ? 'Run now' : 'Resume'}</button><button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
   const nNeeds = aps.length + needs.length;
   revDone.seed(done, now);
   const readyDone = done.filter(([t]) => !revDone.isReviewed(t)), archDone = done.filter(([t]) => revDone.isReviewed(t));
-  const summary = [paused.length && `${paused.length} paused`, archDone.length && `${archDone.length} finished`].filter(Boolean).join(' · ');
+  const summary = [scheduled.length && `${scheduled.length} scheduled`, paused.length && `${paused.length} paused`, archDone.length && `${archDone.length} finished`].filter(Boolean).join(' · ');
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
-    + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
-    + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(digestRow).join('')}</div>` : '') + '</details>';
-  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</button><button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
+    + (scheduled.length ? `<div class="label">Scheduled</div><div class="card">${scheduled.map(ts => digestRow(ts, true)).join('')}</div>` : '')
+    + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(ts => digestRow(ts, false)).join('')}</div>` : '')
+    + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(ts => digestRow(ts, false)).join('')}</div>` : '') + '</details>';
+  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head"><strong>${esc(sessionTitle(t))}</strong>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</span>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}${t.outcome.length > 140 ? '…' : ''}</small>` : ''}<small style="color:var(--faint)">${esc(metaLine(t))}</small></button>${t.outcome && t.outcome.length > 100 ? `<button class="btn" onclick="showFullOutcome(${t.id})" title="Read full summary">Full</button>` : ''}<button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
   const ao = (state.always_on_agents || []).map(a => {
-    const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
+    const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? plural(a.open_gaps, 'open gap') : '', a.summary || ''].filter(Boolean).join(' · ');
     const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
-    return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
+    return `<div class="row session" style="padding:10px 16px"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
   }).join('');
   const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
   const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
   let planCard = '';
   if (lp.mode !== 'off' && (lp.running || lpPend.length || lpShowApp)) {
     const calN = lpPend.filter(i => i.kind === 'calendar').length, remN = lpPend.filter(i => i.kind !== 'calendar').length;
+    const appCal = lpApp.filter(i => i.kind === 'calendar').length, appRem = lpApp.filter(i => i.kind !== 'calendar').length;
     const body = lp.running ? '<div class="row"><i class="spin"></i><span>Preparing tomorrow &amp; upcoming focus…</span></div>'
-      : lpPend.length ? `<div class="row"><span>Tomorrow ready · ${calN} block${calN === 1 ? '' : 's'}, ${remN} reminder${remN === 1 ? '' : 's'}</span><button class="btn" onclick="openLifePlanner()">Review ›</button><button class="btn" onclick="dismissPlan()">Dismiss</button></div>`
-      : `<div class="row"><span>Synced ${lpApp.filter(i => i.kind === 'calendar').length} blocks &amp; ${lpApp.filter(i => i.kind !== 'calendar').length} reminders</span><button class="btn" onclick="openLifePlanner()">Check-In ›</button><button class="btn" onclick="undoPlan()">Undo</button><button class="btn" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">×</button></div>`;
-    planCard = `<div class="label">Life Planner</div><div class="card">${body}</div>`;
+      : lpPend.length ? `<div class="row"><span>Tomorrow ready · ${plural(calN, 'block')}, ${plural(remN, 'reminder')}</span><button class="btn" onclick="openLifePlanner()">Review ›</button><button class="btn" onclick="dismissPlan()">Dismiss</button></div>`
+      : `<div class="row"><span>Synced ${plural(appCal, 'block')} &amp; ${plural(appRem, 'reminder')}</span><button class="btn" onclick="openLifePlanner()">Check-In ›</button><button class="btn" onclick="undoPlan()">Undo</button><button class="btn" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">×</button></div>`;
+    planCard = `<div class="label">Life Coach</div><div class="card">${body}</div>`;
   }
-  paint('<div class="acts"><button class="btn" onclick="newAgent()">+ New Agent</button></div>' + planCard
+  paint((auditPlan ? auditPlanHtml(auditPlan, esc) : '') + planCard
     + (nNeeds ? `<div class="label">Needs You</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
     + (readyDone.length ? `<div class="label">Ready to Review</div><div class="card">${readyDone.map(revRow).join('')}</div>` : '')
     + (ao ? `<div class="label">System Services · Always-On</div><div class="card">${ao}</div>` : '')
-    + (nNeeds || active.length || readyDone.length || ao ? '' : '<p class="empty-note">No active agents</p>') + digest);
+    + (nNeeds || active.length || readyDone.length || ao || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + digest);
 }
-// Hand to Agent: the note's text becomes an ordinary Hive request, and the note remembers it so one click opens that agent.
-async function handNote(btn, id) {
-  const o = noteById(id); if (!o) return;
-  btn.disabled = true;
-  try {
-    const r = await api('/api/requests', { text: noteText(o), node: 'dashboard', context: (o.scope || '').startsWith('project:') ? { project: o.scope.slice(8) } : {} });
-    await api(`/api/objects/${id}`, { status: 'handed', data: { ...o.data, text: noteText(o), request_id: r.id } }, 'PATCH');
-  } catch (e) { note(e.message); }
-  tick();
-}
-async function openNote(id) {
-  const d = noteById(id)?.data || {};
-  let tid = d.task_id;
-  if (!tid && d.request_id) {
-    tid = (await api(`/api/requests/${d.request_id}`).catch(() => ({}))).tasks?.[0]?.id;
-    if (tid) api(`/api/objects/${id}`, { data: { ...d, task_id: tid } }, 'PATCH').catch(() => {});
-  }
-  tid ? go('chat', tid) : go('chat', 0, 'chat');
-}
-const newAgent = folder => go('chat', 0, 'new').then(() => $(folder ? '#s-folder' : '#prompt').focus());
+const newAgent = folder => go('agents').then(() => { syncComposer(true); $(folder ? '#s-folder' : '#prompt').focus(); });
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
 async function endTasks(btn, tasks, outcome) {
@@ -1028,20 +1041,35 @@ function renderObjectiveDash() {
   if (!t) return paint('<div class="empty">Loading workspace…</div>');
   const proof = taskProof(t), latest = latestActivityText(t), hasWs = !!(t.has_view || (t.status === 'needs' && !isNeedsError(t)));
   const emptyWs = hasWs ? '' : `<div class="empty"><div><div style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px">No visual Workspace for this session</div><div style="font-size:12.5px;color:var(--faint);margin-bottom:12px">Tasks and deliverables live in Tasks; execution logs live in Activity.</div><button class="btn" onclick="setPane('tasks')">Open Tasks ›</button></div></div>`;
-  const liveStrip = latest ? `<button type="button" class="ws-live" onclick="setPane('chat')"><i class="${esc(t.status || '')}"></i><span>${esc(latest)}</span><small>Activity ›</small></button>` : '';
+  const liveStrip = latest ? `<div class="ws-live"><i class="${esc(t.status || '')}"></i><span style="cursor:pointer" onclick="showFullText(sessionTitle(task()),latestActivityText(task()))" title="Click to read full summary">${esc(latest)}</span><button type="button" class="btn" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setPane('chat')">Activity ›</button></div>` : '';
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
   paint(emptyWs + liveStrip + proofBar);
 }
-// Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
+// Add-ons hub: Installed · Custom · Discover (including Browser Meta-extensions migrated out of Rules).
+function setAppsTab(t) { appsTab = t; viewSig = null; renderApps(); }
 function renderApps() {
-  const apps = state.apps || [];
-  const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
-    + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a>${a.tweakable ? `<button class="btn" onclick="tweakApp(this,'${a.slug}')">Tweak with Agent</button>` : ''}<button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Share / Export</a></div></div>`;
+  const apps = state.apps || [], mods = (state.rules || []).filter(r => ruleTab(r) === 'tweaks');
+  const mSlugs = new Set((market || []).map(a => a.slug)), custom = apps.filter(a => a.tweakable !== false && !mSlugs.has(a.slug));
+  const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a>${a.tweakable ? `<button class="btn" onclick="tweakApp(this,'${a.slug}')">Tweak with Agent</button>` : ''}<button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Share / Export</a></div></div>`;
+  const modCard = r => `<div class="rule-card"><div class="rule-card-top"><i class="badge warn">Browser Mod</i>${r.scope ? `<i class="badge">${esc(scopeName(r.scope))}</i>` : ''}<button class="x end" onclick="delRule(this,${r.id})" aria-label="Delete browser mod">✕</button></div><p>${esc(r.text)}</p></div>`;
   if (market === undefined) findMarket('');
-  paint(`<div class="label">${apps.length ? 'Installed' : 'Nothing installed yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
-    + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '')
-    + `<div class="label">Marketplace<label class="rules-find end"><input id="market-find" type="search" value="${esc(marketQuery)}" placeholder="Search interfaces and add-ons…" aria-label="Search the Marketplace" oninput="findMarket(this.value)"></label></div>`
-    + `<div id="market" class="rules-grid">${marketHtml()}</div>`);
+  const bar = `<div class="rules-bar"><div class="tabs" style="background:var(--surface);padding:2px;border-radius:9px;border:1px solid var(--line);gap:2px"><button type="button" class="tab${appsTab === 'installed' ? ' on' : ''}" onclick="setAppsTab('installed')">Installed${apps.length + mods.length ? `<b>${apps.length + mods.length}</b>` : ''}</button><button type="button" class="tab${appsTab === 'custom' ? ' on' : ''}" onclick="setAppsTab('custom')">Custom${custom.length + mods.length ? `<b>${custom.length + mods.length}</b>` : ''}</button><button type="button" class="tab${appsTab === 'discover' ? ' on' : ''}" onclick="setAppsTab('discover')">Discover</button></div><div class="rules-tools">`
+    + (appsTab === 'discover' ? `<label class="rules-find" style="width:260px"><input id="market-find" type="search" value="${esc(marketQuery)}" placeholder="Search add-ons &amp; interfaces…" aria-label="Search Discover" oninput="findMarket(this.value)"></label><button class="btn primary" onclick="scoutOssAddons()">Scout Open-Source Tools</button>`
+      : `${appsTab === 'custom' ? '<button class="btn primary" onclick="newAgent()">+ Build with Agent</button>' : ''}<button class="btn" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)">`)
+    + '</div></div>';
+  let body = '';
+  if (appsTab === 'discover') body = `<div id="market" class="rules-grid">${marketHtml()}</div>`;
+  else {
+    const items = (appsTab === 'installed' ? apps : custom).map(card).concat(mods.map(modCard));
+    body = items.length ? `<div class="rules-grid">${items.join('')}</div>` : `<div class="empty">${appsTab === 'installed' ? 'No add-ons installed yet. Explore Discover to install one.' : 'No custom add-ons or browser mods yet.'}</div>`;
+  }
+  paint(bar + body);
+}
+async function scoutOssAddons() {
+  try {
+    const r = await api('/api/sessions', { title: 'Scout Open-Source Add-ons', prompt: "Scout broadly across GitHub and the open-source ecosystem for high-utility, permissively-licensed open-source tools that everyday people currently pay SaaS/desktop companies for or struggle to install — across ANY category. Check existing Marketplace add-ons (`ui(action='search_addons')`) first, pick the highest-impact gaps, and package clean agent-discoverable Hive Add-ons with visual Workspaces via `ui(action='publish_app')`.", node: 'web', nodes: ['vm'] });
+    await tick(); if (r?.id) go('chat', r.id);
+  } catch (e) { note(e.message); }
 }
 // The community Marketplace: best match and most votes first; one click installs for every device on this Hive.
 let market, marketQuery = '', marketTimer = 0;
@@ -1049,8 +1077,15 @@ const engines = a => { const tags = [a.kind === 'interface' ? 'Interface' : '', 
 function marketHtml() {
   if (!market) return '<p class="sub-note">Looking…</p>';
   const have = new Set((state.apps || []).map(a => a.slug));
-  return market.map(a => `<div class="rule-card">${a.preview_url ? `<img src="${esc(a.preview_url)}" alt="${esc(a.title || a.slug)}" loading="lazy" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px;border:1px solid var(--line);margin-bottom:8px">` : ''}<div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<details style="margin:6px 0;font-size:12px;color:var(--muted)"><summary style="cursor:pointer;color:var(--faint)">How to use</summary><div style="margin-top:4px">${a.how_to_use.map((s,i)=>`<div>${i+1}. ${esc(s)}</div>`).join('')}</div></details>` : ''}`
+  return market.map(a => `<div class="rule-card" style="cursor:pointer" onclick="if(!event.target.closest('button,a'))openAddonDetail('${esc(a.slug)}')">${a.preview_url ? `<img src="${esc(a.preview_url)}" alt="${esc(a.title || a.slug)}" loading="lazy" style="width:100%;aspect-ratio:16/9;object-fit:cover;object-position:top;border-radius:10px;border:1px solid var(--line);margin-bottom:8px;background:var(--bg)">` : ''}<div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
     + `<div class="acts">${have.has(a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}${a.author ? `<small>by ${esc(a.author)}</small>` : ''}</div></div>`).join('') || '<p class="sub-note">Nothing matches yet.</p>';
+}
+function openAddonDetail(slug) {
+  const a = (market || []).find(x => x.slug === slug) || (state.apps || []).find(x => x.slug === slug); if (!a) return;
+  const have = (state.apps || []).some(x => x.slug === slug);
+  const d = document.createElement('dialog'); d.style.cssText = 'max-width:600px;width:92vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:20px';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px"><strong style="font-size:17px;flex:1">${esc(a.title || a.slug)}</strong>${have ? `<a class="btn primary" style="min-height:32px" href="/app/${esc(a.slug)}" target="_blank">Open</a>` : `<button class="btn primary" style="min-height:32px" data-slug="${esc(a.slug)}" onclick="installAddon(this);this.closest('dialog').close()">Install</button>`}<button class="btn" style="border-color:var(--line-strong)" onclick="this.closest('dialog').close()">Done</button></div>${a.preview_url ? `<img src="${esc(a.preview_url)}" style="width:100%;border-radius:10px;border:1px solid var(--line);margin-bottom:12px;background:var(--bg)">` : ''}${a.description ? `<p style="color:var(--muted);line-height:1.5;margin:0 0 12px">${esc(a.description)}</p>` : ''}${engines(a)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<div style="margin-top:12px"><strong style="font-size:13px">How to use</strong><ol style="margin:6px 0 0;padding-left:18px;color:var(--muted);line-height:1.55">${a.how_to_use.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>` : ''}`;
+  d.onclick = e => { if (e.target === d) d.close(); }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 function findMarket(q) {
   clearTimeout(marketTimer); marketQuery = q; market ??= null;
@@ -1093,14 +1128,16 @@ addEventListener('message', e => {
   if (!['action', 'state', 'openNative', 'draft'].includes(type)) return;
   if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
   if (type === 'openNative' && body?.target === 'hive://catchup-close') return void go('agents');
-  if (type === 'openNative' && /^hive:\/\/task\/(\d+)$/.test(body?.target || '')) return void openChat(+RegExp.$1);
+  if (type === 'openNative' && body?.target === 'hive://memory/vault') return void setDataTab('vault');
+  if (type === 'openNative' && body?.target === 'hive://memory/index') return void toggleLearn();
+  if (type === 'openNative' && /^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/.test(body?.target || '')) return void go('chat', +RegExp.$1, RegExp.$2 ? 'chat' : 'dashboard');
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
   const lf = $('#life-frame'), kf = $('#kb-frame');
   if ((lf && e.source === lf.contentWindow) || (kf && e.source === kf.contentWindow)) {
     if (type !== 'action') return;
     const isKb = kf && e.source === kf.contentWindow;
     if (isKb && body?.state?.tab) kbSubTab = body.state.tab;
-    api(isKb ? '/api/knowledge/action' : '/api/life/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else if (body?.silent) tick(); else { (isKb ? kf : lf).src = isKb ? `/api/knowledge/view?tab=${encodeURIComponent(body?.state?.tab || kbSubTab || 'overview')}&v=${Date.now()}` : `/api/life/view?tab=${encodeURIComponent(body?.state?.tab || (dataTab === 'planner' ? 'plan' : ''))}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
+    api(isKb ? '/api/knowledge/action' : '/api/life/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else if (body?.silent) tick(); else { (isKb ? kf : lf).src = isKb ? `/api/knowledge/view?tab=${encodeURIComponent(body?.state?.tab || kbSubTab || 'overview')}&v=${Date.now()}` : `/api/life/view?tab=${encodeURIComponent(body?.state?.tab || 'plan')}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
     return;
   }
   if (e.source !== $('#dash').contentWindow || !chat) return;
@@ -1126,9 +1163,9 @@ async function refresh(stick) {
     return loadChat(stick);
   }
   if (view === 'agents') return renderHome();
-  if (view === 'accounts') return accounts();
+  if (view === 'coach') return paint('<iframe id="life-frame" class="dash ready" src="/api/life/view?tab=plan" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>');
   if (view === 'apps') return renderApps();
-  if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); return renderDevices(); }
+  if (view === 'devices' || view === 'accounts') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
   try { const [got, hlth] = await Promise.all([api(view === 'rules' ? '/api/rules' : '/api/memory'), api('/api/knowledge/health').catch(() => kbHealth)]); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; kbHealth = hlth; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -1166,13 +1203,13 @@ async function overrideRule(btn, id) {
 }
 async function loadAuditPlan() {
   if (loadingAudit) return;
-  const folder = ($('#s-folder')?.value || '').trim();
+  const folder = ($('#s-folder')?.value || '').trim(); if (!folder) return;
   loadingAudit = true; const b = $('#audit-btn'); if (b) { b.disabled = true; b.textContent = 'Scanning…'; }
-  try { auditPlan = await api('/api/audit/plan', { folder }); viewSig = null; if (!chat && freshAgent) paint(auditPlanHtml(auditPlan, esc)); }
+  try { auditPlan = await api('/api/audit/plan', { folder }); viewSig = null; if (view === 'agents') renderHome(); }
   catch (e) { note(e.message); } finally { loadingAudit = false; if (b) { b.disabled = false; b.textContent = 'Audit codebase'; } }
 }
-function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; paint(auditPlanHtml(auditPlan, esc)); } }
-function dismissAudit() { auditPlan = null; viewSig = null; if (!chat && freshAgent) paint('<div class="empty">Start a new agent</div>'); }
+function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; if (view === 'agents') renderHome(); } }
+function dismissAudit() { auditPlan = null; viewSig = null; if (view === 'agents') renderHome(); }
 async function openSubagentHistory(i) {
   const s = subagents[i]; if (!s) return;
   if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
@@ -1253,15 +1290,11 @@ async function accounts(action = '', id) {
     const selected = action === 'default' ? info.default : provider.value || info.default;
     provider.replaceChildren(...info.accounts.map(a => new Option(a.label,a.id,false,a.id === selected)));
     if (selected !== model.dataset.provider) provider.onchange(); else populateEfforts(provider.value, model.value);
-    if (view === 'accounts') paint('<div class="label">Accounts</div><div class="rules-grid">' + info.accounts.map(a => {
-      const l = a.login, pending = l?.state === 'pending', button = (act,label) => `<button class="btn" onclick="accounts('${act}','${a.id}')">${label}</button>`;
-      const signIn = pending ? (l.url?.startsWith('https://') ? `<a class="btn" target="_blank" rel="noopener" href="${esc(l.url)}">Open sign-in</a>` : 'Signing in…') + esc(l.code) + (l.needs_code ? button('code','Enter code') : '') : button('login','Sign in');
-      return `<div class="rule-card"><b>${esc(a.label)}</b><p>${esc(l?.error || a.detail)}</p><div class="acts">${a.default ? '<i class="pill working">Default</i>' : ''}${!a.installed ? 'Not installed' : !a.signed_in ? signIn : !a.default ? button('default','Set default') : ''}</div></div>`;
-    }).join('') + '</div>');
-  } catch (e) { if (view === 'accounts') action ? alert(e.message) : paint(`<div class="empty">${esc(e.message)}</div>`); }
+    if (view === 'devices' || view === 'accounts') { viewSig = null; renderDevices(); }
+  } catch (e) { if (view === 'devices' || view === 'accounts') action && alert(e.message); }
 }
 const note = t => { const el = $('#note'); if (el) el.textContent = t; };
-const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '28px'; b.style.height = `${Math.min(b.scrollHeight, 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim() && !files.count; };
+const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim() && !files.count; syncComposer(); };
 let sendQueue = Promise.resolve();
 const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note });
 $('#attach').onclick = () => $('#files').click();
@@ -1330,6 +1363,8 @@ async function enableVoice(btn) {
   catch (e) { note(e.message); }
 }
 
+$('#ask').addEventListener('focusin', () => syncComposer(true));
+$('#ask').addEventListener('focusout', () => setTimeout(() => syncComposer(), 120));
 $('#prompt').oninput = () => { grow(); saveDraft(draftKey(), $('#prompt').value); };
 $('#prompt').onkeydown = e => { if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); $('#ask').requestSubmit(); } };
 $('#ask').onsubmit = e => {
@@ -1342,7 +1377,7 @@ $('#ask').onsubmit = e => {
   sendQueue = sendQueue.then(async () => {
     try {
       const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
-      if (!target && (folder || freshAgent)) { const s = await api('/api/sessions', { prompt: text, project: '', folder, ...context }); $('#s-folder').value = ''; freshAgent = false; state.tasks.unshift(s); indexTasks(); return go('chat', s.id); }
+      if (!target && (folder || view === 'agents')) { const s = await api('/api/sessions', { prompt: text, project: '', folder, ...context }); $('#s-folder').value = ''; state.tasks.unshift(s); indexTasks(); return go('chat', s.id); }
       await (target ? api(`/api/tasks/${target}/message`, { text }) : api('/api/requests', { text, node: 'dashboard', context }));
       note(''); await tick(); if (pane() === 'chat') await loadChat(true);
     } catch (err) {
@@ -1352,12 +1387,11 @@ $('#ask').onsubmit = e => {
     }
   });
 };
-Object.assign(window, { pauseTask, resumeTask, actOpportunity, setPlannerMode, runPlanner, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
-  openChat, markCaughtUp, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
+Object.assign(window, { pauseTask, resumeTask, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+  openChat, markCaughtUp, retireTask, showFullText, showFullOutcome, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, scoutOssAddons, openAddonDetail, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
-$('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
-$('#home').onclick = () => go('agents');
+$('#drop').onclick = () => retireTask(chat);
 document.querySelectorAll('#panes .tab').forEach(b => b.onclick = () => setPane(b.dataset.pane));
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => go(b.dataset.view));
 const spot = $('#spot'), find = $('#find'), results = $('#results');
@@ -1374,12 +1408,12 @@ $('#search').onclick = async () => {
   add('View','Activity',() => go('chat',0,'chat'));
   if (screenAvailable) add('View','Screen',() => go('screen'));
   for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
-  const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
+  const data = (tab,id,label,detail) => add('Memory',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
   for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();
   const [rules,memory] = await Promise.all([api('/api/rules').catch(() => []),api('/api/memory').catch(() => ({}))]);
   if (find.oninput !== search || !spot.open) return;
-  for (const r of rules) add('Rule',`R${r.id} ${r.text}`,() => { rulesScope = null; rulesTab = ruleTab(r); rulesQuery = 'R'+r.id; go('rules'); },[r.scope, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].filter(Boolean).join(' '));
+  for (const r of rules) add(ruleTab(r) === 'tweaks' ? 'Browser Mod' : 'Rule',`R${r.id} ${r.text}`,() => { if (ruleTab(r) === 'tweaks') { appsTab = 'installed'; go('apps'); } else { rulesScope = null; rulesQuery = 'R'+r.id; go('rules'); } },[r.scope, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].filter(Boolean).join(' '));
   for (const f of normalizeMemoryFacts(memory)) data(f.domain, f.id, `${f.key} · ${f.value}`, f.origin?.source || '');
   search();
 };
@@ -1390,11 +1424,11 @@ spot.onkeydown = e => {
     e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
   }
 };
-// ⌘K searches; ⌘1–⌘4 jump to Agents, Rules, Knowledge Base, Devices.
+// ⌘K searches; ⌘N focuses inline composer; ⌘1–⌘5 jump to Hive, Rules, Memory, Add-ons, Settings.
 addEventListener('keydown', e => {
   const k = e.key.toLowerCase(), tab = document.querySelectorAll('#nav [data-view]')[k - 1];
-  if ($('main').inert || !(e.metaKey || e.ctrlKey) || (k !== 'k' && !tab)) return;
-  e.preventDefault(); tab ? go(tab.dataset.view) : $('#search').click();
+  if ($('main').inert || !(e.metaKey || e.ctrlKey) || (k !== 'k' && k !== 'n' && !tab)) return;
+  e.preventDefault(); tab ? go(tab.dataset.view) : k === 'n' ? newAgent() : $('#search').click();
 });
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('#search kbd').textContent = 'Ctrl K';
 

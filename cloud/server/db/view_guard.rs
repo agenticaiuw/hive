@@ -2,11 +2,11 @@
 //! Grounded in SPECS.md & HCI/GenUI research (Shneiderman 1996, Nielsen 2008, Cowan 2001, Tufte 1983):
 //! Workspaces must be genuine visual/media/direct-manipulation artifacts or live embeds, never flat prose reports.
 
-const MAX_WORDS: usize = 240;
-const MAX_BLOCK_WORDS: usize = 45;
+const MAX_WORDS: usize = 140;
+const MAX_BLOCK_WORDS: usize = 24;
 
 #[derive(Debug, Default)]
-pub struct ViewMetrics { pub prose_words: usize, pub max_block_words: usize, pub primitives: usize }
+pub struct ViewMetrics { pub prose_words: usize, pub max_block_words: usize, pub primitives: usize, pub editable_textareas: usize, pub has_state_sync: bool }
 
 fn words(s: &str) -> usize { s.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count() }
 
@@ -31,6 +31,10 @@ pub fn analyze_html(html: &str) -> ViewMetrics {
                     "details" => if closing { det_d = det_d.saturating_sub(1); } else if !sc { det_d += 1; },
                     "svg" => if closing { if svg_d == 1 && svg_geom { m.primitives += 2; } svg_d = svg_d.saturating_sub(1); if svg_d == 0 { svg_geom = false; } } else if !sc { if svg_d == 0 { svg_geom = false; } svg_d += 1; },
                     "code" | "pre" | "noscript" | "template" | "title" | "head" => if closing { skip_d = skip_d.saturating_sub(1); } else if !sc { skip_d += 1; },
+                    "textarea" => {
+                        if closing { skip_d = skip_d.saturating_sub(1); }
+                        else if !sc { skip_d += 1; if !low.contains("readonly") && !low.contains("disabled") { m.editable_textareas += 1; m.primitives += 1; } }
+                    }
                     "path" | "rect" | "circle" | "line" | "polygon" | "polyline" | "ellipse" if !closing && svg_d > 0 => svg_geom = true,
                     "img" | "audio" | "video" | "canvas" | "select" if !closing => m.primitives += 1,
                     "iframe" if !closing && (low.contains("127.0.0.1") || low.contains("localhost") || low.contains("/api/")) => m.primitives += 3,
@@ -54,6 +58,7 @@ pub fn analyze_html(html: &str) -> ViewMetrics {
     for w in blocks { m.max_block_words = m.max_block_words.max(w); }
     for v in ["hive.viz.graph", "hive.viz.timeline", "hive.viz.chart"] { m.primitives += js.matches(v).count() * 2; }
     for d in ["<img", "<audio", "<video", "<canvas", "getcontext('2d')", "getcontext(\"2d\")", "createelementns('http://www.w3.org/2000/svg'", "createelementns(\"http://www.w3.org/2000/svg\""] { if js.contains(d) { m.primitives += 1; } }
+    m.has_state_sync = js.contains("hive.setstate") || js.contains("hive.action");
     m
 }
 
@@ -77,8 +82,11 @@ pub fn validate_task_view(html: &str) -> Result<(), String> {
     if m.max_block_words > MAX_BLOCK_WORDS {
         return Err(format!("Workspace rejected: uncollapsed paragraph/bullet has {} words (limit {MAX_BLOCK_WORDS}). Keep visible labels crisp (1–2 lines) and tuck details into `<details>`.", m.max_block_words));
     }
-    if m.prose_words > 100 && m.prose_words > m.primitives * 65 {
+    if m.prose_words > 70 && m.prose_words > m.primitives * 40 {
         return Err(format!("Workspace rejected: low visual-to-text density ({} uncollapsed words across {} visual/control primitive(s)). Show the artifact visually or defer prose to `<details>` / Tasks.", m.prose_words, m.primitives));
+    }
+    if m.editable_textareas > 0 && !m.has_state_sync {
+        return Err("Workspace rejected: editable <textarea> has no `hive.setState` / `hive.action` wiring. Persist edits via `hive.setState(...)` and show a clear `Saves to draft` / `Saved ✓` badge so the owner knows edits carry into the final submission (or mark `readonly` if copy-only).".into());
     }
     Ok(())
 }
@@ -97,5 +105,7 @@ mod tests {
         assert!(validate_task_view(&long_li).unwrap_err().contains("paragraph/bullet"));
         let wall = format!(r#"<svg><rect width="10" height="10"/></svg>{}"#, (0..30).map(|i| format!("<p>Short status summary item {i} with filler prose words.</p>")).collect::<String>());
         assert!(validate_task_view(&wall).unwrap_err().contains("too text-heavy"));
+        assert!(validate_task_view(r#"<img src="/api/files/1"><textarea>Draft text</textarea>"#).unwrap_err().contains("hive.setState"));
+        assert!(validate_task_view(r#"<img src="/api/files/1"><textarea id="d">Draft text</textarea><script>d.oninput=()=>hive.setState({desc:d.value});</script>"#).is_ok());
     }
 }
