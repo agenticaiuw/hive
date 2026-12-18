@@ -358,7 +358,7 @@ struct AppItem: Identifiable, Equatable {
     var tags: [String] { (kind == "interface" ? ["Interface"] : []) + engines }
 }
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
-enum Page { case chat, agents, rules, knowledge, apps, devices, accounts }
+enum Page { case chat, agents, coach, rules, knowledge, apps, devices, accounts }
 struct BoardSession: Identifiable {
     let tasks: [TaskItem]
     let focus: TaskItem

@@ -33,6 +33,7 @@ final class IdeStore: ObservableObject {
     @Published var busyNudgeIds: Set<Int> = []
     @Published var reviewedDone: [Int: Int64] = [:]
     @Published var lifeViewRev: Int64 = 0
+    @Published var showIndexLife = false
     @Published var catchupTaskId: Int? = nil
     @Published var catchupRev: Int64 = 0
     var uiDrafts: [String: String] = [:]

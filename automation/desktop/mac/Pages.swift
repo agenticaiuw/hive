@@ -29,8 +29,9 @@ private struct RuleUsageSheet: View {
                         ForEach(Array(events.prefix(40).enumerated()), id: \.element.id) { idx, ev in
                             if idx > 0 { Hair() }
                             HStack(alignment: .top, spacing: 8) {
-                                let ok = ev.kind == "ack" || ev.kind == "check" || ev.kind == "influence" || ev.kind == "influenced", bad = ev.kind == "fail"
-                                Tag(text: ev.kind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
+                                let normKind = (ev.kind == "influenced" || ev.kind == "influence") ? "ack" : ev.kind
+                                let ok = normKind == "ack" || normKind == "check", bad = normKind == "fail"
+                                Tag(text: normKind, color: ok ? Ink.good : (bad ? Ink.alert : Ink.muted), fill: ok ? Ink.goodBg : (bad ? Ink.alertBg : Ink.hover)).fixedSize()
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text([ev.sessionTitle.isEmpty ? (ev.taskId > 0 ? "Session #\(ev.taskId)" : ev.trigger) : ev.sessionTitle, ev.trigger, ev.at > 0 ? IdeStore.ago(s.now, ev.at) : ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(inter(12.5, .medium)).foregroundStyle(Ink.text)
                                     if !ev.defaultAction.isEmpty || !ev.changedTo.isEmpty {
@@ -286,7 +287,9 @@ struct RulesPage: View {
                 }.padding(.bottom, 6)
             }
         }
-        .sheet(item: $inspectedRule) { r in RuleUsageSheet(s: s, rule: r) { inspectedRule = nil } }
+        .overlay {
+            if let r = inspectedRule { ModalBackdrop(onDismiss: { inspectedRule = nil }) { RuleUsageSheet(s: s, rule: r) { inspectedRule = nil } } }
+        }
     }
 }
 
@@ -460,13 +463,13 @@ struct AgentsPage: View {
                         let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
                         Text("Tomorrow ready · \(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).lineLimit(1)
                         Spacer()
-                        Button("Review ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
+                        Button("Review ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; s.show(.coach) }.buttonStyle(Pill())
                         Button("Dismiss") { s.dismissLifePlan() }.buttonStyle(Pill())
                     } else if showApplied {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
                         Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
                         Spacer()
-                        Button("Check-In ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
+                        Button("Check-In ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; s.show(.coach) }.buttonStyle(Pill())
                         Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill())
                         Button { hidReceiptAt = lp.appliedAt } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
                     }
@@ -583,16 +586,22 @@ struct AgentsPage: View {
         .contextMenu { if warn || IdeStore.active.contains(t.status) { Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } } }
     }
 }
+struct CoachPage: View {
+    @ObservedObject var s: IdeStore
+    @State private var loading = false
+    var body: some View {
+        ZStack { TaskDashboard(id: 0, version: s.lifeViewRev, loading: $loading); if loading { Spinner() } }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
 struct KnowledgePage: View {
     @ObservedObject var s: IdeStore
     @State private var category: String?
     init(s: IdeStore) {
         self.s = s
-        let r = s.searchResult
-        _category = State(initialValue: ["planner", "life_os", "coach"].contains(r) ? "coach" : (r == "vault" ? "vault" : nil))
+        _category = State(initialValue: s.searchResult == "vault" ? "vault" : nil)
     }
     @State private var confirmCred: String? = nil
-    @State private var showLearn = false
     @State private var learnFocus = ""
     @State private var learnExclude: Set<String> = []
     @State private var learnProvider = ""
@@ -619,29 +628,18 @@ struct KnowledgePage: View {
     @State private var savingLogin = false
     @State private var showMacPw = false
     @State private var macPw = ""
-    private func kbSegment(_ title: String, active: Bool, count: Int = 0, tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            HStack(spacing: 5) {
-                Text(title).font(inter(12.5, active ? .semibold : .medium)).foregroundStyle(active ? Ink.text : Ink.muted)
-                if count > 0 { Text("\(count)").font(inter(11)).foregroundStyle(Ink.faint) }
-            }
-            .padding(.horizontal, 10).frame(height: 26)
-            .background(active ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
-        }.buttonStyle(HandPlain())
-    }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 2) {
-                    kbSegment("Memory", active: category == nil) { s.kbViewTab = "overview"; category = nil; s.lifeViewRev += 1 }
-                    kbSegment("Coach", active: category == "coach") { s.lifeViewTab = "plan"; category = "coach"; s.lifeViewRev += 1 }
-                    kbSegment("Logins", active: category == "vault", count: s.credentials.count) { category = "vault" }
-                }.padding(3).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                Spacer()
-                Button("Index My Life") { showLearn.toggle() }.buttonStyle(Pill()).help("Index recurring defaults, playbooks, and habits")
-            }.padding(.horizontal, 18).padding(.vertical, 8)
-            Hair()
-            if showLearn {
+            if category == "vault" {
+                HStack(spacing: 10) {
+                    Button("← Memory") { category = nil; s.searchResult = "" }.buttonStyle(Pill())
+                    Text("Saved Logins & Mac Password").font(inter(13.5, .semibold))
+                    Spacer()
+                    Button(showAddLogin ? "Cancel" : "+ Add login") { showAddLogin.toggle() }.buttonStyle(Pill())
+                }.padding(.horizontal, 18).padding(.vertical, 9)
+                Hair()
+            }
+            if s.showIndexLife {
                 let syncOn = s.knowledgeHealth?.indexLifeEnabled ?? true
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
@@ -654,7 +652,7 @@ struct KnowledgePage: View {
                                     Text(syncOn ? "Continuous sync: On" : "Continuous sync: Off").font(inter(11.5, .medium)).foregroundStyle(syncOn ? Ink.text : Ink.muted)
                                 }.padding(.horizontal, 9).frame(height: 24).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(syncOn ? Ink.good.opacity(0.45) : Ink.line))
                             }.buttonStyle(HandPlain()).handCursor()
-                            Button { showLearn = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
+                            Button { s.showIndexLife = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
                         HStack(spacing: 6) {
                             Text("Exclude:").font(inter(12)).foregroundStyle(Ink.faint)
@@ -680,7 +678,7 @@ struct KnowledgePage: View {
                             let effList = s.efforts(for: activeLearnProvider, model: activeLearnModel)
                             let curEff = effList.contains(learnEffort) ? learnEffort : (effList.last ?? learnEffort)
                             Button("Start indexing") {
-                                showLearn = false; let f = learnFocus; learnFocus = ""
+                                s.showIndexLife = false; let f = learnFocus; learnFocus = ""
                                 s.startPersonalAudit(exclude: Array(learnExclude).sorted(), focus: f, continuous: syncOn, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
                             }.buttonStyle(Pill(primary: true))
                             Menu {
@@ -702,18 +700,13 @@ struct KnowledgePage: View {
                                 HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(curEff)).font(inter(12)) }
                                     .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                             }.menuStyle(.button).buttonStyle(HandPlain()).menuIndicator(.hidden).fixedSize().handCursor()
-                            Button("Close") { showLearn = false }.buttonStyle(Pill())
+                            Button("Close") { s.showIndexLife = false }.buttonStyle(Pill())
                         }
                     }.padding(14)
                 }.padding(.horizontal, 18).padding(.top, 10)
             }
             if category == "vault" {
                 PageColumn(maxWidth: 880) {
-                    HStack {
-                        SectionLabel(text: "Saved Logins & Mac Password", count: s.credentials.count).padding(.leading, -6)
-                        Spacer()
-                        Button(showAddLogin ? "Cancel" : "+ Add login") { showAddLogin.toggle() }.buttonStyle(Pill())
-                    }
                     Card {
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 12) {
@@ -777,7 +770,7 @@ struct KnowledgePage: View {
                 }
             } else {
                 ZStack {
-                    TaskDashboard(id: category == "coach" ? 0 : -1, version: s.lifeViewRev, loading: $lifeLoading)
+                    TaskDashboard(id: -1, version: s.lifeViewRev, loading: $lifeLoading)
                     if lifeLoading { Spinner() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -888,35 +881,39 @@ struct AppsPage: View {
             try? await Task.sleep(for: .milliseconds(query.isEmpty ? 0 : 250))
             if !Task.isCancelled { s.searchMarket(query) }
         }
-        .sheet(item: $selected) { a in
-            let installed = s.apps.contains(where: { $0.slug == a.slug })
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(a.name).font(inter(18, .semibold))
-                            if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
-                        }
-                        Spacer()
-                        if installed { Button("Open") { selected = nil; s.openApp(a.slug) }.buttonStyle(Pill(primary: true)) }
-                        else { Button("Install") { s.installAddon(a.slug); selected = nil }.buttonStyle(Pill(primary: true)) }
-                        Button("Done") { selected = nil }.buttonStyle(Pill())
-                    }
-                    if !a.previewUrl.isEmpty {
-                        AsyncImage(url: URL(string: a.previewUrl)) { img in img.resizable().aspectRatio(contentMode: .fit) } placeholder: { Color(Ink.hover) }
-                            .frame(maxWidth: .infinity, maxHeight: 320).background(Ink.bg).clipShape(RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
-                    }
-                    if !a.description.isEmpty { Text(a.description).font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3) }
-                    if !a.howToUse.isEmpty {
-                        Text("How to use").font(inter(13, .semibold)).foregroundStyle(Ink.text).padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
-                                Text("\(idx + 1). \(step)").font(inter(13)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+        .overlay {
+            if let a = selected {
+                let installed = s.apps.contains(where: { $0.slug == a.slug })
+                ModalBackdrop(onDismiss: { selected = nil }) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(a.name).font(inter(18, .semibold))
+                                    if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+                                }
+                                Spacer()
+                                if installed { Button("Open") { selected = nil; s.openApp(a.slug) }.buttonStyle(Pill(primary: true)) }
+                                else { Button("Install") { s.installAddon(a.slug); selected = nil }.buttonStyle(Pill(primary: true)) }
+                                Button("Done") { selected = nil }.buttonStyle(Pill())
                             }
-                        }
-                    }
-                }.padding(22)
-            }.frame(width: 580, height: 500).background(Ink.bg).preferredColorScheme(.dark)
+                            if !a.previewUrl.isEmpty {
+                                AsyncImage(url: URL(string: a.previewUrl)) { img in img.resizable().aspectRatio(contentMode: .fit) } placeholder: { Color(Ink.hover) }
+                                    .frame(maxWidth: .infinity, maxHeight: 320).background(Ink.bg).clipShape(RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                            }
+                            if !a.description.isEmpty { Text(a.description).font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3) }
+                            if !a.howToUse.isEmpty {
+                                Text("How to use").font(inter(13, .semibold)).foregroundStyle(Ink.text).padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
+                                        Text("\(idx + 1). \(step)").font(inter(13)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }.padding(22)
+                    }.frame(width: 580, height: 500).background(Ink.bg)
+                }
+            }
         }
     }
 }
@@ -1019,7 +1016,7 @@ struct DevicesPage: View {
                     filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
                     filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
                     filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
-                    Button("Open Coach ›") { s.lifeViewTab = "plan"; s.searchResult = "coach"; s.lifeViewRev += 1; s.show(.knowledge) }.buttonStyle(Pill())
+                    Button("Open Coach ›") { s.lifeViewTab = "plan"; s.lifeViewRev += 1; s.show(.coach) }.buttonStyle(Pill())
                     if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
                 }
                 ViewThatFits(in: .horizontal) {

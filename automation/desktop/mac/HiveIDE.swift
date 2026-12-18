@@ -115,6 +115,7 @@ struct ContentView: View {
             case .chat:
                 Workspace(s: s)
             case .agents: AgentsPage(s: s)
+            case .coach: CoachPage(s: s)
             case .rules: RulesPage(s: s).id(s.searchResult)
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
             case .apps: AppsPage(s: s)
@@ -190,6 +191,12 @@ struct TopBar: View {
                 }.buttonStyle(HandPlain()).fixedSize()
                 Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
                 if let t { TaskStatus(t: t) }
+            } else if s.page == .coach {
+                Button { s.show(.agents) } label: {
+                    HStack(spacing: 5) { Logo(size: 18); Text("← Hive").font(inter(13, .medium)).foregroundStyle(Ink.muted) }
+                        .padding(.horizontal, 9).frame(height: 28).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
+                }.buttonStyle(HandPlain()).fixedSize()
+                Text("Life Coach").font(inter(14, .semibold)).lineLimit(1)
             } else {
                 let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
                 let activeCnt = needsCnt + s.sessions.filter { !$0.focus.isBackgroundService && $0.focus.status == "working" }.count

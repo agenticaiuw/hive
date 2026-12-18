@@ -126,6 +126,11 @@ private final class WarmParakeetWorker: @unchecked Sendable {
     func shutdown() { queue.async { [weak self] in self?.resetLocked() } }
 
     func transcribe(_ wavPath: String) async -> String? {
+        if let first = await transcribeOnce(wavPath) { return first }
+        return await transcribeOnce(wavPath)
+    }
+
+    private func transcribeOnce(_ wavPath: String) async -> String? {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
                 guard let self else { cont.resume(returning: nil); return }
@@ -232,6 +237,7 @@ final class VoiceEngine: ObservableObject {
     @Published private(set) var target: Target?
     @Published private(set) var phase: Phase = .starting { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
     @Published private(set) var lastTranscript: String = "" { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
+    @Published private(set) var escArmedUntil: Date? = nil
     private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
     private let recordingsDir = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings")
     private let dictatingLockURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/dictating")
@@ -240,11 +246,33 @@ final class VoiceEngine: ObservableObject {
     private let warm = WarmParakeetWorker()
     private var settings = VoiceSettings(), route: VoiceSettings.Route = .local
     private var recorder: AVAudioRecorder?, activeWavURL: URL?, work: Task<Void, Never>?, process: Process?, pill: VoicePillPanel?
-    private var escLocalMon: Any?, escGlobalMon: Any?, installing = false, autoSubmitQuickBar = false
+    private var escClearTask: Task<Void, Never>?, installing = false, autoSubmitQuickBar = false
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
     var isActive: Bool { target != nil }
     var isListening: Bool { if case .listening = phase { return true }; return false }
     static func isCancelKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool { keyCode == 53 && flags.intersection([.command, .option, .control]).isEmpty }
+    enum EscapeOutcome: Equatable { case ignore, armConfirm, cancel }
+    static func escapeOutcome(listeningSeconds: Double?, transcribing: Bool, armed: Bool) -> EscapeOutcome {
+        if transcribing { return .ignore }
+        guard let sec = listeningSeconds else { return .cancel }
+        return (sec < 3.0 || armed) ? .cancel : .armConfirm
+    }
+    func handleEscape() -> Bool {
+        guard target != nil else { return false }
+        let sec: Double? = { if case .listening(let start) = phase { return Date().timeIntervalSince(start) }; return nil }()
+        let armed = escArmedUntil.map { $0 > Date() } ?? false
+        switch Self.escapeOutcome(listeningSeconds: sec, transcribing: phase == .transcribing, armed: armed) {
+        case .ignore: return false
+        case .armConfirm:
+            escArmedUntil = Date().addingTimeInterval(3.5)
+            escClearTask?.cancel()
+            escClearTask = Task { try? await Task.sleep(for: .seconds(3.6)); if !Task.isCancelled { escArmedUntil = nil } }
+            return false // Let Esc pass through to macOS (e.g., cancelling a screenshot crosshair) without losing speech.
+        case .cancel:
+            if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
+            return true
+        }
+    }
     private init() { loadLastSavedTranscript() }
 
     private func loadLastSavedTranscript() {
@@ -262,28 +290,6 @@ final class VoiceEngine: ObservableObject {
             try? FileManager.default.createDirectory(at: dictatingLockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? "\(ProcessInfo.processInfo.processIdentifier)".write(to: dictatingLockURL, atomically: true, encoding: .utf8)
         } else { try? FileManager.default.removeItem(at: dictatingLockURL) }
-    }
-    private func installEscMonitors() {
-        guard escLocalMon == nil else { return }
-        escLocalMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            let (k, f) = (e.keyCode, e.modifierFlags)
-            let hit = MainActor.assumeIsolated {
-                guard let self, self.target != nil, Self.isCancelKey(keyCode: k, flags: f) else { return false }
-                if self.target == .quickBar { QuickBar.shared.hide() } else { self.cancel() }; return true
-            }
-            return hit ? nil : e
-        }
-        escGlobalMon = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            let (k, f) = (e.keyCode, e.modifierFlags)
-            Task { @MainActor [weak self] in
-                guard let self, self.target != nil, Self.isCancelKey(keyCode: k, flags: f) else { return }
-                if self.target == .quickBar { QuickBar.shared.hide() } else { self.cancel() }
-            }
-        }
-    }
-    private func removeEscMonitors() {
-        if let m = escLocalMon { NSEvent.removeMonitor(m); escLocalMon = nil }
-        if let m = escGlobalMon { NSEvent.removeMonitor(m); escGlobalMon = nil }
     }
 
     private func pruneOldRecordings(keeping: Set<String> = []) {
@@ -332,7 +338,7 @@ final class VoiceEngine: ObservableObject {
     }
 
     func shutdown() {
-        removeEscMonitors()
+        escClearTask?.cancel(); escArmedUntil = nil
         if case .listening = phase, let wav = recorder?.url ?? activeWavURL {
             recorder?.stop(); recorder = nil
             try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
@@ -346,7 +352,7 @@ final class VoiceEngine: ObservableObject {
         if case .listening = phase, let active = target { stopListeningAndTranscribe(active); return }
         if target != nil, phase == .starting || phase == .transcribing || phase == .installing { return }
         cancel()
-        target = destination; installEscMonitors()
+        target = destination
         if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
         work = Task { await start() }
     }
@@ -357,16 +363,24 @@ final class VoiceEngine: ObservableObject {
     private func stopListeningAndTranscribe(_ destination: Target) {
         guard case .listening = phase else { return }
         let wav = recorder?.url ?? activeWavURL
+        escClearTask?.cancel(); escArmedUntil = nil
         recorder?.stop(); recorder = nil; phase = .transcribing
-        work = Task { try? await Task.sleep(for: .milliseconds(80)); await transcribe(destination, wav: wav) }
+        work = Task {
+            for _ in 0..<6 {
+                if let p = wav?.path, ((try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? 0) > 44 { break }
+                try? await Task.sleep(for: .milliseconds(45))
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            await transcribe(destination, wav: wav)
+        }
     }
     func retry(_ wav: URL, destination: Target) {
-        work?.cancel(); target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing; installEscMonitors()
+        work?.cancel(); target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing
         if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .transcribing) }
         work = Task { await transcribe(destination, wav: wav) }
     }
     func cancel() {
-        removeEscMonitors(); autoSubmitQuickBar = false
+        escClearTask?.cancel(); escClearTask = nil; escArmedUntil = nil; autoSubmitQuickBar = false
         work?.cancel(); work = nil
         if let process, process.isRunning { process.terminate() }
         process = nil; recorder?.stop(); recorder = nil; activeWavURL = nil
@@ -478,12 +492,12 @@ final class VoiceEngine: ObservableObject {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
         case .idea: Self.append(words, to: &IdeStore.shared.idea)
         case .quickBar:
-            Self.append(words, to: &QuickBar.shared.text); removeEscMonitors(); target = nil
+            Self.append(words, to: &QuickBar.shared.text); target = nil
             if submitQB { QuickBar.shared.send() }
             return
         case .superwhisper: deliver(words); return
         }
-        removeEscMonitors(); target = nil
+        target = nil
     }
 
     private func saveTranscript(_ words: String, target: Target) {
@@ -721,7 +735,9 @@ struct VoiceStatus: View {
                         let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
                         Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
                     }
-                    Text(pill ? "Listening · fn · Esc" : target == .quickBar ? "Listening · fn+Shift to send · Esc" : "Listening · Esc")
+                    let armed = voice.escArmedUntil.map { $0 > Date() } ?? false
+                    Text(armed ? "Esc again to discard" : (pill ? "Listening · fn" : target == .quickBar ? "Listening · fn+Shift to send" : "Listening"))
+                        .foregroundStyle(armed ? Ink.honey : Ink.text)
                 case .transcribing:
                     Spinner()
                     Text("Transcribing…")

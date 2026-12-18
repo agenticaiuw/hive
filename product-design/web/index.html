@@ -896,7 +896,7 @@ async function pauseTask(tid = chat) { if (!tid) return; try { await api(`/api/t
 async function resumeTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/resume`, {}); note('Resumed'); await tick(); } catch (e) { note(e.message); } }
 let planHidAt = 0;
 async function setPlannerMode(mode) { try { await api('/api/life/action', { kind: 'planner_config', mode }); note(`Life Coach: ${mode}`); await tick(); } catch (e) { note(e.message); } }
-function openLifePlanner() { dataTab = 'coach'; viewSig = null; go('knowledge'); }
+function openLifePlanner() { dataTab = 'coach'; viewSig = null; go('coach'); }
 async function undoPlan() { try { const r = await api('/api/life/action', { kind: 'planner_undo' }); note(`Undid ${r.deleted || 0} synced items`); await tick(); } catch (e) { note(e.message); } }
 async function dismissPlan() { try { await api('/api/life/action', { kind: 'planner_dismiss' }); await tick(); } catch (e) { note(e.message); } }
 function hidePlanReceipt(at) { planHidAt = at; viewSig = null; if (view === 'agents') renderHome(); }
@@ -1128,6 +1128,8 @@ addEventListener('message', e => {
   if (!['action', 'state', 'openNative', 'draft'].includes(type)) return;
   if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
   if (type === 'openNative' && body?.target === 'hive://catchup-close') return void go('agents');
+  if (type === 'openNative' && body?.target === 'hive://memory/vault') return void setDataTab('vault');
+  if (type === 'openNative' && body?.target === 'hive://memory/index') return void toggleLearn();
   if (type === 'openNative' && /^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/.test(body?.target || '')) return void go('chat', +RegExp.$1, RegExp.$2 ? 'chat' : 'dashboard');
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
   const lf = $('#life-frame'), kf = $('#kb-frame');
@@ -1161,6 +1163,7 @@ async function refresh(stick) {
     return loadChat(stick);
   }
   if (view === 'agents') return renderHome();
+  if (view === 'coach') return paint('<iframe id="life-frame" class="dash ready" src="/api/life/view?tab=plan" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>');
   if (view === 'apps') return renderApps();
   if (view === 'devices' || view === 'accounts') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }

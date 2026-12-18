@@ -594,6 +594,8 @@ extension IdeStore {
         }
         if type == "openNative", let target = body["target"] as? String {
             if target == "hive://catchup-close" { catchupTaskId = nil; refreshState(); return }
+            if target == "hive://memory/vault" { show(.knowledge, result: "vault"); return }
+            if target == "hive://memory/index" { showIndexLife.toggle(); return }
             if target.hasPrefix("hive://task/") {
                 let tail = String(target.dropFirst("hive://task/".count))
                 let parts = tail.split(separator: "?", maxSplits: 1)

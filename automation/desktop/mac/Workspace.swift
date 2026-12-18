@@ -68,7 +68,11 @@ struct Workspace: View {
             }
             .onDrop(of: [UTType.fileURL, .image], isTargeted: nil, perform: acceptDrop)
             .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
-            .sheet(item: Binding(get: { sideRail ? nil : s.inspectedSubagent }, set: { s.inspectedSubagent = $0 })) { sub in SubagentHistorySheet(sub: sub, s: s) }
+            .overlay {
+                if !sideRail, let sub = s.inspectedSubagent {
+                    ModalBackdrop(onDismiss: { s.inspectedSubagent = nil }) { SubagentHistorySheet(sub: sub, s: s) }
+                }
+            }
         }
     }
 }

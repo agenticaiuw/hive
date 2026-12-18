@@ -185,8 +185,8 @@ final class QuickBar: ObservableObject {
         }
         fnDown = nil; fnShiftChord = false
         if type == .keyDown && VoiceEngine.isCancelKey(keyCode: keyCode, flags: flags) {
+            if VoiceEngine.shared.isActive { return VoiceEngine.shared.handleEscape() }
             if panel?.isVisible == true { hide(); return true }
-            if VoiceEngine.shared.isActive { VoiceEngine.shared.cancel(); return true }
         }
         return false
     }

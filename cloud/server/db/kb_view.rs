@@ -9,6 +9,17 @@ fn goal_terms(hive: &Hive) -> Vec<String> {
         .into_iter().flat_map(|r| format!("{} {}", s(&r["title"]), s(&r["scope"])).split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.to_ascii_lowercase()).filter(|w| w.len() >= 4).collect::<Vec<_>>()).collect()
 }
 
+fn contact_closeness_bonus(key: &str, title: &str, org: &str, value: &str) -> i64 {
+    let head = format!("{key} {title} {org}").to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|t| head.contains(t));
+    let fam = ["father","mother","dad","mom","parent","brother","sister","sibling","family","partner","spouse","wife","husband","girlfriend","boyfriend","爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
+    let close = ["best friend","close friend","close peer","roommate","co-founder","cofounder","teammate"];
+    let core = ["faculty advisor","advisor","mentor","exec board","president","vice president","head of","lead"];
+    let prof = ["professor","prof.","dean","director"];
+    let base = if has(&fam) { 320 } else if has(&close) { 200 } else if has(&core) { 120 } else if has(&prof) { 50 } else { 0 };
+    base + if !value.trim().is_empty() && base > 0 { 10 } else { 0 }
+}
+
 fn rank_score(blob: &str, acks: i64, exposures: i64, pinned: bool, hidden: bool, gterms: &[String]) -> i64 {
     if hidden { return -1000; }
     let low = blob.to_ascii_lowercase();
@@ -60,7 +71,8 @@ pub fn snapshot(hive: &Hive) -> Value {
         let m: Value = serde_json::from_str(&s(&r["meta"])).unwrap_or_else(|_| json!({}));
         let (id, acks, exps, pin, hid) = (r["id"].as_i64().unwrap_or(0), r["acks"].as_i64().unwrap_or(0), r["exposures"].as_i64().unwrap_or(0), m["pinned"] == true, m["hidden"] == true);
         let blob = format!("{} {} {} {}", s(&r["key"]), s(&r["title"]), s(&r["value"]), s(&m["org"]));
-        let score = rank_score(&blob, acks, exps, pin, hid, &gterms);
+        let score = rank_score(&blob, acks, exps, pin, hid, &gterms)
+            + if tier == "contact" && !hid { contact_closeness_bonus(&s(&r["key"]), &s(&r["title"]), &s(&m["org"]), &s(&r["value"])) } else { 0 };
         let item = json!({
             "id": id, "kind": tier, "tier": tier, "key": s(&r["key"]), "title": s(&r["title"]), "value": s(&r["value"]),
             "category": s(&m["category"]), "org": s(&m["org"]), "email": s(&m["email"]), "phone": s(&m["phone"]),
@@ -248,6 +260,10 @@ mod tests {
         let sis = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["email"]) == "alex@example.com").unwrap();
         let rand = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["key"]) == "Random Call").unwrap();
         assert_eq!(s(&sis["org"]), "Chen Family");
+        // Family contacts (Father/Mother/Sister) must outrank non-family contacts by default.
+        let top_key = s(&snap["contacts"][0]["key"]);
+        assert!(top_key.contains("Dad") || top_key.contains("Mom") || top_key.contains("Sister"), "expected family contact first, got {top_key}");
+        assert!(sis["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
         let sid = sis["id"].as_i64().unwrap();
         let _ = handle_action(&hive, &json!({"kind":"pin","obj":false,"id":sid,"pinned":true})).unwrap();
         let ed = handle_action(&hive, &json!({"kind":"edit_memory","id":sid,"org":"Chen Family","value":"Primary channel: Messaging + Email"})).unwrap();

@@ -70,14 +70,15 @@ pub fn record_influences(hive: &Hive, agent: i64, tid: i64, trigger: &str, raw_i
     if normalized.is_empty() { return json!({"recorded": 0, "rule_ids": [], "memory_ids": []}); }
     if !rule_ids.is_empty() { ops::record_rule_acks(hive, &rule_ids, true); }
     if !memory_ids.is_empty() { crate::memory::record_acks(&hive.db, &memory_ids, true); }
-    let payload = json!({"kind":"influenced","trigger":if trigger.trim().is_empty() { "end_task" } else { trigger.trim() },"rule_ids":rule_ids,"memory_ids":memory_ids,"items":normalized,"influences":normalized});
+    let payload = json!({"kind":"ack","trigger":if trigger.trim().is_empty() { "end_task" } else { trigger.trim() },"rule_ids":rule_ids,"memory_ids":memory_ids,"items":normalized,"influences":normalized});
     hive.log(agent, tid, 0, "influence", &payload.to_string());
     json!({"recorded": normalized.len(), "rule_ids": rule_ids, "memory_ids": memory_ids})
 }
 
-/// Recent saved contrastive influences keyed by memory ID for expanded Knowledge Base cards.
+/// Recent saved contrastive acknowledgments keyed by memory ID (deduplicated) for Knowledge Base detail views.
 pub fn memory_influences_map(hive: &Hive) -> HashMap<i64, Vec<Value>> {
     let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut seen: HashMap<(i64, String, String), usize> = HashMap::new();
     for r in hive.db.all("select l.at, l.task_id, l.text, coalesce(t.title,'') as title from log l left join tasks t on t.id=l.task_id where l.who='influence' order by l.id desc limit 240", &[]) {
         let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
         let Some(items) = v["influences"].as_array().or_else(|| v["items"].as_array()) else { continue };
@@ -87,8 +88,15 @@ pub fn memory_influences_map(hive: &Hive) -> HashMap<i64, Vec<Value>> {
             let mid = it["id"].as_i64().unwrap_or(0);
             let (def, chg) = (s(&it["default_action"]), s(&it["changed_to"]));
             if mid <= 0 || (def.is_empty() && chg.is_empty()) { continue; }
+            let k = (mid, def.to_ascii_lowercase(), chg.to_ascii_lowercase());
             let bucket = out.entry(mid).or_default();
-            if bucket.len() < 5 { bucket.push(json!({"at": at, "task_id": tid, "session_title": stitle, "default_action": def, "changed_to": chg})); }
+            if let Some(&idx) = seen.get(&k) {
+                let c = bucket[idx]["count"].as_i64().unwrap_or(1) + 1;
+                bucket[idx]["count"] = json!(c);
+            } else if bucket.len() < 5 {
+                seen.insert(k, bucket.len());
+                bucket.push(json!({"at": at, "task_id": tid, "session_title": stitle, "default_action": def, "changed_to": chg, "count": 1}));
+            }
         }
     }
     out
@@ -98,17 +106,20 @@ pub fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarif
     let opts = clarify["options"].as_array().cloned().unwrap_or_default();
     let cq = s(&clarify["question"]);
     let prompt = if !cq.trim().is_empty() { cq.trim() } else if !need.trim().is_empty() { need.trim() } else { why.trim() };
+    let has_opts = !opts.is_empty();
+    let badge = if has_opts { "Choose an option" } else { "Needs your reply" };
+    let ph = if has_opts { "Optional details or custom answer…" } else { "Type your reply…" };
     let init = serde_json::to_string(&json!({"tid":tid,"title":title,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     format!(
-        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" data-draft="decision:{tid}" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
+        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">{badge}</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" data-draft="decision:{tid}" type="text" placeholder="{ph}" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
 <script>(()=>{{const D={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),qEl=document.getElementById('hd-q'),vEl=document.getElementById('hd-viz'),oEl=document.getElementById('hd-opts'),nEl=document.getElementById('hd-note'),gEl=document.getElementById('hd-go'),mEl=document.getElementById('hd-msg');
-let sel=Math.max(0,D.options.findIndex(o=>o.recommended));qEl.textContent=D.prompt||D.title||'Choose how to proceed';
+let sel=Math.max(0,D.options.findIndex(o=>o.recommended));qEl.textContent=D.prompt||D.title||'Needs your reply';
 if(nEl&&window.hive?.draft){{const sv=window.hive.draft('decision:'+D.tid);if(sv)nEl.value=sv;}}
 if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];window.hive.viz.graph(vEl,{{nodes,edges:D.options.map((_,i)=>['ask','o'+i,'']),selected:'o'+sel,onSelect:n=>{{const m=/^o(\d+)$/.exec(n.id);if(m){{sel=+m[1];paint();}}}}}});}}else{{vEl.style.display='none';}}
 function paint(){{if(!D.options.length){{oEl.style.display='none';if(D.has_custom){{nEl.parentElement.style.display='none';}}else{{gEl.textContent='Send reply';}}return;}}oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');}}
 oEl.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;sel=+b.dataset.i;paint();}};
-gEl.onclick=async()=>{{const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;if(!choice){{nEl.focus();return;}}const r=await window.hive?.action?.({{kind:'clarify',option_index:o?sel:null,choice,detail:o?.detail||'',note}});if(r?.cancelled)return;window.hive?.clearDraft?.('decision:'+D.tid);gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';}};
-const tg=document.getElementById('hd-tg');if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};paint();}})();</script>"#,
+gEl.onclick=async()=>{{const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;if(!choice){{nEl.focus();return;}}const r=await window.hive?.action?.({{kind:'clarify',option_index:o?sel:null,choice,detail:o?.detail||'',note}});if(r?.cancelled)return;window.hive?.clearDraft?.('decision:'+D.tid);gEl.disabled=true;mEl.style.display='block';mEl.textContent='Reply sent — resuming agent…';}};
+const tg=document.getElementById('hd-tg');if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};paint();}})();</script>"#,
         toggle = if has_custom { r#"<button type="button" id="hd-tg" style="min-height:26px;padding:0 10px;font-size:12px">Hide</button>"# } else { "" }
     )
 }
