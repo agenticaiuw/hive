@@ -56,9 +56,9 @@ impl Hive {
                     if me.is_stub() { continue; }
                     let pending = me.db.get("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                     let last_mgr = me.db.get("select coalesce(cast(json_extract(data_json,'$.last_run_at') as integer),0) as t from objects where kind='manager_status' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
-                    let periodic_due = last_run.elapsed() >= Duration::from_secs(1800) && (
+                    let periodic_due = last_run.elapsed() >= Duration::from_secs(7200) && (
                         me.db.get("select 1 from memory where updated>? limit 1", args!(last_mgr)).is_some()
-                        || me.db.get("select 1 from objects where kind not in ('manager_status','hive_event','life_pulse') and updated>? limit 1", args!(last_mgr)).is_some()
+                        || me.db.get("select 1 from objects where kind not in ('manager_status','hive_event','life_pulse','ui_drafts','calendar_sync','transcript','life_planner_config','life_plan') and updated>? limit 1", args!(last_mgr)).is_some()
                         || me.db.get("select 1 from tasks where status='done' and updated>? limit 1", args!(last_mgr)).is_some()
                     );
                     if pending >= 3 || (pending > 0 && last_run.elapsed() >= Duration::from_secs(90)) || periodic_due {

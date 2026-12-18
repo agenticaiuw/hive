@@ -10,6 +10,7 @@ final class IdeStore: ObservableObject {
     @Published var searching = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
+    @Published var loadedTask: TaskItem? = nil
     @Published var alwaysOnAgents: [AlwaysOnAgent] = []
     @Published var nodes: [NodeItem] = []
     @Published var now: Int64 = 0
@@ -615,7 +616,7 @@ final class IdeStore: ObservableObject {
     func resetRemoteChat(keepCached tid: Int? = nil) {
         if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows) }
         rawLocalActive = false; rawLocalOffset = 0; subagents = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
-        hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false
+        hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false; loadedTask = nil
         if let tid, focusLogId == 0, let cached = logCache[tid], !cached.isEmpty {
             rawRows = cached; rawTarget = tid; rawActive = true
         } else {
@@ -669,6 +670,21 @@ final class IdeStore: ObservableObject {
                 serverHasOlder = resp["has_older"] as? Bool
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
                 if selectedChat == tid && subs != subagents { subagents = subs }
+                if selectedChat == tid, let r = resp["task"] as? [String: Any], !tasks.contains(where: { $0.id == tid }) {
+                    loadedTask = TaskItem(
+                        id: tid, title: r["title"] as? String ?? "", status: r["status"] as? String ?? "",
+                        project: r["project"] as? String ?? "", need: r["need"] as? String ?? "",
+                        updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
+                        sessionTitle: r["session_title"] as? String ?? "", why: r["why"] as? String ?? "",
+                        quote: r["quote"] as? String ?? "", outcome: r["outcome"] as? String ?? "",
+                        progress: r["progress"] as? String ?? "", mode: r["mode"] as? String ?? "",
+                        hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
+                        parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
+                        agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0,
+                        agentRole: r["agent_role"] as? String ?? "", agentKind: r["agent_kind"] as? String ?? "",
+                        agentName: r["agent_name"] as? String ?? ""
+                    )
+                }
                 if selectedChat == tid && inspectedSubagent != nil { refreshInspectedSubagent() }
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
                    let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
@@ -912,7 +928,7 @@ final class IdeStore: ObservableObject {
 extension IdeStore {
     var allTasks: [TaskItem] { tasks + localSessions.values.map(\.task) }
     var sessions: [BoardSession] { BoardSession.grouped(allTasks) }
-    var task: TaskItem? { selectedChat.flatMap { id in localSessions[id]?.task ?? tasks.first { $0.id == id } } }
+    var task: TaskItem? { selectedChat.flatMap { id in localSessions[id]?.task ?? tasks.first { $0.id == id } ?? (loadedTask?.id == id ? loadedTask : nil) } }
     var inFolder: Bool { page == .chat && runTarget == "local" }
     var folderTitle: String { (activeCwd as NSString).lastPathComponent }
     var tccNotice: Bool { (tccStale || tccMissing) && !tccDismissed }

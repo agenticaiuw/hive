@@ -52,6 +52,8 @@ struct Workspace: View {
                     } else if s.sessionTab == .tasks && !s.inFolder {
                         if let t = s.task {
                             SessionTasksView(t: t, s: s)
+                        } else if s.selectedChat != nil {
+                            ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { files.append($0) }, failed: { s.statusNote = "Couldn't read dropped picture" })
                         } else {
                             AgentsPage(s: s)
                         }

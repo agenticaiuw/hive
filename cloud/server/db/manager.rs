@@ -139,7 +139,7 @@ pub fn always_on_agents(hive: &Hive) -> Value {
     let il = index_life_config(hive);
     let pending = cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'");
     let gap_rows = hive.db.all("select id, scope, updated, coalesce(json_extract(data_json,'$.summary'),title) as summary from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap' order by id desc limit 10", &[]);
-    let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or lower(t.title) like '%index my life%' or lower(t.title) like '%learn about me%' order by t.updated desc, t.id desc limit 8", &[]);
+    let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or (coalesce(t.agent_role,'')!='external' and (lower(t.title) like 'index my life%' or lower(t.title) like 'learn about me%')) order by t.updated desc, t.id desc limit 8", &[]);
     let active_idx = recent_runs.iter().find(|r| matches!(s(&r["status"]).as_str(), "open" | "working"));
     let cm_run = s(&ms["status"]) == "running";
     let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["summary"]), 90)) }
@@ -202,7 +202,7 @@ pub fn run_hygiene(hive: &Hive) -> Value {
     let mut kept_opps: Vec<String> = Vec::new();
     for o in opps {
         let (oid, title) = (o["id"].as_i64().unwrap_or(0), s(&o["title"]));
-        if kept_opps.iter().any(|k| crate::db::life_os::title_overlap(k, &title) >= 0.70) {
+        if kept_opps.iter().any(|k| crate::db::life_os::title_overlap(k, &title) >= 0.50) {
             hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid));
             opp_deduped += 1;
         } else { kept_opps.push(title); }
@@ -340,16 +340,17 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
         }
     }
     let mut op = 0usize;
+    let mut known_opps: Vec<String> = hive.db.all("select title from objects where kind='opportunity' and status!='deleted' order by updated desc limit 200", &[]).into_iter().map(|r| s(&r["title"])).filter(|t| !t.is_empty()).collect();
     for p in plan["propose_opportunities"].as_array().into_iter().flatten().filter(|p| p["confidence"].as_f64().unwrap_or(0.0) >= 0.80) {
         let (title, scope) = (s(&p["title"]), s(&p["domain"]).trim().to_ascii_lowercase());
-        if title.trim().is_empty() { continue; }
-        let payload = json!({"kind":"opportunity","scope":scope,"status":"open","title":short(title.trim(),120),"source":"Proposed by Ambient Manager","context":short(&s(&p["rationale"]),200),"data":{"action_kind":s(&p["action_kind"]),"priority":p["priority"].as_i64().unwrap_or(60),"rationale":s(&p["rationale"]),"why_now":s(&p["why_now"]),"draft":p["draft"]}});
-        if hive.db.get("select id from objects where kind='opportunity' and status not in ('deleted','dismissed') and lower(title)=lower(?) limit 1", args!(title.trim())).is_none() {
-            if let Ok(saved) = ops::put_object(hive, &payload) {
-                let oid = saved["id"].as_i64().unwrap_or(0);
-                changes.push(json!({"kind":"opportunity","label":"Opportunity","id":oid,"title":short(title.trim(),100),"detail":short(&s(&p["rationale"]),140),"tab":"data","obj_kind":"opportunity","open_key":format!("x:{oid}")}));
-                op += 1;
-            }
+        let t = title.trim();
+        if t.is_empty() || known_opps.iter().any(|k| k.eq_ignore_ascii_case(t) || crate::db::life_os::title_overlap(k, t) >= 0.48) { continue; }
+        let payload = json!({"kind":"opportunity","scope":scope,"status":"open","title":short(t,120),"source":"Proposed by Ambient Manager","context":short(&s(&p["rationale"]),200),"data":{"action_kind":s(&p["action_kind"]),"priority":p["priority"].as_i64().unwrap_or(60),"rationale":s(&p["rationale"]),"why_now":s(&p["why_now"]),"draft":p["draft"]}});
+        if let Ok(saved) = ops::put_object(hive, &payload) {
+            known_opps.push(t.to_string());
+            let oid = saved["id"].as_i64().unwrap_or(0);
+            changes.push(json!({"kind":"opportunity","label":"Opportunity","id":oid,"title":short(t,100),"detail":short(&s(&p["rationale"]),140),"tab":"data","obj_kind":"opportunity","open_key":format!("x:{oid}")}));
+            op += 1;
         }
     }
     let mut brief_updated = false;
@@ -394,8 +395,9 @@ pub fn run_manager_cycle(hive: &Arc<Hive>) -> Value {
         "propose_opportunities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["domain","title","action_kind","priority","rationale","why_now","draft","confidence"],"properties":{"domain":{"type":"string"},"title":{"type":"string"},"action_kind":{"type":"string"},"priority":{"type":"integer"},"rationale":{"type":"string"},"why_now":{"type":"string"},"draft":{"type":"object"},"confidence":{"type":"number"}}}},
         "compiled_personal_brief":{"type":"string"}
     }});
-    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented micro-rows into ONE durable snake_case key with a concise topic category; (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: read `hive_notes` (owner's raw Ideas/Notes — NEVER modify them), `calendar_sync` (Apple Calendar free slots & overdue Reminders), `goals`, and `signals` to propose concrete Apple Calendar time blocks (`action_kind:'calendar'`, draft `{start,end,calendar,notes}`), Apple Reminders (`action_kind:'reminder'`, draft `{due,list,notes}`), and outreach/scheduled posts (`action_kind:'email'|'post'|'outreach'`); (10) compiled_personal_brief: optionally synthesize a crisp, passively-framed, deduplicated personal Session Brief (~1500-3000 tokens, citing `[M<id>]`, prioritizing high-ack facts, active goals, key people, and actionable usuals) or return \"\" to keep the deterministic compiler.";
-    let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "hive_notes": hive_notes, "calendar_sync": cal_sync, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
+    let existing_opps: Vec<Value> = hive.db.all("select title, status, scope from objects where kind='opportunity' and status!='deleted' order by updated desc limit 80", &[]);
+    let prompt = "You are Hive's out-of-band Ambient Manager. Keep the Knowledge Base crisp, actionable, and conflict-free under ONE policy (confidence >= 0.85 for reversible actions): (1) synthesize_memories: merge fragmented micro-rows into ONE durable snake_case key with a concise topic category; (2) archive_memory: soft-archive duplicates or one-off trivia (NEVER archive durable preferences, raw notes, or life_os/action_default objects); (3) consolidate_objects: collapse ad-hoc subagent kinds into canonical dossiers; (4) retire_dup_rules; (5) decisions: queue genuine contradictions; (6) advisories: short urgent advisory; (7) upsert_action_defaults: passively extract reusable recurring choices; (8) index_gaps: flag concrete unindexed domains; (9) propose_opportunities: ONLY propose genuinely NEW opportunities from new notes/events/signals — NEVER re-propose or reword anything already present in `existing_opportunities` (return [] if nothing new); (10) compiled_personal_brief: optionally synthesize a crisp, passively-framed, deduplicated personal Session Brief (~1500-3000 tokens, citing `[M<id>]`, prioritizing high-ack facts, active goals, key people, and actionable usuals) or return \"\" to keep the deterministic compiler.";
+    let input = json!({"recent_events": open_ev, "active_rules": rules, "memories": mems, "objects": objs, "existing_opportunities": existing_opps, "hive_notes": hive_notes, "calendar_sync": cal_sync, "life_os": life_ctx["summary"], "goals": life_ctx["goals"], "signals": life_ctx["signals"], "recent_clarifications": clarifs, "recent_done_tasks": done_tasks, "active_tasks": active_tasks}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
     let mut out = json!({"ok": true, "hygiene": hygiene, "synthesized_memories": 0, "archived_memories": 0, "consolidated_objects": 0, "retired_rules": 0, "decisions_created": 0, "advisories_sent": 0, "upserted_defaults": 0, "index_gaps": 0, "opportunities_proposed": 0, "brief_compiled": false});
     match runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 120, read_only: true }) {
@@ -493,5 +495,14 @@ mod tests {
         assert_eq!(resolve_decision(&hive, did, "keep_newer").unwrap()["archived"]["id"].as_i64(), Some(r1.min(r3)));
         restore_item(&hive, "rule", r1.min(r3)).unwrap();
         assert_eq!(hive.db.get("select active from rules where id=?", args!(r1.min(r3))).unwrap()["active"], 1);
+        // Fuzzy opportunity dedup prevents repeated reworded proposals across passes, and external coding tasks never pose as Index My Life runs.
+        ops::put_object(&hive, &json!({"kind":"opportunity","scope":"health","title":"Renew or empty Bakke Rec Well locker before Dec 24","status":"open","data":{}})).unwrap();
+        let dup_res = apply_manager_plan(&hive, &json!({
+            "propose_opportunities": [{"domain":"health","title":"Renew or empty Rec Well Bakke locker before Thu Dec 24 ($15 penalty)","action_kind":"reminder","priority":90,"rationale":"dup","why_now":"now","draft":{},"confidence":0.95}]
+        }));
+        assert_eq!(dup_res["opportunities_proposed"], json!(0));
+        hive.db.run("insert into tasks(title,status,agent_role,updated) values('Fix Index My Life prompt','done','external',100)", &[]);
+        let ao = always_on_agents(&hive);
+        assert!(ao[1]["recent_runs"].as_array().unwrap().is_empty(), "external coding tasks must not appear under Index My Life runs");
     }
 }
