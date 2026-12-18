@@ -221,7 +221,6 @@ struct TopBar: View {
                     }.padding(.horizontal, 4).padding(.vertical, 2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
                 }
                 if t.status == "needs" {
-                    Button("Retire") { s.retireTask(t.id, title: t.displayTitle) }.buttonStyle(Pill()).fixedSize().help("Retire this agent and remove from Needs You")
                     if let nextId { Button("Next ›") { s.open(task: nextId) }.buttonStyle(Pill(primary: true)).fixedSize().help("Skip to the next session") }
                 } else if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
                     let cta = t.status == "done" ? (nextId != nil ? "Reviewed & Next ✓" : "Reviewed ✓") : (nextId != nil ? "Caught up & Next ✓" : "Caught up ✓")

@@ -6,7 +6,8 @@ private struct RuleUsageSheet: View {
     @ObservedObject var s: IdeStore
     let rule: RuleItem; let close: () -> Void
     var body: some View {
-        let key = "rule:\(rule.id)", loading = s.usageLoading.contains(key), events = s.usageCache[key] ?? []
+        let key = "rule:\(rule.id)", loading = s.usageLoading.contains(key)
+        let events = (s.usageCache[key] ?? []).sorted { ($0.kind == "shown" ? 1 : 0, -$0.at) < ($1.kind == "shown" ? 1 : 0, -$1.at) }
         let exp = max(rule.exposures, rule.hits)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -39,7 +40,7 @@ private struct RuleUsageSheet: View {
                                     }
                                 }
                                 Spacer(minLength: 4)
-                                if ev.taskId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId, focusLogId: ev.logId) }.buttonStyle(Pill()).fixedSize() }
+                                if ev.taskId > 0 && ev.logId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId, focusLogId: ev.logId) }.buttonStyle(Pill()).fixedSize() }
                             }.padding(.vertical, 9)
                         }
                     }
@@ -519,11 +520,11 @@ struct AgentsPage: View {
                     Text(rowMeta(t)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                 }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help("Catch up on progress since last check")
-            if warn { Button("Retire") { s.retireTask(t.id, title: t.displayTitle) }.buttonStyle(Pill()).fixedSize().help("Retire this agent") }
             Button { s.open(task: t.id) } label: { Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Open full Workspace")
         }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
         .background(errCard ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(errCard ? Ink.alertLine : warn ? Ink.honey.opacity(0.42) : Ink.line))
+        .contextMenu { if warn || IdeStore.active.contains(t.status) { Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } } }
     }
 }
 struct KnowledgePage: View {

@@ -252,7 +252,6 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
       <button id="pause-btn" class="btn" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="btn" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
       <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
-      <button id="retire-btn" class="btn" hidden onclick="retireTask(chat)" title="Retire this agent">Retire</button>
       <button id="review-btn" class="btn primary" hidden style="min-width:110px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
       <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks">Tasks<b id="tasks-cnt" hidden></b></button><button class="tab" data-pane="chat">Activity</button></div>
       <details id="more" hidden><summary class="tab" aria-label="More">⋯</summary><div><button id="drop" class="tab" hidden>Retire</button><button id="open-folder" class="tab" hidden>Open Folder</button></div></details>
@@ -427,7 +426,6 @@ function renderTop() {
   const nextId = qIdx >= 0 && qIdx + 1 < q.length ? q[qIdx + 1].id : (q.find(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id))?.id || 0);
   const isNeeds = !!(chat && t && t.status === 'needs');
   const showCuBtn = !!(chat && t && (isNeeds ? nextId > 0 : (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t)))));
-  if ($('#retire-btn')) $('#retire-btn').hidden = !isNeeds;
   $('#review-btn').hidden = !showCuBtn;
   if (showCuBtn) {
     $('#review-btn').textContent = isNeeds ? 'Next ›' : t.status === 'done' ? (nextId ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (nextId ? 'Caught up & Next ✓' : 'Caught up ✓');
@@ -920,7 +918,7 @@ function renderHome() {
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     const newTag = t.unread_updates > 0 ? `<small style="color:var(--honey);font-weight:500">${t.unread_updates} new</small>` : '';
-    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button>${t.status === 'needs' ? `<button class="btn" onclick="retireTask(${t.id})" title="Retire this agent">Retire</button>` : ''}</div>`;
+    return `<button class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button>`;
   };
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="resumeTask(${t.id})">Resume</button><button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
