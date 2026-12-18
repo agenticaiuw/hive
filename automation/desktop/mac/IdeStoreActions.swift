@@ -13,9 +13,38 @@ extension IdeStore {
         catchupTaskId = nil
         openSession(id)
     }
-    func openCatchup(_ id: Int) {
-        catchupTaskId = id
-        catchupRev += 1
+    var catchupQueue: [TaskItem] {
+        let user = sessions.filter { !$0.focus.isBackgroundService }
+        return user.compactMap { sess -> TaskItem? in
+            let t = sess.focus
+            let maxChecked = sess.tasks.map(\.checkedAt).max() ?? t.checkedAt
+            let unread = sess.tasks.map(\.unreadUpdates).reduce(0, +)
+            if t.status == "done" { return isDoneReviewed(t) ? nil : t }
+            if t.status == "needs" { return (maxChecked == 0 || unread > 0 || t.updated > maxChecked) ? t : nil }
+            if IdeStore.active.contains(t.status) { return (maxChecked == 0 || unread > 0) ? t : nil }
+            return nil
+        }.sorted { a, b in
+            let pa = a.status == "needs" ? 0 : (a.status == "done" ? 2 : 1)
+            let pb = b.status == "needs" ? 0 : (b.status == "done" ? 2 : 1)
+            return pa != pb ? pa < pb : a.updated > b.updated
+        }
+    }
+    func markCaughtUp(_ t: TaskItem, advance: Bool = true) {
+        if t.status == "done" { markReviewed(t) }
+        let q = catchupQueue
+        let nextLocal = q.first { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }?.id
+        Task {
+            let r = await api("POST", "/api/tasks/\(t.id)/catchup/action", body: ["kind": "mark_caught_up", "also_review": t.status == "done", "advance": advance], timeout: 20) as? [String: Any]
+            await MainActor.run {
+                if advance {
+                    if let nid = (r?["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != t.id { open(task: nid) }
+                    else if r?["close"] as? Bool == true { show(.agents) }
+                    else if let nid = nextLocal { open(task: nid) }
+                    else { show(.agents) }
+                } else { catchupRev += 1 }
+            }
+            refreshState()
+        }
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {
         page = .chat; selectedChat = id
@@ -564,13 +593,12 @@ extension IdeStore {
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
         }
         if task == -2 {
-            let tid = (body["task_id"] as? NSNumber)?.intValue ?? catchupTaskId ?? 0
+            let tid = (body["task_id"] as? NSNumber)?.intValue ?? selectedChat ?? 0
             guard tid > 0, type == "action" else { return }
             Task {
                 if let r = await api("POST", "/api/tasks/\(tid)/catchup/action", body: body, timeout: 30) as? [String: Any] {
-                    if r["close"] as? Bool == true { catchupTaskId = nil }
-                    else if let nid = (r["next_task_id"] as? NSNumber)?.intValue, nid > 0 { catchupTaskId = nid; catchupRev += 1 }
-                    else if let snap = r["snapshot"] as? [String: Any], let sid = (snap["task_id"] as? NSNumber)?.intValue, sid > 0 { catchupTaskId = sid; catchupRev += 1 }
+                    if r["close"] as? Bool == true { show(.agents) }
+                    else if let nid = (r["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != tid { open(task: nid) }
                     else { catchupRev += 1 }
                 } else { catchupRev += 1 }
                 refreshState()

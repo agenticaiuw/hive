@@ -533,9 +533,6 @@ pub fn report_progress(hive: &Hive, actor: Actor, phase: &str, summary: &str, bl
     if actor.task_id > 0 {
         hive.db.run("update tasks set progress=?, updated=? where id=?", args!(line.clone(), now(), actor.task_id));
         hive.log(actor.agent_id, actor.task_id, 0, "progress", &line);
-        if !blocker.is_empty() {
-            hive.log(0, actor.task_id, 0, "worker", &format!("Task #{} blocker: {line}", actor.task_id));
-        }
     }
     Ok(format!("Progress recorded: {line}"))
 }
@@ -1226,13 +1223,20 @@ fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
     }).take(5).collect()
 }
 
+fn open_clarify_row(hive: &Hive, task_id: i64) -> Option<Value> {
+    let scope = format!("task:{task_id}");
+    if let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) { return Some(row); }
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+    if aid <= 0 { return None; }
+    hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and status='open' and scope in (select 'task:' || id from tasks where agent_id=?) order by id desc limit 1", args!(aid))
+}
+
 pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
     if task_id <= 0 { return Value::Null; }
-    let scope = format!("task:{task_id}");
-    if let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) {
+    if let Some(row) = open_clarify_row(hive, task_id) {
         let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
         if d["options"].as_array().is_some_and(|a| !a.is_empty()) {
-            return json!({"id": row["id"], "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]});
+            return json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]});
         }
     }
     Value::Null
@@ -1249,9 +1253,9 @@ pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, opti
 
 pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result<Value, String> {
     if task_id <= 0 { return Err("Give a valid task id.".into()); }
-    let task = hive.db.get("select id, title, why, need from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
-    let scope = format!("task:{task_id}");
-    let open = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(&scope));
+    let task = hive.db.get("select id, agent_id, title, why, need from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
+    let (aid, scope) = (task["agent_id"].as_i64().unwrap_or(0), format!("task:{task_id}"));
+    let open = open_clarify_row(hive, task_id);
     let open_data = open.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or(json!({}));
     let idx = b["option_index"].as_u64().map(|n| n as usize);
     let opt = idx.and_then(|i| open_data["options"].as_array().and_then(|a| a.get(i))).cloned().unwrap_or(Value::Null);
@@ -1272,8 +1276,9 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
     let note = s(&b["note"]);
     let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
-    if !note.trim().is_empty() { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
+    if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
     hive.message_task(task_id, 0, &reply, "owner")?;
+    if aid > 0 { hive.db.run("update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and status='needs'", args!(now(), aid)); }
     hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task_id));
     hive.bump();
     Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))

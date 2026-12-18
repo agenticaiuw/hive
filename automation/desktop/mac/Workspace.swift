@@ -99,7 +99,7 @@ struct TaskDashboard: NSViewRepresentable {
     let version: Int64
     @Binding var loading: Bool
     static let base = URL(string: "hive-view://task/")!
-    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
+    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src hive-view: http://127.0.0.1:* http://localhost:*; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
@@ -123,7 +123,7 @@ struct TaskDashboard: NSViewRepresentable {
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
             Task {
-                let path = id == -2 ? "/api/tasks/\(IdeStore.shared.catchupTaskId ?? 0)/catchup/view" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
+                let path = id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
                 let result = await IdeStore.shared.apiData("GET", path)
                 guard key == shown else { return }
                 guard let data = result else { loading.wrappedValue = false; return }
@@ -134,11 +134,14 @@ struct TaskDashboard: NSViewRepresentable {
         }
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
-            IdeStore.shared.viewMessage(task, type, m["body"] as? [String: Any] ?? [:])
+            let src = (m["sourceTask"] as? NSNumber)?.intValue ?? 0
+            IdeStore.shared.viewMessage(src > 0 ? src : task, type, m["body"] as? [String: Any] ?? [:])
         }
-        // Only Hive's stored files and font, fetched here with Hive's token; a video's range requests pass straight through.
+        // Only Hive's stored files, embedded task views, and font, fetched here with Hive's token; video range requests pass straight through.
         func webView(_ webView: WKWebView, start schemeTask: WKURLSchemeTask) {
-            guard let url = schemeTask.request.url, url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2", !url.path.contains(".."),
+            guard let url = schemeTask.request.url,
+                  (url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view"))),
+                  !url.path.contains(".."),
                   let node = IdeStore.shared.node, let source = URL(string: node.base + url.path) else { return schemeTask.didFailWithError(URLError(.fileDoesNotExist)) }
             var request = URLRequest(url: source); request.setValue("Bearer \(node.token)", forHTTPHeaderField: "Authorization")
             request.setValue(schemeTask.request.value(forHTTPHeaderField: "Range"), forHTTPHeaderField: "Range")
@@ -339,137 +342,63 @@ struct ObjectiveDashboardView: View {
     let t: TaskItem
     @State private var loading = true
     @State private var showSpinner = false
-    private var updates: [String] {
-        var seen = Set([t.quote, t.why, t.need, t.needsSummary, t.progress, t.outcome, ""]), result: [String] = []
-        for e in s.log.reversed() where ["progress", "agent", "done", "needs you", "hive"].contains(e.who) {
-            let text = IdeStore.summary(e.text)
-            if seen.insert(text).inserted { result.append(text) }
-            if result.count == 5 { break }
-        }
-        return result
-    }
     @State private var showSessionTasks = false
     @ObservedObject var s: IdeStore
     var body: some View {
         let sessionTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? [t]
-        let latest = [t.status == "needs" ? t.needsSummary : "", t.outcome, t.progress, t.lastLog].first { !$0.isEmpty } ?? ""
         let proof = t.proofStrip
-        if t.hasView {
-            VStack(spacing: 0) {
-                let stCode: Int64 = t.status == "needs" ? 1 : (t.status == "done" ? 2 : (t.status == "working" ? 3 : 4))
-                let viewKey: Int64 = t.viewRev > 0 ? (t.viewRev * 8 + stCode) : t.updated
-                TaskDashboard(id: t.id, version: viewKey, loading: $loading)
-                    .background(Ink.bg)
-                    .overlay { if showSpinner { Spinner() } }
-                    .task(id: loading) {
-                        showSpinner = false
-                        if loading {
-                            try? await Task.sleep(for: .milliseconds(150))
-                            if !Task.isCancelled { showSpinner = true }
-                        }
+        let stCode: Int64 = t.status == "needs" ? 1 : (t.status == "done" ? 2 : (t.status == "working" ? 3 : 4))
+        let viewKey: Int64 = t.hasView ? (t.viewRev > 0 ? (t.viewRev * 8 + stCode) : t.updated) : (t.updated &+ s.catchupRev &* 13 &+ stCode)
+        VStack(spacing: 0) {
+            TaskDashboard(id: t.hasView ? t.id : -2, version: viewKey, loading: $loading)
+                .background(Ink.bg)
+                .overlay { if showSpinner { Spinner() } }
+                .task(id: loading) {
+                    showSpinner = false
+                    if loading {
+                        try? await Task.sleep(for: .milliseconds(150))
+                        if !Task.isCancelled { showSpinner = true }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !proof.line.isEmpty || sessionTasks.count > 1 {
-                    Hair()
-                    HStack(spacing: 10) {
-                        if !proof.line.isEmpty {
-                            Text(proof.line).font(inter(11.5).monospacedDigit())
-                                .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
-                                .lineLimit(1).truncationMode(.tail).help(proof.help)
-                        }
-                        Spacer(minLength: 8)
-                        if sessionTasks.count > 1 {
-                            Button { showSessionTasks.toggle() } label: {
-                                Text("Session tasks (\(sessionTasks.count)) \(showSessionTasks ? "▾" : "▴")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
-                            }.buttonStyle(HandPlain()).fixedSize()
-                        }
-                    }.padding(.horizontal, 16).frame(height: 30).background(Ink.bg)
                 }
-                if showSessionTasks && sessionTasks.count > 1 {
-                    Hair()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(sessionTasks) { item in
-                                let done = item.status == "done"
-                                HStack(spacing: 8) {
-                                    Button { s.settleTask(item.id) } label: {
-                                        Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
-                                            .foregroundStyle(done ? Ink.good : Ink.faint)
-                                    }.disabled(done).buttonStyle(HandPlain())
-                                    Button { s.open(task: item.id) } label: {
-                                        HStack {
-                                            Text(item.title).font(inter(12.5, .medium)).foregroundStyle(done ? Ink.muted : Ink.text).lineLimit(1)
-                                            Spacer()
-                                            Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
-                                        }.contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain())
-                                }.padding(.horizontal, 16).padding(.vertical, 6).background(item.id == t.id ? Ink.on : Color.clear)
-                            }
-                        }
-                    }.frame(maxHeight: 150).background(Ink.card)
-                }
-            }
-        } else {
-        PageColumn(maxWidth: 840) {
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    let meta = [t.device, t.project].filter { !$0.isEmpty }.joined(separator: " · ")
-                    HStack(spacing: 8) {
-                        if !meta.isEmpty { Text(meta).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1) }
-                        Spacer()
-                        Text("Updated \(IdeStore.ago(s.now, t.updated))").font(inter(12)).foregroundStyle(Ink.faint)
-                    }
-                    Text(t.quote.isEmpty ? t.title : t.quote).font(inter(14.5)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
-                    if !latest.isEmpty { Text(latest).font(inter(13.5, .medium)).foregroundStyle(Ink.honey).lineLimit(4) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !proof.line.isEmpty || sessionTasks.count > 1 {
+                Hair()
+                HStack(spacing: 10) {
                     if !proof.line.isEmpty {
-                        Hair().padding(.top, 2)
-                        HStack(spacing: 6) {
-                            Text(proof.line).font(inter(12).monospacedDigit())
-                                .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.muted)
-                                .lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength: 0)
-                        }.help(proof.help)
+                        Text(proof.line).font(inter(11.5).monospacedDigit())
+                            .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
+                            .lineLimit(1).truncationMode(.tail).help(proof.help)
                     }
-                }.padding(18)
-            }
-            if !sessionTasks.isEmpty {
-                SectionLabel(text: "Session tasks", count: sessionTasks.count).padding(.leading, -6)
-                Card {
-                    ForEach(sessionTasks) { item in
-                        let done = item.status == "done"
-                        let detail = done && !item.outcome.isEmpty ? item.outcome : item.progress
-                        HStack(spacing: 8) {
-                            Button { s.settleTask(item.id) } label: {
-                                Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 16))
-                                    .foregroundStyle(done ? Ink.good : Ink.faint).frame(width: 24, height: 24).contentShape(Rectangle())
-                            }.disabled(done).accessibilityLabel(done ? "Completed" : "Mark task #\(item.id) done")
-                            Button { s.open(task: item.id) } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(item.title).font(inter(14, .medium)).foregroundStyle(done ? Ink.muted : Ink.text)
-                                        if !detail.isEmpty && item.id != t.id { Text(detail).font(inter(12.5)).foregroundStyle(Ink.muted) }
-                                    }.lineLimit(1)
-                                    Spacer()
-                                    Text("#\(item.id)").font(mono(11)).foregroundStyle(Ink.faint)
-                                }.padding(.vertical, 9).contentShape(Rectangle())
-                            }
-                        }.buttonStyle(HandPlain()).padding(.horizontal, 10)
-                            .background(item.id == t.id ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 12)).padding(3)
+                    Spacer(minLength: 8)
+                    if sessionTasks.count > 1 {
+                        Button { showSessionTasks.toggle() } label: {
+                            Text("Session tasks (\(sessionTasks.count)) \(showSessionTasks ? "▾" : "▴")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                        }.buttonStyle(HandPlain()).fixedSize()
                     }
-                }
+                }.padding(.horizontal, 16).frame(height: 30).background(Ink.bg)
             }
-            HStack {
-                SectionLabel(text: "Recent updates").padding(.leading, -6)
-                Spacer()
-                Button("View full activity") { s.dashboard = false }.buttonStyle(HandPlain()).foregroundStyle(Ink.link).font(inter(12.5))
+            if showSessionTasks && sessionTasks.count > 1 {
+                Hair()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(sessionTasks) { item in
+                            let done = item.status == "done"
+                            HStack(spacing: 8) {
+                                Button { s.settleTask(item.id) } label: {
+                                    Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
+                                        .foregroundStyle(done ? Ink.good : Ink.faint)
+                                }.disabled(done).buttonStyle(HandPlain())
+                                Button { s.open(task: item.id) } label: {
+                                    HStack {
+                                        Text(item.title).font(inter(12.5, .medium)).foregroundStyle(done ? Ink.muted : Ink.text).lineLimit(1)
+                                        Spacer()
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(HandPlain())
+                            }.padding(.horizontal, 16).padding(.vertical, 6).background(item.id == t.id ? Ink.on : Color.clear)
+                        }
+                    }
+                }.frame(maxHeight: 150).background(Ink.card)
             }
-            Card {
-                ForEach(updates.filter { $0 != latest }, id: \.self) { update in
-                    Text(update).font(inter(13.5)).lineLimit(3).lineSpacing(2).textSelection(.enabled)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                }
-            }
-        }
         }
     }
 }

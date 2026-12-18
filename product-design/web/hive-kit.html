@@ -74,7 +74,7 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
   const about = /*hive*/{}, native = window.webkit?.messageHandlers?.hive, framed = parent !== window;
   const home = about.home || (about.task ? `/api/tasks/${about.task}` : `/api/apps/${about.app}`);
   // Out through whoever hosts the page: Hive's Mac app, the dashboard around this frame, or (opened on its own) this view's own two endpoints.
-  const send = (type, body) => native ? native.postMessage({ type, body }) : framed ? parent.postMessage({ type: 'hive:' + type, body }, '*')
+  const send = (type, body) => native ? native.postMessage({ type, body, sourceTask: about.task || 0 }) : framed ? parent.postMessage({ type: 'hive:' + type, body, sourceTask: about.task || 0 }, '*')
     : type === 'openNative' && /^https?:/.test(body.target) ? open(body.target, '_blank', 'noopener')
     : type === 'draft' ? fetch('/api/drafts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     : fetch(`${home}/${type === 'state' ? 'state' : 'action'}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -208,7 +208,7 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     action: payload => new Promise(res => {
       const p = payload || {};
       const run = () => { const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer); res(send('action', Object.keys(state).length ? { ...p, state } : p)); };
-      if (p.direct === true || p.kind === 'clarify') { run(); } else { confirmAct(p, run); }
+      if (p.direct === true || p.kind === 'clarify' || about.home) { run(); } else { confirmAct(p, run); }
     }),
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
     draft: key => String(drafts[String(key || '').trim()] || ''),

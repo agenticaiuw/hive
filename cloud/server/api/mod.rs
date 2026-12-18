@@ -484,7 +484,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
                 t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
-                (select count(*) from log ml where ml.task_id=t.id and ml.id>coalesce(t.checked_log_id,0) and ml.who in ('agent','progress','done','needs you','subagent','handoff') and ml.text not like '%{"%') as unread_updates,
+                (select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,
                 t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
                 coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id,
@@ -661,10 +661,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "review"]) => { let (tid, v) = (id(2), if b["reviewed"] == false { 0 } else { now() }); hive.db.run("update tasks set reviewed_at=? where id=?", args!(v, tid)); hive.bump(); Res::json(&json!({"ok":true,"reviewed_at":v})) }
         ("GET", ["api", "tasks", _, "catchup", "view"]) => match crate::db::catchup_view::catchup_snapshot(hive, id(2)) {
-            Ok(snap) => {
+            Ok(mut snap) => {
                 let tid = id(2);
+                if req.q("embed") == "1" { snap["embed"] = json!(true); }
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::catchup_view::render_catchup_html(&snap), json!({"home": format!("/api/tasks/{tid}/catchup")})))
-                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
+                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
             }
             Err(e) => Res::err(404, &e),
         },

@@ -244,9 +244,14 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
     <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Activity</button></div>
     <nav class="end" id="actions">
+      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px">
+        <button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button>
+        <span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;font-variant-numeric:tabular-nums"></span>
+        <button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button>
+      </div>
+      <button id="review-btn" class="btn primary" hidden onclick="markCaughtUp(chat,true)">Caught up ✓</button>
       <button id="pause-btn" class="btn" hidden onclick="pauseTask()">Pause</button>
-      <button id="resume-btn" class="btn primary" hidden onclick="resumeTask()">Resume</button>
-      <button id="review-btn" class="btn" hidden onclick="dismissReviewed(chat);go('agents')">Mark reviewed ✓</button>
+      <button id="resume-btn" class="btn" hidden onclick="resumeTask()">Resume</button>
       <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
         <button id="drop" class="tab" hidden>Drop</button>
         <button id="open-folder" class="tab" hidden>Open Folder</button>
@@ -279,21 +284,13 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <div id="note" role="status"></div>
   </form></div><aside id="sub-rail" hidden></aside></div>
 </main>
-<dialog id="catchup-dlg" style="width:min(1120px,94vw);height:min(740px,88vh);padding:0;border:1px solid var(--line-strong);border-radius:14px;background:var(--bg);color:var(--fg);overflow:hidden">
-  <div style="display:flex;align-items:center;gap:8px;height:38px;padding:0 14px;border-bottom:1px solid var(--line);background:var(--surface)">
-    <span style="font:600 13px/1 inherit;color:var(--muted)">Agent Catch-Up</span>
-    <span style="flex:1"></span>
-    <button type="button" class="btn" id="cu-close" style="min-height:26px;padding:0 10px;font-size:12px">Done</button>
-  </div>
-  <iframe id="catchup-frame" sandbox="allow-scripts" title="Agent Catch-Up" style="width:100%;height:calc(100% - 38px);border:0;display:block;background:var(--bg)"></iframe>
-</dialog>
 <script>
 'use strict';
 import('./chat.js').then(({ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, reviewedDoneStore, normalizeMemoryFacts, knowledgePageHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'tool result', 'monitor', 'context']);
-const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent', 'files']);
+const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent', 'files', 'progress']);
 const PENDING = ['open', 'queued', 'idle'];
 const STATUS = { needs: 'Needs you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', done: 'Done', dropped: 'Dropped' };
 const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
@@ -331,15 +328,31 @@ api('/api/drafts').then(r => {
   try { localStorage.setItem(DKEY, JSON.stringify(webDrafts)); } catch {}
   const b = $('#prompt'); if (b && !b.value && webDrafts[draftKey()]) { b.value = webDrafts[draftKey()]; grow(); }
 }).catch(() => {});
-function openCatchup(id) {
-  catchupId = id;
-  const dlg = $('#catchup-dlg'), fr = $('#catchup-frame');
-  fr.src = `/api/tasks/${id}/catchup/view?v=${Date.now()}`;
-  if (!dlg.open) dlg.showModal();
+function catchupQueue() {
+  const prio = st => st === 'needs' ? 0 : st === 'done' ? 2 : 1;
+  return sessions.filter(([t]) => !isBgSvc(t)).map(([t, list]) => {
+    const maxChk = Math.max(t.checked_at || 0, ...list.map(x => x.checked_at || 0));
+    const unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
+    const keep = t.status === 'done' ? !revDone.isReviewed(t)
+      : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk)
+      : ['working', 'open', 'queued'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
+    return keep ? t : null;
+  }).filter(Boolean).sort((a, b) => prio(a.status) - prio(b.status) || (b.updated || 0) - (a.updated || 0));
 }
-function closeCatchup() { const dlg = $('#catchup-dlg'); if (dlg.open) dlg.close(); catchupId = 0; tick(); }
-$('#cu-close').onclick = closeCatchup;
-$('#catchup-dlg').addEventListener('close', () => { catchupId = 0; tick(); });
+async function markCaughtUp(id, advance = true) {
+  const t = byId.get(id); if (!t) return;
+  if (t.status === 'done') revDone.mark(t);
+  const q = catchupQueue(), nextLocal = q.find(x => x.id !== id && (!t.agent_id || x.agent_id !== t.agent_id))?.id || 0;
+  try {
+    const r = await api(`/api/tasks/${id}/catchup/action`, { kind: 'mark_caught_up', also_review: t.status === 'done', advance });
+    await tick();
+    if (advance) {
+      if (r?.next_task_id && r.next_task_id !== id) return void openChat(r.next_task_id);
+      if (r?.close || !nextLocal) return void go('agents');
+      openChat(nextLocal);
+    }
+  } catch (err) { note(err.message); }
+}
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -392,9 +405,23 @@ function renderTop() {
   $('#count').hidden = !count; $('#count').textContent = count;
   document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', !chat && b.dataset.view === view && (view !== 'chat' || p === 'dashboard')));
   $('#nav').hidden = !!chat; $('#objective').hidden = $('#panes').hidden = !chat;
+  const q = chat && t ? catchupQueue() : [], qIdx = t ? q.findIndex(x => x.id === t.id || (t.agent_id > 0 && x.agent_id === t.agent_id)) : -1;
+  const nav = $('#cu-nav');
+  if (nav) {
+    nav.hidden = !(chat && t && q.length > 1);
+    if (!nav.hidden) {
+      const prevId = qIdx > 0 ? q[qIdx - 1].id : 0, nextId = qIdx >= 0 && qIdx + 1 < q.length ? q[qIdx + 1].id : (q.find(x => x.id !== t.id)?.id || 0);
+      $('#cu-pos').textContent = `${(qIdx >= 0 ? qIdx : 0) + 1}/${q.length}`;
+      $('#cu-prev').disabled = !prevId; $('#cu-prev').onclick = () => prevId && openChat(prevId);
+      $('#cu-next').disabled = !nextId; $('#cu-next').onclick = () => nextId && openChat(nextId);
+    }
+  }
+  const showCuBtn = !!(chat && t && (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t))));
+  const hasNext = q.some(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id));
+  $('#review-btn').hidden = !showCuBtn;
+  if (showCuBtn) $('#review-btn').textContent = t.status === 'done' ? (hasNext ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (hasNext ? 'Caught up & Next ✓' : 'Caught up ✓');
   $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
   $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
-  $('#review-btn').hidden = !(chat && t && t.status === 'done' && !revDone.isReviewed(t));
   $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
   $('#harness').textContent = t ? harness(t) : '';
   $('#history').hidden = !!chat;
@@ -411,7 +438,7 @@ function renderTop() {
   $('#prompt').placeholder = chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   if (isHome) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
   for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', view === 'screen' || view === 'rules' || view === 'knowledge');
-  const showIframe = view === 'chat' && !!t?.has_view && p === 'dashboard';
+  const showIframe = view === 'chat' && !!chat && p === 'dashboard';
   $('#canvas').hidden = !showIframe;
   $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
   document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === p); b.setAttribute('aria-pressed', b.dataset.pane === p); });
@@ -514,7 +541,8 @@ function blocks() {
     const tx = r.who === 'agent' ? stripTrailingEndTurn(r.text) : r.text;
     if (!String(tx || '').trim() || (['progress','agent','needs you','done'].includes(r.who) && tx.trim().startsWith('{') && !clean(tx))) continue;
     const row = r.who === 'agent' ? { ...r, text: tx } : r;
-    if (row.who === 'agent' && out.at(-1)?.who === 'agent' && out.at(-1)?.text === row.text) continue;
+    if (row.who === 'worker' && /^Task #\d+\b.*(?:blocker:|needs owner:)/.test(String(row.text || ''))) continue;
+    if (out.at(-1)?.text === row.text && row.who !== 'owner') continue;
     if (!STEPS.has(row.who)) { out.push(row); continue; }
     const { key, label, detail } = stepInfo(row);
     if (label.startsWith('{') && !clean(label)) continue;
@@ -875,7 +903,7 @@ function renderHome() {
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     const newTag = t.unread_updates > 0 ? `<small style="color:var(--honey);font-weight:500">${t.unread_updates} new</small>` : '';
-    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openCatchup(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:11.5px;flex:none" onclick="openChat(${t.id})" title="Open full Workspace">↗</button></div>`;
+    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button></div>`;
   };
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="resumeTask(${t.id})">Resume</button><button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
@@ -886,7 +914,7 @@ function renderHome() {
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(digestRow).join('')}</div>` : '') + '</details>';
-  const revRow = ([t]) => `<div class="row session"><button onclick="openCatchup(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</button><button class="btn" onclick="openChat(${t.id})" title="Open full Workspace">↗</button><button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
+  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</button><button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
     const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
@@ -971,15 +999,7 @@ function renderObjectiveDash() {
   const checklist = `<div class="label">Session tasks</div><div class="card">${ts.map(row).join('')}</div>`, proof = taskProof(t);
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
   if (t.has_view) return paint(proofBar + checklist);
-  const updates = [...new Set(rows.slice().reverse().filter(r => ['agent','progress','needs you','done','hive'].includes(r.who))
-    .map(r => clean(r.text)).filter(Boolean))];
-  const latest = (t.status === 'needs' ? needsText(t) : '') || t.outcome || t.progress || updates[0] || t.last_log;
-  const recent = updates.filter(x => x !== latest && x !== t.quote).slice(0,5);
-  const heroMeta = [t.device || '', t.project && t.project.toLowerCase() !== sessionTitle(t).toLowerCase() ? t.project : ''].filter(Boolean).join(' · ');
-  paint(`<div class="obj-hero"><div class="obj-hero-meta">${heroMeta ? `<span>${esc(heroMeta)}</span>` : ''}<span class="end">Updated ${ago(now, t.updated || t.at || now)}</span></div>
-    <p>${esc((t.quote || t.title).slice(0,480))}</p>${latest ? `<p class="latest">${esc(latest.slice(0,320))}</p>` : ''}${proofBar}</div>`
-    + checklist + `<div class="label">Recent updates<button class="tab end" onclick="setPane('chat')">View full activity</button></div>`
-    + (recent.length ? `<ul class="card updates">${recent.map(x => `<li>${esc(x.slice(0,240))}</li>`).join('')}</ul>` : ''));
+  paint(proofBar);
 }
 // Apps: installed add-ons and agent-built mini-apps (agents auto-discover & install add-ons on demand — zero manual store clutter).
 function renderApps() {
@@ -1020,36 +1040,25 @@ async function tweakApp(btn, slug) {
 }
 // A task's own live view, reloaded only when the agent publishes a new one; the person's own tweaks are saved without a reload.
 function loadDash() {
-  const t = task(), rev = t?.view_rev;
-  const sig = rev ? `${rev}:${t?.status || ''}` : '';
-  if (!sig || sig === dashAt) return;
+  const t = task(); if (!t) return;
+  const useView = !!t.has_view;
+  const sig = useView ? `v:${t.view_rev || t.updated || 0}:${t.status || ''}` : `c:${t.updated || 0}:${t.checked_at || 0}:${t.status || ''}`;
+  if (sig === dashAt) return;
   dashAt = sig;
   const frame = $('#dash').cloneNode(false);
   frame.classList.remove('ready');
   frame.onload = () => frame.classList.add('ready');
-  frame.src = `/api/tasks/${chat}/view`; $('#dash').replaceWith(frame);
+  frame.src = useView ? `/api/tasks/${chat}/view` : `/api/tasks/${chat}/catchup/view?embed=1`;
+  $('#dash').replaceWith(frame);
 }
 // The view's frame is sandboxed and cannot reach Hive itself: what the person does in it comes here and goes on to its task's agent.
 addEventListener('message', e => {
   const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
   if (!['action', 'state', 'openNative', 'draft'].includes(type)) return;
   if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
-  if (type === 'openNative' && body?.target === 'hive://catchup-close') return void closeCatchup();
-  if (type === 'openNative' && /^hive:\/\/task\/(\d+)$/.test(body?.target || '')) { closeCatchup(); return void openChat(+RegExp.$1); }
+  if (type === 'openNative' && body?.target === 'hive://catchup-close') return void go('agents');
+  if (type === 'openNative' && /^hive:\/\/task\/(\d+)$/.test(body?.target || '')) return void openChat(+RegExp.$1);
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
-  const cf = $('#catchup-frame');
-  if (cf && e.source === cf.contentWindow && type === 'action') {
-    const tid = body?.task_id || catchupId;
-    if (!tid) return;
-    api(`/api/tasks/${tid}/catchup/action`, body || {}).then(r => {
-      if (r?.close) return void closeCatchup();
-      if (r?.next_task_id) catchupId = r.next_task_id;
-      else if (r?.snapshot?.task_id) catchupId = r.snapshot.task_id;
-      if (r?.snapshot) cf.contentWindow?.postMessage({ type: 'hive:catchup-snapshot', snapshot: r.snapshot }, '*');
-      tick();
-    }).catch(err => note(err.message));
-    return;
-  }
   const lf = $('#life-frame'), kf = $('#kb-frame');
   if ((lf && e.source === lf.contentWindow) || (kf && e.source === kf.contentWindow)) {
     if (type !== 'action') return;
@@ -1059,7 +1068,9 @@ addEventListener('message', e => {
     return;
   }
   if (e.source !== $('#dash').contentWindow || !chat) return;
-  api(`/api/tasks/${chat}/${type === 'state' ? 'state' : 'action'}`, body || {}).catch(err => note(err.message));
+  const t = task(), isCatchupEmbed = t && !t.has_view && type === 'action';
+  const ep = isCatchupEmbed ? `/api/tasks/${chat}/catchup/action` : `/api/tasks/${chat}/${type === 'state' ? 'state' : 'action'}`;
+  api(ep, body || {}).then(() => { if (isCatchupEmbed) { dashAt = ''; tick(); } }).catch(err => note(err.message));
 });
 function setPane(p) { gen++; panes[chat] = p; viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); refresh(true); }
 
@@ -1069,7 +1080,7 @@ async function refresh(stick) {
     if (pane() === 'dashboard') {
       if (!chat) return renderHome();
       renderObjectiveDash();
-      if (task()?.has_view) loadDash();
+      loadDash();
       return loadChat(false);
     }
     return loadChat(stick);
@@ -1302,7 +1313,7 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { pauseTask, resumeTask, actOpportunity, setPlannerMode, runPlanner, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
-  openChat, openCatchup, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
+  openChat, markCaughtUp, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };

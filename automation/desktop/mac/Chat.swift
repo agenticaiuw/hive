@@ -550,10 +550,18 @@ struct ChatView: View {
     }
     private var rows: [Row] {
         var out: [Row] = []
+        var lastMsg = ""
         for e in s.log {
-            if e.who != "tool" { out.append(.message(e)) }
-            else if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
-            else { out.append(.steps(e.id, [e])) }
+            if e.who == "worker", e.text.hasPrefix("Task #"), (e.text.contains("blocker:") || e.text.contains("needs owner:")) { continue }
+            if e.who == "tool" || e.who == "progress" {
+                if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
+                else { out.append(.steps(e.id, [e])) }
+                continue
+            }
+            let norm = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !norm.isEmpty && norm == lastMsg && e.who != "owner" { continue }
+            lastMsg = norm
+            out.append(.message(e))
         }
         return out
     }

@@ -199,18 +199,34 @@ struct TopBar: View {
             }
             Spacer(minLength: 8)
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
-            if let t, t.status == "working" || t.status == "open" {
-                Button { s.pauseTask(t.id) } label: {
-                    HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
-                }.buttonStyle(Pill()).help("Pause this agent (keep its progress to resume later)")
-            } else if let t, t.status == "idle" {
-                Button { s.resumeTask(t.id) } label: {
-                    HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
-                }.buttonStyle(Pill(primary: true)).help("Resume this paused agent")
-            } else if let t, t.status == "done", !s.isDoneReviewed(t) {
-                Button("Mark reviewed ✓") { s.markReviewed(t); s.show(.agents) }.buttonStyle(Pill()).help("Move out of Ready to Review into Finished")
-            }
-            if t != nil && !s.inFolder {
+            if let t, !s.inFolder {
+                let q = s.catchupQueue
+                let idx = q.firstIndex { $0.id == t.id || (t.agentId > 0 && $0.agentId == t.agentId) }
+                if q.count > 1 {
+                    let prevId = idx.flatMap { $0 > 0 ? q[$0 - 1].id : nil }
+                    let nextId = idx.flatMap { $0 + 1 < q.count ? q[$0 + 1].id : nil } ?? q.first(where: { $0.id != t.id })?.id
+                    HStack(spacing: 2) {
+                        Button { if let p = prevId { s.open(task: p) } } label: { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
+                            .buttonStyle(HandPlain()).disabled(prevId == nil).foregroundStyle(prevId == nil ? Ink.faint : Ink.muted)
+                        Text("\((idx ?? 0) + 1)/\(q.count)").font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.faint).padding(.horizontal, 2)
+                        Button { if let n = nextId { s.open(task: n) } } label: { Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
+                            .buttonStyle(HandPlain()).disabled(nextId == nil).foregroundStyle(nextId == nil ? Ink.faint : Ink.muted)
+                    }.padding(.horizontal, 4).padding(.vertical, 2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
+                }
+                if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
+                    let hasNext = q.contains { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }
+                    let cta = t.status == "done" ? (hasNext ? "Reviewed & Next ✓" : "Reviewed ✓") : (hasNext ? "Caught up & Next ✓" : "Caught up ✓")
+                    Button(cta) { s.markCaughtUp(t, advance: true) }.buttonStyle(Pill(primary: true)).help("Mark caught up and move to the next session")
+                }
+                if t.status == "working" || t.status == "open" {
+                    Button { s.pauseTask(t.id) } label: {
+                        HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
+                    }.buttonStyle(Pill()).help("Pause this agent (keep its progress to resume later)")
+                } else if t.status == "idle" {
+                    Button { s.resumeTask(t.id) } label: {
+                        HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
+                    }.buttonStyle(Pill()).help("Resume this paused agent")
+                }
                 HStack(spacing: 2) {
                     tabButton("Workspace", on: s.dashboard) { s.dashboard = true }
                     tabButton("Activity", on: !s.dashboard) { s.dashboard = false; if s.log.isEmpty { s.refreshChat() } }

@@ -313,7 +313,6 @@ struct AgentsPage: View {
     @State private var digest = false
     @State private var showPlanner = false
     @State private var plannerLoading = false
-    @State private var catchupLoading = false
     @State private var hidReceiptAt: Int64 = 0
     var body: some View {
         let sessions = s.sessions
@@ -381,20 +380,6 @@ struct AgentsPage: View {
                 ZStack {
                     TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading)
                     if plannerLoading { Spinner() }
-                }
-            }.frame(width: 1120, height: 740).background(Ink.bg)
-        }
-        .sheet(isPresented: Binding(get: { s.catchupTaskId != nil }, set: { if !$0 { s.catchupTaskId = nil; s.refreshState() } })) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Agent Catch-Up").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
-                    Spacer()
-                    Button("Done") { s.catchupTaskId = nil; s.refreshState() }.buttonStyle(Pill())
-                }.padding(.horizontal, 14).frame(height: 38)
-                Hair()
-                ZStack {
-                    TaskDashboard(id: -2, version: s.catchupRev, loading: $catchupLoading)
-                    if catchupLoading { Spinner() }
                 }
             }.frame(width: 1120, height: 740).background(Ink.bg)
         }
@@ -480,7 +465,7 @@ struct AgentsPage: View {
     private func reviewRow(_ t: TaskItem) -> some View {
         let preview = [t.outcome, t.progress, t.quote].first { !$0.isEmpty } ?? ""
         return HStack(spacing: 8) {
-            Button { s.openCatchup(t.id) } label: {
+            Button { s.open(task: t.id) } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Circle().fill(Ink.good).frame(width: 7, height: 7)
@@ -506,7 +491,7 @@ struct AgentsPage: View {
         let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24)))
         let errCard = warn && t.effectiveNeedsIsError
         return HStack(spacing: 8) {
-            Button { s.openCatchup(t.id) } label: {
+            Button { s.open(task: t.id) } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         if t.status == "working" { Spinner() }

@@ -262,7 +262,9 @@ pub fn maybe_run_planner(hive: &Arc<Hive>) -> bool {
     let (ts, last) = (now(), cfg["last_run_at"].as_i64().unwrap_or(0));
     let due_ms = cfg["interval_hours"].as_i64().unwrap_or(12).max(2) * 3_600_000;
     let idx_done = hive.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and lower(title) like 'index my life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
-    if last > 0 && ts.saturating_sub(last) < due_ms && !(idx_done > last && ts.saturating_sub(last) >= 4 * 3_600_000) { return false; }
+    let prefs_upd = hive.db.get("select coalesce(max(updated),0) as t from objects where kind='life_planner_prefs' and status!='deleted'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
+    let prefs_stale = prefs_upd > last && ts.saturating_sub(prefs_upd) >= 15_000;
+    if last > 0 && ts.saturating_sub(last) < due_ms && !prefs_stale && !(idx_done > last && ts.saturating_sub(last) >= 4 * 3_600_000) { return false; }
     let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, false, "", ""); });
     true
 }

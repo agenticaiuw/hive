@@ -98,7 +98,8 @@ fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;"
 
 pub fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarify: &Value, has_custom: bool) -> String {
     let opts = clarify["options"].as_array().cloned().unwrap_or_default();
-    let prompt = { let n = need.trim(); if !n.is_empty() { n } else { why.trim() } };
+    let cq = s(&clarify["question"]);
+    let prompt = if !cq.trim().is_empty() { cq.trim() } else if !need.trim().is_empty() { need.trim() } else { why.trim() };
     let init = serde_json::to_string(&json!({"tid":tid,"title":title,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     format!(
         r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" data-draft="decision:{tid}" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
@@ -176,28 +177,72 @@ fn session_task_ids(hive: &Hive, task_id: i64, aid: i64) -> Vec<i64> {
 }
 
 fn board_queue(hive: &Hive) -> Vec<Value> {
-    let rows = hive.db.all("select t.id, t.title, t.project, t.agent_id, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, coalesce(t.reviewed_at,0) as reviewed_at, t.updated from tasks t left join agents a on a.id=t.agent_id where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and t.title not like 'Index My Life (Incremental%' and (t.status in ('needs','working','open','queued') or (t.status='done' and coalesce(t.reviewed_at,0)=0)) order by t.updated desc, t.id desc limit 120", &[]);
+    let rows = hive.db.all(r#"select t.id, t.title, t.project, t.agent_id,
+        case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
+        coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.checked_at,0) as checked_at,
+        coalesce(t.checked_log_id,0) as checked_log_id, t.updated,
+        coalesce((select max(ml.id) from log ml where ml.task_id=t.id and ml.who in ('agent','progress','done','needs you','subagent','handoff') and ml.text not like '%{"%'), 0) as latest_ml
+        from tasks t left join agents a on a.id=t.agent_id
+        where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and t.title not like 'Index My Life (Incremental%'
+        and (t.status in ('needs','working','open','queued') or (t.status='done' and coalesce(t.reviewed_at,0)=0))
+        order by t.updated desc, t.id desc limit 160"#, &[]);
     let prio = |st: &str| match st { "needs" => 0, "working" | "open" | "queued" => 1, "done" => 2, _ => 3 };
-    let mut by_sess: HashMap<String, Value> = HashMap::new();
+    let mut by_sess: HashMap<String, (Value, i64, i64, i64)> = HashMap::new();
     for r in rows {
         let aid = r["agent_id"].as_i64().unwrap_or(0);
         let key = if aid > 0 { format!("a:{aid}") } else { format!("t:{}", r["id"].as_i64().unwrap_or(0)) };
-        let keep = by_sess.get(&key).map_or(true, |p| { let (a, b) = (prio(&s(&r["status"])), prio(&s(&p["status"]))); a < b || (a == b && r["updated"].as_i64().unwrap_or(0) > p["updated"].as_i64().unwrap_or(0)) });
-        if keep { by_sess.insert(key, r); }
+        let (ca, cl, ml) = (r["checked_at"].as_i64().unwrap_or(0), r["checked_log_id"].as_i64().unwrap_or(0), r["latest_ml"].as_i64().unwrap_or(0));
+        match by_sess.get_mut(&key) {
+            Some((prev, mca, mcl, mml)) => {
+                *mca = (*mca).max(ca); *mcl = (*mcl).max(cl); *mml = (*mml).max(ml);
+                let (a, b) = (prio(&s(&r["status"])), prio(&s(&prev["status"])));
+                if a < b || (a == b && r["updated"].as_i64().unwrap_or(0) > prev["updated"].as_i64().unwrap_or(0)) { *prev = r; }
+            }
+            None => { by_sess.insert(key, (r, ca, cl, ml)); }
+        }
     }
-    let mut list: Vec<Value> = by_sess.into_values().filter(|r| s(&r["status"]) != "idle").collect();
+    let mut list: Vec<Value> = by_sess.into_values().filter_map(|(r, mca, mcl, mml)| {
+        let st = s(&r["status"]);
+        if st == "idle" { return None; }
+        let upd = r["updated"].as_i64().unwrap_or(0);
+        let needs_catchup = match st.as_str() {
+            "done" => r["reviewed_at"].as_i64().unwrap_or(0) == 0,
+            "needs" => mca == 0 || mml > mcl || upd > mca,
+            "working" | "open" | "queued" => mca == 0 || mml > mcl,
+            _ => false,
+        };
+        needs_catchup.then_some(r)
+    }).collect();
     list.sort_by(|a, b| prio(&s(&a["status"])).cmp(&prio(&s(&b["status"]))).then_with(|| b["updated"].as_i64().unwrap_or(0).cmp(&a["updated"].as_i64().unwrap_or(0))));
     list
 }
 
 fn clean_milestone(raw: &str) -> String {
     let (stripped, _) = crate::hive::split_trailing_end_turn(raw);
-    let cleaned = ops::summary_text(stripped).trim().to_string();
-    if cleaned.is_empty() || cleaned.starts_with('{') || cleaned.starts_with('[') { String::new() } else { short(&cleaned, 360) }
+    let cleaned = ops::summary_text(stripped);
+    let mut lines = Vec::new();
+    for ln in cleaned.lines() {
+        let t = ln.trim().trim_start_matches('#').trim();
+        if t.is_empty() || t.starts_with('{') || t.starts_with('[') || t.starts_with("```") { continue; }
+        lines.push(t.replace("**", "").replace('`', ""));
+    }
+    let joined = lines.join(" · ");
+    let j = joined.trim();
+    if j.is_empty() { String::new() } else { short(j, 240) }
+}
+
+fn text_overlaps_heavily(a: &str, b: &str) -> bool {
+    let (la, lb) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    if la.is_empty() || lb.is_empty() { return true; }
+    if la.contains(&lb) || lb.contains(&la) { return true; }
+    let words = |t: &str| -> HashSet<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).map(String::from).collect() };
+    let (wa, wb) = (words(&la), words(&lb));
+    let denom = wa.len().min(wb.len());
+    denom > 0 && wa.intersection(&wb).count() * 2 >= denom
 }
 
 /// Build the delta-first Catch-Up snapshot for a session: waiting blockers, done since `checked_log_id`,
-/// deterministic proof + edit-staleness detection, continuing next steps, and collapsed earlier context.
+/// live custom Workspace detection, deterministic proof + edit-staleness detection, and collapsed earlier context.
 pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     let Some(task) = hive.db.get("select t.*, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(t.checked_at,0) as checked_at, coalesce(t.checked_log_id,0) as checked_log_id, coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.needs_is_error,0) as needs_is_error, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, case when t.status='working' and a.status='idle' then 'idle' else t.status end as eff_status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id)) else { return Err("No such task.".into()); };
     let (aid, st) = (task["agent_id"].as_i64().unwrap_or(0), s(&task["eff_status"]));
@@ -208,10 +253,24 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     let watermark_log_id = siblings.iter().map(|r| r["checked_log_id"].as_i64().unwrap_or(0)).max().unwrap_or(0).max(task["checked_log_id"].as_i64().unwrap_or(0));
     let logs = hive.db.all(&format!("select id, at, task_id, who, text from log where task_id in ({in_clause}) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id asc limit 1200"), &[]);
     let latest_log_id = logs.iter().filter_map(|r| r["id"].as_i64()).max().unwrap_or(watermark_log_id);
+    // Natural baseline when never explicitly checked: anchor to the latest owner reply before the latest update,
+    // or else to the latest completion burst (15-min window) so Catch-Up never dumps 40 old historical tasks.
+    let latest_done_at = siblings.iter().filter(|r| s(&r["status"]) == "done").map(|r| r["updated"].as_i64().unwrap_or(0)).max().unwrap_or(0);
+    let latest_activity_at = latest_done_at.max(logs.iter().filter(|r| matches!(s(&r["who"]).as_str(), "agent" | "done" | "needs you" | "handoff")).map(|r| r["at"].as_i64().unwrap_or(0)).max().unwrap_or(0));
+    let last_owner_log = logs.iter().rev().find(|r| s(&r["who"]) == "owner" && (latest_activity_at == 0 || r["at"].as_i64().unwrap_or(0) <= latest_activity_at));
+    let (eff_at, eff_log_id, baseline_kind) = if watermark_at > 0 {
+        (watermark_at, watermark_log_id, "checked")
+    } else if let Some(ol) = last_owner_log {
+        (ol["at"].as_i64().unwrap_or(0), ol["id"].as_i64().unwrap_or(0), "latest")
+    } else if latest_done_at > 0 {
+        (latest_done_at.saturating_sub(15 * 60_000), 0, "latest")
+    } else {
+        (0, 0, "latest")
+    };
     let (mut done_since, mut done_earlier, mut active_tasks, mut all_tasks, mut seen_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), HashSet::new());
     for sb in &siblings {
         let (sst, out, prog, upd) = (s(&sb["status"]), ops::summary_text(&s(&sb["outcome"])).trim().to_string(), ops::summary_text(&s(&sb["progress"])).trim().to_string(), sb["updated"].as_i64().unwrap_or(0));
-        let is_new = watermark_at == 0 || upd > watermark_at;
+        let is_new = if eff_at > 0 { upd >= eff_at } else { true };
         let rv = json!({"id": sb["id"], "title": s(&sb["title"]), "status": sst, "outcome": short(&out, 400), "progress": short(&prog, 220), "updated": upd, "is_new": is_new});
         all_tasks.push(rv.clone());
         if sst == "done" {
@@ -225,7 +284,7 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     let (mut latest_diff, mut latest_live) = (String::new(), String::new());
     for r in &logs {
         let (lid, at, who, raw) = (r["id"].as_i64().unwrap_or(0), r["at"].as_i64().unwrap_or(0), s(&r["who"]), s(&r["text"]));
-        let is_new = lid > watermark_log_id;
+        let is_new = if eff_log_id > 0 { lid > eff_log_id } else if eff_at > 0 { at >= eff_at } else { true };
         match who.as_str() {
             "files" => {
                 if lid > last_file_lid { last_file_lid = lid; }
@@ -275,31 +334,63 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
             _ => {}
         }
     }
-    if updates_since.is_empty() && done_since.is_empty() && !prog_fb.is_empty() { updates_since = prog_fb.into_iter().rev().take(4).rev().collect(); }
-    else if updates_since.len() > 6 { updates_since = updates_since.into_iter().rev().take(6).rev().collect(); }
+    if updates_since.is_empty() && done_since.is_empty() && !prog_fb.is_empty() { updates_since = prog_fb.into_iter().rev().take(3).rev().collect(); }
+    else if updates_since.len() > 4 { updates_since = updates_since.into_iter().rev().take(4).rev().collect(); }
     if updates_earlier.len() > 8 { updates_earlier = updates_earlier.into_iter().rev().take(8).rev().collect(); }
     if checks_list.len() > 8 { checks_list = checks_list.into_iter().rev().take(8).rev().collect(); }
+    // Detect whether this session has a genuine custom interactive Workspace HTML (e.g. covers/audio/studio)
+    let mut custom_html = s(&task["view_html"]);
+    let mut custom_rev = task["view_rev"].as_i64().unwrap_or(0);
+    if aid > 0 {
+        let cur_upd = task["updated"].as_i64().unwrap_or(0);
+        if let Some(fresher) = hive.db.get("select view_html, view_rev, updated from tasks where agent_id=? and length(trim(coalesce(view_html,'')))>0 and status!='dropped' order by updated desc, id desc limit 1", args!(aid)) {
+            if custom_html.trim().is_empty() || fresher["updated"].as_i64().unwrap_or(0) > cur_upd {
+                custom_html = s(&fresher["view_html"]);
+                custom_rev = custom_rev.max(fresher["view_rev"].as_i64().unwrap_or(0));
+            }
+        }
+    }
+    let has_custom_view = !custom_html.trim().is_empty();
+    let vst: Value = serde_json::from_str(&s(&task["view_state"])).unwrap_or(Value::Null);
+    let custom_has_clarify = has_custom_view && (vst["has_clarify"] == true || custom_html.contains("kind:'clarify'") || custom_html.contains("kind:\"clarify\"") || custom_html.contains("\"clarify\""));
     let approvals = hive.db.all(&format!("select id, tool, summary, detail as reason, at from approvals where status='pending' and task_id in ({in_clause}) order by id desc limit 6"), &[]);
     let is_err = ops::is_needs_error_row(&task);
-    let waiting = if st == "needs" { Some(json!({"is_error": is_err, "why": s(&task["why"]), "need": s(&task["need"]), "options": if is_err { vec![] } else { ops::open_clarify_for(hive, task_id)["options"].as_array().cloned().unwrap_or_default() }})) } else { None };
+    let waiting = if st == "needs" {
+        let clarify = if is_err { Value::Null } else { ops::open_clarify_for(hive, task_id) };
+        let opts = clarify["options"].as_array().cloned().unwrap_or_default();
+        let prompt = {
+            let cq = s(&clarify["question"]);
+            let nd = s(&task["need"]);
+            let wh = s(&task["why"]);
+            if !cq.trim().is_empty() { cq } else if !nd.trim().is_empty() { nd } else { wh }
+        };
+        let why_raw = s(&task["why"]);
+        let why = if text_overlaps_heavily(&prompt, &why_raw) { String::new() } else { why_raw };
+        Some(json!({"is_error": is_err, "why": why, "need": prompt, "options": opts}))
+    } else { None };
     let queue = board_queue(hive);
     let q_idx = queue.iter().position(|q| q["id"].as_i64() == Some(task_id) || (aid > 0 && q["agent_id"].as_i64() == Some(aid)));
     let prev_id = q_idx.and_then(|i| i.checked_sub(1).and_then(|j| queue.get(j))).and_then(|x| x["id"].as_i64()).unwrap_or(0);
     let next_id = q_idx.and_then(|i| queue.get(i + 1)).and_then(|x| x["id"].as_i64()).unwrap_or_else(|| queue.iter().find(|x| x["id"].as_i64() != Some(task_id) && (aid == 0 || x["agent_id"].as_i64() != Some(aid))).and_then(|x| x["id"].as_i64()).unwrap_or(0));
     let proj = s(&task["project"]);
     let derived = if s(&task["agent_role"]) == "external" && !proj.trim().is_empty() { proj.trim().to_string() } else { hive_protocol::derive_session_title(&s(&task["session_title"]), &proj) };
-    let cur_step = { let p = ops::summary_text(&s(&task["progress"])).trim().to_string(); if !p.is_empty() { short(&p, 220) } else { latest_live } };
+    let cur_step = if st == "needs" { String::new() } else {
+        let p = ops::summary_text(&s(&task["progress"])).trim().to_string();
+        if !p.is_empty() && !p.to_ascii_lowercase().starts_with("[blocked]") { short(&p, 180) } else { latest_live }
+    };
     Ok(json!({
         "task_id": task_id, "agent_id": aid, "title": if derived.is_empty() { s(&task["title"]) } else { derived }, "task_title": s(&task["title"]),
         "project": proj, "status": st, "harness": harness_label(&task), "model": s(&task["agent_model"]), "updated": task["updated"],
-        "has_view": task["has_view"].as_i64().unwrap_or(0) > 0, "reviewed_at": task["reviewed_at"], "checked_at": watermark_at, "checked_log_id": watermark_log_id,
+        "has_view": task["has_view"].as_i64().unwrap_or(0) > 0, "has_custom_view": has_custom_view, "custom_has_clarify": custom_has_clarify, "view_rev": custom_rev,
+        "reviewed_at": task["reviewed_at"], "checked_at": watermark_at, "checked_log_id": watermark_log_id,
+        "baseline_kind": baseline_kind, "baseline_at": eff_at, "latest_done_at": latest_done_at,
         "latest_log_id": latest_log_id, "has_unread": latest_log_id > watermark_log_id || (st == "done" && task["reviewed_at"].as_i64().unwrap_or(0) == 0) || st == "needs",
         "outcome": ops::summary_text(&s(&task["outcome"])).trim().to_string(), "current_step": cur_step, "waiting": waiting, "approvals": approvals,
         "done_since": done_since, "updates_since": updates_since, "done_earlier": done_earlier, "updates_earlier": updates_earlier,
         "active_tasks": active_tasks, "all_tasks": all_tasks, "tool_steps_since": tool_steps,
         "proof": {"files_since": files_since, "files_all": files_all, "diff": latest_diff, "checks_passed": chk_ok, "checks_failed": chk_bad, "checks": checks_list, "stale_after_edit": last_file_lid > 0 && last_file_lid > last_chk_lid},
         "influences_since": inf_since, "influences_all": inf_all, "subagents": subs,
-        "queue": {"pos": q_idx.map(|i| i + 1).unwrap_or(1), "total": queue.len().max(1), "prev_id": prev_id, "next_id": next_id}, "now": now()
+        "queue": {"pos": q_idx.map(|i| i + 1).unwrap_or(1), "total": queue.len(), "prev_id": prev_id, "next_id": next_id}, "now": now()
     }))
 }
 
@@ -399,32 +490,42 @@ mod tests {
         assert_eq!(s(&ops::telemetry_usage(&hive, "memory", mid)["events"][0]["changed_to"]), "Panera Rapid Pick-Up");
         assert_eq!(s(&memory_influences_map(&hive)[&mid][0]["changed_to"]), "Panera Rapid Pick-Up");
 
-        // 3. Custom clarify Workspace skips duplicate generic banner, and answer_clarification bumps view_rev
+        // 3. Sibling session-scoped clarification options + custom clarify skip + no duplicate owner note
+        let sib = hive.db.run("insert into tasks(title,quote,status,agent_id,why,need,at,updated) values('Sibling','Sibling','needs',?,'Need choice','Pick option',?,?)", args!(aid, now(), now()));
+        ops::save_clarification(&hive, tid, "Need email", "Pick account", &json!([{"label":"Club","recommended":true},{"label":"Personal"}]));
+        let c_sib = ops::open_clarify_for(&hive, sib);
+        assert_eq!(c_sib["options"].as_array().map(Vec::len), Some(2));
         let trow = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
         assert!(!task_view_with_summary(&hive, &trow).contains("id=\"hive-decision\""));
-        let _ = ops::answer_clarification(&hive, tid, &json!({"choice":"team@agenticaiuw.com"})).unwrap();
+        let _ = ops::answer_clarification(&hive, sib, &json!({"choice":"Club","note":"Club"})).unwrap();
+        let owner_msg = hive.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(sib)).map(|r| s(&r["text"])).unwrap_or_default();
+        assert!(owner_msg.contains("Club") && !owner_msg.contains("Additional owner note:"));
         let trow2 = hive.db.get("select status, view_rev from tasks where id=?", args!(tid)).unwrap();
         assert_eq!(s(&trow2["status"]), "working");
         assert!(trow2["view_rev"].as_i64().unwrap_or(0) >= 2);
+        let _ = ops::report_progress(&hive, ops::Actor { agent_id: aid, task_id: tid, role: ops::Role::Worker }, "blocked", "Need iPad", "Find My ON").unwrap();
+        assert_eq!(hive.db.get("select count(*) as n from log where task_id=? and who='worker' and text like '%blocker:%'", args!(tid)).and_then(|r| r["n"].as_i64()), Some(0));
 
-        // 4. Catch-Up delta engine: watermark advance, stale edit detection, and keep_unread rollback
+        // 4. Catch-Up delta engine: watermark advance, queue shrinking, natural baseline, markdown stripping, stale edit detection
         hive.log(aid, tid, 0, "files", "cloud/server/db/catchup_view.rs");
         hive.log(aid, tid, 0, "check", "pass: cargo test");
-        hive.log(aid, tid, 0, "agent", "Built delta engine.");
+        hive.log(aid, tid, 0, "agent", "### 1. Built **delta** `engine`.");
         hive.log(aid, tid, 0, "tool-item", "git diff");
         let s1 = catchup_snapshot(&hive, tid).unwrap();
-        assert_eq!((s1["updates_since"].as_array().unwrap().len(), s1["tool_steps_since"].as_i64(), s1["proof"]["stale_after_edit"].as_bool()), (1, Some(1), Some(false)));
-        let cu = handle_catchup_action(&hive, tid, &json!({"kind":"mark_caught_up"})).unwrap();
-        assert!(cu["checked_log_id"].as_i64().unwrap() > 0);
+        assert_eq!((s1["updates_since"].as_array().unwrap().len(), s1["tool_steps_since"].as_i64(), s1["proof"]["stale_after_edit"].as_bool(), s1["has_custom_view"].as_bool()), (1, Some(1), Some(false), Some(true)));
+        assert!(!s(&s1["updates_since"][0]["text"]).contains("###") && !s(&s1["updates_since"][0]["text"]).contains("**"));
+        assert_eq!(s1["queue"]["total"].as_u64(), Some(1));
+        let cu = handle_catchup_action(&hive, tid, &json!({"kind":"mark_caught_up","advance":true})).unwrap();
+        assert!(cu["checked_log_id"].as_i64().unwrap() > 0 && cu["close"] == json!(true));
         let s2 = catchup_snapshot(&hive, tid).unwrap();
-        assert_eq!((s2["updates_since"].as_array().unwrap().len(), s2["updates_earlier"].as_array().unwrap().len()), (0, 1));
+        assert_eq!((s2["updates_since"].as_array().unwrap().len(), s2["updates_earlier"].as_array().unwrap().len(), s2["queue"]["total"].as_u64()), (0, 1, Some(0)));
         hive.log(aid, tid, 0, "files", "cloud/server/api/mod.rs");
         hive.log(aid, tid, 0, "agent", "Wired catch-up routes.");
         let s3 = catchup_snapshot(&hive, tid).unwrap();
-        assert_eq!((s3["has_unread"].as_bool(), s3["updates_since"].as_array().unwrap().len(), s3["proof"]["stale_after_edit"].as_bool()), (Some(true), 1, Some(true)));
+        assert_eq!((s3["has_unread"].as_bool(), s3["updates_since"].as_array().unwrap().len(), s3["proof"]["stale_after_edit"].as_bool(), s3["queue"]["total"].as_u64()), (Some(true), 1, Some(true), Some(1)));
         let _ = handle_catchup_action(&hive, tid, &json!({"kind":"keep_unread","prev_checked_at":0,"prev_checked_log_id":0})).unwrap();
         assert_eq!(catchup_snapshot(&hive, tid).unwrap()["updates_since"].as_array().unwrap().len(), 2);
         let html = render_catchup_html(&s3);
-        assert!(html.contains("Done since last check") && html.contains("data-draft=") && !html.contains("#fff"));
+        assert!(html.contains("cu-body") && html.contains("data-draft=") && !html.contains("Tasks (") && !html.contains("#fff"));
     }
 }

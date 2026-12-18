@@ -25,7 +25,7 @@ body{margin:0!important;padding:0!important;overflow:hidden}
 <script>
 let D=/*life_os*/{},S=D.summary||{};const E=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));let tab=(window.hive?.state?.tab)||'goals',selNode=0,selOpp=0,showHint=false,editDraft=false;
 const renderStat=()=>{document.getElementById('lo-stat').textContent=`${S.goals||0} goals · ${S.mastered||0}/${S.concepts||0} mastered · ${S.open_opportunities||0} open`;};
-const act=p=>Promise.resolve(window.hive?.action?.(p)).then(r=>r&&typeof r.json==='function'?r.json():null).then(j=>{if(j?.snapshot){D=j.snapshot;S=D.summary||{};renderStat();render();}});
+const act=p=>Promise.resolve(window.hive?.action?.(Object.assign({direct:true},p))).then(r=>r&&typeof r.json==='function'?r.json():null).then(j=>{if(j?.snapshot){D=j.snapshot;S=D.summary||{};renderStat();render();}});
 renderStat();
 function render(){
   document.querySelectorAll('.lo-seg button').forEach(b=>b.classList.toggle('on',b.dataset.t===tab));
