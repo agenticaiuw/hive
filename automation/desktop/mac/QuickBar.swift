@@ -77,10 +77,38 @@ final class QuickBar: ObservableObject {
     @Published var reply = ""
     @Published var tasks: [QuickTask] = []
     @Published var sending = false
+    @Published var continuing = false
     @Published var frontApp = ""
     @Published var screenshot: Data? = nil
     @Published var screenshotThumb: NSImage? = nil
     @Published var capturing = false
+
+    private static let savedPromptKey = "hive.quickbar.prompt"
+    private static let savedReplyKey = "hive.quickbar.reply"
+
+    private init() { restoreSavedReply() }
+
+    private func persistReply() {
+        let ud = UserDefaults.standard
+        if reply.isEmpty {
+            ud.removeObject(forKey: Self.savedPromptKey); ud.removeObject(forKey: Self.savedReplyKey)
+        } else {
+            ud.set(prompt, forKey: Self.savedPromptKey); ud.set(reply, forKey: Self.savedReplyKey)
+        }
+    }
+
+    private func restoreSavedReply() {
+        guard !sending, reply.isEmpty, tasks.isEmpty else { return }
+        let savedReply = UserDefaults.standard.string(forKey: Self.savedReplyKey) ?? ""
+        guard !savedReply.isEmpty else { return }
+        prompt = UserDefaults.standard.string(forKey: Self.savedPromptKey) ?? ""
+        reply = savedReply
+    }
+
+    func clearReply() {
+        prompt = ""; reply = ""; tasks = []
+        persistReply(); resize()
+    }
 
     weak var textField: NSTextField?
     private var panel: QuickBarPanel?
@@ -212,17 +240,28 @@ final class QuickBar: ObservableObject {
 
     func toggle() {
         if panel?.isVisible == true { hide(); return }
+        restoreSavedReply()
         if let app = NSWorkspace.shared.frontmostApplication?.localizedName, !app.isEmpty, app != "Hive" { frontApp = app }
         let p = ensurePanel()
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-        let h = min(max(host?.fittingSize.height ?? 64, 64), 420)
-        p.setFrame(NSRect(x: vf.midX - 300, y: vf.origin.y + vf.height * 0.72 - h, width: 600, height: h), display: true)
+        position(panel: p)
         p.makeKeyAndOrderFront(nil)
         if let f = textField { p.makeFirstResponder(f) }
         DispatchQueue.main.async { [weak self] in
             if let self, let f = self.textField { self.panel?.makeFirstResponder(f) }
         }
+    }
+
+    private func position(panel p: QuickBarPanel) {
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
+        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        host?.layoutSubtreeIfNeeded()
+        let h = min(max(host?.fittingSize.height ?? 64, 64), 420)
+        p.setFrame(NSRect(x: vf.midX - 300, y: vf.origin.y + vf.height * 0.72 - h, width: 600, height: h), display: true)
+    }
+
+    private func surfaceAnswerIfHidden() {
+        guard panel?.isVisible != true, (!reply.isEmpty || !tasks.isEmpty) else { return }
+        let p = ensurePanel(); position(panel: p); p.orderFrontRegardless(); resize()
     }
 
     func hide() {
@@ -299,7 +338,27 @@ final class QuickBar: ObservableObject {
                 ctx["screenshot"] = path
             }
             (reply, tasks) = await IdeStore.shared.ask(body, context: ctx)
-            sending = false; resize()
+            sending = false; persistReply(); resize(); surfaceAnswerIfHidden()
+        }
+    }
+
+    func continueInHive() {
+        guard !continuing else { return }
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines), r = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty || !r.isEmpty else { return }
+        continuing = true
+        Task {
+            defer { continuing = false }
+            let store = IdeStore.shared
+            let reqEff = store.effort == "default" ? "" : store.effort
+            let fullPrompt = r.isEmpty ? p : "\(p)\n\nInitial Hive reply:\n\(r)\n\nContinue this work directly as an agent session."
+            let body: [String: Any] = ["prompt": fullPrompt, "folder": "", "project": "", "provider": store.provider, "model": store.model, "effort": reqEff, "node": "mac", "nodes": ["vm"]]
+            if let created = await store.api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
+               let id = created["id"] as? Int, id > 0 {
+                clearReply(); openTask(id); store.refreshState()
+            } else {
+                store.flash("Couldn’t start agent session from Quick Bar.")
+            }
         }
     }
 
@@ -380,6 +439,18 @@ struct QuickBarView: View {
             } else {
                 if !b.reply.isEmpty {
                     Text(Prose.inline(b.reply)).font(inter(14)).lineSpacing(3).textSelection(.enabled).tint(Ink.link)
+                    if b.tasks.isEmpty {
+                        HStack(spacing: 8) {
+                            Button { b.continueInHive() } label: {
+                                HStack(spacing: 5) {
+                                    if b.continuing { Spinner() }
+                                    Text(b.continuing ? "Opening…" : "Continue as Agent Session ›").font(inter(12, .semibold))
+                                }.foregroundStyle(Ink.onHoney).padding(.horizontal, 11).padding(.vertical, 6).background(Ink.honey, in: Capsule())
+                            }.buttonStyle(HandPlain()).disabled(b.continuing)
+                            Button("Clear") { b.clearReply() }.font(inter(12, .medium)).foregroundStyle(Ink.faint).buttonStyle(HandPlain())
+                            Spacer()
+                        }.padding(.top, 2)
+                    }
                 }
                 if !b.tasks.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
