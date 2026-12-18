@@ -1,0 +1,1001 @@
+use super::*;
+
+fn test_hive(tag: &str, mem: bool) -> (Arc<Hive>, std::path::PathBuf) {
+    let state = std::env::temp_dir().join(format!("hive-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&state).unwrap();
+    let db = if mem {
+        crate::db::Db::open(":memory:")
+    } else {
+        crate::db::Db::open(&state.join("hive.db").to_string_lossy())
+    };
+    let hive = Hive::new(
+        db,
+        state.clone(),
+        None,
+        crate::hive::Engine::Codex { cmd: String::new(), env: vec![] },
+        "test".into(),
+        "http://127.0.0.1:8790".into(),
+    );
+    (hive, state)
+}
+
+fn req(method: &str, path: &str, query: &[(&str, &str)], headers: &[(&str, &str)], body: &[u8], peer: &str) -> Req {
+    Req {
+        method: method.into(),
+        path: path.into(),
+        query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        body: body.to_vec(),
+        peer: peer.into(),
+    }
+}
+
+#[test]
+fn requested_worker_inputs_remain_available_alongside_task_context() {
+    let (hive, state) = test_hive("requested-worker-inputs", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    hive.db.run("insert into requests(id,text) values(1,'Inspect attachment')", &[]);
+    hive.db.run("insert into tasks(id,request_id,title,status) values(1,1,'Inspect','open')", &[]);
+    hive.log(0, 0, 1, "owner via mac", "Inspect attachment");
+    hive.log(0, 1, 1, "orchestrator", "Inspect the supplied file");
+    hive.log(1, 1, 1, "session input", "Original full instructions");
+    hive.log(1, 1, 1, "model input", "Original turn input");
+    hive.log(1, 1, 1, "tool result", "Internal result");
+    hive.log(2, 2, 2, "session input", "Other task instructions");
+    let r = handle(
+        &hive,
+        req("GET", "/api/tasks/1", &[("session", "1")], &[("authorization", &auth)], &[], "127.0.0.1"),
+    );
+    assert_eq!(r.status, 200);
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    let rows = body["log"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["text"], "Inspect attachment");
+    assert_eq!(rows[1]["who"], "orchestrator");
+    assert_eq!(rows[2]["text"], "Original full instructions");
+    assert_eq!(rows[3]["text"], "Original turn input");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn folder_chat_survives_restart_with_pagination_and_incremental_updates() {
+    let (hive, state) = test_hive("folder-chat", false);
+    let folder = "/tmp/example project";
+    for i in 1..=30 {
+        let rid = hive.db.run("insert into requests(text,context) values(?,?)",
+            args!(format!("Request {i}"), json!({"folder":folder})));
+        hive.log(0, 0, rid, "owner via mac", &format!("Request {i}"));
+        hive.log(0, 0, rid, "hive", &format!("Reply {i}"));
+    }
+    let other = hive.db.run("insert into requests(text,context) values(?,?)",
+        args!("Other folder", json!({"folder":"/tmp/other"})));
+    hive.log(0, 0, other, "owner via mac", "Other folder");
+    drop(hive);
+    let (hive, _) = test_hive("folder-chat", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let fetch = |query: &[(&str, &str)]| -> Vec<Value> {
+        let r = handle(&hive, req("GET", "/api/orchestrator", query,
+            &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let recent = fetch(&[("page", "recent"), ("folder", folder)]);
+    assert_eq!(recent.len(), 25);
+    assert_eq!(recent.last().unwrap()["text"], "Reply 30");
+    let oldest = recent[0]["id"].to_string();
+    let older = fetch(&[("page", "recent"), ("folder", folder), ("before", &oldest)]);
+    assert_eq!(older.len(), 25);
+    assert!(older.last().unwrap()["id"].as_i64() < recent[0]["id"].as_i64());
+    let after = recent[recent.len() - 2]["id"].to_string();
+    let incremental = fetch(&[("folder", folder), ("after", &after)]);
+    assert_eq!(incremental.len(), 1);
+    assert_eq!(incremental[0]["text"], "Reply 30");
+    let all = fetch(&[]);
+    assert_eq!(all.len(), 61);
+    assert_eq!(all.last().unwrap()["text"], "Other folder");
+    drop(hive);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn attachments_roundtrip_binary_and_json_with_safe_names() {
+    let (hive, state) = test_hive("attachments", true);
+    let key = new_token(&hive, "test");
+    let auth = format!("Bearer {key}");
+    let bytes = b"\x00\xffpicture\n";
+    for (body, ctype) in [
+        (bytes.to_vec(), "application/octet-stream"),
+        (json!({"data":hive_protocol::b64::encode(bytes)}).to_string().into_bytes(), "application/json"),
+    ] {
+        let r = handle(
+            &hive,
+            req(
+                "POST",
+                "/api/files",
+                &[("name", "../photo.png")],
+                &[("authorization", &auth), ("content-type", ctype)],
+                &body,
+                "127.0.0.1",
+            ),
+        );
+        assert_eq!(r.status, 200);
+        let value: Value = serde_json::from_slice(&r.body).unwrap();
+        let path = std::path::PathBuf::from(value["path"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(state.join("files").as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    let bad = handle(
+        &hive,
+        req(
+            "POST",
+            "/api/files",
+            &[],
+            &[("authorization", &auth), ("content-type", "application/json")],
+            br#"{"data":"%%%"}"#,
+            "127.0.0.1",
+        ),
+    );
+    assert_eq!(bad.status, 400);
+    let denied = handle(&hive, req("POST", "/api/files", &[], &[], bytes, "192.0.2.1"));
+    assert_eq!(denied.status, 401);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn historical_planner_messages_are_not_owner_replies() {
+    let (hive, state) = test_hive("authors", false);
+    hive.db
+        .run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,0,'owner','Owner reply')", &[]);
+    hive.db.run(
+        "insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')",
+        &[],
+    );
+    drop(hive);
+    let db = crate::db::Db::open(&state.join("hive.db").to_string_lossy());
+    let rows = db.all("select who from log order by id", &[]);
+    assert_eq!(rows[0]["who"], "orchestrator");
+    assert_eq!(rows[1]["who"], "owner");
+    assert_eq!(rows[2]["who"], "owner via mac");
+    drop(db);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn only_the_owners_own_devices_and_this_computer_sign_in() {
+    let (hive, state) = test_hive("owners", true);
+    let eid = "a".repeat(64);
+    std::fs::write(state.join("p2p.json"), json!({"id": eid, "address": format!("iroh://{eid}")}).to_string()).unwrap();
+    let ticket = crate::p2p::pair_ticket(&state, true).unwrap();
+    let code = ticket["code"].as_str().unwrap().to_string();
+    let body = br#"{"kind":"mac","name":"Mac"}"#;
+    let with_code = json!({"kind":"android","name":"Pixel","code":code}).to_string().into_bytes();
+    let bad_code = br#"{"kind":"android","name":"Pixel","code":"wrongcode123456"}"#;
+    for path in ["/api/login", "/api/pair"] {
+        for here in ["127.0.0.1:8790", "localhost:8790", "[::1]:8790"] {
+            assert_eq!(handle(&hive, req("POST", path, &[], &[("host", here)], body, "127.0.0.1")).status, 200);
+        }
+        for bad in [
+            req("POST", path, &[], &[("host", "127.0.0.1:8790"), ("x-forwarded-for", "100.64.0.3")], body, "127.0.0.1"),
+            req("POST", path, &[], &[("host", "evil.example")], body, "127.0.0.1"),
+            req("POST", path, &[], &[("host", "127.0.0.1:9999")], body, "127.0.0.1"),
+            req("POST", path, &[], &[("host", "127.0.0.1:8790")], body, "iroh:bbbb"),
+            req("POST", path, &[], &[("host", "hive")], bad_code, "iroh:bbbb"),
+        ] {
+            assert_eq!(handle(&hive, bad).status, 403);
+        }
+    }
+    // Remote Iroh peer with valid owner pairing code succeeds and gets a valid bearer token.
+    let paired = handle(&hive, req("POST", "/api/pair", &[], &[("host", "hive")], &with_code, "iroh:bbbb"));
+    assert_eq!(paired.status, 200);
+    let pv: Value = serde_json::from_slice(&paired.body).unwrap();
+    let remote_tok = pv["token"].as_str().unwrap();
+    assert!(valid(&hive, remote_tok));
+    // Remote Iroh peer can exchange its paired token for a dashboard cookie via /api/login.
+    let remote_login = handle(
+        &hive,
+        req("POST", "/api/login", &[], &[("host", "127.0.0.1:8791")], json!({"token":remote_tok}).to_string().as_bytes(), "iroh:bbbb"),
+    );
+    assert_eq!(remote_login.status, 200);
+    assert!(remote_login.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.starts_with("hive=")));
+    // Local login sets valid cookie.
+    let login = handle(&hive, req("POST", "/api/login", &[], &[("host", "127.0.0.1:8790")], body, "127.0.0.1"));
+    let t = login
+        .headers
+        .iter()
+        .find(|(k, _)| k == "Set-Cookie")
+        .unwrap()
+        .1
+        .trim_start_matches("hive=")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(valid(&hive, &t) && !valid(&hive, "nope") && !valid(&hive, ""));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn unified_control_plane_routes_projects_inspect_grant_and_tools() {
+    let (hive, state) = test_hive("ops-api", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, q: &[(&str, &str)], b: Value| {
+        let bytes = if b.is_null() { vec![] } else { b.to_string().into_bytes() };
+        let r = handle(&hive, req(m, p, q, &[("authorization", &auth)], &bytes, "192.0.2.10"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    assert_eq!(
+        call("POST", "/api/projects", &[], json!({"slug":"web","title":"Web App","summary":"Frontend"})).0,
+        200
+    );
+    assert_eq!(call("GET", "/api/projects", &[], Value::Null).1[0]["slug"], "web");
+    let tid = hive.add_task(0, &json!({"title":"UI","project":"web","nodes":["vm"]}));
+    hive.db.run("insert into nodes(id,kind,name,tools,seen) values('b1','browser','Safari','[]',?)", args!(now()));
+    assert_eq!(
+        call("POST", &format!("/api/tasks/{tid}/grant"), &[], json!({"nodes":["browser"]})).1["nodes"],
+        json!(["vm", "browser"])
+    );
+    assert_eq!(
+        call("GET", "/api/inspect", &[("kind", "project"), ("name", "web")], Value::Null).1["project"]["title"],
+        "Web App"
+    );
+    let tools = call("GET", "/api/tools", &[], Value::Null).1;
+    let has = |node: &str, name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["node"] == node && g["tools"].as_array().unwrap().iter().any(|t| t["name"] == name))
+    };
+    assert!(has("orchestrator (agent)", "inspect") && has("worker (cloud)", "handoff"));
+    assert_eq!(
+        call("GET", "/api/instructions/worker", &[], Value::Null).1["text"],
+        call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]
+    );
+    let models = call("GET", "/api/models", &[], Value::Null).1;
+    let accounts = call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap().clone();
+    for a in &accounts {
+        let id = a["id"].as_str().unwrap();
+        let dm = a["default_model"].as_str().unwrap();
+        let de = a["default_effort"].as_str().unwrap();
+        assert!(!dm.is_empty() && !de.is_empty());
+        assert!(models[id].as_array().unwrap().iter().any(|m| m.as_str() == Some(dm)));
+    }
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn server_backup_requires_owner_or_auth_and_hello_returns_410_when_moved() {
+    let (hive, state) = test_hive("migrate-api", false);
+    let auth = format!("Bearer {}", new_token(&hive, "mac:Mac"));
+    assert_eq!(handle(&hive, req("GET", "/api/server/backup", &[], &[], &[], "192.0.2.10")).status, 403);
+    let bak = handle(&hive, req("GET", "/api/server/backup", &[], &[("authorization", &auth)], &[], "192.0.2.10"));
+    assert!(
+        bak.status == 200 && bak.ctype == "application/vnd.sqlite3" && bak.body.starts_with(b"SQLite format 3\0")
+    );
+    let moved_id = format!("iroh://{}", "b".repeat(64));
+    *hive.moved_to.lock().unwrap() = Some(moved_id.clone());
+    let moved = handle(
+        &hive,
+        req(
+            "POST",
+            "/api/node/hello",
+            &[],
+            &[("authorization", &auth)],
+            br#"{"id":"m1","kind":"mac","name":"Mac","tools":[]}"#,
+            "127.0.0.1",
+        ),
+    );
+    assert_eq!(
+        (moved.status, serde_json::from_slice::<Value>(&moved.body).unwrap()["moved_to"].clone()),
+        (410, json!(moved_id))
+    );
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn task_chats_keep_context_and_state_reports_planning_and_idle() {
+    let (hive, state) = test_hive("task-chat-status", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |path: &str, query: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, query, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    hive.db.run("insert into requests(id,node,text,status) values(1,'mac','Fix chat','new')", &[]);
+    hive.db.run("insert into tasks(id,request_id,title,status,agent_id) values(1,1,'Fix chat','working',1)", &[]);
+    hive.db.run("insert into agents(id,task_id,kind,status) values(1,1,'codex','idle')", &[]);
+    hive.log(0, 0, 1, "owner via mac", "Fix chat");
+    hive.log(0, 1, 1, "hive", "New task #1: Fix chat");
+    hive.log(1, 1, 0, "session input", "Original instructions");
+    hive.log(0, 1, 0, "orchestrator", "Include original context");
+    hive.log(0, 1, 0, "monitor", "Internal watchdog noise");
+    hive.log(0, 2, 0, "hive", "Other task stays private");
+    let chat = get("/api/tasks/1", &[]);
+    let log = chat["log"].as_array().unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log[0]["text"], "Fix chat");
+    assert_eq!(log[2]["who"], "session input");
+    assert_eq!(log[3]["who"], "orchestrator");
+    let st = get("/api/state", &[]);
+    assert_eq!(st["planning"], true);
+    assert_eq!(st["planning_folders"], json!([""]));
+    assert_eq!(st["tasks"][0]["status"], "idle");
+    hive.db.run("update requests set status='planned' where id=1", &[]);
+    hive.db.run("insert into requests(id,node,text,status) values(2,'worker:#1','Worker escalation','new')", &[]);
+    hive.db.run("update agents set status='working' where id=1", &[]);
+    let st2 = get("/api/state", &[]);
+    assert_eq!(st2["planning"], false);
+    assert_eq!(st2["planning_folders"], json!([]));
+    assert_eq!(st2["tasks"][0]["status"], "working");
+    let raw = r#"{"arguments":{"command":"unfinished"#;
+    hive.log(1, 1, 0, "progress", "[working] Checked the folder");
+    hive.log(1, 1, 0, "tool-item", raw);
+    hive.db.run("update tasks set progress=? where id=1", args!(raw));
+    let preview = &get("/api/state", &[])["tasks"][0];
+    assert_eq!(preview["progress"], "");
+    assert_eq!(preview["last_log"], "Checked the folder");
+    assert_eq!(preview["last_log_who"], "progress");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn external_session_requests_stay_out_of_orchestrator_chat_and_queue() {
+    let (hive, state) = test_hive("external-session", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    ops::add_rule(&hive, "Keep vm under cloud/", "move vm", "folder:/repo/hive").unwrap();
+    let body = json!({
+        "text": "why did vm go back to root?",
+        "node": "mac",
+        "agent": "claude:sess-1",
+        "context": {"folder": "/repo/hive", "session": "sess-1", "harness": "claude"}
+    })
+    .to_string()
+    .into_bytes();
+    let res = handle(
+        &hive,
+        req("POST", "/api/requests", &[("wait", "1")], &[("authorization", &auth)], &body, "127.0.0.1"),
+    );
+    assert_eq!(res.status, 200);
+    let got: Value = serde_json::from_slice(&res.body).unwrap();
+    let rid = got["id"].as_i64().unwrap();
+    assert_eq!(got["status"], "external");
+    assert!(got["rules"].as_array().unwrap().iter().any(|r| r["text"] == "Keep vm under cloud/"));
+    assert!(!hive.is_planning());
+    assert_eq!(hive.next_request_to_plan(), None);
+
+    // Even legacy external logs already in the DB stay hidden from the orchestrator chat feed.
+    hive.log(0, 0, rid, "owner via mac", "legacy leaked prompt");
+    hive.log(0, 0, rid, "hive", "legacy leaked reply");
+    for q in [&[("page", "recent"), ("folder", "/repo/hive")][..], &[("folder", "/repo/hive")][..]] {
+        let r = handle(&hive, req("GET", "/api/orchestrator", q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        let rows: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
+        assert!(rows.is_empty(), "expected no external session rows in orchestrator chat: {rows:?}");
+    }
+
+    // External add_task still attaches to the external session and records the prompt in its own task chat.
+    let tid = hive.add_task(rid, &json!({"title":"Move vm folder","quote":"why did vm go back to root?","nodes":["mac"]}));
+    let tchat: Value = serde_json::from_slice(
+        &handle(&hive, req("GET", &format!("/api/tasks/{tid}"), &[], &[("authorization", &auth)], &[], "127.0.0.1"))
+            .body,
+    )
+    .unwrap();
+    assert!(tchat["log"].as_array().unwrap().iter().any(|l| l["who"] == "owner" && l["text"] == "why did vm go back to root?"));
+
+    // Explicit hand_off has empty agent and still queues normally for the orchestrator.
+    let handoff = json!({
+        "text": "External agent claude sends on the owner's behalf: check Safari\n\nContext: verified PR #25",
+        "node": "mac",
+        "context": {"folder": "/repo/hive", "external_agent": "claude:sess-1"}
+    })
+    .to_string()
+    .into_bytes();
+    let hres = handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &handoff, "127.0.0.1"));
+    assert_eq!(hres.status, 200);
+    let hrid = serde_json::from_slice::<Value>(&hres.body).unwrap()["id"].as_i64().unwrap();
+    assert!(hive.is_planning());
+    assert_eq!(hive.next_request_to_plan(), Some(hrid));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn instructions_symlink_rules_direct_sessions_task_views_and_p2p_apps_work_end_to_end() {
+    let (hive, state) = test_hive("specs-e2e", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let real_dir = state.join("omni_codec");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    #[cfg(unix)]
+    let link_dir = { let p = state.join("image_compression"); std::os::unix::fs::symlink(&real_dir, &p).unwrap(); p };
+    #[cfg(not(unix))]
+    let link_dir = real_dir.clone();
+
+    // Rules scoped to symlink or project slug match both symlink and real directory.
+    ops::add_rule(&hive, "Use A100 not L4", "never L4", &format!("folder:{}", link_dir.display())).unwrap();
+    ops::add_rule(&hive, "Use 50% budget", "50% quota", "project:omni_codec").unwrap();
+    let r_res = handle(
+        &hive,
+        req("GET", "/api/rules", &[("folder", &real_dir.to_string_lossy())], &[("authorization", &auth)], &[], "127.0.0.1"),
+    );
+    assert_eq!(r_res.status, 200);
+    let rules: Vec<Value> = serde_json::from_slice(&r_res.body).unwrap();
+    assert!(rules.iter().any(|r| r["text"] == "Use A100 not L4"));
+    assert!(rules.iter().any(|r| r["text"] == "Use 50% budget"));
+
+    // Direct session bypasses orchestrator planning and supports per-task HTML dashboard.
+    let sbody = json!({"prompt":"Build neural codec","folder":real_dir.to_string_lossy(),"title":"Codec Direct"}).to_string().into_bytes();
+    let sres = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &sbody, "127.0.0.1"));
+    assert_eq!(sres.status, 200);
+    let sess: Value = serde_json::from_slice(&sres.body).unwrap();
+    let tid = sess["id"].as_i64().unwrap();
+    assert_eq!(sess["mode"], "direct");
+    assert_eq!(hive.next_request_to_plan(), None);
+    // Folderless + New Agent direct session starts cleanly without hitting global orchestrator planning.
+    let blank_body = json!({"prompt":"Solve P vs NP","folder":"","project":""}).to_string().into_bytes();
+    let blank_res = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &blank_body, "127.0.0.1"));
+    assert_eq!(blank_res.status, 200);
+    let blank_sess: Value = serde_json::from_slice(&blank_res.body).unwrap();
+    assert!(blank_sess["id"].as_i64().unwrap_or(0) > 0 && blank_sess["mode"] == "direct");
+    assert_eq!(hive.next_request_to_plan(), None);
+
+    // Local Antigravity/Claude/Codex transcript streaming + incremental tail seek.
+    let thome = state.join("transcript-home");
+    let agy_logs = thome.join(".gemini/antigravity/brain/conv-abc/.system_generated/logs");
+    std::fs::create_dir_all(&agy_logs).unwrap();
+    let tf = agy_logs.join("transcript_full.jsonl");
+    std::fs::write(&tf, "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nfirst ask\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>x\"}\n{\"type\":\"GENERIC\",\"content\":\"noise\"}\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"first answer\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a.rs\"}}]}\n").unwrap();
+    let first = local_session_transcript(&thome, "antigravity:conv-abc", 118, 0).unwrap();
+    assert_eq!((first.len(), first[0]["who"].as_str(), first[0]["text"].as_str(), first[1]["text"].as_str(), first[2]["who"].as_str()), (3, Some("owner"), Some("first ask"), Some("first answer"), Some("tool")));
+    assert!(local_session_transcript(&thome, "antigravity:conv-abc", 118, 3).unwrap().is_empty());
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new().append(true).open(&tf).unwrap(), "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>second ask</USER_REQUEST>\"}}").unwrap();
+    let delta = local_session_transcript(&thome, "antigravity:conv-abc", 118, 3).unwrap();
+    assert_eq!((delta.len(), delta[0]["id"].as_i64(), delta[0]["text"].as_str()), (1, Some(4), Some("second ask")));
+    assert_eq!(handle(&hive, req("PUT", &format!("/api/tasks/{tid}/view"), &[], &[("authorization", &auth)], br#"{"html":"<h1>Live Status</h1>"}"#, "127.0.0.1")).status, 200);
+    let view = handle(&hive, req("GET", &format!("/api/tasks/{tid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(view.status, 200);
+    assert!(String::from_utf8_lossy(&view.body).contains("<h1>Live Status</h1>"));
+
+    // Dynamic P2P app, multiplayer state versioning, and portable .hive-addon.json export/import.
+    let app_body = json!({"slug":"trivia-night","title":"Trivia","description":"Club game","html":"<h1>Trivia</h1>"}).to_string().into_bytes();
+    assert_eq!(handle(&hive, req("POST", "/api/apps", &[], &[("authorization", &auth)], &app_body, "127.0.0.1")).status, 200);
+    let served = handle(&hive, req("GET", "/app/trivia-night", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(served.status, 200);
+    assert!(String::from_utf8_lossy(&served.body).contains("<h1>Trivia</h1>"));
+    let st_res = handle(&hive, req("POST", "/api/apps/trivia-night/state", &[], &[("authorization", &auth)], br#"{"round":2,"score":{"p1":10}}"#, "127.0.0.1"));
+    assert_eq!(st_res.status, 200);
+    let st_v: Value = serde_json::from_slice(&st_res.body).unwrap();
+    assert_eq!(st_v["version"], 2);
+    assert_eq!(st_v["state"]["round"], 2);
+    let exp = handle(&hive, req("GET", "/api/apps/trivia-night/export", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(exp.status, 200);
+    let bundle: Value = serde_json::from_slice(&exp.body).unwrap();
+    assert_eq!(bundle["format"], "hive-addon-v1");
+    assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &exp.body, "127.0.0.1")).status, 200);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_interfaces_rank_and_hydrate() {
+    let (hive, state) = test_hive("live-views", true);
+    let token = new_token(&hive, "test");
+    let auth = format!("Bearer {token}");
+    let call = |m: &str, p: &str, extra: &[(&str, &str)], body: Value| {
+        let bytes = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+        let headers = [&[("authorization", auth.as_str()), ("host", "127.0.0.1:8790")], extra].concat();
+        handle(&hive, req(m, p, &[], &headers, &bytes, "127.0.0.1"))
+    };
+    let json = |r: &Res| serde_json::from_slice::<Value>(&r.body).unwrap();
+    let text = |r: &Res| String::from_utf8_lossy(&r.body).to_string();
+    let csp = |r: &Res| r.headers.iter().find(|h| h.0 == "Content-Security-Policy").map(|h| h.1.clone()).unwrap_or_default();
+    let tid = hive.add_task(0, &json!({"title":"Cut the trip video"}));
+    let (view, act, st) = (format!("/api/tasks/{tid}/view"), format!("/api/tasks/{tid}/action"), format!("/api/tasks/{tid}/state"));
+
+    // A served task view: Design Kit and SDK first, told its task and saved state, and locked to Hive's files, font and this task's two endpoints.
+    assert_eq!(call("PUT", &view, &[], json!({"html":"<video src=\"/api/files/7\"></video>","state":{"clips":[{"id":"a","start":0,"end":8}],"note":"</script>"}})).status, 200);
+    let served = call("GET", &view, &[], Value::Null);
+    let page = text(&served);
+    assert!(page.starts_with("<!doctype html><style id=\"hive-kit\">") && page.contains("<script id=\"hive-sdk\">") && page.contains("window.hive = {"), "kit and SDK lead the page");
+    assert!(page.contains("hive.viz") || page.contains("viz,"), "built-in zero-dep viz helpers ship in kit");
+    assert!(page.contains(&format!("\"task\":{tid}")) && page.contains("\"clips\":[{") && page.contains("\\u003c/script>") && !page.contains("\"note\":\"</script>"), "state rides in the SDK without breaking out of it");
+    let pass = file_key(&hash(&token));
+    assert!(page.contains(&format!("<video src=\"/api/files/{pass}/7\">")) && !page.contains(&token), "media links carry the file pass, never the token");
+    let policy = csp(&served);
+    assert!(policy.starts_with("default-src 'none';") && policy.contains("media-src blob: 127.0.0.1:8790/api/files/;") && policy.contains("img-src data: blob: 127.0.0.1:8790/api/files/;"), "got: {policy}");
+    assert!(policy.contains("frame-src http://127.0.0.1:* http://localhost:*;") && policy.contains(&format!("connect-src 127.0.0.1:8790/api/tasks/{tid}/action 127.0.0.1:8790/api/tasks/{tid}/state 127.0.0.1:8790/api/drafts;")) && policy.ends_with("form-action 'none'") && !policy.contains("https://"), "got: {policy}");
+
+    // The file pass opens stored files (ranges included, for video) and nothing else; a link with the key trades it for the cookie.
+    let path = hive.save_file("clip.mp4", b"0123456789", "test");
+    let fid = path.file_name().unwrap().to_string_lossy().split('-').next().unwrap().to_string();
+    let anon = |p: &str, headers: &[(&str, &str)]| handle(&hive, req("GET", p, &[], headers, &[], "127.0.0.1"));
+    let part = anon(&format!("/api/files/{pass}/{fid}"), &[("range", "bytes=2-5")]);
+    assert_eq!((part.status, part.ctype.as_str(), part.body.as_slice()), (206, "video/mp4", &b"2345"[..]));
+    assert!(part.headers.contains(&("Content-Range".into(), "bytes 2-5/10".into())));
+    assert_eq!(anon(&format!("/api/files/{pass}/{fid}"), &[("range", "bytes=-3")]).body, b"789");
+    assert_eq!(anon(&format!("/api/files/{fid}"), &[]).status, 401);
+    assert_eq!(anon(&format!("/api/files/wrong/{fid}"), &[]).status, 401);
+    assert_eq!(anon(&format!("/api/tasks/{pass}/view"), &[]).status, 401);
+    let traded = handle(&hive, req("GET", &view, &[("key", &token)], &[], &[], "127.0.0.1"));
+    assert_eq!(traded.status, 302);
+    assert!(traded.headers.contains(&("Location".into(), view.clone())) && traded.headers.iter().any(|h| h.0 == "Set-Cookie" && h.1.contains("HttpOnly")));
+
+    // State is patched quietly; an action saves its state patch and reaches the agent with the exact values.
+    assert_eq!(json(&call("POST", &st, &[], json!({"crop":"9:16","note":null})))["state"], json!({"clips":[{"id":"a","start":0,"end":8}],"crop":"9:16"}));
+    let steers = || hive.db.all("select text from log where task_id=? and who='owner' order by id", args!(tid)).iter().map(|r| s(&r["text"])).collect::<Vec<_>>();
+    assert!(steers().is_empty(), "saving state alone never messages the agent");
+    let acted = call("POST", &act, &[], json!({"kind":"edit","engine":"ffmpeg","changes":[{"kind":"trim","clip":"a","start":1.5,"end":6}],"state":{"clips":[{"id":"a","start":1.5,"end":6}]}}));
+    assert_eq!(json(&acted)["state"]["clips"][0]["start"], 1.5);
+    assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"]["crop"], "9:16");
+    let steer = steers().pop().unwrap();
+    assert!(steer.starts_with("The owner used a control in this task's live view. Do exactly this") && steer.contains(r#"Action: {"changes":[{"clip":"a","end":6,"kind":"trim","start":1.5}],"engine":"ffmpeg","kind":"edit"}"#) && steer.contains(r#"View state: {"clips":[{"end":6,"id":"a","start":1.5}],"crop":"9:16"}"#), "got: {steer}");
+    assert_eq!(call("POST", &act, &[], json!({"kind":"point","selector":"#timeline > article:nth-of-type(2)","text":"Beach","rect":{"x":1,"y":2,"w":3,"h":4},"prompt":"trim 0.5s off this clip"})).status, 200);
+    let pointed = steers().pop().unwrap();
+    assert!(pointed.starts_with("The owner pointed at `#timeline > article:nth-of-type(2)` in this task's live view and said: \"trim 0.5s off this clip\"."), "got: {pointed}");
+    assert_eq!(call("POST", "/api/tasks/99999/action", &[], json!({"kind":"x"})).status, 409);
+
+    // Marketplace: name, tag and engine matches outrank a mention in the description, votes order the rest, and metadata defaults are filled in.
+    let ranked = ops::rank_addons(vec![
+        json!({"slug":"notes","description":"Keep notes on a video","votes":900}),
+        json!({"slug":"parakeet-voice","kind":"system","description":"video voice","votes":9999}),
+        json!({"slug":"clip-lite","tags":["video"],"votes":3}),
+        json!({"slug":"studio","oss_engines":["ffmpeg"],"category":"video","kind":"interface","votes":40,"preview_url":"https://example.org/p.png","how_to_use":["Ask agent"]}),
+        json!({"slug":"weather","votes":5000}),
+    ], "video");
+    assert_eq!(ranked.iter().map(|a| s(&a["slug"])).collect::<Vec<_>>(), ["studio", "clip-lite", "notes"]);
+    assert_eq!((&ranked[0]["preview_url"], &ranked[0]["how_to_use"]), (&json!("https://example.org/p.png"), &json!(["Ask agent"])));
+    assert_eq!((&ranked[0]["kind"], &ranked[1]["kind"], &ranked[1]["tweakable"]), (&json!("interface"), &json!("addon"), &json!(true)));
+    assert_eq!(s(&ops::rank_addons(vec![json!({"slug":"a","votes":1}), json!({"slug":"b","votes":7})], "")[0]["slug"]), "b");
+
+    // Interfaces install with SHA-256 hash verification, hydrate onto a task in one step with task state, and export with metadata.
+    for (slug, title, html, engines) in [
+        ("video-clip-studio", "Video Clip Studio", "<title>Video Clip Studio</title><main id=studio></main>", json!(["ffmpeg"])),
+        ("disk-space-cleaner", "Disk Space Cleaner", "<title>Disk Space Cleaner</title><main id=disk></main>", json!(["du"])),
+        ("compare-decide", "Compare & Decide", "<title>Compare & Decide</title><main id=cmp></main>", json!([])),
+    ] {
+        let app = json!({"slug":slug,"title":title,"description":"Test","kind":"interface","author":"Hive","tweakable":true,"oss_engines":engines,"html":html});
+        assert_eq!(call("POST", "/api/apps/import", &[], json!({"sha256":hash(html),"app":app})).status, 200);
+    }
+    let installed = json(&call("GET", "/api/apps", &[], Value::Null));
+    assert!(installed.as_array().unwrap().iter().all(|a| a["kind"] == "interface" && a["tweakable"] == true && a["author"] == "Hive" && a.get("meta").is_none()));
+    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"not-installed"}), 2, tid).unwrap_err().contains("isn't installed"));
+    let clips = json!({"clips":[{"id":"b","name":"Beach","file":7,"duration":9,"start":0,"end":9}]});
+    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"video-clip-studio","state":clips}), 2, tid).unwrap().as_str().unwrap().contains("window.hive.action"));
+    let studio = text(&call("GET", &view, &[], Value::Null));
+    assert!(studio.contains("<title>Video Clip Studio</title>") && studio.contains("\"name\":\"Beach\"") && !studio.contains("\"crop\":\"9:16\""), "the interface shows this task's state, replacing the old one");
+    assert_eq!(call("POST", &format!("/api/tasks/{tid}/use_interface"), &[], json!({"slug":"compare-decide"})).status, 200);
+    assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"], clips, "hydrating without state keeps what the task had");
+    assert_eq!(json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["view_rev"], 3);
+    hive.tool_inner("ui", &json!({"action":"publish_app","slug":"compare-decide","html":"<h1>mine</h1>","tags":["mine"]}), 2, tid).unwrap();
+    let bundle = json(&call("GET", "/api/apps/compare-decide/export", &[], Value::Null));
+    assert_eq!((&bundle["app"]["kind"], &bundle["app"]["tags"], &bundle["app"]["author"]), (&json!("interface"), &json!(["mine"]), &json!("Hive")), "a re-publish keeps the metadata it doesn't restate");
+
+    // "Tweak with Agent" opens a session whose live view is the interface itself.
+    let tweak = json(&call("POST", "/api/apps/video-clip-studio/tweak", &[], Value::Null));
+    assert_eq!((s(&tweak["title"]).as_str(), s(&tweak["mode"]).as_str()), ("Tweak Video Clip Studio", "direct"));
+    assert!(text(&call("GET", &format!("/api/tasks/{}/view", tweak["id"]), &[], Value::Null)).contains("<title>Video Clip Studio</title>"));
+    assert_eq!(call("POST", "/api/apps/nope/tweak", &[], Value::Null).status, 404);
+
+    // Strict task_view gate blocks external CDNs and broken tags while allowing valid inline offline HTML without substring gaming.
+    assert_eq!(call("POST", &view, &[], json!({"html":"<script>unclosed","enforce":true})).status, 400);
+    assert_eq!(call("POST", &view, &[], json!({"html":"<script src=\"https://cdn.example/d3.js\"></script><svg></svg><button>Go</button>","enforce":true})).status, 400);
+    assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-split\"><div class=\"hive-stage\" id=\"g\"></div><div class=\"hive-inspector\"><button onclick=\"hive.action({kind:'focus'})\">Focus</button></div></div><script>hive.viz.graph('#g',{nodes:[{id:'a',label:'A',status:'ok'}],edges:[]});</script>","enforce":true})).status, 200);
+    let raw_v = json(&handle(&hive, req("GET", &view, &[("raw", "1")], &[("authorization", auth.as_str())], &[], "127.0.0.1")));
+    assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 4);
+    assert!(json(&call("GET", "/api/ui/kit-guide", &[], Value::Null))["guide"].as_str().unwrap_or("").contains("hive.viz.graph"));
+    let dev_nodes = vec![json!({"id":"mac-1","kind":"mac","name":"MacBook Air"})];
+    assert_eq!(task_device_label(&json!({"mode":"external","nodes":"[\"mac\"]"}), &dev_nodes), "MacBook Air");
+    assert!(!task_device_label(&json!({"mode":"direct","nodes":"[\"vm\"]"}), &dev_nodes).is_empty());
+
+    // Multi-task external sessions keep a stable founding session_title and inherit the session's live Workspace across follow-up prompts.
+    let s1 = hive.add_task(0, &json!({"title":"Neural Network Codec","mode":"external","agent":"antigravity:conv-1"}));
+    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<svg><rect width='10' height='10'/></svg><button onclick=\"hive.action({kind:'x'})\">Go</button>","enforce":true})).status, 200);
+    assert_eq!(call("POST", &format!("/api/tasks/{s1}/view"), &[], json!({"html":"<h2>Status Report</h2><p>Finished backend refactor and checked tests.</p><button>Refresh</button>","enforce":true})).status, 400);
+    let s2 = hive.add_task(0, &json!({"title":"Fix muffled audio","mode":"external","agent":"antigravity:conv-1"}));
+    let st_tasks = json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().cloned().unwrap_or_default();
+    let t2 = st_tasks.iter().find(|t| t["id"] == s2).unwrap();
+    assert_eq!(t2["session_title"].as_str(), Some("Neural Network Codec"), "follow-up task keeps founding session_title");
+    assert_eq!(t2["has_view"].as_i64(), Some(1), "follow-up task inherits session Workspace HTML");
+
+    // A mini-app opened on its own gets the same kit; with no task to steer, its actions become requests for the orchestrator.
+    let app = call("GET", "/app/disk-space-cleaner", &[], Value::Null);
+    assert!(text(&app).contains("<script id=\"hive-sdk\">") && text(&app).contains("\"app\":\"disk-space-cleaner\""));
+    let asked = json(&call("POST", "/api/apps/disk-space-cleaner/action", &[], json!({"kind":"clean","paths":["~/Library/Caches"],"state":{"selected":["~/Library/Caches"]}})));
+    let request = hive.db.get("select text, node from requests where id=?", args!(asked["id"].clone())).unwrap();
+    assert!(s(&request["text"]).contains("the \"disk-space-cleaner\" app") && s(&request["text"]).contains(r#""paths":["~/Library/Caches"]"#) && s(&request["node"]) == "disk-space-cleaner app");
+    assert_eq!(json(&call("GET", "/api/apps/disk-space-cleaner/state", &[], Value::Null))["state"]["selected"][0], "~/Library/Caches");
+    assert!(call("GET", "/inter.woff2", &[], Value::Null).headers.contains(&("Access-Control-Allow-Origin".into(), "*".into())));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn approval_guidance_reaches_only_the_requesting_session() {
+    let (hive, state) = test_hive("approval-guidance", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let task = |name: &str| hive.add_task(0, &json!({"title":"Publish","mode":"external","agent":name}));
+    let (first, second) = (task("codex:first"), task("codex:second"));
+    let request = |task| ops::create_approval(&hive, (task, 0), ("mac_shell", "destructive_shell"), ("Force-push Git changes", "same", "hash"), ("", ""));
+    let a = request(first);
+    assert_ne!(a["id"], request(second)["id"]);
+    let path = format!("/api/approvals/{}/decide", s(&a["id"]));
+    let post = |body: &[u8]| handle(&hive, req("POST", &path, &[], &[("authorization", &auth)], body, "127.0.0.1"));
+    assert_eq!(post(br#"{"action":"unknown"}"#).status, 400);
+    assert_eq!(post(br#"{"comment":"Check with me first"}"#).status, 200);
+    assert_eq!(ops::list_approvals(&hive, "pending").len(), 2);
+    let denied = post(br#"{"action":"deny","comment":"Use a branch"}"#);
+    assert_eq!(serde_json::from_slice::<Value>(&denied.body).unwrap()["status"], "denied");
+    let inbox = hive.db.all("select to_task,text from messages where kind='inbox' order by id", &[]);
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox.iter().all(|m| m["to_task"] == first));
+    assert!(s(&inbox[1]["text"]).contains("Use a branch"));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
+    let (hive, state) = test_hive("sec-approvals", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    // DNS rebinding and external web Origin must be rejected with 403 on both local and Iroh proxy.
+    assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("host", "evil.attacker.com:8791")], &[], "127.0.0.1")).status, 403);
+    assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("origin", "https://evil.attacker.com")], &[], "iroh:aaaa")).status, 403);
+    assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("host", "127.0.0.1:8791"), ("origin", "http://127.0.0.1:8791")], &[], "iroh:aaaa")).status, 200);
+    assert_eq!(handle(&hive, req("GET", "/api/me", &[], &[("authorization", &auth), ("origin", "safari-web-extension://hive")], &[], "127.0.0.1")).status, 200);
+
+    // Approvals API + deterministic task receipt.
+    let tid = hive.db.run("insert into tasks(request_id,title,quote,status,at,updated) values(0,'Deploy','deploy','working',1000,6000)", &[]);
+    let apr = ops::create_approval(&hive, (tid, 1), ("human_rescue", "rescue"), ("Touch ID needed on chase.com", "Safari|https://chase.com", "h1"), ("Safari", "https://chase.com"));
+    let aid = apr["id"].as_str().unwrap().to_string();
+    let list: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/approvals", &[("status", "pending")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["target_url"], "https://chase.com");
+    assert_eq!(list[0]["task_title"], "Deploy");
+    assert_eq!(list[0]["detail"], "Safari|https://chase.com");
+    let td: Value = serde_json::from_slice(&handle(&hive, req("GET", &format!("/api/tasks/{tid}"), &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(td["receipt"]["elapsed_sec"], 5);
+    let decide = |body: &[u8]| handle(&hive, req("POST", &format!("/api/approvals/{aid}/decide"), &[], &[("authorization", &auth)], body, "127.0.0.1"));
+    assert_eq!(decide(br#"{"action":"comment","comment":" "}"#).status, 400);
+    assert_eq!(decide(br#"{"action":"comment","comment":"Wait for me"}"#).status, 200);
+    assert_eq!(ops::list_approvals(&hive, "pending").len(), 1);
+    assert!(hive.db.get("select id from log where task_id=? and who='owner' and text='Wait for me'", args!(tid)).is_some());
+    let dec = decide(br#"{"approved":true}"#);
+    assert_eq!(dec.status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&dec.body).unwrap()["status"], "approved");
+    // Add-on marketplace search + SHA-256 tamper rejection + One-Way Door gate on install_addon.
+    let bad_addon = json!({"format":"hive-addon-v1","sha256":"0000","app":{"slug":"bad","title":"Bad","description":"","html":"<h1>x</h1>"}}).to_string().into_bytes();
+    assert_eq!(handle(&hive, req("POST", "/api/apps/import", &[], &[("authorization", &auth)], &bad_addon, "127.0.0.1")).status, 400);
+    let inst_err = hive.tool_inner("ui", &json!({"action":"install_addon","slug":"parakeet-voice"}), 2, 0).unwrap_err();
+    assert!(inst_err.contains("Blocked one-way door"), "install_addon must require owner approval, got: {inst_err}");
+    // Generalized structured objects (custom kinds, FTS5 search, HTML view, secret rejection) + privacy-scrubbed feedback + /api/state historical done-task cap.
+    let o1 = handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"job_application","scope":"project:career","title":"Anthropic SWE","data":{"company":"Anthropic","stage":"interview"},"view_html":"<h2>Anthropic SWE</h2>"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(o1.status, 200);
+    let oid = serde_json::from_slice::<Value>(&o1.body).unwrap()["id"].as_i64().unwrap();
+    let osearch: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/objects", &[("kind", "job_application"), ("q", "Anthropic")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(osearch["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(osearch["objects"][0]["data"]["stage"], "interview");
+    let oview = handle(&hive, req("GET", &format!("/api/objects/{oid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(oview.status, 200);
+    assert!(String::from_utf8_lossy(&oview.body).contains("Anthropic SWE"));
+    assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"note","title":"secret","data":{"key":"sk-1234567890abcdefghij"}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
+    assert_eq!(handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"instruction_ledger","title":"Task #1","data":{}}).to_string().into_bytes(), "127.0.0.1")).status, 400);
+    // Passive life pulse + Apple calendar sync + 1-tap focus_rule & collapse_notes nudges.
+    assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"life_pulse","event":"wake","at":1000}).to_string().into_bytes(), "127.0.0.1")).status, 200);
+    assert_eq!(handle(&hive, req("POST", "/api/life/sync", &[], &[("authorization", &auth)], &json!({"kind":"calendar_sync","data":{"events":[{"title":"Standup"}]}}).to_string().into_bytes(), "127.0.0.1")).status, 200);
+    let nd = handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"nudge","title":"Strip Instagram Reels + 10s pause","data":{"why":"CHI 2022 + PNAS 2023","action":"focus_rule","site":"instagram.com","pause_seconds":10}}).to_string().into_bytes(), "127.0.0.1"));
+    let nd_body: Value = serde_json::from_slice(&nd.body).unwrap();
+    assert_eq!(nd_body["action_label"], json!("Add Focus Rule"));
+    let nd_id = nd_body["id"].as_i64().unwrap();
+    let acted: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/life/act", &[], &[("authorization", &auth)], &json!({"id":nd_id,"mode":"do"}).to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+    assert!(acted["rule_id"].as_i64().unwrap_or(0) > 0 && !acted["summary"].as_str().unwrap_or("").is_empty(), "focus_rule nudge must install a real site page_code rule");
+    // Regression: focus_rule without explicit site (like Reflect's "distracting sites" nudge) succeeds, marks done, and never bounces back; hydrated objects expose clean human summary.
+    let nd2: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/objects", &[], &[("authorization", &auth)], &json!({"kind":"nudge","title":"Pause distracting sites","data":{"action":"focus_rule","delay_seconds":10,"why":"Finals"}}).to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+    let r2 = handle(&hive, req("POST", "/api/life/act", &[], &[("authorization", &auth)], &json!({"id":nd2["id"],"mode":"do"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(r2.status, 200);
+    assert!(ops::list_objects(&hive, "nudge", "", "open", "", 10).iter().all(|o| o["id"] != nd2["id"]));
+    let cal_sum = ops::list_objects(&hive, "calendar_sync", "", "", "", 5)[0]["summary"].as_str().unwrap().to_string();
+    assert!(cal_sum.contains("1 upcoming event") && cal_sum.contains("Standup") && !cal_sum.contains('{'), "bad summary: {cal_sum}");
+    let fb = handle(&hive, req("POST", "/api/feedback", &[], &[("authorization", &auth)], &json!({"category":"bug","component":"hooks","summary":"Failed in /Users/you/repo for dev@example.com with sk-1234567890abcdefghij"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(fb.status, 200);
+    let fbt = serde_json::from_slice::<Value>(&fb.body).unwrap()["title"].as_str().unwrap().to_string();
+    assert!(!fbt.contains("/Users/you") && !fbt.contains("dev@example.com") && !fbt.contains("sk-1234") && fbt.contains("~/repo") && fbt.contains("[redacted-email]"));
+    for i in 0..55 {
+        hive.db.run("insert into tasks(request_id,title,quote,status,at,updated) values(0,?,?, 'done', ?, ?)", args!(format!("Old {i}"), "q", i, i));
+    }
+    let st_cap: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let done_n = st_cap["tasks"].as_array().unwrap().iter().filter(|t| t["status"] == "done").count();
+    assert_eq!(done_n, 40, "/api/state must cap historical done tasks to 40");
+    assert!(st_cap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "job_application"));
+    // Pointed screen-context requests match both site: (extracted from context.url) and app: rules.
+    let _ = ops::add_rule(&hive, "Summarize calendar changes concisely", "q", "app:Calendar");
+    let _ = ops::add_rule(&hive, "Cite row numbers for Google Sheets", "q", "site:docs.google.com");
+    let pointed = json!({"text":"What changed here?","node":"mac","agent":"pointer-test","context":{"pointed":true,"app":"Calendar","url":"https://docs.google.com/spreadsheets/d/123","screen_context":{"preview":"Launch review"}}});
+    let pres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &pointed.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+    let prules = pres["rules"].as_array().unwrap();
+    assert!(prules.iter().any(|r| r["scope"] == "app:Calendar") && prules.iter().any(|r| r["scope"] == "site:docs.google.com"), "pointed request must match app: and site: rules from context.url, got: {prules:?}");
+    // Legacy /api/instructions CRUD routes are removed; active agent batch POST /api/tasks creates multiple session-isolated tasks that track cleanly until all finish.
+    assert_eq!(handle(&hive, req("GET", "/api/instructions", &[], &[("authorization", &auth)], &[], "127.0.0.1")).status, 404);
+    assert_eq!(handle(&hive, req("POST", "/api/instructions", &[], &[("authorization", &auth)], br#"{"text":"legacy"}"#, "127.0.0.1")).status, 404);
+    let batch = json!({"agent":"antigravity:sess-a","project":"proj","mode":"external","nodes":["mac"],"tasks":[{"title":"Unify tasks and instructions","quote":"wtf is instruction and task"},{"title":"Support multi-task prompts","quote":"instruct many tasks in one prompt"}]});
+    let bres: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/tasks", &[], &[("authorization", &auth)], &batch.to_string().into_bytes(), "127.0.0.1")).body).unwrap();
+    let bids: Vec<i64> = bres["ids"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
+    assert_eq!(bids.len(), 2);
+    let _ = handle(&hive, req("POST", "/api/tasks", &[], &[("authorization", &auth)], &json!({"agent":"antigravity:sess-b","project":"proj","mode":"external","title":"Session B task","quote":"b"}).to_string().into_bytes(), "127.0.0.1"));
+    let open_a: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(open_a.len(), 2, "sess-a must see its 2 tasks and zero from sess-b");
+    hive.end_task(bids[0], &json!({"done": true, "outcome": "Unified"})).unwrap();
+    let open_a_mid: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(open_a_mid.len(), 1);
+    assert_eq!(hive.db.get("select status from agents where name='antigravity:sess-a'", &[]).unwrap()["status"], "working", "agent must stay working while sibling tasks remain open");
+    hive.end_task(bids[1], &json!({"done": true, "outcome": "Batched"})).unwrap();
+    let open_a_end: Vec<Value> = serde_json::from_slice(&handle(&hive, req("GET", "/api/tasks", &[("session", "sess-a"), ("open", "1")], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert!(open_a_end.is_empty());
+    assert_eq!(hive.db.get("select status from agents where name='antigravity:sess-a'", &[]).unwrap()["status"], "done");
+    // Parakeet voice add-on settings persist across devices (local/vm/auto/mobile) and transcribe returns 503 cleanly when uninstalled.
+    let vs: Value = serde_json::from_slice(&handle(&hive, req("POST", "/api/voice/settings", &[], &[("authorization", &auth)], br#"{"run_on":"vm","auto_paste":true,"copy_clipboard":true}"#, "127.0.0.1")).body).unwrap();
+    assert_eq!(vs["settings"]["run_on"], "vm");
+    assert_eq!(handle(&hive, req("POST", "/api/voice/transcribe", &[], &[("authorization", &auth)], &[0u8; 64], "127.0.0.1")).status, 503);
+    // External harnesses can discover live device tools via GET /api/device/tools and reject non-device/hidden tools on POST /api/device/call.
+    let dt: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/device/tools", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert!(dt["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_devices"));
+    assert_eq!(handle(&hive, req("POST", "/api/device/call", &[], &[("authorization", &auth)], br#"{"tool":"mac_type_password","args":{}}"#, "127.0.0.1")).status, 400);
+    // Move-to-Server workspace sync round-trip (POST/GET /api/projects/:slug/sync) + delayed server session scheduling (delay_minutes, model/effort).
+    let snap = json!({"is_git":false,"remote":"","branch":"","commit":"","patch":"","files":[{"path":"src/main.rs","b64":hive_protocol::b64::encode(b"fn main() {}\n")}]});
+    let s_up = handle(&hive, req("POST", "/api/projects/demo/sync", &[], &[("authorization", &auth)], &snap.to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(s_up.status, 200);
+    let s_up_v: Value = serde_json::from_slice(&s_up.body).unwrap();
+    assert_eq!(s_up_v["files_synced"], 1);
+    assert!(std::path::Path::new(s_up_v["path"].as_str().unwrap()).join("src/main.rs").exists());
+    let s_dn = handle(&hive, req("GET", "/api/projects/demo/sync", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(s_dn.status, 200);
+    assert_eq!(handle(&hive, req("POST", "/api/projects/..bad/sync", &[], &[("authorization", &auth)], &snap.to_string().into_bytes(), "127.0.0.1")).status, 400);
+    let sched = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &json!({"prompt":"Continue training","project":"demo","provider":"claude","model":"claude-fable-5-2","effort":"high","delay_minutes":15}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(sched.status, 200);
+    let sv: Value = serde_json::from_slice(&sched.body).unwrap();
+    assert_eq!(sv["status"], "queued");
+    assert_eq!(sv["delay_minutes"], 15);
+    let st_row = hive.db.get("select status,model,effort,progress from tasks where id=?", args!(sv["id"].clone())).unwrap();
+    assert_eq!(st_row["status"], "queued");
+    assert_eq!(st_row["model"], "claude-fable-5-2");
+    assert_eq!(st_row["effort"], "high");
+    assert!(s(&st_row["progress"]).contains("15m"));
+    // Rule telemetry, context injection, and proof fields flow from POST /api/rules/telemetry -> GET /api/state & task_receipt.
+    let trule = ops::add_rule(&hive, "Run checks before stop", "always check", "").unwrap();
+    let tel_tid = hive.add_task(0, &json!({"title":"Verify proof","mode":"external","agent":"claude:tel-sess"}));
+    hive.log(0, tel_tid, 0, "check", "pass: cargo test");
+    hive.log(0, tel_tid, 0, "check", "fail: clippy");
+    hive.log(0, tel_tid, 0, "diff", "+12 -3 across 1 file");
+    let tel_res = handle(&hive, req("POST", "/api/rules/telemetry", &[], &[("authorization", &auth)], &json!({"rule_ids":[trule],"passed":false,"trigger":"on_prompt","task_id":0,"session":"tel-sess","note":"matched prompt"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(tel_res.status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&tel_res.body).unwrap()["task_id"], tel_tid);
+    let rrow = hive.db.get("select hits, fails, last_hit from rules where id=?", args!(trule)).unwrap();
+    assert_eq!((rrow["hits"].as_i64(), rrow["fails"].as_i64()), (Some(1), Some(1)));
+    assert!(rrow["last_hit"].as_i64().unwrap_or(0) > 0);
+    let state_after: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let t_entry = state_after["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tel_tid).unwrap();
+    assert_eq!((&t_entry["checks_passed"], &t_entry["checks_failed"], &t_entry["diff_stat"]), (&json!(1), &json!(1), &json!("+12 -3 across 1 file")));
+    assert_eq!(t_entry["context_inject"]["trigger"], "on_prompt");
+    assert_eq!(t_entry["context_inject"]["rule_ids"], json!([trule]));
+    let rec_v = ops::task_receipt(&hive, tel_tid);
+    assert_eq!((&rec_v["checks_passed"], &rec_v["checks_failed"], &rec_v["diff_stat"]), (&json!(1), &json!(1), &json!("+12 -3 across 1 file")));
+    assert_eq!(rec_v["context_inject"]["note"], "matched prompt");
+    // Bi-directional GET /api/telemetry/usage returns shown & ack history with task_id, session_title, trigger, kind, and note for both rules and memories.
+    let _ = crate::memory::save_profile_with_origin(&hive.db, "pref_bi", "Keep UI clean", &json!({"category":"operating_style"}));
+    let mid = hive.db.get("select id from memory where key='pref_bi'", &[]).unwrap()["id"].as_i64().unwrap();
+    let _ = handle(&hive, req("POST", "/api/rules/telemetry", &[], &[("authorization", &auth)], &json!({"rule_ids":[trule],"memory_ids":[mid],"kind":"ack","passed":true,"trigger":"end_turn","task_id":tel_tid,"note":"guided fix"}).to_string().into_bytes(), "127.0.0.1"));
+    let r_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","rule"),("id",&trule.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let m_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","memory"),("id",&mid.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(r_use["events"].as_array().unwrap().len(), 2);
+    assert_eq!((&r_use["events"][0]["kind"], &r_use["events"][0]["task_id"], &r_use["events"][0]["session_title"], &r_use["events"][0]["note"]), (&json!("ack"), &json!(tel_tid), &json!("Verify proof"), &json!("guided fix")));
+    assert_eq!((&m_use["events"][0]["kind"], &m_use["events"][0]["task_id"], &m_use["events"][0]["trigger"]), (&json!("ack"), &json!(tel_tid), &json!("end_turn")));
+    // Proactive clarification workflow: end(done=false, reply, options) logs spoken reply, renders interactive Workspace Decision UI, distinguishes choices from errors, and routes Workspace hive.action(kind='clarify') directly into answer_clarification.
+    let cl_end = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/end"), &[], &[("authorization", &auth)], &json!({"done":false,"reply":"Here is why collapsible pills keep the screen clean.","why":"Two valid UI layouts","need":"Where should the drawer live?","options":[{"label":"Collapsible pill","detail":"Quiet until opened","recommended":true,"preference_key":"drawer_layout","preference_value":"Prefer quiet collapsible pills over persistent sidebars"},{"label":"Always-open banner","detail":"Visible immediately","recommended":false}]}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(cl_end.status, 200);
+    assert!(hive.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(tel_tid)).is_some_and(|r| s(&r["text"]).contains("collapsible pills keep the screen clean")));
+    let cl_state: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    let cl_task = cl_state["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tel_tid).unwrap();
+    assert_eq!((&cl_task["needs_is_error"], &cl_task["has_view"], cl_task["clarify"]["options"].as_array().unwrap().len(), &cl_task["clarify"]["options"][0]["recommended"]), (&json!(false), &json!(1), 2, &json!(true)));
+    let cl_view = String::from_utf8(handle(&hive, req("GET", &format!("/api/tasks/{tel_tid}/view"), &[], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert!(cl_view.contains("id=\"hive-decision\"") && cl_view.contains("Collapsible pill") && cl_view.contains("kind:'clarify'"));
+    let cl_ans = handle(&hive, req("POST", &format!("/api/tasks/{tel_tid}/action"), &[], &[("authorization", &auth)], &json!({"kind":"clarify","option_index":0,"choice":"Collapsible pill","note":"keep compact"}).to_string().into_bytes(), "127.0.0.1"));
+    assert_eq!(cl_ans.status, 200);
+    let cl_ans_v: Value = serde_json::from_slice(&cl_ans.body).unwrap();
+    assert_eq!((&cl_ans_v["ok"], &cl_ans_v["saved_preference"]), (&json!(true), &json!(true)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tel_tid)).unwrap()["status"]), "working");
+    assert!(hive.db.get("select value from memory where tier='profile' and key='drawer_layout'", &[]).is_some_and(|r| s(&r["value"]).contains("collapsible pills")));
+    assert!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{tel_tid}"))).is_some_and(|r| s(&r["status"]) == "resolved"));
+    // Superseded rule lineage & historical citation fallback in telemetry_usage (never shows empty history when predecessor rules were used).
+    let child_rule = ops::add_rule(&hive, "Tightened rule inheriting usage lineage", "owner", "").unwrap();
+    hive.db.run("update rules set active=0, superseded_by=? where id=?", args!(child_rule, trule));
+    let c_use: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/telemetry/usage", &[("kind","rule"),("id",&child_rule.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert_eq!(c_use["events"].as_array().unwrap().len(), 2, "superseded rule lineage must surface predecessor usage events");
+    // Structured error-vs-clarification classification via needs_is_error column (no English substring tables).
+    assert!(!ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":0,"why":"Owner choice","need":"Pick one"})));
+    assert!(ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":1,"why":"Provider failure","need":"Retry"})));
+    assert!(ops::is_needs_error_row(&json!({"status":"queued","needs_is_error":0,"why":"Rate limit","need":""})));
+    let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
+    assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
+    // Reactive A2A long-poll inbox (?task=<id>&wait=5) wakes immediately when another session calls POST /api/tasks/:id/message.
+    let wait_tid = hive.add_task(0, &json!({"title":"Wait for VM","mode":"external","agent":"antigravity:wait-sess"}));
+    let (h_bg, auth_bg) = (hive.clone(), auth.clone());
+    let waiter = std::thread::spawn(move || {
+        handle(&h_bg, req("GET", "/api/inbox", &[("task", &wait_tid.to_string()), ("wait", "5")], &[("authorization", &auth_bg)], &[], "127.0.0.1"))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    assert_eq!(handle(&hive, req("POST", &format!("/api/tasks/{wait_tid}/message"), &[], &[("authorization", &auth)], br#"{"text":"badger-vm is online now"}"#, "127.0.0.1")).status, 200);
+    let wake_res = waiter.join().unwrap();
+    assert_eq!(wake_res.status, 200);
+    let wake_v: Value = serde_json::from_slice(&wake_res.body).unwrap();
+    let msgs = wake_v["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(s(&msgs[0]["text"]).contains("badger-vm is online now"));
+    // Subsequent immediate poll sees zero unread messages (already marked seen=1).
+    let empty_v: Value = serde_json::from_slice(&handle(&hive, req("GET", "/api/inbox", &[("task", &wait_tid.to_string())], &[("authorization", &auth)], &[], "127.0.0.1")).body).unwrap();
+    assert!(empty_v["messages"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end() {
+    let (hive, state) = test_hive("tricorder-audit", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let repo = state.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    git(&["init", "-q"]);
+    let tag_prefix = concat!("@hive-rule", ":");
+    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R1 keep\n// {tag_prefix}R999 missing\nfn main() {{}}\n")).unwrap();
+    std::fs::write(repo.join("README.md"), "# Demo\nTODO: clean me\n").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    let rid = ops::add_rule(&hive, "Keep main lean", "lean", "").unwrap();
+    let dead_rid = ops::add_rule(&hive, "Retired rule", "retired", "").unwrap();
+    ops::delete_rule(&hive, Actor::owner(), dead_rid).unwrap();
+    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R{rid} keep\n// {tag_prefix}R{dead_rid} inactive\n// {tag_prefix}R999 missing\nfn main() {{}}\n")).unwrap();
+    git(&["add", "src/main.rs"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tags"]);
+    ops::set_rule_meta(&hive, rid, "", &json!({"path_glob":"src/*.rs"}));
+    let repo_s = repo.to_string_lossy().to_string();
+    let call = |m: &str, p: &str, q: &[(&str, &str)], body: Value| {
+        let bytes = if body.is_null() { vec![] } else { body.to_string().into_bytes() };
+        let r = handle(&hive, req(m, p, q, &[("authorization", &auth)], &bytes, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+
+    // Override increments and flips noisy once threshold is hit.
+    let (st1, o1) = call("POST", &format!("/api/rules/{rid}/override"), &[], Value::Null);
+    assert_eq!((st1, o1["ok"].clone(), o1["overrides"].clone(), o1["noisy"].clone()), (200, json!(true), json!(1), json!(false)));
+    let (st2, o2) = call("POST", &format!("/api/rules/{rid}/override"), &[], Value::Null);
+    assert_eq!((st2, o2["overrides"].clone(), o2["noisy"].clone()), (200, json!(2), json!(true)));
+
+    // GET /api/rules?folder=... omits code_refs unless include_refs=1 is passed.
+    let (rs_st, rs_v) = call("GET", "/api/rules", &[("folder", &repo_s)], Value::Null);
+    assert_eq!(rs_st, 200);
+    let r1 = rs_v.as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap();
+    assert_eq!((r1["overrides"].clone(), r1["noisy"].clone(), r1["code_refs"].clone()), (json!(2), json!(true), json!([])));
+
+    let (rs2_st, rs2_v) = call("GET", "/api/rules", &[("folder", &repo_s), ("include_refs", "1")], Value::Null);
+    assert_eq!(rs2_st, 200);
+    let r1_refs = rs2_v.as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap()["code_refs"].as_array().unwrap();
+    assert!(r1_refs.iter().any(|c| c["kind"] == "tag" && c["path"] == "src/main.rs" && c["line"] == 1));
+    assert!(r1_refs.iter().any(|c| c["kind"] == "glob" && c["path"] == "src/main.rs" && c["line"] == 0));
+
+    // GET /api/state skips code_refs by default and enriches when include_refs=1.
+    ops::upsert_project_full(&hive, Actor::owner(), "demo", "Demo", "", None, (Some(&repo_s), None)).unwrap();
+    let (st_code, state_v) = call("GET", "/api/state", &[], Value::Null);
+    assert_eq!(st_code, 200);
+    let st_rule = state_v["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap();
+    assert_eq!(st_rule["noisy"], true);
+    assert!(st_rule["code_refs"].as_array().unwrap().is_empty());
+    let (st_r_code, state_refs_v) = call("GET", "/api/state", &[("include_refs", "1")], Value::Null);
+    assert_eq!(st_r_code, 200);
+    assert!(!state_refs_v["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap()["code_refs"].as_array().unwrap().is_empty());
+
+    // POST /api/audit/intent reports both inactive and missing orphan tags and persists summary into objects(kind="intent_audit").
+    let (au_st, au_v) = call("POST", "/api/audit/intent", &[], json!({"folder": repo_s}));
+    assert_eq!((au_st, au_v["ok"].clone()), (200, json!(true)));
+    let findings = au_v["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == dead_rid && f["reason"] == "inactive rule" && f["line"] == 2), "got: {findings:?}");
+    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 999 && f["reason"] == "missing rule" && f["line"] == 3), "got: {findings:?}");
+    assert!(findings.iter().any(|f| f["kind"] == "stale_todo"));
+    let saved = ops::list_objects(&hive, "intent_audit", "", "", "", 10);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["data"]["total"], json!(findings.len()));
+
+    // Health exposes endpoint_id, extension OPTIONS/pair CORS works, authed remote browser auto-pairs, and /api/tasks/:id returns subagents.
+    let h_res = handle(&hive, req("GET", "/health", &[], &[("origin", "safari-web-extension://hive")], &[], "iroh:peer1"));
+    assert_eq!(h_res.status, 200);
+    assert!(h_res.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "safari-web-extension://hive"));
+    assert!(serde_json::from_slice::<Value>(&h_res.body).unwrap().get("endpoint_id").is_some());
+    assert_eq!(handle(&hive, req("OPTIONS", "/api/pair", &[], &[("origin", "safari-web-extension://hive")], &[], "iroh:peer1")).status, 204);
+    let bp = handle(&hive, req("POST", "/api/pair", &[], &[("authorization", &auth), ("origin", "safari-web-extension://hive")], br#"{"kind":"browser","name":"Safari","code":""}"#, "iroh:peer1"));
+    assert_eq!(bp.status, 200);
+    assert!(serde_json::from_slice::<Value>(&bp.body).unwrap()["token"].as_str().is_some_and(|t| !t.is_empty()));
+    assert_eq!(handle(&hive, req("POST", "/api/pair", &[], &[("authorization", &auth)], br#"{"kind":"mac","name":"Other","code":""}"#, "iroh:peer1")).status, 403);
+    let parent = hive.start_direct_session(&json!({"prompt":"Audit repo","folder":repo_s,"node":"vm"})).unwrap()["id"].as_i64().unwrap();
+    let child = hive.start_direct_session(&json!({"prompt":"Check CSS","parent_task":parent})).unwrap()["id"].as_i64().unwrap();
+    hive.log(0, parent, 0, "subagent", &json!({"id":"th-9","name":"CSS reviewer","status":"working","prompt":"Inspect styles","summary":"Scanning primitives.css"}).to_string());
+    let (ts, tv) = call("GET", &format!("/api/tasks/{parent}"), &[], Value::Null);
+    assert_eq!(ts, 200);
+    let subs = tv["subagents"].as_array().unwrap();
+    assert!(subs.iter().any(|x| x["kind"] == "inner" && x["id"] == "th-9" && x["name"] == "CSS reviewer"));
+    assert!(subs.iter().any(|x| x["kind"] == "child_task" && x["task_id"] == child));
+
+    // POST /api/tasks/:id/config updates model & normalized effort on both tasks and agents; /api/state exposes agent_model/agent_effort and excludes dropped tasks while preserving distinct completed sessions.
+    let (cf_st, cf_v) = call("POST", &format!("/api/tasks/{parent}/config"), &[], json!({"model":"gpt-6.3-astra","effort":"max"}));
+    assert_eq!((cf_st, cf_v["model"].as_str(), cf_v["effort"].as_str()), (200, Some("gpt-6.3-astra"), Some("max")));
+    let dropped_t = hive.add_task(0, &json!({"title":"Dropped task"}));
+    hive.db.run("update tasks set status='dropped' where id=?", args!(dropped_t));
+    let (_s2, st2) = call("GET", "/api/state", &[], Value::Null);
+    let st_tasks = st2["tasks"].as_array().unwrap();
+    assert!(!st_tasks.iter().any(|t| t["id"] == dropped_t), "dropped tasks must be excluded from /api/state");
+    let p_row = st_tasks.iter().find(|t| t["id"] == parent).unwrap();
+    assert_eq!((p_row["agent_model"].as_str(), p_row["agent_effort"].as_str()), (Some("gpt-6.3-astra"), Some("max")));
+
+    // Codex SQLite thread_spawn_edges discovery + GET /api/tasks/:id/subagent/:sub_id full session transcript parsing.
+    let cdir = state.join("codex");
+    std::fs::create_dir_all(&cdir).unwrap();
+    let rollout = cdir.join("rollout-sub-1.jsonl");
+    std::fs::write(&rollout, "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"wc -l pipeline.rs\\\"}\"}}\n").unwrap();
+    assert_eq!(subagent_tail_activity(&rollout), "", "raw tool/shell logs must never appear in subagent subtitles");
+    std::fs::write(&rollout, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"Review CSS\"}]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"Found 3 unused rules.\"}]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"osascript -e hi\\\"}\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"wait\",\"arguments\":\"{}\"}}\n").unwrap();
+    let cdb = rusqlite::Connection::open(cdir.join("state_5.sqlite")).unwrap();
+    cdb.execute_batch("CREATE TABLE threads(id TEXT,agent_nickname TEXT,agent_role TEXT,title TEXT,first_user_message TEXT,preview TEXT,model TEXT,reasoning_effort TEXT,updated_at INTEGER,updated_at_ms INTEGER,rollout_path TEXT,source TEXT); CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT,status TEXT);").unwrap();
+    cdb.execute("INSERT INTO threads VALUES('sub-uuid-1','Hubble','worker','','Review CSS','Found 3 unused rules.','test-model-a','max',1797214000,1797214000000,?,'{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"parent-uuid-1\"}}}')", [rollout.to_string_lossy().as_ref()]).unwrap();
+    cdb.execute("INSERT INTO thread_spawn_edges VALUES('parent-uuid-1','sub-uuid-1','closed')", []).unwrap();
+    drop(cdb);
+    let paid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Audit','worker','test-model-a','max','idle','parent-uuid-1',?,?,?)", args!(parent, 1, 1));
+    hive.db.run("update tasks set agent_id=?, provider='codex' where id=?", args!(paid, parent));
+    hive.log(0, parent, 0, "subagent", &json!({"id":"sub-uuid-1","name":"Subagent sub-uuid-1","status":"done","summary":"completed"}).to_string());
+    let (ts2, tv2) = call("GET", &format!("/api/tasks/{parent}"), &[], Value::Null);
+    assert_eq!(ts2, 200);
+    assert!(tv2["subagents"].as_array().unwrap().iter().any(|x| x["id"] == "sub-uuid-1" && x["name"] == "Hubble · worker" && x["activity"] == "Found 3 unused rules." && x["summary"] == "Found 3 unused rules." && x["model"] == "test-model-a" && x["effort"] == "max" && x["has_history"] == true));
+    let pa_prompt = hive_protocol::rules::personal_audit_prompt(&hive_protocol::rules::personal_audit_plan());
+    assert!(pa_prompt.contains("list_apps") && pa_prompt.contains("mac_input") && pa_prompt.contains("type_password") && pa_prompt.contains("NEVER limit yourself to a preset checklist"));
+    let (hs, hv) = call("GET", &format!("/api/tasks/{parent}/subagent/sub-uuid-1"), &[], Value::Null);
+    assert_eq!(hs, 200);
+    let hlog = hv["log"].as_array().unwrap();
+    assert!(hlog.iter().any(|r| r["who"] == "owner" && r["text"] == "Review CSS"));
+    assert!(hlog.iter().any(|r| r["who"] == "worker" && r["text"] == "Found 3 unused rules."));
+    // Finished tasks without a real visual Workspace keep has_view=0 (no synthetic prose report); custom Workspaces stay clean without a redundant Session Complete banner.
+    let dreq = hive.db.run("insert into requests(at,node,text) values(1,'mac','Ship fix')", &[]);
+    let dtid = hive.add_task(dreq, &json!({"title":"Ship fix","quote":"Ship fix","nodes":["vm"]}));
+    hive.db.run("update tasks set status='done', outcome='Shipped fix and verified 92 tests.' where id=?", args!(dtid));
+    let (vs, _) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
+    assert_eq!(vs, 404);
+    let _ = ops::set_task_view(&hive, dtid, "<svg><rect width='40' height='20'/></svg><button>Go</button>", &json!({}));
+    let (vs2, vv2) = call("GET", &format!("/api/tasks/{dtid}/view"), &[("raw", "1")], Value::Null);
+    assert_eq!(vs2, 200);
+    let html2 = vv2["html"].as_str().unwrap();
+    assert!(!html2.contains("Session Complete") && html2.contains("<rect"));
+    // Structured exponential retry backoff, Antigravity model/effort resolution without flag conflict, and config switch waking queued tasks.
+    assert_eq!(crate::hive::Hive::backoff_retry_secs(1), 300);
+    assert_eq!(crate::hive::Hive::backoff_retry_secs(3), 1800);
+    let agy_eng = crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "medium");
+    assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-medium", "medium", false, true));
+    let qtid = hive.add_task(0, &json!({"title":"Quota queued","provider":"codex","model":"gpt-6.3-astra"}));
+    let qaid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Q','worker','gpt-6.3-astra','medium','idle','old-thread-1',?,?,?)", args!(qtid, 1, 1));
+    hive.db.run("update tasks set agent_id=?, status='queued', why='Quota limit', need='Auto-resuming' where id=?", args!(qaid, qtid));
+    let (sw_st, sw_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"model":"gpt-6.2-sol","resume":true}));
+    assert_eq!((sw_st, sw_v["resumed"].as_bool(), sw_v["model"].as_str()), (200, Some(true), Some("gpt-6.2-sol")));
+    let qrow = hive.db.get("select status, why, need from tasks where id=?", args!(qtid)).unwrap();
+    assert_eq!((qrow["status"].as_str(), qrow["why"].is_null(), qrow["need"].is_null()), (Some("working"), true, true));
+    // Dynamic CLI per-model effort detection + snapping + effort-only config switch auto-resume.
+    assert_eq!(crate::hive::parse_help_efforts("  --effort  Reasoning effort (none|low|medium|high|xhigh|max)\n"), vec!["none", "low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(crate::hive::parse_help_efforts("  --effort <level> Effort\n    (low, medium, high, xhigh, max)\n"), vec!["low", "medium", "high", "xhigh", "max"]);
+    let cm = crate::hive::parse_codex_model_efforts(r#"{"models":[{"slug":"gpt-reserve","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},{"slug":"gpt-6.2-sol","supported_reasoning_levels":["low","ultra"]}]}"#);
+    assert_eq!((cm.get("gpt-reserve"), cm.get("gpt-6.2-sol")), (Some(&vec!["low".into(), "high".into()]), Some(&vec!["low".into(), "ultra".into()])));
+    let raw_agy = vec!["gemini-4-neon-medium".into(), "gemini-4-neon-high".into(), "gemini-4-neon-xhigh".into()];
+    assert_eq!(crate::hive::resolve_agy_model(&raw_agy, "gemini-4-neon", "max"), Some("gemini-4-neon-xhigh".into()));
+    assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["medium"]);
+    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max"), ("gemini-4-neon-medium".into(), "medium".into()));
+    hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
+    let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));
+    assert_eq!((ef_st, ef_v["resumed"].as_bool(), ef_v["effort"].as_str()), (200, Some(true), Some("medium")));
+    // Explicit review state syncs via POST /api/tasks/:id/review and exposes reviewed_at in /api/state.
+    let (rv_st, rv_v) = call("POST", &format!("/api/tasks/{dtid}/review"), &[], json!({"reviewed":true}));
+    assert_eq!((rv_st, rv_v["ok"].as_bool()), (200, Some(true)));
+    assert!(rv_v["reviewed_at"].as_i64().unwrap_or(0) > 0);
+    let (_, st_after) = call("GET", "/api/state", &[], Value::Null);
+    assert!(st_after["tasks"].as_array().unwrap().iter().any(|t| t["id"] == dtid && t["reviewed_at"].as_i64().unwrap_or(0) > 0));
+    std::fs::remove_dir_all(state).ok();
+}

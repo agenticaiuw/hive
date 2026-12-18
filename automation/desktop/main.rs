@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-//! Hive desktop node & native IDE: runs macOS/Windows tools, menu bar + native T3-Code IDE, local Tailnet proxy, and AI harness hooks/MCP.
+//! Hive desktop node & native IDE: runs macOS/Windows tools, menu bar + native IDE, local Iroh P2P proxy, and AI harness hooks/MCP.
 mod harness;
 #[cfg(target_os = "macos")]
 #[path = "mac.rs"]
@@ -36,6 +36,14 @@ mod os {
     pub fn screenshot(_app: &str) -> Result<Value, String> {
         unsupported()
     }
+    pub fn list_apps() -> String {
+        "Open windows: (unsupported on Linux)".into()
+    }
+    pub fn open_app(_app: &str) -> Result<String, String> { unsupported() }
+    pub fn close_app(_app: &str) -> Result<String, String> { unsupported() }
+    pub fn full_disk_access() -> bool { true }
+    pub fn developer_mode() -> bool { false }
+    pub fn blocks_automation_popup(_cmd: &str) -> bool { false }
     pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> {
         unsupported()
     }
@@ -54,25 +62,24 @@ mod os {
     pub fn scroll(_x: f64, _y: f64, _dx: i64, _dy: i64) -> Result<(), String> {
         unsupported()
     }
-    pub fn type_text(_text: &str) -> Result<(), String> {
+    pub fn type_text(_text: &str, _app: &str) -> Result<(), String> {
         unsupported()
     }
-    pub fn key(_combo: &str) -> Result<(), String> {
+    pub fn type_password(_secret: &str, _app: &str, _index: Option<usize>, _enter: bool) -> Result<String, String> {
+        unsupported()
+    }
+    pub fn tcc_status() -> (bool, bool) {
+        (true, true)
+    }
+    pub fn key(_combo: &str, _app: &str) -> Result<(), String> {
         unsupported()
     }
 }
 use harness::{connect, hook, mcp};
 
 fn save(server: &str, token: &str, id: &str) -> Result<(), String> {
-    let path = hive_protocol::conf_path("node");
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).ok();
-    }
-    std::fs::write(
-        path,
-        serde_json::json!({ "server": server.trim_end_matches('/'), "token": token, "id": id }).to_string(),
-    )
-    .map_err(|e| e.to_string())
+    let body = serde_json::json!({ "server": server.trim_end_matches('/'), "token": token, "id": id }).to_string();
+    hive_protocol::write_private_atomic(&hive_protocol::conf_path("node"), body.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn open(url: &str) {
@@ -86,33 +93,71 @@ pub(crate) fn open(url: &str) {
     os::shell(&format!("{opener} '{url}'")).status().ok();
 }
 
-fn connect_tailnet(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
-    let (door, found) = tailnet::open(target, &format!("{}-{}", os::KIND, os::host()), &open)?;
-    if let Some(c) = existing {
-        if ureq::get(&format!("{door}/api/me"))
-            .timeout(std::time::Duration::from_secs(5))
-            .set("authorization", &format!("Bearer {}", c.token))
-            .call()
-            .is_ok()
-        {
-            if found != c.server && found != "auto" {
-                save(&found, &c.token, &c.id).ok();
-            }
-            return Ok(hive_protocol::Conf { server: door, ..c });
+fn connect_p2p(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
+    let raw = target.trim();
+    if let Some(ticket) = hive_protocol::p2p::parse_ticket(raw) {
+        if !ticket.direct.is_empty() {
+            hive_protocol::p2p::save_hints(&p2p::dir().join("p2p-hints.json"), &ticket.endpoint_id, &ticket.direct, &ticket.direct);
         }
+        let door = p2p::open(&ticket.endpoint_id)?;
+        let canonical = format!("iroh://{}", ticket.endpoint_id);
+        if let Some(c) = existing {
+            match ureq::get(&format!("{door}/api/me"))
+                .timeout(std::time::Duration::from_secs(5))
+                .set("authorization", &format!("Bearer {}", c.token))
+                .call()
+            {
+                Ok(_) => {
+                    if canonical != c.server {
+                        save(&canonical, &c.token, &c.id).ok();
+                    }
+                    return Ok(hive_protocol::Conf { server: door, ..c });
+                }
+                Err(ureq::Error::Status(401 | 403, _)) => {}
+                Err(_) => return Err("Can’t reach Hive Server right now (network blocked or server offline).".into()),
+            }
+        }
+        let code = ticket.code.as_deref().unwrap_or("");
+        if code.is_empty() {
+            return Err("This computer needs a fresh pairing link from Hive → Devices (hive://<id>#<code>).".into());
+        }
+        let id = hive_protocol::stable_id(os::KIND);
+        let token = local::pair_at(&door, code, os::KIND, &os::host())?;
+        save(&canonical, &token, &id)?;
+        return Ok(hive_protocol::Conf { server: door, token, id });
     }
-    let id = hive_protocol::stable_id(os::KIND);
-    let token = local::pair_at(&door, os::KIND, &os::host())?;
-    save(&found, &token, &id)?;
-    Ok(hive_protocol::Conf { server: door, token, id })
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let (base, code) = raw
+            .split_once('#')
+            .map(|(u, c)| (u.trim_end_matches('/'), c.strip_prefix("code=").unwrap_or(c)))
+            .unwrap_or((raw.trim_end_matches('/'), ""));
+        if let Some(c) = existing {
+            match ureq::get(&format!("{base}/api/me"))
+                .timeout(std::time::Duration::from_secs(5))
+                .set("authorization", &format!("Bearer {}", c.token))
+                .call()
+            {
+                Ok(_) => return Ok(hive_protocol::Conf { server: base.into(), ..c }),
+                Err(ureq::Error::Status(401 | 403, _)) => {}
+                Err(_) => return Err("Can’t reach Hive Server right now (network blocked or server offline).".into()),
+            }
+        }
+        let id = hive_protocol::stable_id(os::KIND);
+        let token = local::pair_at(base, code, os::KIND, &os::host())?;
+        save(base, &token, &id)?;
+        return Ok(hive_protocol::Conf { server: base.into(), token, id });
+    }
+    Err("Paste a Hive pairing link (hive://<id>#<code>) from your Hive Server's Devices page.".into())
 }
 
 fn join() -> Result<hive_protocol::Conf, String> {
     let set_up = !local::up();
-    if set_up && local::setup(&open)? == local::Setup::Elsewhere {
-        return connect_tailnet("auto", None);
+    if set_up {
+        if let local::Setup::Elsewhere(ticket) = local::setup(&open)? {
+            return connect_p2p(&ticket, None);
+        }
     }
-    let (id, token) = (hive_protocol::stable_id(os::KIND), local::pair_at(local::SERVER, os::KIND, &os::host())?);
+    let (id, token) = (hive_protocol::stable_id(os::KIND), local::pair_at(local::SERVER, "", os::KIND, &os::host())?);
     save(local::SERVER, &token, &id)?;
     Ok(hive_protocol::Conf { server: local::SERVER.into(), token, id })
 }
@@ -145,49 +190,189 @@ fn main() {
         std::process::exit(1)
     };
     match args.first().map(|s| s.as_str()) {
-        Some("hook") => hook::run(),
+        Some("hook") => hook::run(&args[1..]),
         Some("mcp") => mcp::serve(),
+        Some("handoff-worker") => {
+            if let Some(spec) = args.get(1) { mcp::run_handoff_worker(spec); }
+        }
+        Some("detect") => println!("{}", connect::detect_json()),
+        Some("doctor") => println!("{}", status::doctor_json()),
+        Some("local-start") => match local::start_headless() {
+            Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})),
+            Err(e) => fail(e),
+        },
         Some("connect") => match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
+        Some("open") => {
+            let arg = args.get(1).map(String::as_str).unwrap_or("tasks").trim();
+            let url = if let Ok(tid) = arg.parse::<i64>() { format!("hive://task/{tid}") }
+                else if arg == "workspace" {
+                    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                    let proj = hive_protocol::infer_project(&cwd);
+                    let tid = mcp::call("GET", "/api/sessions", None, 5).ok().and_then(|v| v.as_array().and_then(|a| {
+                        a.iter().find(|t| !proj.is_empty() && t["project"].as_str() == Some(proj.as_str())).or_else(|| a.first()).and_then(|t| t["id"].as_i64())
+                    })).unwrap_or(0);
+                    if tid > 0 { format!("hive://task/{tid}") } else { "hive://tasks".into() }
+                } else { format!("hive://{arg}") };
+            open(&url);
+        }
+        Some("view") => {
+            let (tid, file) = (args.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0), args.get(2).map(String::as_str).unwrap_or(""));
+            if tid <= 0 || file.is_empty() { fail("usage: hive view <task_id> <file.html>".into()); }
+            let html = std::fs::read_to_string(file).unwrap_or_else(|e| fail(format!("read {file}: {e}")));
+            match mcp::call("POST", &format!("/api/tasks/{tid}/view"), Some(&serde_json::json!({"html": html, "enforce": true})), 30) {
+                Ok(v) => println!("{}", v["message"].as_str().unwrap_or("Updated Workspace view.")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("audit") => {
+            let dir = args.get(1).cloned().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+            if dir.trim().is_empty() || !std::path::Path::new(&dir).is_dir() { fail("Give an existing folder path to audit.".into()); }
+            let rules = mcp::call("GET", "/api/rules", None, 5).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            println!("{}", hive_protocol::rules::audit_plan(&dir, &rules));
+        }
+        Some("addon") => match args.get(1).map(|s| s.as_str()) {
+            Some("install") => match hive_protocol::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
+                Ok(m) => println!("{m}"),
+                Err(e) => fail(e),
+            },
+            Some("status") => println!("{}", hive_protocol::addon::status_json(args.get(2).map(|s| s.as_str()).unwrap_or("parakeet-voice"))),
+            _ => fail("usage: hive addon <install|status> parakeet-voice".into()),
+        },
+        Some("join") => match args.get(1) {
+            Some(ticket) => match connect_p2p(ticket, None) {
+                Ok(c) => println!("Connected to Hive Server ({}).", c.server),
+                Err(e) => fail(e),
+            },
+            None => fail("usage: hive join <hive://endpoint_id#code>".into()),
+        },
+        Some("sync") => {
+            let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let slug = hive_protocol::infer_project(&dir.to_string_lossy());
+            if slug.is_empty() { fail("Give a project folder to sync.".into()); }
+            match hive_protocol::sync::pack(&dir).and_then(|snap| mcp::call("POST", &format!("/api/projects/{}/sync", harness::urlencode(&slug)), Some(&snap), 120)) {
+                Ok(v) => println!("Synced `{slug}` to Hive Server ({}).", v["path"].as_str().unwrap_or("ok")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("transcript") => {
+            let agent = args.get(1).map(String::as_str).unwrap_or("");
+            let start_id = args.get(2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let tid = args.get(3).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let off = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+            match hive_protocol::read_local_transcript_delta(std::path::Path::new(&home), agent, tid, start_id, off) {
+                Some((offset, rows)) => println!("{}", serde_json::json!({"found": true, "offset": offset, "rows": rows})),
+                None => println!("{}", serde_json::json!({"found": false, "offset": 0, "rows": []})),
+            }
+        }
+        Some("pull") => {
+            let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let slug = args.get(1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| hive_protocol::infer_project(&dir.to_string_lossy()));
+            if slug.is_empty() { fail("usage: hive pull [project] [folder]".into()); }
+            match mcp::call("GET", &format!("/api/projects/{}/sync", harness::urlencode(&slug)), None, 120).and_then(|snap| hive_protocol::sync::apply(&dir, &snap)) {
+                Ok(v) => println!("Pulled `{slug}` from Hive Server into {} ({} files, {}B patch).", dir.display(), v["files_synced"], v["patch_bytes"]),
+                Err(e) => fail(e),
+            }
+        }
+        Some("wait") => {
+            let (mut task_id, mut session, mut timeout_secs) = (String::new(), String::new(), 3600u64);
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--task" | "-t" if i + 1 < args.len() => { task_id = args[i + 1].clone(); i += 2; }
+                    "--session" | "-s" if i + 1 < args.len() => { session = args[i + 1].clone(); i += 2; }
+                    "--timeout" if i + 1 < args.len() => { timeout_secs = args[i + 1].parse().unwrap_or(3600); i += 2; }
+                    v if task_id.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => { task_id = v.into(); i += 1; }
+                    _ => { i += 1; }
+                }
+            }
+            if task_id.is_empty() && session.is_empty() {
+                fail("usage: hive wait --task <ID> | --session <SESSION_ID> [--timeout <secs>]".into());
+            }
+            let query = if !task_id.is_empty() {
+                format!("/api/inbox?task={}&wait=25", harness::urlencode(&task_id))
+            } else {
+                format!("/api/inbox?session={}&wait=25", harness::urlencode(&session))
+            };
+            let start = std::time::Instant::now();
+            loop {
+                match mcp::call("GET", &query, None, 35) {
+                    Ok(v) => {
+                        let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                        if !msgs.is_empty() {
+                            for m in msgs {
+                                if let Some(txt) = m["text"].as_str() { println!("[Hive A2A] {txt}"); }
+                            }
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Hive wait retrying: {e}");
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                }
+                if timeout_secs > 0 && start.elapsed().as_secs() >= timeout_secs {
+                    eprintln!("Timed out waiting for Hive A2A message.");
+                    std::process::exit(124);
+                }
+            }
+        }
         Some("--version") => println!("{}", hive_protocol::DEVICES),
         None | Some("daemon") => {
+            #[allow(unused_variables)]
+            let background = args.iter().any(|a| a == "--background");
             #[cfg(target_os = "macos")]
-            os::install();
+            {
+                os::install();
+                if !background && os::ensure_daemon_agent() {
+                    return;
+                }
+            }
             #[cfg(unix)]
             let _daemon_lock = match daemon_guard::acquire(&hive_protocol::conf_path("daemon").with_extension("lock")) {
                 Some(lock) => lock,
                 None => return,
             };
             #[cfg(unix)]
-            daemon_guard::watch_parent();
+            if !background {
+                daemon_guard::watch_parent();
+            }
+            p2p::set_daemon_mode();
+            p2p::start_watchdog();
+            harness::mcp::start_http_daemon();
+            connect::auto();
             loop {
+                let raw_server = hive_protocol::load("node").map(|c| c.server).unwrap_or_default();
                 let paired = hive_protocol::load("node").map(|c| {
                     if local::is(&c.server) {
                         if local::up() || local::service_installed() {
                             Ok(c)
                         } else {
-                            connect_tailnet("auto", Some(c))
+                            local::start_headless().or_else(|_| join())
                         }
                     } else {
                         let t = c.server.clone();
-                        connect_tailnet(&t, Some(c))
+                        connect_p2p(&t, Some(c))
                     }
                 });
-                match paired.unwrap_or_else(join) {
+                match paired.unwrap_or_else(|| local::start_headless().or_else(|_| join())) {
                     Ok(c) => {
+                        status::write(true, &c.server, "");
                         serve(c);
-                        break;
+                        status::write(false, &raw_server, "Disconnected from Hive Server; reconnecting…");
                     }
                     Err(e) => {
+                        status::write(false, &raw_server, &e);
                         eprintln!("Hive connect retrying: {e}");
                         std::thread::sleep(std::time::Duration::from_secs(5));
                     }
                 }
             }
         }
-        _ => fail("usage: hive [daemon] | hive hook | hive mcp | hive connect [claude|codex|antigravity|all]".into()),
+        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
     }
 }
 
@@ -195,9 +380,7 @@ mod common {
     use crate::os;
     use hive_protocol::{b64, n, s, tool};
     use serde_json::{json, Value};
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     pub fn tools() -> Vec<Value> {
         let (k, on) = (os::KIND, os::NAME);
@@ -213,14 +396,14 @@ mod common {
         };
         shot["lock"] = json!("input");
         let acts = if cfg!(target_os = "macos") {
-            "read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
+            "list_apps|open|close_app|read|press|set_value|click|drag|scroll|type|key|authenticate|hand_back"
         } else {
-            "read|press|set_value|click|drag|scroll|type|key"
+            "list_apps|open|close_app|read|press|set_value|click|drag|scroll|type|key"
         };
         let mut input = tool(
             &format!("{k}_input"),
-            &format!("Drive UI/input on {on}: {acts} (keys e.g. {}).", os::KEYS),
-            json!({"action":s(acts),"app":s("App"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys")}),
+            &format!("Inspect & drive apps/UI on {on}: {acts}. `open` and `read(app=...)` auto-launch apps in the background without stealing focus (keys e.g. {}).", os::KEYS),
+            json!({"action":s(acts),"app":s("App name discovered via list_apps"),"query":s("Filter"),"index":n("Index"),"x":n("x"),"y":n("y"),"to_x":n("to_x"),"to_y":n("to_y"),"dx":n("dx"),"dy":n("dy"),"button":s("left|right"),"count":n("1..3"),"text":s("text"),"keys":s("keys"),"enter":{"type":"boolean"}}),
             &["action"],
         );
         input["lock"] = json!("input");
@@ -228,7 +411,7 @@ mod common {
         if cfg!(target_os = "macos") {
             let mut t = tool(
                 "mac_take_over",
-                "Last resort: ask for native mouse/keyboard only when necessary. Finish shell preparation first; after approval use native input immediately, then hand_back before any commands.",
+                "Last resort: ask for native mouse/keyboard only when necessary (auto-dismisses after 45s if owner is away). Finish shell preparation first; after approval use native input immediately, then call mac_input(action=\"hand_back\") as soon as done or if no longer needed.",
                 json!({"why":s("One short plain-language reason, max 160 characters"),"minutes":n("Minutes")}),
                 &["why", "minutes"],
             );
@@ -272,6 +455,9 @@ mod common {
         let op = if op == "input" { st("action") } else { op };
         match op {
             "screenshot" => os::screenshot(st("app")),
+            "list_apps" => done(&os::list_apps()),
+            "open" => done(&os::open_app(st("app"))?),
+            "close_app" => done(&os::close_app(st("app"))?),
             "read" => done(&os::read_ui(st("app"), st("query"))?),
             "press" => done(&os::press_ui(a["index"].as_u64().ok_or("press requires index")? as usize)?),
             "set_value" => {
@@ -290,18 +476,19 @@ mod common {
                 done("Scrolled.")
             }
             "type" => {
-                os::type_text(st("text"))?;
+                os::type_text(st("text"), st("app"))?;
                 done("Typed.")
             }
             "type_password" => {
                 if let Some(e) = a["credential_error"].as_str() {
                     return Err(e.into());
                 }
-                os::type_text(a["password"].as_str().ok_or("No saved password delivered.")?)?;
-                done("Typed password.")
+                let pw = a["password"].as_str().ok_or("No saved password delivered.")?;
+                let idx = a["index"].as_u64().or_else(|| a["i"].as_u64()).map(|v| v as usize);
+                done(&os::type_password(pw, st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
             }
             "key" => {
-                os::key(st("keys"))?;
+                os::key(st("keys"), st("app"))?;
                 done("Pressed.")
             }
             #[cfg(target_os = "macos")]
@@ -315,8 +502,8 @@ mod common {
             }
             #[cfg(target_os = "macos")]
             "authenticate" => {
-                os::authenticate()?;
-                done("Typed saved Mac password.")
+                let idx = a["index"].as_u64().map(|v| v as usize);
+                done(&os::authenticate(st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
             }
             "shell" => {
                 #[cfg(target_os = "macos")]
@@ -325,7 +512,15 @@ mod common {
                         "Hand back Mac control before running shell commands: mac_input(action=\"hand_back\").".into(),
                     );
                 }
-                shell(os::shell(st("command")), a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800))
+                if os::blocks_automation_popup(st("command")) {
+                    return Err("Blocked osascript 'tell application' (triggers per-app macOS Automation popups). Use Hive's zero-popup universal tools instead: mac_input(action=\"open\"|\"read\"|\"press\"|\"set_value\"|\"close_app\", app=...), mac_screenshot(app=...), mac_apple, or direct SQLite/file reads.".into());
+                }
+                let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
+                let (ok, out, err) = hive_protocol::run_timed_cmd(os::shell(st("command")), secs)?;
+                let text = format!("{out}{err}");
+                let n = text.chars().count();
+                let tail: String = if n > 20000 { text.chars().skip(n - 20000).collect() } else { text };
+                Ok(json!({ "text": format!("exit {}\n{tail}", if ok { 0 } else { 1 }) }))
             }
             "get_file" => {
                 let p = st("path");
@@ -349,50 +544,9 @@ mod common {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     pub fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
-    }
-
-    fn shell(mut cmd: std::process::Command, secs: u64) -> Result<Value, String> {
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        let o = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            out.read_to_end(&mut b).ok();
-            b
-        });
-        let e = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            err.read_to_end(&mut b).ok();
-            b
-        });
-        let end = Instant::now() + Duration::from_secs(secs);
-        let st = loop {
-            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                break Some(s);
-            }
-            if Instant::now() > end {
-                child.kill().ok();
-                child.wait().ok();
-                break None;
-            }
-            pause(100);
-        };
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.join().unwrap_or_default()),
-            String::from_utf8_lossy(&e.join().unwrap_or_default())
-        );
-        let tail: String =
-            if text.chars().count() > 20000 { text.chars().skip(text.chars().count() - 20000).collect() } else { text };
-        Ok(
-            json!({ "text": match st { Some(s) => format!("exit {}\n{tail}", s.code().unwrap_or(-1)), None => format!("timed out after {secs}s\n{tail}") } }),
-        )
     }
 }
 
@@ -406,7 +560,7 @@ mod local {
     #[derive(Debug, PartialEq)]
     pub enum Setup {
         Here,
-        Elsewhere,
+        Elsewhere(String),
     }
 
     pub fn is(server: &str) -> bool {
@@ -445,11 +599,11 @@ mod local {
         }
     }
 
-    pub fn pair_at(base: &str, kind: &str, name: &str) -> Result<String, String> {
-        let r = ureq::post(&format!("{base}/api/pair/tailnet"))
-            .timeout(Duration::from_secs(10))
+    pub fn pair_at(base: &str, code: &str, kind: &str, name: &str) -> Result<String, String> {
+        let r = ureq::post(&format!("{base}/api/pair"))
+            .timeout(Duration::from_secs(15))
             .set("content-type", "application/json")
-            .send_string(&serde_json::json!({ "kind": kind, "name": name }).to_string());
+            .send_string(&serde_json::json!({ "code": code, "kind": kind, "name": name }).to_string());
         let body = match r {
             Ok(r) => r.into_string().unwrap_or_default(),
             Err(ureq::Error::Status(_, r)) => r.into_string().unwrap_or_default(),
@@ -479,12 +633,28 @@ mod local {
             c.creation_flags(0x0800_0000);
         }
         let mut child = c.spawn().map_err(|e| format!("Couldn't start Hive Server's setup: {e}"))?;
-        let mut url = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut url).ok();
-        if url.trim().is_empty() {
-            return Err("Hive Server's setup stopped before it opened.".into());
-        }
-        open(url.trim());
+        let out = child.stdout.take().unwrap();
+        let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
+        let (tkt_tx, tkt_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut sent_url = false;
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if !sent_url {
+                    let _ = url_tx.send(l.to_string());
+                    sent_url = true;
+                } else if let Some(rest) = l.strip_prefix("TICKET ") {
+                    let _ = tkt_tx.send(rest.trim().to_string());
+                }
+            }
+        });
+        let url = url_rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "Hive Server's setup stopped before it opened.".to_string())?;
+        open(&url);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3 * 3600) {
             if up() {
@@ -492,7 +662,8 @@ mod local {
             }
             if let Ok(Some(st)) = child.try_wait() {
                 if st.code() == Some(ELSEWHERE) {
-                    return Ok(Setup::Elsewhere);
+                    let ticket = tkt_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+                    return Ok(Setup::Elsewhere(ticket));
                 }
                 for _ in 0..20 {
                     if up() {
@@ -508,6 +679,37 @@ mod local {
         Err("Hive Server's setup didn't finish.".into())
     }
 
+    pub fn start_headless() -> Result<hive_protocol::Conf, String> {
+        if !up() {
+            let exe = program()?;
+            let mut c = Command::new(&exe);
+            c.arg("run")
+                .env_remove("HIVE_REPO")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            c.spawn().map_err(|e| format!("Couldn't start local Hive Server: {e}"))?;
+            for _ in 0..40 {
+                if up() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !up() {
+                return Err("Local Hive Server didn't start on 127.0.0.1:8790.".into());
+            }
+        }
+        let id = hive_protocol::stable_id(crate::os::KIND);
+        let token = pair_at(SERVER, "", crate::os::KIND, &crate::os::host())?;
+        crate::save(SERVER, &token, &id)?;
+        Ok(hive_protocol::Conf { server: SERVER.into(), token, id })
+    }
+
     fn program() -> Result<std::path::PathBuf, String> {
         let name = if cfg!(windows) { "hive-server.exe" } else { "hive-server" };
         if let Some(p) =
@@ -515,7 +717,7 @@ mod local {
         {
             return Ok(p);
         }
-        crate::tailnet::fetch(
+        crate::p2p::fetch(
             if cfg!(windows) { "hive-server-windows.exe" } else { "hive-server-macos" },
             "hive-server",
         )
@@ -523,81 +725,193 @@ mod local {
     }
 }
 
-mod tailnet {
-    use std::io::{BufRead, BufReader};
+mod status {
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn now_ms() -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    }
+
+    fn exe_mtime() -> i64 {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn write(online: bool, server: &str, error: &str) {
+        let p = hive_protocol::conf_path("status");
+        let (tcc_ax, tcc_screen, tcc_fda, dev_mode) = (crate::os::tcc_status().0, crate::os::tcc_status().1, crate::os::full_disk_access(), crate::os::developer_mode());
+        let prev_mtime = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["app_mtime"].as_i64())
+            .unwrap_or(0);
+        let cur_mtime = exe_mtime();
+        let tcc_stale = cfg!(target_os = "macos")
+            && prev_mtime > 0
+            && cur_mtime != prev_mtime
+            && (!tcc_ax || !tcc_screen);
+        let payload = json!({
+            "online": online,
+            "server": server,
+            "error": error,
+            "tcc_ax": tcc_ax,
+            "tcc_screen": tcc_screen,
+            "tcc_fda": tcc_fda,
+            "dev_mode": dev_mode,
+            "tcc_stale": tcc_stale,
+            "app_mtime": cur_mtime,
+            "updated": now_ms(),
+        });
+        let _ = hive_protocol::write_private_atomic(&p, payload.to_string().as_bytes());
+    }
+
+    pub fn doctor_json() -> String {
+        let (tcc_ax, tcc_screen) = crate::os::tcc_status();
+        let cfg = hive_protocol::load("node");
+        let server = cfg.as_ref().map(|c| c.server.clone()).unwrap_or_default();
+        let online = crate::p2p::load()
+            .and_then(|c| {
+                ureq::get(&format!("{}/api/me", c.server))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .set("authorization", &format!("Bearer {}", c.token))
+                    .call()
+                    .ok()
+            })
+            .is_some();
+        let legacy_ts = server.contains(".ts.net");
+        let hint = if legacy_ts {
+            "Legacy Tailscale server URL detected in node.json. Switch to your server's iroh:// address or run locally."
+        } else if cfg!(target_os = "macos") && (!tcc_ax || !tcc_screen) {
+            "macOS Accessibility or Screen Recording permission is missing (after updates, remove Hive with '-' in Privacy & Security and re-add, or run tccutil reset)."
+        } else {
+            ""
+        };
+        json!({
+            "online": online,
+            "server": server,
+            "legacy_tailscale": legacy_ts,
+            "local_server_up": crate::local::up(),
+            "tcc_ax": tcc_ax,
+            "tcc_screen": tcc_screen,
+            "hint": hint,
+        })
+        .to_string()
+    }
+}
+
+mod p2p {
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     const DOOR: &str = "127.0.0.1:8791";
+    static DAEMON_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
+    static CLI_PROXY: OnceLock<Mutex<Option<(String, hive_protocol::p2p::ProxyHandle)>>> = OnceLock::new();
+    static DAEMON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    pub fn load() -> Option<hive_protocol::Conf> {
-        let mut c = hive_protocol::load("node")?;
-        if !crate::local::is(&c.server) {
-            c.server = format!("http://{DOOR}");
-        }
-        Some(c)
+    pub fn set_daemon_mode() {
+        DAEMON_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+
+    pub fn start_watchdog() {
+        std::thread::Builder::new().name("hive-p2p-watchdog".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some(c) = hive_protocol::load("node") {
+                if let Some(t) = hive_protocol::p2p::parse_ticket(&c.server) {
+                    if !door_open() { let _ = open(&t.endpoint_id); }
+                }
+            }
+        }).ok();
+    }
+
     pub fn dir() -> PathBuf {
         hive_protocol::conf_path("node").with_file_name("")
     }
 
-    pub fn open(server: &str, label: &str, login: &dyn Fn(&str)) -> Result<(String, String), String> {
-        let door = format!("http://{DOOR}");
-        if server != "auto"
-            && std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(300)).is_ok()
-        {
-            return Ok((door, server.into()));
+    pub fn door_open() -> bool {
+        std::net::TcpStream::connect_timeout(&DOOR.parse().unwrap(), Duration::from_millis(250)).is_ok()
+    }
+
+    #[cfg(not(test))]
+    pub fn is_remote_server() -> bool {
+        hive_protocol::load("node").is_some_and(|c| !crate::local::is(&c.server))
+    }
+
+    pub fn load() -> Option<hive_protocol::Conf> {
+        let mut c = hive_protocol::load("node")?;
+        if crate::local::is(&c.server) {
+            return Some(c);
         }
-        let exe = fetch(&hive_protocol::tailnet_asset(), "hive-tailnet")
-            .map_err(|e| format!("Couldn't download Tailscale: {e}"))?;
-        let name: String = format!("hive-{label}")
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let mut c = Command::new(&exe);
-        c.args(["dial", "--name", &name, "--to", server, "--listen", DOOR])
-            .arg("--state")
-            .arg(dir().join("tailscale"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
+        let Some(ticket) = hive_protocol::p2p::parse_ticket(&c.server) else {
+            return Some(c);
+        };
+        if door_open() {
+            c.server = format!("http://{DOOR}");
+            return Some(c);
         }
-        let mut child = c.spawn().map_err(|e| format!("Couldn't start Tailscale: {e}"))?;
-        let (tx, rx) = mpsc::channel::<serde_json::Value>();
-        let out = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
-            let _keep = child.stdin.take();
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str(&l) {
-                    tx.send(v).ok();
+        if DAEMON_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(door) = open(&ticket.endpoint_id) {
+                c.server = door;
+                return Some(c);
+            }
+        }
+        let slot = CLI_PROXY.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap();
+        if let Some((ref id, ref h)) = *guard {
+            if id == &ticket.endpoint_id {
+                c.server = format!("http://127.0.0.1:{}", h.port);
+                return Some(c);
+            }
+        }
+        let handle = hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), &ticket.endpoint_id, "127.0.0.1:0").ok()?;
+        let port = handle.port;
+        *guard = Some((ticket.endpoint_id, handle));
+        c.server = format!("http://127.0.0.1:{port}");
+        Some(c)
+    }
+
+    pub(crate) fn retry_bind<T, F: FnMut() -> Result<T, String>>(mut f: F, tries: usize, delay: Duration) -> Result<T, String> {
+        let mut last = String::new();
+        for i in 0..tries.max(1) {
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last = e;
+                    if i + 1 < tries { std::thread::sleep(delay); }
                 }
             }
-            child.wait().ok();
-        });
-        let mut found = server.to_string();
-        loop {
-            let v = rx
-                .recv_timeout(Duration::from_secs(600))
-                .map_err(|_| "Tailscale sign-in didn't finish.".to_string())?;
-            if let Some(u) = v["login"].as_str() {
-                login(u)
+        }
+        Err(last)
+    }
+
+    pub fn open(endpoint_id: &str) -> Result<String, String> {
+        let door = format!("http://{DOOR}");
+        let slot = DAEMON_PROXY.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap();
+        if let Some((ref id, _)) = *guard {
+            if id == endpoint_id && door_open() {
+                return Ok(door);
             }
-            if let Some(s) = v["server"].as_str() {
-                found = s.into()
+        }
+        *guard = None;
+        let daemon = DAEMON_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        if !daemon && door_open() {
+            return Ok(door);
+        }
+        // In daemon mode, ALWAYS take ownership of 127.0.0.1:8791 (retrying while a dying predecessor closes the socket).
+        match retry_bind(|| hive_protocol::p2p::start_proxy(Some(dir().join("p2p.key")), endpoint_id, DOOR), if daemon { 30 } else { 3 }, Duration::from_millis(100)) {
+            Ok(handle) => {
+                *guard = Some((endpoint_id.into(), handle));
+                Ok(door)
             }
-            if v["address"].is_string() {
-                return Ok((door, found));
-            }
-            if let Some(e) = v["error"].as_str() {
-                return Err(format!("Tailscale: {e}"));
-            }
+            Err(_) if door_open() => Ok(door),
+            Err(e) => Err(e),
         }
     }
 
@@ -628,7 +942,7 @@ mod tailnet {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg(any(target_os = "macos", windows))]
 mod ui {
     pub const MAX_ITEMS: usize = 200;
 
@@ -917,7 +1231,7 @@ mod phone_setup {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn should_self_install(app: &std::path::Path, home: &str) -> bool {
-    if !app.extension().is_some_and(|e| e == "app") || app == std::path::Path::new("/Applications/Hive.app") {
+    if app.extension().is_none_or(|e| e != "app") || app == std::path::Path::new("/Applications/Hive.app") {
         return false;
     }
     let s = app.to_string_lossy();
@@ -947,7 +1261,12 @@ mod daemon_guard {
         fn getppid() -> i32;
     }
 
-    pub struct Lock(#[allow(dead_code)] File);
+    pub struct Lock(File);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            let _ = &self.0;
+        }
+    }
 
     fn try_lock(file: &File) -> bool {
         unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
@@ -983,7 +1302,7 @@ mod daemon_guard {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).ok();
         }
-        let mut file = OpenOptions::new().read(true).write(true).create(true).open(path).ok()?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
         if !try_lock(&file) && !wait_for_lock(&file, Duration::from_millis(400)) {
             let me = std::process::id() as i32;
             let old = read_pid(&mut file).filter(|&p| p != me)?;
@@ -1066,5 +1385,21 @@ mod instance_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
         drop(lock);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn p2p_retry_bind_takes_over_after_previous_holder_closes() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = holder.local_addr().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(holder);
+        });
+        let bound = super::p2p::retry_bind(
+            || std::net::TcpListener::bind(addr).map_err(|e| e.to_string()),
+            20,
+            std::time::Duration::from_millis(25),
+        );
+        assert!(bound.is_ok(), "daemon P2P proxy bind must retry cleanly while predecessor releases port");
     }
 }
