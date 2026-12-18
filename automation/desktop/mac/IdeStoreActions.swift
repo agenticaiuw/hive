@@ -582,6 +582,14 @@ extension IdeStore {
     func tweakApp(_ slug: String) {
         Task { if let r = await api("POST", "/api/apps/\(slug)/tweak", body: [:]) as? [String: Any], let id = r["id"] as? Int { refreshState(); open(task: id) } }
     }
+    func scoutOssAddons() {
+        let prompt = "Scout broadly across GitHub and the open-source ecosystem for high-utility, permissively-licensed open-source tools that everyday people currently pay SaaS/desktop companies for or struggle to install — across ANY category (creative/media/design, documents/PDF, file conversion, utilities, productivity, developer, data, audio/video, etc.). Check existing Marketplace add-ons (`ui(action='search_addons')`) first to avoid duplicates, pick the highest-impact gaps, and package clean agent-discoverable Hive Add-ons with visual Workspaces via `ui(action='publish_app')`."
+        Task {
+            if let r = await api("POST", "/api/sessions", body: ["title": "Scout Open-Source Add-ons", "prompt": prompt, "provider": provider, "model": model, "effort": effort == "default" ? "" : effort, "node": "mac", "nodes": ["vm"]], timeout: 30) as? [String: Any], let id = r["id"] as? Int {
+                refreshState(); open(task: id)
+            }
+        }
+    }
     // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
     func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {

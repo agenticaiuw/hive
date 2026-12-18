@@ -369,19 +369,23 @@ struct AgentsPage: View {
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 30).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
-        .sheet(isPresented: $showPlanner) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Life Coach").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
-                    Spacer()
-                    Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill())
-                }.padding(.horizontal, 14).frame(height: 38)
-                Hair()
+        .overlay {
+            if showPlanner {
                 ZStack {
-                    TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading)
-                    if plannerLoading { Spinner() }
+                    Color.black.opacity(0.55).ignoresSafeArea().onTapGesture { showPlanner = false; s.refreshState() }
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Life Coach").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
+                            Spacer()
+                            Button("Done") { showPlanner = false; s.refreshState() }.buttonStyle(Pill()).keyboardShortcut(.escape, modifiers: [])
+                        }.padding(.horizontal, 14).frame(height: 38)
+                        Hair()
+                        ZStack { TaskDashboard(id: 0, version: s.lifeViewRev, loading: $plannerLoading); if plannerLoading { Spinner() } }
+                    }.frame(maxWidth: 1120, maxHeight: 740).background(Ink.bg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.strong))
+                        .shadow(color: .black.opacity(0.5), radius: 28, y: 12).padding(24)
                 }
-            }.frame(width: 1120, height: 740).background(Ink.bg)
+            }
         }
     }
 
@@ -722,34 +726,23 @@ struct AppsPage: View {
     @ObservedObject var s: IdeStore
     @State private var confirm: String? = nil
     @State private var query = ""
+    @State private var selected: AppItem? = nil
     private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
+    private func previewThumb(_ urlStr: String, w: CGFloat, h: CGFloat) -> some View {
+        AsyncImage(url: URL(string: urlStr)) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color(Ink.hover) }
+            .frame(width: w, height: h, alignment: .top).clipped().background(Ink.bg)
+            .clipShape(RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+    }
     private func row(_ a: AppItem, preview: Bool = false, @ViewBuilder actions: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                if preview, let url = URL(string: a.previewUrl), !a.previewUrl.isEmpty {
-                    AsyncImage(url: url) { img in img.resizable().aspectRatio(contentMode: .fill) } placeholder: { Color(Ink.hover) }
-                        .frame(width: 176, height: 99).clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
-                } else {
-                    Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(a.name).font(inter(14, .medium)).lineLimit(1)
-                    if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3) }
-                    if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
-                    if preview && !a.howToUse.isEmpty {
-                        DisclosureGroup("How to use") {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
-                                    Text("\(idx + 1). \(step)").font(inter(12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }.padding(.top, 4)
-                        }.font(inter(11.5, .medium)).foregroundStyle(Ink.faint)
-                    }
-                }
-                Spacer(minLength: 8)
-                actions()
-            }
+        HStack(alignment: .top, spacing: 12) {
+            if preview, !a.previewUrl.isEmpty { previewThumb(a.previewUrl, w: 176, h: 99) }
+            else { Image(systemName: a.kind == "interface" ? "slider.horizontal.3" : "square.grid.2x2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24, height: 24) }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(a.name).font(inter(14, .medium)).lineLimit(1)
+                if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) }
+                if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture { selected = a }.handCursor()
+            actions()
         }.padding(.horizontal, 14).padding(.vertical, 12)
     }
     var body: some View {
@@ -757,6 +750,7 @@ struct AppsPage: View {
             HStack(alignment: .firstTextBaseline) {
                 SectionLabel(text: "Installed").padding(.leading, -6)
                 Spacer()
+                Button("Scout Open-Source Tools") { s.scoutOssAddons() }.buttonStyle(Pill(primary: true)).help("Have an agent discover and package high-utility open-source tools as Hive Add-ons")
                 Button("Import add-on…") { s.importApp() }.buttonStyle(Pill())
             }
             Card {
@@ -774,7 +768,7 @@ struct AppsPage: View {
             HStack(alignment: .firstTextBaseline) {
                 SectionLabel(text: "Marketplace").padding(.leading, -6)
                 Spacer()
-                FilterField(prompt: "Search interfaces and add-ons…", text: $query)
+                FilterField(prompt: "Search open-source add-ons & interfaces…", text: $query)
             }.padding(.top, 14)
             Card {
                 let found = s.market ?? []
@@ -791,6 +785,36 @@ struct AppsPage: View {
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(query.isEmpty ? 0 : 250))
             if !Task.isCancelled { s.searchMarket(query) }
+        }
+        .sheet(item: $selected) { a in
+            let installed = s.apps.contains(where: { $0.slug == a.slug })
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(a.name).font(inter(18, .semibold))
+                            if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
+                        }
+                        Spacer()
+                        if installed { Button("Open") { selected = nil; s.openApp(a.slug) }.buttonStyle(Pill(primary: true)) }
+                        else { Button("Install") { s.installAddon(a.slug); selected = nil }.buttonStyle(Pill(primary: true)) }
+                        Button("Done") { selected = nil }.buttonStyle(Pill())
+                    }
+                    if !a.previewUrl.isEmpty {
+                        AsyncImage(url: URL(string: a.previewUrl)) { img in img.resizable().aspectRatio(contentMode: .fit) } placeholder: { Color(Ink.hover) }
+                            .frame(maxWidth: .infinity, maxHeight: 320).background(Ink.bg).clipShape(RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                    }
+                    if !a.description.isEmpty { Text(a.description).font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3) }
+                    if !a.howToUse.isEmpty {
+                        Text("How to use").font(inter(13, .semibold)).foregroundStyle(Ink.text).padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
+                                Text("\(idx + 1). \(step)").font(inter(13)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }.padding(22)
+            }.frame(width: 580, height: 500).background(Ink.bg).preferredColorScheme(.dark)
         }
     }
 }
@@ -968,6 +992,8 @@ struct DevicesPage: View {
                     }
                 }
             }
+            SectionLabel(text: "AI Accounts").padding(.leading, -6)
+            AccountsCard(s: s)
             if !s.nodes.isEmpty {
                 SectionLabel(text: "Connected devices").padding(.leading, -6)
                 Card {
@@ -982,55 +1008,37 @@ struct DevicesPage: View {
                     }
                 }
             }
-        }.onAppear { s.scanHarnesses(); s.loadChangelog(); Task { voice = await s.loadVoiceSettings() } }
+        }.onAppear { s.scanHarnesses(); s.loadChangelog(); s.refreshProviders(); Task { voice = await s.loadVoiceSettings() } }
     }
 }
 
-// The AI accounts signed in on your Hive Server (VM), plus local tool sharing.
-struct AccountsPage: View {
+struct AccountsCard: View {
     @ObservedObject var s: IdeStore
     var body: some View {
-        PageColumn {
-            SectionLabel(text: "On Hive Server").padding(.leading, -6)
-            Card {
-                ForEach(Array(s.providers.enumerated()), id: \.element.id) { i, p in
-                    if i > 0 { Hair() }
-                    VStack(alignment: .leading, spacing: 10) {
+        Card {
+            ForEach(Array(s.providers.enumerated()), id: \.element.id) { i, p in
+                if i > 0 { Hair() }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(p.label).font(inter(14, .medium))
+                            Text(p.detail).font(inter(12)).foregroundStyle(Ink.faint)
+                        }
+                        Spacer()
+                        if p.signedIn {
+                            if p.isDefault { Tag(text: "Default", color: Ink.honey, fill: Ink.honeyBg) }
+                            else { Button("Set default") { s.setDefaultProvider(p.id) }.buttonStyle(Pill()); Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg) }
+                        } else if p.installed && p.detail != "Checking…" { Button(p.pending ? "Retry" : "Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill()) }
+                    }
+                    if p.pending {
                         HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(p.label).font(inter(14, .medium))
-                                Text(p.detail).font(inter(12)).foregroundStyle(Ink.faint)
-                            }
-                            Spacer()
-                            if p.signedIn {
-                                if p.isDefault { Tag(text: "Default", color: Ink.honey, fill: Ink.honeyBg) }
-                                else {
-                                    Button("Set default") { s.setDefaultProvider(p.id) }.buttonStyle(Pill())
-                                    Tag(text: "Signed in", color: Ink.good, fill: Ink.goodBg)
-                                }
-                            } else if p.installed && p.detail != "Checking…" {
-                                Button(p.pending ? "Retry" : "Sign in") { s.loginProvider(p.id) }.buttonStyle(Pill())
-                            }
+                            if let u = URL(string: p.loginUrl), !p.loginUrl.isEmpty { Button("Open sign-in page") { NSWorkspace.shared.open(u) }.buttonStyle(Pill()) }
+                            if !p.loginCode.isEmpty { Text("Code: \(p.loginCode)").font(mono(13)).foregroundStyle(Ink.honey).textSelection(.enabled) }
                         }
-                        if p.pending {
-                            HStack(spacing: 10) {
-                                if let u = URL(string: p.loginUrl), !p.loginUrl.isEmpty {
-                                    Button("Open sign-in page") { NSWorkspace.shared.open(u) }.buttonStyle(Pill())
-                                }
-                                if !p.loginCode.isEmpty {
-                                    Text("Code: \(p.loginCode)").font(mono(13)).foregroundStyle(Ink.honey).textSelection(.enabled)
-                                }
-                            }
-                            if p.needsCode {
-                                HStack(spacing: 8) {
-                                    Field(prompt: "Paste sign-in code or callback URL…", text: Binding(get: { s.authCodes[p.id] ?? "" }, set: { s.authCodes[p.id] = $0 })) { s.submitAccountCode(p.id) }
-                                    Button("Submit") { s.submitAccountCode(p.id) }.buttonStyle(Pill(primary: true))
-                                }
-                            }
-                        }
-                        if !p.loginError.isEmpty { Text(p.loginError).font(inter(12)).foregroundStyle(Ink.alert) }
-                    }.padding(.horizontal, 14).padding(.vertical, 12)
-                }
+                        if p.needsCode { HStack(spacing: 8) { Field(prompt: "Paste sign-in code or callback URL…", text: Binding(get: { s.authCodes[p.id] ?? "" }, set: { s.authCodes[p.id] = $0 })) { s.submitAccountCode(p.id) }; Button("Submit") { s.submitAccountCode(p.id) }.buttonStyle(Pill(primary: true)) } }
+                    }
+                    if !p.loginError.isEmpty { Text(p.loginError).font(inter(12)).foregroundStyle(Ink.alert) }
+                }.padding(.horizontal, 14).padding(.vertical, 12)
             }
         }
     }

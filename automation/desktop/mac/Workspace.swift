@@ -103,94 +103,76 @@ struct Workspace: View {
 // never enters the page: stored media and Hive's font load through `hive-view:`, which this app answers itself, and the
 // page's controls talk back through the "hive" message handler. No other network, no navigation, nothing stored.
 private final class CachedSchemePayload: NSObject {
-    let statusCode: Int
-    let headers: [String: String]
-    let data: Data
-    init(statusCode: Int, headers: [String: String], data: Data) {
-        self.statusCode = statusCode; self.headers = headers; self.data = data
-    }
+    let statusCode: Int; let headers: [String: String]; let data: Data
+    init(statusCode: Int, headers: [String: String], data: Data) { self.statusCode = statusCode; self.headers = headers; self.data = data }
 }
 
 struct TaskDashboard: NSViewRepresentable {
-    let id: Int
-    let version: Int64
-    @Binding var loading: Bool
+    let id: Int; let version: Int64; @Binding var loading: Bool
     static let base = URL(string: "hive-view://task/")!
-    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src hive-view: http://127.0.0.1:* http://localhost:*; img-src data: blob: hive-view:; media-src blob: hive-view:; font-src data: hive-view:; form-action 'none'\">"
-    private static let mediaCache: NSCache<NSString, CachedSchemePayload> = {
-        let c = NSCache<NSString, CachedSchemePayload>()
-        c.totalCostLimit = 64 * 1024 * 1024
-        return c
-    }()
-    private static let htmlCache: NSCache<NSString, NSData> = {
-        let c = NSCache<NSString, NSData>()
-        c.totalCostLimit = 24 * 1024 * 1024
-        return c
-    }()
+    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    private static let mediaCache: NSCache<NSString, CachedSchemePayload> = { let c = NSCache<NSString, CachedSchemePayload>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
+    private static let htmlCache: NSCache<NSString, NSData> = { let c = NSCache<NSString, NSData>(); c.totalCostLimit = 24 * 1024 * 1024; return c }()
     private static let mediaSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 30
+        let cfg = URLSessionConfiguration.ephemeral; cfg.httpMaximumConnectionsPerHost = 8; cfg.timeoutIntervalForRequest = 30
         return URLSession(configuration: cfg)
     }()
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = []
+        if #available(macOS 12.3, *) { config.preferences.isElementFullscreenEnabled = true }
         config.setURLSchemeHandler(context.coordinator, forURLScheme: "hive-view")
         config.userContentController.add(context.coordinator, name: "hive")
-        let view = WKWebView(frame: .zero, configuration: config); view.navigationDelegate = context.coordinator
+        let view = WKWebView(frame: .zero, configuration: config); view.navigationDelegate = context.coordinator; view.uiDelegate = context.coordinator
         view.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { view.underPageBackgroundColor = NSColor(Ink.bg) }
-        view.alphaValue = 0
-        view.wantsLayer = true; view.layer?.cornerRadius = 16; view.layer?.masksToBounds = true
+        view.alphaValue = 0; view.wantsLayer = true; view.layer?.cornerRadius = 16; view.layer?.masksToBounds = true
         return view
     }
     func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.show(id, version, in: view) }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
         private var shown = "", html = Data(), task = 0, loadedTask = Int.min
-        private var navigation: WKNavigation?
-        private var revealTask: Task<Void, Never>?
-        private var fetching = Set<ObjectIdentifier>()
+        private var navigation: WKNavigation?, revealTask: Task<Void, Never>?, fetching = Set<ObjectIdentifier>()
+        private var downloads: [WKDownload: URL] = [:]
         private let loading: Binding<Bool>
         init(loading: Binding<Bool>) { self.loading = loading }
+        private static func isLocalHost(_ host: String?) -> Bool { ["127.0.0.1", "localhost", "::1", "[::1]"].contains((host ?? "").lowercased()) }
+        private static func uniqueDownloadURL(suggested: String) -> URL {
+            let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let raw = (suggested as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = (raw.isEmpty || raw == "." || raw == "..") ? "download" : raw
+            let stem = (base as NSString).deletingPathExtension, ext = (base as NSString).pathExtension
+            var dest = dir.appendingPathComponent(base), n = 1
+            while FileManager.default.fileExists(atPath: dest.path) { dest = dir.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"); n += 1 }
+            return dest
+        }
         private func reveal(_ webView: WKWebView) {
-            revealTask?.cancel(); revealTask = nil
-            loading.wrappedValue = false
+            revealTask?.cancel(); revealTask = nil; loading.wrappedValue = false
             guard webView.alphaValue < 0.99 else { return }
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.10
-                webView.animator().alphaValue = 1
-            }
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.10; webView.animator().alphaValue = 1 }
         }
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
             let path = id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
-            let cacheKey = path as NSString
-            let isFirst = html.isEmpty || id != loadedTask
-            // SWR instant paint: if this Workspace/Studio was seen before, show cached HTML in <15ms while revalidating.
+            let cacheKey = path as NSString, isFirst = html.isEmpty || id != loadedTask
             if isFirst, let cached = TaskDashboard.htmlCache.object(forKey: cacheKey) as Data? {
-                html = cached; loadedTask = id
-                view.alphaValue = 1; loading.wrappedValue = false
+                html = cached; loadedTask = id; view.alphaValue = 1; loading.wrappedValue = false
                 navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: cached, as: UTF8.self), baseURL: TaskDashboard.base)
-            } else if isFirst {
-                loading.wrappedValue = true
-            }
+            } else if isFirst { loading.wrappedValue = true }
             Task {
                 let result = await IdeStore.shared.apiData("GET", path)
                 guard key == shown else { return }
                 guard let data = result else { reveal(view); return }
                 TaskDashboard.htmlCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
                 guard data != html || id != loadedTask else { reveal(view); return }
-                let shouldBlank = html.isEmpty
-                html = data; loadedTask = id
+                let shouldBlank = html.isEmpty; html = data; loadedTask = id
                 if shouldBlank { view.alphaValue = 0; loading.wrappedValue = true }
                 navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: TaskDashboard.base)
                 revealTask?.cancel()
-                revealTask = Task {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    if !Task.isCancelled { reveal(view) }
-                }
+                revealTask = Task { try? await Task.sleep(for: .milliseconds(300)); if !Task.isCancelled { reveal(view) } }
             }
         }
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -198,7 +180,6 @@ struct TaskDashboard: NSViewRepresentable {
             let src = (m["sourceTask"] as? NSNumber)?.intValue ?? 0
             IdeStore.shared.viewMessage(src > 0 ? src : task, type, m["body"] as? [String: Any] ?? [:])
         }
-        // Only Hive's stored files, embedded task views, and font, fetched here with Hive's token; immutable media caches in RAM while range requests stream straight through.
         func webView(_ webView: WKWebView, start schemeTask: WKURLSchemeTask) {
             guard let url = schemeTask.request.url,
                   (url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view"))),
@@ -216,7 +197,7 @@ struct TaskDashboard: NSViewRepresentable {
             let key = ObjectIdentifier(schemeTask); fetching.insert(key)
             Task {
                 let got = try? await TaskDashboard.mediaSession.data(for: request)
-                guard fetching.remove(key) != nil else { return }   // the page stopped waiting; answering now would throw
+                guard fetching.remove(key) != nil else { return }
                 guard let (data, response) = got, let http = response as? HTTPURLResponse else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
                 let hdrs = http.allHeaderFields as? [String: String] ?? [:]
                 if cacheable && http.statusCode == 200 && data.count <= 16 * 1024 * 1024 {
@@ -227,22 +208,60 @@ struct TaskDashboard: NSViewRepresentable {
             }
         }
         func webView(_ webView: WKWebView, stop schemeTask: WKURLSchemeTask) { fetching.remove(ObjectIdentifier(schemeTask)) }
-        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            if navigation === self.navigation { reveal(webView) }
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { if navigation === self.navigation { reveal(webView) } }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if navigation === self.navigation { reveal(webView) } }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if navigation === self.navigation { reveal(webView) } }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { if navigation === self.navigation { reveal(webView) } }
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let u = action.request.url, ["http", "https"].contains((u.scheme ?? "").lowercased()) { NSWorkspace.shared.open(u) }; return nil
         }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if navigation === self.navigation { reveal(webView) }
+        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+            let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = parameters.allowsDirectories; p.allowsMultipleSelection = parameters.allowsMultipleSelection
+            let done: (NSApplication.ModalResponse) -> Void = { completionHandler($0 == .OK ? p.urls : nil) }
+            if let w = webView.window { p.beginSheetModal(for: w, completionHandler: done) } else { p.begin(completionHandler: done) }
         }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if navigation === self.navigation { reveal(webView) }
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            let a = NSAlert(); a.messageText = message; a.addButton(withTitle: "OK")
+            if let w = webView.window { a.beginSheetModal(for: w) { _ in completionHandler() } } else { a.runModal(); completionHandler() }
         }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            if navigation === self.navigation { reveal(webView) }
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            let a = NSAlert(); a.messageText = message; a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
+            if let w = webView.window { a.beginSheetModal(for: w) { completionHandler($0 == .alertFirstButtonReturn) } } else { completionHandler(a.runModal() == .alertFirstButtonReturn) }
+        }
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+            let a = NSAlert(); a.messageText = prompt; a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel")
+            let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.stringValue = defaultText ?? ""; a.accessoryView = f; a.window.initialFirstResponder = f
+            if let w = webView.window { a.beginSheetModal(for: w) { completionHandler($0 == .alertFirstButtonReturn ? f.stringValue : nil) } } else { completionHandler(a.runModal() == .alertFirstButtonReturn ? f.stringValue : nil) }
+        }
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+            decisionHandler(origin.protocol.lowercased() == TaskDashboard.base.scheme || Self.isLocalHost(origin.host) ? .grant : .deny)
         }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url else { return .cancel }
-            if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
-            return url.scheme == "about" || (url.scheme == TaskDashboard.base.scheme && (url.path == "/" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view")))) ? .allow : .cancel
+            let sc = (url.scheme ?? "").lowercased(), localHttp = sc == "http" && Self.isLocalHost(url.host)
+            if action.shouldPerformDownload { return (localHttp || sc == "blob" || sc == "data" || sc == TaskDashboard.base.scheme) ? .download : .cancel }
+            if sc == "blob" || sc == "data" || sc == "about" { return .allow }
+            if action.navigationType == .linkActivated, ["http", "https"].contains(sc) {
+                if action.targetFrame == nil || action.targetFrame?.isMainFrame == true || !localHttp { NSWorkspace.shared.open(url); return .cancel }
+                return .allow
+            }
+            if localHttp && action.targetFrame?.isMainFrame == false { return .allow }
+            return (sc == TaskDashboard.base.scheme && (url.path == "/" || (url.path.hasPrefix("/api/tasks/") && url.path.hasSuffix("/view")))) ? .allow : .cancel
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+            let disp = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+            return (!response.canShowMIMEType || disp.contains("attachment")) ? .download : .allow
+        }
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+            let dest = Self.uniqueDownloadURL(suggested: suggestedFilename); downloads[download] = dest; completionHandler(dest)
+        }
+        func downloadDidFinish(_ download: WKDownload) {
+            if let u = downloads.removeValue(forKey: download) { IdeStore.shared.statusNote = "Saved \(u.lastPathComponent) to Downloads" }
+        }
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            downloads.removeValue(forKey: download); IdeStore.shared.statusNote = "Download failed: \(error.localizedDescription)"
         }
     }
 }
@@ -417,20 +436,14 @@ struct ObjectiveDashboardView: View {
     @State private var showSpinner = false
     @ObservedObject var s: IdeStore
     private var latestActivityLine: String {
-        for e in s.log.reversed() where ["agent", "done", "needs you"].contains(e.who) {
-            let txt = IdeStore.summary(e.text)
-            if !txt.isEmpty { return txt }
-        }
-        for cand in [t.lastLog, t.outcome, t.progress] {
-            let txt = IdeStore.summary(cand)
-            if !txt.isEmpty { return txt }
-        }
+        for e in s.log.reversed() where ["agent", "done", "needs you"].contains(e.who) { let t = IdeStore.summary(e.text); if !t.isEmpty { return t } }
+        for c in [t.lastLog, t.outcome, t.progress] { let t = IdeStore.summary(c); if !t.isEmpty { return t } }
         return ""
     }
     var body: some View {
         let proof = t.proofStrip
-        let latest = latestActivityLine
         let needsChoice = t.status == "needs" && !t.effectiveNeedsIsError
+        let latest = needsChoice ? "" : latestActivityLine
         let showLiveView = t.hasView || needsChoice
         let needsBit: Int64 = needsChoice ? 1 : 0
         let viewKey: Int64 = (t.viewRev > 0 ? t.viewRev : 1) * 2 + needsBit
@@ -455,18 +468,15 @@ struct ObjectiveDashboardView: View {
                     Button("Open Tasks ›") { s.sessionTab = .tasks }.buttonStyle(Pill()).padding(.top, 4)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
             }
-            if !latest.isEmpty || !proof.line.isEmpty {
+            if !latest.isEmpty || !proof.line.isEmpty || needsChoice {
                 Hair()
                 HStack(spacing: 10) {
-                    if !latest.isEmpty {
-                        Button { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } } label: {
-                            HStack(spacing: 7) {
-                                Circle().fill(dotColor).frame(width: 6, height: 6)
-                                Text(latest).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail)
-                                Text("Activity ›").font(inter(11.5, .medium)).foregroundStyle(Ink.faint).fixedSize()
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(HandPlain()).handCursor().help("Open full Activity log")
-                    }
+                    Button { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } } label: {
+                        HStack(spacing: 7) {
+                            if !latest.isEmpty { Circle().fill(dotColor).frame(width: 6, height: 6); Text(latest).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail) }
+                            Text("Activity ›").font(inter(11.5, .medium)).foregroundStyle(Ink.faint).fixedSize()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().help("Open full Activity log")
                     Spacer(minLength: 8)
                     if !proof.line.isEmpty {
                         Text(proof.line).font(inter(11.5).monospacedDigit())
@@ -536,47 +546,30 @@ struct SessionTasksView: View {
 }
 final class QuoteAttachmentCell: NSTextAttachmentCell {
     let preview: String
-    private static let tagFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    private static let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-    private static let tagColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 1)
-    private static let bodyColor = NSColor(srgbRed: 0.86, green: 0.83, blue: 0.77, alpha: 0.92)
-    private static let fillColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.16)
-    private static let strokeColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.42)
-
+    private static let tagFont = NSFont.systemFont(ofSize: 12, weight: .semibold), bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let tagColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 1), bodyColor = NSColor(srgbRed: 0.86, green: 0.83, blue: 0.77, alpha: 0.92)
+    private static let fillColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.16), strokeColor = NSColor(srgbRed: 0.94, green: 0.71, blue: 0.23, alpha: 0.42)
     init(quotedText: String) {
         let oneLine = quotedText.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-        self.preview = oneLine.count > 26 ? String(oneLine.prefix(25)) + "…" : oneLine
-        super.init(textCell: "")
+        self.preview = oneLine.count > 26 ? String(oneLine.prefix(25)) + "…" : oneLine; super.init(textCell: "")
     }
     required init(coder: NSCoder) { self.preview = ""; super.init(coder: coder) }
-
     private var label: NSAttributedString {
         let s = NSMutableAttributedString(string: "@Quote", attributes: [.font: Self.tagFont, .foregroundColor: Self.tagColor])
         if !preview.isEmpty { s.append(NSAttributedString(string: " · \(preview)", attributes: [.font: Self.bodyFont, .foregroundColor: Self.bodyColor])) }
         return s
     }
-    override func cellSize() -> NSSize {
-        let sz = label.size()
-        return NSSize(width: min(240, ceil(sz.width) + 16), height: 20)
-    }
+    override func cellSize() -> NSSize { NSSize(width: min(240, ceil(label.size().width) + 16), height: 20) }
     override func cellBaselineOffset() -> NSPoint { NSPoint(x: 0, y: -4.5) }
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
-        let box = cellFrame.insetBy(dx: 1, dy: 0.5)
-        let path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
-        Self.fillColor.setFill(); path.fill()
-        Self.strokeColor.setStroke(); path.lineWidth = 1; path.stroke()
-        let textRect = box.insetBy(dx: 7, dy: 2.5)
-        label.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let box = cellFrame.insetBy(dx: 1, dy: 0.5), path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
+        Self.fillColor.setFill(); path.fill(); Self.strokeColor.setStroke(); path.lineWidth = 1; path.stroke()
+        label.draw(with: box.insetBy(dx: 7, dy: 2.5), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 }
-
 final class QuoteAttachment: NSTextAttachment {
     let quotedText: String
-    init(quotedText: String) {
-        self.quotedText = quotedText
-        super.init(data: nil, ofType: nil)
-        attachmentCell = QuoteAttachmentCell(quotedText: quotedText)
-    }
+    init(quotedText: String) { self.quotedText = quotedText; super.init(data: nil, ofType: nil); attachmentCell = QuoteAttachmentCell(quotedText: quotedText) }
     required init?(coder: NSCoder) { self.quotedText = ""; super.init(coder: coder) }
 }
 
@@ -669,54 +662,26 @@ final class ChatTextView: NSTextView {
     @discardableResult
     func attachFromPasteboard(_ board: NSPasteboard, forPaste: Bool) -> Bool {
         do {
-            if ChatAttachments.receivePromises(board, attach: { [weak self] in self?.attach($0) }, failed: { [weak self] in self?.attachmentError() }) {
-                return true
-            }
+            if ChatAttachments.receivePromises(board, attach: { [weak self] in self?.attach($0) }, failed: { [weak self] in self?.attachmentError() }) { return true }
             if let urls = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.filter({ !$0.hasDirectoryPath }), !urls.isEmpty {
-                for url in urls { attach(try ChatAttachments.copy(url)) }
-                return true
+                for url in urls { attach(try ChatAttachments.copy(url)) }; return true
             }
             guard Self.shouldAttachImage(from: board, forPaste: forPaste) else { return false }
-            if let png = board.data(forType: .png), !png.isEmpty {
-                attach(try ChatAttachments.save(png, extension: "png"))
-                return true
-            }
-            if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty {
-                attach(try ChatAttachments.save(jpg, extension: "jpg"))
-                return true
-            }
-            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
-               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                attach(try ChatAttachments.save(png, extension: "png"))
-                return true
+            if let png = board.data(forType: .png), !png.isEmpty { attach(try ChatAttachments.save(png, extension: "png")); return true }
+            if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty { attach(try ChatAttachments.save(jpg, extension: "jpg")); return true }
+            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                attach(try ChatAttachments.save(png, extension: "png")); return true
             }
         } catch { attachmentError(); return true }
         return false
     }
-    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(paste(_:)) && accepts(.general) { return true }
-        return super.validateUserInterfaceItem(item)
-    }
-    override func paste(_ sender: Any?) {
-        if attachFromPasteboard(.general, forPaste: true) { return }
-        pasteAsPlainText(sender)
-    }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
-    }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender)
-    }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
-    }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender)
-    }
-    override func becomeFirstResponder() -> Bool {
-        ReplyTextView.active?.clearSelection()
-        return super.becomeFirstResponder()
-    }
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool { item.action == #selector(paste(_:)) && accepts(.general) ? true : super.validateUserInterfaceItem(item) }
+    override func paste(_ sender: Any?) { if !attachFromPasteboard(.general, forPaste: true) { pasteAsPlainText(sender) } }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender) }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender) }
+    override func becomeFirstResponder() -> Bool { ReplyTextView.active?.clearSelection(); return super.becomeFirstResponder() }
     @discardableResult
     func triggerSubmit() -> Bool {
         let live = encodedText

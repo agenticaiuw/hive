@@ -246,7 +246,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 <main inert>
   <header class="top">
     <button id="home" aria-label="Hive Home"><img src="icon.png" alt=""></button>
-    <nav id="nav"><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="devices">Devices</button></nav>
+    <nav id="nav"><button class="tab" data-view="agents">Agents<span id="count" class="count" hidden></span></button><button class="tab" data-view="rules">Rules</button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="apps">Add-ons</button><button class="tab" data-view="devices">Settings</button></nav>
     <div id="objective" hidden><button class="tab" data-view="agents">← Agents</button><h1 id="title"></h1><span id="status" class="pill"></span><span id="harness" class="pill"></span></div>
     <nav class="end" id="actions">
       <button id="pause-btn" class="btn" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
@@ -258,12 +258,9 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
       </div>
       <button id="review-btn" class="btn primary" hidden style="min-width:136px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
       <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks">Tasks<b id="tasks-cnt" hidden></b></button><button class="tab" data-pane="chat">Activity</button></div>
-      <details id="more"><summary class="tab" aria-label="More">⋯</summary><div>
+      <details id="more" hidden><summary class="tab" aria-label="More">⋯</summary><div>
         <button id="drop" class="tab" hidden>Drop</button>
         <button id="open-folder" class="tab" hidden>Open Folder</button>
-        <button id="history" class="tab" onclick="go('chat',0,'chat')">Activity</button>
-        <button class="tab" data-view="apps">Apps</button>
-        <button class="tab" data-view="accounts">Accounts</button>
       </div></details>
       <button class="tab" id="search" aria-label="Search" title="Search"><svg viewBox="0 0 16 16"><circle cx="6.7" cy="6.7" r="5"/><path d="m10.5 10.5 4 4"/></svg><kbd>⌘K</kbd></button>
     </nav>
@@ -271,7 +268,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   <div id="bar" aria-live="polite"></div>
   <div id="stage"><div id="main-col"><button id="sub-rail-reopen" type="button" class="btn" onclick="toggleSubRail(true)" hidden></button>
   <div id="scroll">
-    <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts" title="Task workspace"></iframe></div>
+    <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="microphone; camera; clipboard-read; clipboard-write; fullscreen" allowfullscreen title="Task workspace"></iframe></div>
     <div class="col" id="view"></div>
   </div>
   <form id="ask">
@@ -434,13 +431,13 @@ function renderTop() {
   if (tc) { tc.hidden = !sCount; tc.textContent = sCount; }
   $('#title').textContent = sessionTitle(t) || `Objective #${chat}`;
   $('#harness').textContent = t ? harness(t) : '';
-  $('#history').hidden = !!chat;
   const folder = t && state.projects?.find(x => x.slug === t.project)?.path;
   $('#open-folder').hidden = !folder;
   $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('chat', 0, 'new'); };
   const nt = needsText(t), isErr = isNeedsError(t), curP = (t?.provider || t?.agent_kind || '').replace('agy', 'antigravity').replace('claude-agent', 'claude'), alts = accountList.filter(a => a.signed_in && a.id !== curP);
   $('#status').textContent = t ? (t.status === 'needs' ? (isErr ? 'Needs attention' : 'Choose') : STATUS[t.status] || '') : ''; $('#status').className = `pill ${t?.status || ''}${isErr ? ' err' : ''}`;
   $('#drop').hidden = !t || !['needs','working',...PENDING].includes(t.status);
+  $('#more').hidden = $('#drop').hidden && $('#open-folder').hidden;
   const hideInWs = p === 'dashboard' && !!t?.has_view && !isErr;
   $('#need').hidden = hideInWs || !nt || !(t?.status === 'needs' || (t?.status === 'queued' && t?.why)); $('#need').classList.toggle('err', isErr); if (!$('#need').hidden) $('#need').innerHTML = clarifyNeedsHtml(t, nt, esc, alts, p !== 'dashboard');
   $('#ask').hidden = view !== 'chat'; $('#choices').hidden = !(isHome || chat); $('#s-folder').hidden = $('#audit-btn').hidden = !!chat; $('#view').hidden = false;
@@ -690,7 +687,8 @@ function renderDevices() {
   const lp = state.life_planner || {}, lpMode = lp.mode || 'propose', lpApplied = (lp.plan?.items || []).filter(i => i.status === 'applied' && i.external_id);
   const lpSub = lp.last_error ? `<small style="color:var(--alert)">${esc(lp.last_error)}</small>` : lp.last_run_at > 0 ? `<small>Last plan ${ago(now, lp.last_run_at)}</small>` : '';
   const planner = `<div class="label">Life Coach</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/></svg><span>Apple Calendar &amp; Reminders${lpSub}</span><div class="voice-ctl"><button type="button" class="rules-pill${lpMode === 'off' ? ' on' : ''}" onclick="setPlannerMode('off')">Off</button><button type="button" class="rules-pill${lpMode === 'propose' ? ' on' : ''}" onclick="setPlannerMode('propose')">Propose</button><button type="button" class="rules-pill${lpMode === 'auto' ? ' on' : ''}" onclick="setPlannerMode('auto')">Auto-sync</button><button type="button" class="btn" onclick="openLifePlanner()">Open Coach ›</button>${lpApplied.length ? '<button type="button" class="btn" onclick="undoPlan()">Undo</button>' : ''}</div></div></div>`;
-  const html = pair + voice + planner + harnesses + ext + srv + log + devs;
+  const accts = accountList.length ? '<div class="label">AI Accounts</div><div class="rules-grid">' + accountList.map(a => { const l = a.login, pending = l?.state === 'pending', btn = (act, lbl) => `<button class="btn" onclick="accounts('${act}','${a.id}')">${lbl}</button>`; const signIn = pending ? (l.url?.startsWith('https://') ? `<a class="btn" target="_blank" rel="noopener" href="${esc(l.url)}">Open sign-in</a>` : 'Signing in…') + esc(l.code) + (l.needs_code ? btn('code', 'Enter code') : '') : btn('login', 'Sign in'); return `<div class="rule-card"><b>${esc(a.label)}</b><p>${esc(l?.error || a.detail)}</p><div class="acts">${a.default ? '<i class="pill working">Default</i>' : ''}${!a.installed ? 'Not installed' : !a.signed_in ? signIn : !a.default ? btn('default', 'Set default') : ''}</div></div>`; }).join('') + '</div>' : '';
+  const html = accts + pair + voice + planner + harnesses + ext + srv + log + devs;
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
 }
 async function loadVoiceStatus() {
@@ -1038,10 +1036,16 @@ function renderApps() {
   const card = a => `<div class="rule-card"><div class="rule-card-top"><b>${esc(a.title || a.slug)}</b><button class="x" onclick="delApp(this,'${a.slug}')" aria-label="Delete ${esc(a.title || a.slug)}">✕</button></div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
     + `<div class="acts"><a class="btn" href="/app/${a.slug}" target="_blank" rel="noopener">Open</a>${a.tweakable ? `<button class="btn" onclick="tweakApp(this,'${a.slug}')">Tweak with Agent</button>` : ''}<button class="btn" onclick="copyLink(this,'${a.slug}')" aria-live="polite">Copy share link</button><a class="btn" href="/api/apps/${a.slug}/export" download="${a.slug}.hive-addon.json">Share / Export</a></div></div>`;
   if (market === undefined) findMarket('');
-  paint(`<div class="label">${apps.length ? 'Installed' : 'Nothing installed yet'}<button class="btn end" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
+  paint(`<div class="label">${apps.length ? 'Installed' : 'Nothing installed yet'}<button class="btn primary end" onclick="scoutOssAddons()">Scout Open-Source Tools</button><button class="btn" onclick="this.nextElementSibling.click()">Import .hive-addon.json</button><input type="file" accept=".json,application/json" hidden onchange="importApp(this)"></div>`
     + (apps.length ? `<div class="rules-grid">${apps.map(card).join('')}</div>` : '')
-    + `<div class="label">Marketplace<label class="rules-find end"><input id="market-find" type="search" value="${esc(marketQuery)}" placeholder="Search interfaces and add-ons…" aria-label="Search the Marketplace" oninput="findMarket(this.value)"></label></div>`
+    + `<div class="label">Marketplace<label class="rules-find end"><input id="market-find" type="search" value="${esc(marketQuery)}" placeholder="Search open-source add-ons &amp; interfaces…" aria-label="Search the Marketplace" oninput="findMarket(this.value)"></label></div>`
     + `<div id="market" class="rules-grid">${marketHtml()}</div>`);
+}
+async function scoutOssAddons() {
+  try {
+    const r = await api('/api/sessions', { title: 'Scout Open-Source Add-ons', prompt: "Scout broadly across GitHub and the open-source ecosystem for high-utility, permissively-licensed open-source tools that everyday people currently pay SaaS/desktop companies for or struggle to install — across ANY category. Check existing Marketplace add-ons (`ui(action='search_addons')`) first, pick the highest-impact gaps, and package clean agent-discoverable Hive Add-ons with visual Workspaces via `ui(action='publish_app')`.", node: 'web', nodes: ['vm'] });
+    await tick(); if (r?.id) go('chat', r.id);
+  } catch (e) { note(e.message); }
 }
 // The community Marketplace: best match and most votes first; one click installs for every device on this Hive.
 let market, marketQuery = '', marketTimer = 0;
@@ -1049,8 +1053,15 @@ const engines = a => { const tags = [a.kind === 'interface' ? 'Interface' : '', 
 function marketHtml() {
   if (!market) return '<p class="sub-note">Looking…</p>';
   const have = new Set((state.apps || []).map(a => a.slug));
-  return market.map(a => `<div class="rule-card">${a.preview_url ? `<img src="${esc(a.preview_url)}" alt="${esc(a.title || a.slug)}" loading="lazy" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px;border:1px solid var(--line);margin-bottom:8px">` : ''}<div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<details style="margin:6px 0;font-size:12px;color:var(--muted)"><summary style="cursor:pointer;color:var(--faint)">How to use</summary><div style="margin-top:4px">${a.how_to_use.map((s,i)=>`<div>${i+1}. ${esc(s)}</div>`).join('')}</div></details>` : ''}`
+  return market.map(a => `<div class="rule-card" style="cursor:pointer" onclick="if(!event.target.closest('button,a'))openAddonDetail('${esc(a.slug)}')">${a.preview_url ? `<img src="${esc(a.preview_url)}" alt="${esc(a.title || a.slug)}" loading="lazy" style="width:100%;aspect-ratio:16/9;object-fit:cover;object-position:top;border-radius:10px;border:1px solid var(--line);margin-bottom:8px;background:var(--bg)">` : ''}<div class="rule-card-top"><b>${esc(a.title || a.slug)}</b>${a.votes ? `<small>▲ ${a.votes}</small>` : ''}</div>${a.description ? `<p>${esc(a.description)}</p>` : ''}${engines(a)}`
     + `<div class="acts">${have.has(a.slug) ? '<i class="pill done">Installed</i>' : `<button class="btn" data-slug="${esc(a.slug)}" onclick="installAddon(this)">Install</button>`}${a.author ? `<small>by ${esc(a.author)}</small>` : ''}</div></div>`).join('') || '<p class="sub-note">Nothing matches yet.</p>';
+}
+function openAddonDetail(slug) {
+  const a = (market || []).find(x => x.slug === slug) || (state.apps || []).find(x => x.slug === slug); if (!a) return;
+  const have = (state.apps || []).some(x => x.slug === slug);
+  const d = document.createElement('dialog'); d.style.cssText = 'max-width:600px;width:92vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:20px';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px"><strong style="font-size:17px;flex:1">${esc(a.title || a.slug)}</strong>${have ? `<a class="btn primary" href="/app/${esc(a.slug)}" target="_blank">Open</a>` : `<button class="btn primary" data-slug="${esc(a.slug)}" onclick="installAddon(this);this.closest('dialog').close()">Install</button>`}<button class="btn" onclick="this.closest('dialog').close()">Done</button></div>${a.preview_url ? `<img src="${esc(a.preview_url)}" style="width:100%;border-radius:10px;border:1px solid var(--line);margin-bottom:12px;background:var(--bg)">` : ''}${a.description ? `<p style="color:var(--muted);line-height:1.5;margin:0 0 12px">${esc(a.description)}</p>` : ''}${engines(a)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<div style="margin-top:12px"><strong style="font-size:13px">How to use</strong><ol style="margin:6px 0 0;padding-left:18px;color:var(--muted);line-height:1.55">${a.how_to_use.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>` : ''}`;
+  d.onclick = e => { if (e.target === d) d.close(); }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 function findMarket(q) {
   clearTimeout(marketTimer); marketQuery = q; market ??= null;
@@ -1126,9 +1137,8 @@ async function refresh(stick) {
     return loadChat(stick);
   }
   if (view === 'agents') return renderHome();
-  if (view === 'accounts') return accounts();
   if (view === 'apps') return renderApps();
-  if (view === 'devices') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); return renderDevices(); }
+  if (view === 'devices' || view === 'accounts') { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); return renderDevices(); }
   if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
   try { const [got, hlth] = await Promise.all([api(view === 'rules' ? '/api/rules' : '/api/memory'), api('/api/knowledge/health').catch(() => kbHealth)]); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; kbHealth = hlth; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -1353,7 +1363,7 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { pauseTask, resumeTask, actOpportunity, setPlannerMode, runPlanner, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
-  openChat, markCaughtUp, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, decide, retry });
+  openChat, markCaughtUp, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, scoutOssAddons, openAddonDetail, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
 $('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };

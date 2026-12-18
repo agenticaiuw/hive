@@ -698,7 +698,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let tid = id(2);
                 if req.q("embed") == "1" { snap["embed"] = json!(true); }
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::catchup_view::render_catchup_html(&snap), json!({"home": format!("/api/tasks/{tid}/catchup")})))
-                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
+                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; media-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; font-src data: 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; form-action 'none'")
             }
             Err(e) => Res::err(404, &e),
         },
@@ -718,7 +718,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
                 let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/drafts; form-action 'none'"))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
@@ -778,7 +778,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "apps", slug, "tweak"]) => ok_or(hive.tweak_app(slug), 404),
         ("GET", ["app", slug]) => match hive.db.get("select html, state_json from apps where slug=?", args!(slug)) {
             Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
-                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'"),
+                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"),
             None => Res::err(404, "No such app."),
         },
         ("GET", ["api", "drafts"]) => Res::json(&crate::db::catchup_view::get_drafts(&hive.db)),
@@ -1188,21 +1188,17 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     }
 }
 
-fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
+pub(crate) fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
     let ok = raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://localhost:");
     if !ok || raw_url.contains('"') || raw_url.contains('<') || raw_url.contains('\'') || raw_url.contains('\n') {
         return Err("Live Workspace url must be a safe localhost URL (http://127.0.0.1:<port> or http://localhost:<port>).".into());
     }
     let has_plan = !plan_html.trim().is_empty();
     let label = raw_url.trim_start_matches("http://");
-    let tabs = if has_plan {
-        format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>")
-    } else {
-        format!("<span class=\"lbl\">Live App · {label}</span>")
-    };
+    let tabs = if has_plan { format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>") } else { format!("<span class=\"lbl\">Live App · {label}</span>") };
     let plan_div = if has_plan { format!("<div id=\"lp-plan\" hidden>{plan_html}</div>") } else { String::new() };
     Ok(format!(
-        "<style>.lp-bar{{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 46px);min-height:620px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<a class=\"end\" href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\"></iframe>{plan_div}<script>document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
+        "<style>body{{margin:0!important;padding:0!important;overflow:hidden}}.lp-bar{{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 42px);min-height:540px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<button type=\"button\" class=\"end\" id=\"lp-rel\">Reload</button><a href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\" allow=\"microphone; camera; clipboard-read; clipboard-write; fullscreen; display-capture\" allowfullscreen></iframe>{plan_div}<script>document.getElementById('lp-rel').onclick=()=>{{const f=document.getElementById('lp-live');if(f)f.src=f.src;}};document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
     ))
 }
 

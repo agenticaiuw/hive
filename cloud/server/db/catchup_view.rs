@@ -105,7 +105,7 @@ pub fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarif
 let sel=Math.max(0,D.options.findIndex(o=>o.recommended));qEl.textContent=D.prompt||D.title||'Choose how to proceed';
 if(nEl&&window.hive?.draft){{const sv=window.hive.draft('decision:'+D.tid);if(sv)nEl.value=sv;}}
 if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];window.hive.viz.graph(vEl,{{nodes,edges:D.options.map((_,i)=>['ask','o'+i,'']),selected:'o'+sel,onSelect:n=>{{const m=/^o(\d+)$/.exec(n.id);if(m){{sel=+m[1];paint();}}}}}});}}else{{vEl.style.display='none';}}
-function paint(){{if(!D.options.length){{oEl.style.display='none';gEl.textContent='Send reply';return;}}oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');}}
+function paint(){{if(!D.options.length){{oEl.style.display='none';if(D.has_custom){{nEl.parentElement.style.display='none';}}else{{gEl.textContent='Send reply';}}return;}}oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');}}
 oEl.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;sel=+b.dataset.i;paint();}};
 gEl.onclick=async()=>{{const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;if(!choice){{nEl.focus();return;}}const r=await window.hive?.action?.({{kind:'clarify',option_index:o?sel:null,choice,detail:o?.detail||'',note}});if(r?.cancelled)return;window.hive?.clearDraft?.('decision:'+D.tid);gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';}};
 const tg=document.getElementById('hd-tg');if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};paint();}})();</script>"#,
@@ -124,10 +124,9 @@ pub fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
     }
     if status == "needs" {
         if ops::is_needs_error_row(r) { return custom; }
-        let vst: Value = serde_json::from_str(&s(&r["view_state"])).unwrap_or(Value::Null);
-        let custom_has_clarify = vst["has_clarify"] == true || (custom.contains("kind:'clarify'") || custom.contains("kind:\"clarify\"") || custom.contains("\"clarify\""));
-        if custom_has_clarify { return custom; }
-        let clarify = ops::open_clarify_for(hive, tid);
+        let (vst, clarify) = (serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(Value::Null), ops::open_clarify_for(hive, tid));
+        let custom_has_clarify = vst["has_clarify"] == true || custom.contains("\"clarify\"") || custom.contains("'clarify'");
+        if custom_has_clarify || (custom.contains("hive.action(") && !clarify["options"].as_array().is_some_and(|a| !a.is_empty())) { return custom; }
         let panel = render_decision_view(tid, &s(&r["title"]), &s(&r["why"]), &s(&r["need"]), &clarify, !custom.trim().is_empty());
         return if custom.trim().is_empty() { panel } else { format!("{panel}\n{custom}") };
     }

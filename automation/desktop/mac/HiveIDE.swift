@@ -118,8 +118,7 @@ struct ContentView: View {
             case .rules: RulesPage(s: s).id(s.searchResult)
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
             case .apps: AppsPage(s: s)
-            case .devices: DevicesPage(s: s)
-            case .accounts: AccountsPage(s: s)
+            case .devices, .accounts: DevicesPage(s: s)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
         .disabled(s.searching)
@@ -195,7 +194,8 @@ struct TopBar: View {
                 tabButton("Agents", on: s.page == .agents, count: activeCnt, urgent: needsCnt > 0) { s.show(.agents) }
                 tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
                 tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
-                tabButton("Devices", on: s.page == .devices) { s.show(.devices) }
+                tabButton("Add-ons", on: s.page == .apps) { s.show(.apps) }
+                tabButton("Settings", on: s.page == .devices || s.page == .accounts) { s.show(.devices) }
             }
             Spacer(minLength: 8)
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
@@ -243,25 +243,19 @@ struct TopBar: View {
                     HStack(spacing: 5) { if s.loadingAuditPlan { Spinner() }; Text(s.loadingAuditPlan ? "Scanning…" : (s.auditPlan == nil ? "Audit codebase" : "Hide audit")) }
                 }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
             }
-            Menu {
-                if let t, t.status == "needs" || IdeStore.active.contains(t.status) {
-                    Button("Drop") { s.dropSelectedTask() }
-                }
-                if t == nil && !s.inFolder { Button("Activity") { s.openHive(); s.dashboard = false } }
-                if s.inFolder {
-                    Button("Terminal") { s.showTerm.toggle() }
-                    if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
-                }
-                if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
-                    Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-                } else {
-                    Button("Open Folder…") { s.addProjectFolder() }
-                }
-                Divider()
-                Button("Apps") { s.show(.apps) }
-                Button("Accounts") { s.show(.accounts) }
-            } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
-            .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().handCursor().help("More")
+            if t != nil || s.inFolder {
+                Menu {
+                    if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Drop") { s.dropSelectedTask() } }
+                    if s.inFolder {
+                        Button("Terminal") { s.showTerm.toggle() }
+                        if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
+                    }
+                    if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
+                        Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                    }
+                } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
+                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().handCursor().help("Session actions")
+            }
             Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
                 .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
         }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
@@ -714,7 +708,8 @@ struct HiveIDEApp: App {
                     Button("Agents") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")
                     Button("Rules") { IdeStore.shared.show(.rules) }.keyboardShortcut("2")
                     Button("Knowledge Base") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("3")
-                    Button("Devices") { IdeStore.shared.show(.devices) }.keyboardShortcut("4")
+                    Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("4")
+                    Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("5")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
                     Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")
                 }

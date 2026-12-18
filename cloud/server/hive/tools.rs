@@ -857,15 +857,7 @@ impl Hive {
 
     fn run_objects_tool(&self, a: &Value) -> Result<String, String> {
         match s(&a["action"]).trim() {
-            "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(
-                self,
-                &s(&a["kind"]),
-                &s(&a["scope"]),
-                &s(&a["status"]),
-                &s(&a["query"]),
-                a["limit"].as_i64().unwrap_or(50),
-            ))
-            .unwrap_or_default()),
+            "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(self, &s(&a["kind"]), &s(&a["scope"]), &s(&a["status"]), &s(&a["query"]), a["limit"].as_i64().unwrap_or(50))).unwrap_or_default()),
             "put" => ops::put_object(self, a).map(|v| v.to_string()),
             "update" => ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a).map(|v| v.to_string()),
             "delete" => {
@@ -875,21 +867,19 @@ impl Hive {
                 }
                 ops::delete_object(self, id).map(|()| "Deleted object.".into())
             }
-            "feedback" => ops::report_feedback(
-                self,
-                &s(&a["category"]),
-                &s(&a["title"]),
-                &s(&a["detail"]),
-                &s(&a["component"]),
-            )
-            .map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
+            "feedback" => ops::report_feedback(self, &s(&a["category"]), &s(&a["title"]), &s(&a["detail"]), &s(&a["component"]))
+                .map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
             other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
         }
     }
 
     fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
         match s(&a["action"]).trim() {
-            "task_view" => ops::set_task_view_checked(self, task_id, &s(&a["html"]), &a["state"], true),
+            "task_view" => {
+                let u = s(&a["url"]);
+                let (h, enf) = if u.trim().is_empty() { (s(&a["html"]), true) } else { (crate::api::wrap_live_dashboard_url(u.trim(), &s(&a["html"]))?, false) };
+                ops::set_task_view_checked(self, task_id, &h, &a["state"], enf)
+            }
             "clear_view" => ops::set_task_view_checked(self, task_id, "", &Value::Null, false),
             "kit_guide" => Ok(ops::KIT_GUIDE.into()),
             "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
@@ -935,7 +925,7 @@ pub mod schema {
     }
     fn ui_tool() -> Value {
         let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
-        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md) ONLY when the task produces a genuine visual/media/spatial artifact or visual option comparison (side-by-side images/media, before/after audio/video players, interactive diagrams/graphs/timelines/trimmers). NEVER put task completion checklists, status reports, or prose summaries here (skip task_view if the task has no visual artifact, or use clear_view to remove a stale one). Keep uncollapsed canvas text <=240 words (<=45 words per paragraph/bullet) and put specs, ECIDs, paths, and rationale inside `<details>`. Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise publish bespoke visual HTML (`task_view`; call `kit_guide` for zero-dependency offline primitives). Keep view/tab/preview switches local JS or `hive.setState`, and call `hive.action({kind, label, ...values})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first). Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|clear_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or manipulation controls; <=240 uncollapsed words)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
+        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md) ONLY when the task produces a genuine visual/media/spatial artifact, visual option comparison, or live localhost app (`url`). NEVER put task completion checklists, status reports, or redundant prose walls here (skip task_view if the task has no visual artifact, or use clear_view to remove a stale one). Keep uncollapsed canvas text <=140 words (<=24 words per paragraph/bullet) and put specs, paths, and rationale inside `<details>`. Every editable <textarea>/<input> MUST persist via `hive.setState(...)` with a visible `Saves to draft` / `Saved ✓` badge (never ambiguous copy-only boxes). Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise publish bespoke visual HTML (`task_view`; call `kit_guide` for zero-dependency offline primitives). Keep view/tab/preview switches local JS or `hive.setState`, and call `hive.action({kind, label, ...values})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first). Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|clear_view|kit_guide|use_interface|publish_app|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or manipulation controls; <=140 uncollapsed words)"),"url":s("Optional live localhost dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
     }
     fn history_tool() -> Value {
         tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])
