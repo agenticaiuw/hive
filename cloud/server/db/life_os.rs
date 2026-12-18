@@ -115,7 +115,7 @@ body{{margin:0!important;padding:0!important;overflow:hidden}}
 @media(max-width:780px){{.lo-main{{grid-template-columns:1fr}}}}
 .lo-pane{{display:flex;flex-direction:column;min-height:0;overflow:auto;border-right:1px solid var(--line)}}.lo-pane:last-child{{border-right:0}}
 .lo-hd{{height:38px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid var(--line);font:600 12px/1 inherit;color:var(--muted)}}
-.lo-row{{display:flex;flex-direction:column;gap:3px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.045);cursor:pointer;text-align:left;width:100%;border-radius:0;min-height:0;background:transparent;border-left:2px solid transparent}}
+.lo-row{{flex:none;display:flex;flex-direction:column;gap:3px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.045);cursor:pointer;text-align:left;width:100%;border-radius:0;min-height:0;background:transparent;border-left:2px solid transparent}}
 .lo-row:hover{{background:rgba(255,255,255,.03)}}.lo-row.sel{{background:rgba(235,184,82,.06);border-left-color:var(--honey)}}
 .lo-rt{{display:flex;align-items:baseline;gap:8px;width:100%}}.lo-rt strong{{flex:1;min-width:0;font:560 13px/1.35 inherit;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .lo-meta{{font:500 11px/1.2 var(--mono);color:var(--faint);flex:none}}.lo-sub{{font:12px/1.4 inherit;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
