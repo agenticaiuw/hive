@@ -119,27 +119,14 @@ fn select(entries: &[Value], site: &str, username: &str) -> Result<Value, String
     let h = host(site);
     if h.is_empty() { return Err("Give the login's site.".into()); }
     let exact: Vec<&Value> = entries.iter().filter(|l| !is_card(l) && host(s(&l["url"])) == h && (username.is_empty() || s(&l["username"]) == username)).collect();
-    let found = if !exact.is_empty() { exact } else {
-        entries.iter().filter(|l| !is_card(l) && host_matches(site, s(&l["url"])) && (username.is_empty() || s(&l["username"]) == username)).collect()
-    };
-    match found.len() {
-        1 => Ok(found[0].clone()),
-        0 => Err(format!("No saved login for {site}")),
-        _ => Err(format!("{site} has several logins; give username.")),
-    }
+    let found = if !exact.is_empty() { exact } else { entries.iter().filter(|l| !is_card(l) && host_matches(site, s(&l["url"])) && (username.is_empty() || s(&l["username"]) == username)).collect() };
+    match found.len() { 1 => Ok(found[0].clone()), 0 => Err(format!("No saved login for {site}")), _ => Err(format!("{site} has several logins; give username.")) }
 }
-
 fn select_card(entries: &[Value], label: &str, field: &str) -> Result<String, String> {
     let (field, label) = (field.trim().to_ascii_lowercase(), label.trim());
-    if !matches!(field.as_str(), "number" | "exp" | "cvv" | "zip" | "cardholder") {
-        return Err("Card field must be: number, exp, cvv, zip, cardholder.".into());
-    }
+    if !matches!(field.as_str(), "number" | "exp" | "cvv" | "zip" | "cardholder") { return Err("Card field must be: number, exp, cvv, zip, cardholder.".into()); }
     let cards: Vec<&Value> = entries.iter().filter(|e| is_card(e) && (label.is_empty() || s(&e["label"]).eq_ignore_ascii_case(label))).collect();
-    let card = match cards.len() {
-        1 => cards[0],
-        0 => return Err(format!("No saved payment card '{}'", if label.is_empty() { "(any)" } else { label })),
-        _ => return Err("Several saved cards; give label.".into()),
-    };
+    let card = match cards.len() { 1 => cards[0], 0 => return Err(format!("No saved payment card '{}'", if label.is_empty() { "(any)" } else { label })), _ => return Err("Several saved cards; give label.".into()) };
     let val = s(&card[&field]);
     if val.is_empty() { Err(format!("Saved card has no {field}.")) } else { Ok(val.into()) }
 }
@@ -225,5 +212,21 @@ mod tests {
             let safe = safe_entry(raw);
             assert!(safe.get("password").is_none() && safe.get("number").is_none() && safe.get("cvv").is_none());
         }
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    #[kani::proof]
+    fn prove_host_matches_blocks_spoofs_and_public_suffixes() {
+        let psl_idx: usize = kani::any();
+        kani::assume(psl_idx < super::PSL2.len());
+        let suffix = super::PSL2[psl_idx];
+        assert!(!super::host_matches("", suffix) && !super::host_matches(suffix, ""));
+        assert!(!super::host_matches(&format!("bank.{suffix}"), suffix));
+        assert!(!super::host_matches("evilgoogle.com", "google.com"));
+        assert!(!super::host_matches("evil.login.example.com", "login.example.com"));
+        assert!(super::host_matches("accounts.google.com", "google.com") && super::host_matches("login.example.com", "login.example.com"));
     }
 }
