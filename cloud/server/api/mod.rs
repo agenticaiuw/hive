@@ -660,6 +660,15 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "review"]) => { let (tid, v) = (id(2), if b["reviewed"] == false { 0 } else { now() }); hive.db.run("update tasks set reviewed_at=? where id=?", args!(v, tid)); hive.bump(); Res::json(&json!({"ok":true,"reviewed_at":v})) }
+        ("GET", ["api", "tasks", _, "catchup", "view"]) => match crate::db::catchup_view::catchup_snapshot(hive, id(2)) {
+            Ok(snap) => {
+                let tid = id(2);
+                Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::catchup_view::render_catchup_html(&snap), json!({"home": format!("/api/tasks/{tid}/catchup")})))
+                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
+            }
+            Err(e) => Res::err(404, &e),
+        },
+        ("POST", ["api", "tasks", _, "catchup", "action"]) => ok_or(crate::db::catchup_view::handle_catchup_action(hive, id(2), &b), 400),
         ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),

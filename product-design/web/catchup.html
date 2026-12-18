@@ -1,0 +1,207 @@
+<style>
+html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;background:#14110F;color:#F6F1E6;font-family:Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.cu{--bg:#14110F;--surf:#1C1916;--surf2:#25211D;--line:#2D2924;--line2:#3D3730;--fg:#F6F1E6;--mut:#B5ADA2;--fnt:#8A8277;--honey:#F0B43A;--good:#8FC79A;--alert:#F08A6C;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg)}
+.cu button{cursor:pointer;font-family:inherit;transition:background .12s,border-color .12s,color .12s}.cu button:disabled{cursor:default;opacity:.5}
+.cu-bar{height:46px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--bg)}
+.cu-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--fnt)}
+.cu-dot.working{background:var(--good);box-shadow:0 0 0 3px rgba(143,199,154,.18)}
+.cu-dot.needs{background:var(--honey);box-shadow:0 0 0 3px rgba(240,180,58,.18)}
+.cu-dot.done{background:var(--good)}
+.cu-title{font:600 14px/1.25 inherit;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:440px}
+.cu-meta{font:12px/1.2 inherit;color:var(--fnt);white-space:nowrap}
+.cu-nav{display:inline-flex;align-items:center;gap:2px;background:var(--surf);border:1px solid var(--line);border-radius:7px;padding:2px}
+.cu-nav button{height:24px;min-width:24px;border:0;border-radius:5px;background:transparent;color:var(--mut);font:600 12px/1 inherit;display:grid;place-items:center}
+.cu-nav button:hover:not(:disabled){background:var(--surf2);color:var(--fg)}
+.cu-nav span{font:500 11.5px/1 inherit;color:var(--fnt);padding:0 5px;font-variant-numeric:tabular-nums}
+.cu-lnk{height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--mut);font:500 12px/1 inherit;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.cu-lnk:hover{background:var(--surf);color:var(--fg);border-color:var(--line2)}
+.cu-cta{height:28px;padding:0 13px;border-radius:7px;border:0;background:var(--honey);color:#14110F;font:600 12.5px/1 inherit;white-space:nowrap}
+.cu-cta:hover:not(:disabled){filter:brightness(1.07)}
+.cu-main{flex:1;min-height:0;display:flex;overflow:hidden}
+.cu-canvas{flex:1;min-width:0;overflow-y:auto;padding:18px 24px 28px}
+.cu-side{width:288px;flex:none;border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;background:rgba(28,25,22,.42)}
+.cu-stabs{display:flex;align-items:center;gap:14px;padding:0 14px;height:38px;border-bottom:1px solid var(--line);flex:none}
+.cu-stab{border:0;background:transparent;color:var(--fnt);font:500 12px/1 inherit;padding:10px 0;position:relative}
+.cu-stab:hover{color:var(--fg)}.cu-stab.on{color:var(--fg);font-weight:600}.cu-stab.on::after{content:'';position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--honey);border-radius:2px}
+.cu-sbody{flex:1;min-height:0;overflow-y:auto;padding:10px 14px 18px}
+.cu-sec{display:flex;align-items:baseline;gap:8px;margin:0 0 10px}
+.cu-sec h2{margin:0;font:600 11.5px/1 inherit;letter-spacing:.04em;text-transform:uppercase;color:var(--fnt)}
+.cu-sec span{font:11.5px/1 inherit;color:var(--fnt);font-variant-numeric:tabular-nums}
+.cu-block{margin-bottom:22px}
+.cu-wait{padding:13px 15px;border-radius:10px;background:rgba(240,180,58,.08);border:1px solid rgba(240,180,58,.28);margin-bottom:20px}
+.cu-wait.err{background:rgba(240,138,108,.08);border-color:rgba(240,138,108,.3)}
+.cu-wait-hd{display:flex;align-items:center;gap:8px;margin-bottom:6px;font:600 12.5px/1.3 inherit;color:var(--honey)}.cu-wait.err .cu-wait-hd{color:var(--alert)}
+.cu-wait-txt{font:13.5px/1.5 inherit;color:var(--fg);text-wrap:balance;margin:0}
+.cu-opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:11px}
+.cu-opt{padding:7px 12px;border-radius:8px;border:1px solid var(--line2);background:var(--surf);color:var(--fg);font:500 12.5px/1.3 inherit;text-align:left}
+.cu-opt:hover{border-color:var(--honey);background:var(--surf2)}.cu-opt.rec{border-color:rgba(240,180,58,.55);background:rgba(240,180,58,.12)}
+.cu-opt small{display:block;color:var(--mut);font-weight:400;font-size:11.5px;margin-top:2px}
+.cu-items{display:flex;flex-direction:column}
+.cu-item{padding:10px 0;border-bottom:1px solid rgba(255,255,255,.05);display:flex;gap:10px;align-items:flex-start}.cu-item:last-child{border-bottom:0}
+.cu-ic{width:16px;height:16px;flex:none;margin-top:2px;display:grid;place-items:center;font-size:12px;color:var(--good)}.cu-ic.upd{color:var(--honey)}
+.cu-ib{flex:1;min-width:0}.cu-it{font:560 13.5px/1.4 inherit;color:var(--fg);text-wrap:balance}
+.cu-is{margin-top:3px;font:12.5px/1.5 inherit;color:var(--mut);white-space:pre-wrap;overflow-wrap:anywhere}
+.cu-tm{flex:none;font:11.5px/1.4 inherit;color:var(--fnt);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cu-proof{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 12px;border-radius:9px;background:var(--surf);border:1px solid var(--line);margin-top:12px;font:12px/1.35 inherit;color:var(--mut)}
+.cu-chip{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}.cu-chip.ok{color:var(--good)}.cu-chip.bad{color:var(--alert)}.cu-chip.warn{color:var(--honey);font-weight:500}
+.cu-now{padding:12px 14px;border-radius:9px;background:var(--surf);border:1px solid var(--line)}.cu-now-txt{font:13px/1.5 inherit;color:var(--fg);text-wrap:balance;margin:0}
+.cu-disc{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
+.cu-disc>summary{list-style:none;cursor:pointer;font:500 12px/1.3 inherit;color:var(--fnt);display:flex;align-items:center;gap:6px}.cu-disc>summary::-webkit-details-marker{display:none}.cu-disc>summary:hover{color:var(--mut)}
+.cu-inf{margin-top:10px;padding:9px 11px;border-radius:8px;background:rgba(240,180,58,.06);border:1px solid rgba(240,180,58,.18)}
+.cu-inf-row{font:12px/1.45 inherit;color:var(--mut);padding:4px 0;border-top:1px solid rgba(255,255,255,.05)}.cu-inf-row:first-child{border-top:0;padding-top:0}
+.cu-inf-row b{color:var(--fg);font-weight:560}.cu-inf-row em{font-style:normal;color:var(--honey)}
+.cu-srow{padding:8px 0;border-bottom:1px solid rgba(255,255,255,.05)}.cu-srow:last-child{border-bottom:0}
+.cu-srow-hd{display:flex;align-items:center;gap:7px;font:500 12.5px/1.35 inherit;color:var(--fg)}
+.cu-srow-sub{margin-top:2px;font:11.5px/1.4 inherit;color:var(--fnt);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.cu-newtag{font:600 10px/1 inherit;color:var(--honey);margin-left:auto;text-transform:uppercase;letter-spacing:.04em}
+.cu-file{font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mut);padding:3px 0;border-bottom:1px solid rgba(255,255,255,.04);overflow-wrap:anywhere}
+.cu-steer{flex:none;border-top:1px solid var(--line);padding:10px 16px;background:var(--bg)}
+.cu-steer-box{display:flex;align-items:flex-end;gap:8px;padding:7px 8px 7px 12px;border-radius:10px;background:var(--surf);border:1px solid var(--line2);transition:border-color .14s,box-shadow .14s}
+.cu-steer-box:focus-within{border-color:var(--honey);box-shadow:0 0 0 2px rgba(240,180,58,.16)}
+.cu-steer-box textarea{flex:1;min-width:0;min-height:22px;max-height:110px;border:0;outline:0;resize:none;background:transparent;color:var(--fg);font:13px/1.45 inherit;padding:3px 0}.cu-steer-box textarea::placeholder{color:var(--fnt)}
+.cu-sbtn{height:28px;padding:0 11px;border-radius:7px;border:1px solid var(--line2);background:var(--surf2);color:var(--fg);font:500 12px/1 inherit;white-space:nowrap}.cu-sbtn:hover:not(:disabled){border-color:var(--honey)}
+.cu-sbtn.hi{background:var(--honey);color:#14110F;border-color:var(--honey);font-weight:600}
+.cu-quiet{height:28px;padding:0 9px;border-radius:7px;border:0;background:transparent;color:var(--fnt);font:500 12px/1 inherit;white-space:nowrap}.cu-quiet:hover{color:var(--fg);background:var(--surf2)}
+.cu.busy .cu-canvas{opacity:.6;transition:opacity .15s}.cu-empty{padding:22px 0;font:13px/1.5 inherit;color:var(--fnt);text-wrap:balance}
+@media (max-width:820px){.cu-main{flex-direction:column}.cu-side{width:auto;max-height:240px;border-left:0;border-top:1px solid var(--line)}}
+</style>
+<div class="cu" id="cu">
+  <header class="cu-bar" id="cu-bar"></header>
+  <div class="cu-main">
+    <main class="cu-canvas" id="cu-canvas"></main>
+    <aside class="cu-side"><div class="cu-stabs" id="cu-stabs"></div><div class="cu-sbody" id="cu-sbody"></div></aside>
+  </div>
+  <footer class="cu-steer" id="cu-steer"></footer>
+</div>
+<script>
+let S=/*catchup*/{},sideTab='tasks',busy=false,prevWatermark={at:S.checked_at||0,log_id:S.checked_log_id||0};
+const E=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago=ms=>{if(!ms)return'';const s=Math.max(1,Math.floor((Date.now()-ms)/1000));return s<60?s+'s ago':s<3600?Math.floor(s/60)+'m ago':s<86400?Math.floor(s/3600)+'h ago':Math.floor(s/86400)+'d ago';};
+const draftKey=()=>'catchup:'+S.task_id;
+const loadDraft=()=>window.hive?.draft?.(draftKey())||'';
+async function runAct(payload){
+  if(busy)return;
+  busy=true;render();
+  const safety=setTimeout(()=>{if(busy){busy=false;render();}},5000);
+  try{
+    const res=await Promise.resolve(window.hive?.action?.(Object.assign({direct:true,task_id:S.task_id},payload)));
+    const j=res&&typeof res.json==='function'?await res.json():res;
+    if(j?.snapshot){if(j.snapshot.task_id!==S.task_id)prevWatermark={at:j.snapshot.checked_at||0,log_id:j.snapshot.checked_log_id||0};S=j.snapshot;}
+    if(j?.close)window.hive?.openNative?.('hive://catchup-close');
+  }catch(_){}finally{clearTimeout(safety);busy=false;render();}
+}
+addEventListener('message',e=>{if(e.data?.type==='hive:catchup-snapshot'&&e.data.snapshot){const n=e.data.snapshot;if(n.task_id!==S.task_id)prevWatermark={at:n.checked_at||0,log_id:n.checked_log_id||0};S=n;busy=false;render();}});
+function renderBar(){
+  const Q=S.queue||{pos:1,total:1,prev_id:0,next_id:0};
+  const stLabel=S.status==='needs'?'Needs you':S.status==='done'?'Ready to review':S.status==='paused'?'Paused':S.status==='working'?'Working':'Active';
+  const meta=[S.harness,S.model,S.updated?ago(S.updated):''].filter(Boolean).join(' · ');
+  const hasNext=Q.next_id>0&&Q.next_id!==S.task_id;
+  const ctaLabel=S.status==='done'?(hasNext?'Reviewed & Next ✓':'Mark Reviewed ✓'):(hasNext?'Caught up & Next ✓':'Caught up ✓');
+  document.getElementById('cu-bar').innerHTML=
+    `<i class="cu-dot ${E(S.status)}" title="${E(stLabel)}"></i><span class="cu-title">${E(S.title)}</span>`
+    +(meta?`<span class="cu-meta">${E(meta)}</span>`:'')+`<span style="flex:1"></span>`
+    +(Q.total>1?`<div class="cu-nav"><button type="button" id="b-prev" title="Previous session (K)" ${Q.prev_id?'':'disabled'}>‹</button><span>${Q.pos}/${Q.total}</span><button type="button" id="b-next" title="Next session (J)" ${hasNext?'':'disabled'}>›</button></div>`:'')
+    +`<button type="button" class="cu-lnk" id="b-open" title="Open full Workspace & Chat (O)">Open Workspace ↗</button>`
+    +`<button type="button" class="cu-cta" id="b-done" title="Mark caught up (C)" ${busy?'disabled':''}>${ctaLabel}</button>`;
+  const bp=document.getElementById('b-prev');if(bp)bp.onclick=()=>runAct({kind:'switch',target_id:Q.prev_id});
+  const bn=document.getElementById('b-next');if(bn)bn.onclick=()=>runAct({kind:'switch',target_id:Q.next_id});
+  document.getElementById('b-open').onclick=()=>window.hive?.openNative?.('hive://task/'+S.task_id);
+  document.getElementById('b-done').onclick=()=>{prevWatermark={at:S.checked_at||0,log_id:S.checked_log_id||0};runAct({kind:'mark_caught_up',log_id:S.latest_log_id,also_review:S.status==='done',advance:true});};
+}
+function renderCanvas(){
+  const parts=[];
+  for(const a of (S.approvals||[])){
+    parts.push(`<section class="cu-wait"><div class="cu-wait-hd">Approval requested · ${E(a.tool||'Action')}</div><p class="cu-wait-txt">${E(a.summary||a.reason||'Allow this action?')}</p><div class="cu-opts"><button type="button" class="cu-opt rec" data-ap="${E(a.id)}" data-dec="approve">Approve</button><button type="button" class="cu-opt" data-ap="${E(a.id)}" data-dec="deny">Deny</button></div></section>`);
+  }
+  if(S.waiting){
+    const W=S.waiting,opts=W.options||[],prompt=W.need||W.why||'Waiting on your decision.';
+    parts.push(`<section class="cu-wait${W.is_error?' err':''}"><div class="cu-wait-hd">${W.is_error?'Blocked by an error':'Waiting on you'}</div><p class="cu-wait-txt">${E(prompt)}</p>${W.why&&W.need&&W.why!==W.need?`<div class="cu-is" style="margin-top:5px">${E(W.why)}</div>`:''}${opts.length?`<div class="cu-opts">${opts.map((o,i)=>`<button type="button" class="cu-opt${o.recommended?' rec':''}" data-opt="${i}"><span>${E(o.label)}</span>${o.detail?`<small>${E(o.detail)}</small>`:''}</button>`).join('')}</div>`:(W.is_error?`<div class="cu-opts"><button type="button" class="cu-opt rec" id="b-retry">Resume agent</button></div>`:'')}</section>`);
+  }
+  const ds=S.done_since||[],us=S.updates_since||[],P=S.proof||{},infs=S.influences_since||[];
+  const sinceLabel=S.checked_at?`since you checked ${ago(S.checked_at)}`:'since session started';
+  let deltaHtml='';
+  if(ds.length||us.length){
+    deltaHtml=`<div class="cu-items">`
+      +ds.map(t=>`<div class="cu-item"><span class="cu-ic">✓</span><div class="cu-ib"><div class="cu-it">${E(t.title)}</div>${t.outcome?`<div class="cu-is">${E(t.outcome)}</div>`:''}</div><span class="cu-tm">${ago(t.updated)}</span></div>`).join('')
+      +us.map(u=>`<div class="cu-item"><span class="cu-ic upd">•</span><div class="cu-ib"><div class="cu-is" style="margin-top:0;color:var(--fg)">${E(u.text)}</div></div><span class="cu-tm">${ago(u.at)}</span></div>`).join('')+`</div>`;
+  }else if(S.status==='done'&&S.outcome){
+    deltaHtml=`<div class="cu-items"><div class="cu-item"><span class="cu-ic">✓</span><div class="cu-ib"><div class="cu-it">${E(S.task_title||S.title)}</div><div class="cu-is">${E(S.outcome)}</div></div><span class="cu-tm">${ago(S.updated)}</span></div></div>`;
+  }else{
+    deltaHtml=`<div class="cu-empty">No new milestones since you last checked.</div>`;
+  }
+  const chips=[],fcnt=(P.files_since&&P.files_since.length?P.files_since.length:(P.files_all||[]).length);
+  if(fcnt)chips.push(`<span class="cu-chip">${fcnt} file${fcnt===1?'':'s'}</span>`);
+  if(P.diff)chips.push(`<span class="cu-chip">${E(P.diff)}</span>`);
+  if(P.checks_passed>0)chips.push(`<span class="cu-chip ok">✓ ${P.checks_passed} check${P.checks_passed===1?'':'s'} passed</span>`);
+  if(P.checks_failed>0)chips.push(`<span class="cu-chip bad">✕ ${P.checks_failed} failed</span>`);
+  if(P.stale_after_edit)chips.push(`<span class="cu-chip warn">⚠ Edits after last check</span>`);
+  if(S.tool_steps_since>0)chips.push(`<span class="cu-chip" style="margin-left:auto;color:var(--fnt)">${S.tool_steps_since} tool steps folded</span>`);
+  const proofBar=chips.length?`<div class="cu-proof">${chips.join('')}</div>`:'';
+  const infHtml=infs.length?`<div class="cu-inf"><div style="font:600 11px/1 inherit;letter-spacing:.03em;text-transform:uppercase;color:var(--honey);margin-bottom:5px">Shaped by ${infs.length} rule/memory delta${infs.length===1?'':'s'}</div>${infs.slice(0,4).map(x=>`<div class="cu-inf-row"><b>${E(x.title||(x.kind==='memory'?'Memory':'Rule'))}</b> · Would have: ${E(x.default_action||'default')} <em>→</em> ${E(x.changed_to||'')}</div>`).join('')}</div>`:'';
+  parts.push(`<section class="cu-block"><div class="cu-sec"><h2>Done since last check</h2><span>${E(sinceLabel)}</span></div>${deltaHtml}${proofBar}${infHtml}</section>`);
+  const actTasks=S.active_tasks||[];
+  if(S.status!=='done'){
+    const cur=S.current_step||(actTasks[0]?.title)||'Waiting for next step.';
+    const nextList=actTasks.length>1?`<div class="cu-items" style="margin-top:8px">${actTasks.slice(0,5).map(t=>`<div class="cu-item" style="padding:7px 0"><span class="cu-ic">◦</span><div class="cu-ib"><div class="cu-it" style="font-weight:500">${E(t.title)}</div>${t.progress?`<div class="cu-is">${E(t.progress)}</div>`:''}</div><span class="cu-tm">${E(t.status)}</span></div>`).join('')}</div>`:'';
+    parts.push(`<section class="cu-block"><div class="cu-sec"><h2>${S.status==='paused'?'Paused at':'Continuing now'}</h2></div><div class="cu-now"><p class="cu-now-txt">${E(cur)}</p>${nextList}</div></section>`);
+  }
+  const de=S.done_earlier||[],ue=S.updates_earlier||[];
+  if(S.checked_at&&(de.length||ue.length)){
+    parts.push(`<details class="cu-disc"><summary>▸ Earlier before your last check (${de.length+ue.length})</summary><div class="cu-items" style="margin-top:8px">${de.map(t=>`<div class="cu-item"><span class="cu-ic" style="color:var(--fnt)">✓</span><div class="cu-ib"><div class="cu-it" style="color:var(--mut)">${E(t.title)}</div>${t.outcome?`<div class="cu-is">${E(t.outcome)}</div>`:''}</div><span class="cu-tm">${ago(t.updated)}</span></div>`).join('')}${ue.map(u=>`<div class="cu-item"><span class="cu-ic" style="color:var(--fnt)">•</span><div class="cu-ib"><div class="cu-is" style="margin-top:0">${E(u.text)}</div></div><span class="cu-tm">${ago(u.at)}</span></div>`).join('')}</div></details>`);
+  }
+  const C=document.getElementById('cu-canvas');C.innerHTML=parts.join('');
+  C.querySelectorAll('[data-opt]').forEach(b=>b.onclick=()=>{const o=(S.waiting?.options||[])[+b.dataset.opt];if(o)runAct({kind:'clarify',option_index:+b.dataset.opt,choice:o.label,detail:o.detail||''});});
+  C.querySelectorAll('[data-ap]').forEach(b=>b.onclick=()=>runAct({kind:b.dataset.dec,approval_id:b.dataset.ap}));
+  const br=document.getElementById('b-retry');if(br)br.onclick=()=>runAct({kind:'resume'});
+}
+function renderSide(){
+  const T=S.all_tasks||[],P=S.proof||{},subs=S.subagents||[],infs=S.influences_all||[];
+  const pCnt=(P.files_all||[]).length+(P.checks||[]).length+infs.length;
+  const tabs=[['tasks',`Tasks (${T.length})`],['proof',`Proof (${pCnt})`]];
+  if(subs.length)tabs.push(['subs',`Subagents (${subs.length})`]);
+  if(!tabs.some(x=>x[0]===sideTab))sideTab='tasks';
+  document.getElementById('cu-stabs').innerHTML=tabs.map(([id,lbl])=>`<button type="button" class="cu-stab${sideTab===id?' on':''}" data-st="${id}">${lbl}</button>`).join('');
+  document.querySelectorAll('.cu-stab').forEach(b=>b.onclick=()=>{sideTab=b.dataset.st;renderSide();});
+  const B=document.getElementById('cu-sbody');
+  if(sideTab==='tasks'){
+    B.innerHTML=T.length?T.map(t=>`<div class="cu-srow"><div class="cu-srow-hd"><i class="cu-dot ${E(t.status)}" style="width:6px;height:6px;box-shadow:none"></i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${E(t.title)}</span>${t.is_new&&S.checked_at?'<span class="cu-newtag">new</span>':''}</div>${(t.outcome||t.progress)?`<div class="cu-srow-sub">${E(t.outcome||t.progress)}</div>`:''}</div>`).join(''):'<div class="cu-empty">No session tasks yet.</div>';
+  }else if(sideTab==='proof'){
+    let h='';const files=P.files_all||[],chks=P.checks||[];
+    if(files.length)h+=`<div class="cu-sec" style="margin-top:4px"><h2>Files (${files.length})</h2></div>`+files.slice(0,24).map(f=>`<div class="cu-file">${E(f)}</div>`).join('');
+    if(chks.length)h+=`<div class="cu-sec" style="margin-top:14px"><h2>Checks</h2></div>`+chks.map(c=>`<div class="cu-srow"><div class="cu-srow-hd"><span style="color:${c.pass?'var(--good)':'var(--alert)'}">${c.pass?'✓':'✕'}</span><span>${E(c.text)}</span></div></div>`).join('');
+    if(infs.length)h+=`<div class="cu-sec" style="margin-top:14px"><h2>Rule &amp; Memory Deltas</h2></div>`+infs.map(x=>`<div class="cu-srow"><div class="cu-srow-hd"><span>${E(x.title||(x.kind==='memory'?'Memory':'Rule'))}</span></div><div class="cu-srow-sub">Would have: ${E(x.default_action)} → ${E(x.changed_to)}</div></div>`).join('');
+    B.innerHTML=h||'<div class="cu-empty">No files or checks recorded yet.</div>';
+  }else{
+    B.innerHTML=subs.map(s=>`<div class="cu-srow"><div class="cu-srow-hd"><i class="cu-dot ${E(s.status)}" style="width:6px;height:6px;box-shadow:none"></i><span>${E(s.name)}</span></div>${s.summary?`<div class="cu-srow-sub">${E(s.summary)}</div>`:''}</div>`).join('');
+  }
+}
+function renderSteer(){
+  const saved=loadDraft(),canPause=S.status==='working'||S.status==='open'||S.status==='queued',isPaused=S.status==='paused',showUnread=!S.has_unread||S.checked_at>0;
+  document.getElementById('cu-steer').innerHTML=
+    `<div class="cu-steer-box"><textarea id="cu-in" rows="1" data-draft="${E(draftKey())}" placeholder="Steer or reply to this agent… (⌘↵ to send)">${E(saved)}</textarea>`
+    +(showUnread?`<button type="button" class="cu-quiet" id="b-unr" title="Keep unread in queue (U)">Keep unread</button>`:'')
+    +(canPause?`<button type="button" class="cu-quiet" id="b-pr">Pause</button>`:isPaused?`<button type="button" class="cu-quiet" id="b-pr">Resume</button>`:'')
+    +`<button type="button" class="cu-sbtn${saved.trim()?' hi':''}" id="b-send" ${busy?'disabled':''}>Send</button></div>`;
+  const inp=document.getElementById('cu-in'),sendBtn=document.getElementById('b-send');
+  const fit=()=>{inp.style.height='auto';inp.style.height=Math.min(110,Math.max(22,inp.scrollHeight))+'px';sendBtn.classList.toggle('hi',!!inp.value.trim());};
+  fit();
+  inp.oninput=()=>{window.hive?.saveDraft?.(draftKey(),inp.value);fit();};
+  const doSend=()=>{const t=inp.value.trim();if(!t){inp.focus();return;}window.hive?.clearDraft?.(draftKey());runAct({kind:'steer',text:t});};
+  sendBtn.onclick=doSend;
+  inp.onkeydown=e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();doSend();}};
+  const bu=document.getElementById('b-unr');if(bu)bu.onclick=()=>runAct({kind:'keep_unread',prev_checked_at:prevWatermark.at,prev_checked_log_id:prevWatermark.log_id});
+  const bp=document.getElementById('b-pr');if(bp)bp.onclick=()=>runAct({kind:canPause?'pause':'resume'});
+}
+function render(){document.getElementById('cu').classList.toggle('busy',busy);renderBar();renderCanvas();renderSide();renderSteer();}
+addEventListener('keydown',e=>{
+  const tag=document.activeElement?.tagName;if(tag==='INPUT'||tag==='TEXTAREA')return;
+  const Q=S.queue||{};
+  if((e.key==='j'||e.key==='J'||e.key==='ArrowRight')&&Q.next_id){e.preventDefault();runAct({kind:'switch',target_id:Q.next_id});}
+  else if((e.key==='k'||e.key==='K'||e.key==='ArrowLeft')&&Q.prev_id){e.preventDefault();runAct({kind:'switch',target_id:Q.prev_id});}
+  else if(e.key==='c'||e.key==='C'){e.preventDefault();document.getElementById('b-done')?.click();}
+  else if(e.key==='u'||e.key==='U'){e.preventDefault();document.getElementById('b-unr')?.click();}
+  else if(e.key==='r'||e.key==='R'){e.preventDefault();document.getElementById('cu-in')?.focus();}
+  else if(e.key==='o'||e.key==='O'){e.preventDefault();window.hive?.openNative?.('hive://task/'+S.task_id);}
+});
+render();
+</script>

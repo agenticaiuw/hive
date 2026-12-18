@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+const CATCHUP_HTML: &str = include_str!("../../../product-design/web/catchup.html");
 const MAX_DRAFTS: usize = 64;
 const MAX_DRAFT_CHARS: usize = 12_000;
 
@@ -360,6 +361,11 @@ pub fn handle_catchup_action(hive: &Arc<Hive>, url_task_id: i64, body: &Value) -
     }
 }
 
+pub fn render_catchup_html(snap: &Value) -> String {
+    let init = serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    CATCHUP_HTML.replace("/*catchup*/{}", &init)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +424,7 @@ mod tests {
         assert_eq!((s3["has_unread"].as_bool(), s3["updates_since"].as_array().unwrap().len(), s3["proof"]["stale_after_edit"].as_bool()), (Some(true), 1, Some(true)));
         let _ = handle_catchup_action(&hive, tid, &json!({"kind":"keep_unread","prev_checked_at":0,"prev_checked_log_id":0})).unwrap();
         assert_eq!(catchup_snapshot(&hive, tid).unwrap()["updates_since"].as_array().unwrap().len(), 2);
+        let html = render_catchup_html(&s3);
+        assert!(html.contains("Done since last check") && html.contains("data-draft=") && !html.contains("#fff"));
     }
 }
