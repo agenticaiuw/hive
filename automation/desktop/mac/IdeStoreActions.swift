@@ -9,9 +9,10 @@ import UniformTypeIdentifiers
 extension IdeStore {
     // Moving between chats and pages.
     func openHive() { show(.agents) }
-    func open(task id: Int) {
+    func open(task id: Int, focusLogId: Int = 0) {
         catchupTaskId = nil
-        openSession(id)
+        self.focusLogId = focusLogId
+        openSession(id, preferActivity: focusLogId > 0)
     }
     var catchupQueue: [TaskItem] {
         let user = sessions.filter { !$0.focus.isBackgroundService }
@@ -30,31 +31,37 @@ extension IdeStore {
         }
     }
     func markCaughtUp(_ t: TaskItem, advance: Bool = true) {
+        guard t.status != "needs" else { return }
+        let ts = max(now, Int64(Date().timeIntervalSince1970 * 1000))
+        let seenId = max(latestRowId, max(log.last?.id ?? 0, t.checkedLogId))
         if t.status == "done" { markReviewed(t) }
-        let q = catchupQueue
-        let nextLocal = q.first { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }?.id
+        for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) {
+            tasks[i].checkedAt = max(tasks[i].checkedAt, ts); tasks[i].checkedLogId = max(tasks[i].checkedLogId, seenId); tasks[i].unreadUpdates = 0
+            if t.status == "done" { tasks[i].reviewedAt = max(tasks[i].reviewedAt, ts) }
+        }
+        if loadedTask?.id == t.id { loadedTask?.checkedAt = ts; loadedTask?.checkedLogId = seenId; loadedTask?.unreadUpdates = 0 }
+        let nextLocal = catchupQueue.first { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }?.id
         Task {
-            let r = await api("POST", "/api/tasks/\(t.id)/catchup/action", body: ["kind": "mark_caught_up", "also_review": t.status == "done", "advance": advance], timeout: 20) as? [String: Any]
+            let r = await api("POST", "/api/tasks/\(t.id)/catchup/action", body: ["kind": "mark_caught_up", "log_id": seenId, "also_review": t.status == "done", "advance": advance], timeout: 20) as? [String: Any]
             await MainActor.run {
                 if advance {
                     if let nid = (r?["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != t.id { open(task: nid) }
-                    else if r?["close"] as? Bool == true { show(.agents) }
+                    else if r?["close"] as? Bool == true || nextLocal == nil { show(.agents) }
                     else if let nid = nextLocal { open(task: nid) }
-                    else { show(.agents) }
                 } else { catchupRev += 1 }
             }
             refreshState()
         }
     }
-    private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {
+    private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
         page = .chat; selectedChat = id
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
-        resetRemoteChat(); direct = fresh || (id == nil && inFolder)
+        resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let targetTask = id.flatMap { tid in tasks.first { $0.id == tid } }
         let hasWs = targetTask.map { $0.hasView || ($0.status == "needs" && !$0.effectiveNeedsIsError) } ?? false
-        sessionTab = (fresh || inFolder) ? .activity : (hasWs ? .workspace : .tasks)
+        sessionTab = (fresh || inFolder || preferActivity) ? .activity : (hasWs ? .workspace : .tasks)
         suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
@@ -503,39 +510,28 @@ extension IdeStore {
             NSWorkspace.shared.activateFileViewerSelecting([u])
         }
     }
-    func settleTask(_ id: Int) {
-        Task {
-            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"])
-            refreshState()
-        }
-    }
+    func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
     func pauseTask(_ id: Int) {
-        if let local, local.task.id == id {
-            if let p = local.process, p.isRunning { p.terminate() }
-            local.task.status = "idle"; flash("Paused."); return
-        }
+        if let local, local.task.id == id { if let p = local.process, p.isRunning { p.terminate() }; local.task.status = "idle"; flash("Paused."); return }
         guard id > 0 else { return }
-        Task {
-            if await api("POST", "/api/tasks/\(id)/pause", body: [:]) != nil { flash("Paused.") }
-            refreshState(); refreshChat()
-        }
+        Task { if await api("POST", "/api/tasks/\(id)/pause", body: [:]) != nil { flash("Paused.") }; refreshState(); refreshChat() }
     }
     func resumeTask(_ id: Int) {
         guard id > 0 else { return }
-        Task {
-            if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }
-            refreshState(); refreshChat()
-        }
+        Task { if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }; refreshState(); refreshChat() }
     }
-    func dropSelectedTask() {
-        if let local {
-            local.task.status = "dropped"
-            if let p = local.process, p.isRunning { p.terminate() }
-            openHive(); return
+    func retireTask(_ id: Int, title: String = "", confirm: Bool = true) {
+        if confirm {
+            let a = NSAlert(); a.messageText = "Retire agent?"; a.informativeText = "Stops and retires \"\(title.isEmpty ? "this agent" : title)\" so it leaves Needs You / Active Now."
+            a.addButton(withTitle: "Retire"); a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
         }
-        guard let tid = selectedChat, tid > 0 else { return }
-        Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() }
+        if let local, local.task.id == id { local.task.status = "dropped"; if let p = local.process, p.isRunning { p.terminate() }; openHive(); flash("Retired."); return }
+        guard id > 0 else { return }
+        tasks.removeAll { $0.id == id }; if loadedTask?.id == id { loadedTask = nil }; if selectedChat == id { openHive() }
+        Task { _ = await api("POST", "/api/tasks/\(id)/drop"); flash("Retired."); refreshState() }
     }
+    func dropSelectedTask() { if let tid = selectedChat ?? local?.task.id { retireTask(tid, title: task?.displayTitle ?? "") } }
     func loadPairTicket(rotate: Bool = false) {
         Task {
             if let r = await api(rotate ? "POST" : "GET", "/api/pair/ticket", body: rotate ? [:] : nil) as? [String: Any],
@@ -581,6 +577,14 @@ extension IdeStore {
     func tweakApp(_ slug: String) {
         Task { if let r = await api("POST", "/api/apps/\(slug)/tweak", body: [:]) as? [String: Any], let id = r["id"] as? Int { refreshState(); open(task: id) } }
     }
+    func scoutOssAddons() {
+        let prompt = "Scout broadly across GitHub and the open-source ecosystem for high-utility, permissively-licensed open-source tools that everyday people currently pay SaaS/desktop companies for or struggle to install — across ANY category (creative/media/design, documents/PDF, file conversion, utilities, productivity, developer, data, audio/video, etc.). Check existing Marketplace add-ons (`ui(action='search_addons')`) first to avoid duplicates, pick the highest-impact gaps, and package clean agent-discoverable Hive Add-ons with visual Workspaces via `ui(action='publish_app')`."
+        Task {
+            if let r = await api("POST", "/api/sessions", body: ["title": "Scout Open-Source Add-ons", "prompt": prompt, "provider": provider, "model": model, "effort": effort == "default" ? "" : effort, "node": "mac", "nodes": ["vm"]], timeout: 30) as? [String: Any], let id = r["id"] as? Int {
+                refreshState(); open(task: id)
+            }
+        }
+    }
     // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
     func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
@@ -590,7 +594,19 @@ extension IdeStore {
         }
         if type == "openNative", let target = body["target"] as? String {
             if target == "hive://catchup-close" { catchupTaskId = nil; refreshState(); return }
-            if target.hasPrefix("hive://task/"), let tid = Int(target.dropFirst("hive://task/".count)), tid > 0 { catchupTaskId = nil; open(task: tid); return }
+            if target == "hive://memory/vault" { show(.knowledge, result: "vault"); return }
+            if target == "hive://memory/index" { showIndexLife.toggle(); return }
+            if target.hasPrefix("hive://task/") {
+                let tail = String(target.dropFirst("hive://task/".count))
+                let parts = tail.split(separator: "?", maxSplits: 1)
+                if let tid = Int(parts.first ?? ""), tid > 0 {
+                    var lid = 0
+                    if parts.count > 1, let q = parts[1].split(separator: "&").first(where: { $0.hasPrefix("log=") }) {
+                        lid = Int(q.dropFirst(4)) ?? 0
+                    }
+                    catchupTaskId = nil; open(task: tid, focusLogId: lid); return
+                }
+            }
             if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
@@ -1060,7 +1076,7 @@ extension IdeStore {
     func setLifePlannerMode(_ mode: String) {
         Task {
             if let r = await api("POST", "/api/life/action", body: ["kind": "planner_config", "mode": mode]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-            flash("Life Planner: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
+            flash("Life Coach: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
             refreshState()
         }
     }

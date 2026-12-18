@@ -176,9 +176,20 @@ struct TaskStatus: View {
     let t: TaskItem
     var body: some View {
         let isErr = t.status == "needs" && t.effectiveNeedsIsError
-        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : "Choose") : t.status.capitalized,
+        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.clarifyOptions.isEmpty ? "Needs reply" : "Choose")) : t.status.capitalized,
             color: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honey : isErr ? Ink.alert : Ink.muted,
             fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
+    }
+}
+struct ModalBackdrop<Content: View>: View {
+    let onDismiss: () -> Void
+    @ViewBuilder let content: Content
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.48).ignoresSafeArea().contentShape(Rectangle()).onTapGesture(perform: onDismiss)
+            content.clipShape(RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
+                .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).onExitCommand(perform: onDismiss)
     }
 }
 struct PageColumn<Content: View>: View {
