@@ -9,9 +9,10 @@ import UniformTypeIdentifiers
 extension IdeStore {
     // Moving between chats and pages.
     func openHive() { show(.agents) }
-    func open(task id: Int) {
+    func open(task id: Int, focusLogId: Int = 0) {
         catchupTaskId = nil
-        openSession(id)
+        self.focusLogId = focusLogId
+        openSession(id, preferActivity: focusLogId > 0)
     }
     var catchupQueue: [TaskItem] {
         let user = sessions.filter { !$0.focus.isBackgroundService }
@@ -46,15 +47,15 @@ extension IdeStore {
             refreshState()
         }
     }
-    private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false) {
+    private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
         page = .chat; selectedChat = id
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
-        resetRemoteChat(); direct = fresh || (id == nil && inFolder)
+        resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let targetTask = id.flatMap { tid in tasks.first { $0.id == tid } }
         let hasWs = targetTask.map { $0.hasView || ($0.status == "needs" && !$0.effectiveNeedsIsError) } ?? false
-        sessionTab = (fresh || inFolder) ? .activity : (hasWs ? .workspace : .tasks)
+        sessionTab = (fresh || inFolder || preferActivity) ? .activity : (hasWs ? .workspace : .tasks)
         suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
@@ -590,7 +591,17 @@ extension IdeStore {
         }
         if type == "openNative", let target = body["target"] as? String {
             if target == "hive://catchup-close" { catchupTaskId = nil; refreshState(); return }
-            if target.hasPrefix("hive://task/"), let tid = Int(target.dropFirst("hive://task/".count)), tid > 0 { catchupTaskId = nil; open(task: tid); return }
+            if target.hasPrefix("hive://task/") {
+                let tail = String(target.dropFirst("hive://task/".count))
+                let parts = tail.split(separator: "?", maxSplits: 1)
+                if let tid = Int(parts.first ?? ""), tid > 0 {
+                    var lid = 0
+                    if parts.count > 1, let q = parts[1].split(separator: "&").first(where: { $0.hasPrefix("log=") }) {
+                        lid = Int(q.dropFirst(4)) ?? 0
+                    }
+                    catchupTaskId = nil; open(task: tid, focusLogId: lid); return
+                }
+            }
             if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
             let path = (target as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }

@@ -1093,7 +1093,7 @@ addEventListener('message', e => {
   if (!['action', 'state', 'openNative', 'draft'].includes(type)) return;
   if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
   if (type === 'openNative' && body?.target === 'hive://catchup-close') return void go('agents');
-  if (type === 'openNative' && /^hive:\/\/task\/(\d+)$/.test(body?.target || '')) return void openChat(+RegExp.$1);
+  if (type === 'openNative' && /^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/.test(body?.target || '')) return void go('chat', +RegExp.$1, RegExp.$2 ? 'chat' : 'dashboard');
   if (type === 'openNative' && /^https?:/.test(body?.target)) return void open(body.target, '_blank', 'noopener');
   const lf = $('#life-frame'), kf = $('#kb-frame');
   if ((lf && e.source === lf.contentWindow) || (kf && e.source === kf.contentWindow)) {

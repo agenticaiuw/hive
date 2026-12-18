@@ -422,26 +422,26 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
             frontier = next;
         }
         let lc = ids.iter().map(|i| format!("instr(l.text,'{i}')>0")).collect::<Vec<_>>().join(" or ");
-        for r in hive.db.all(&format!("select l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') and ({lc}) order by l.id desc limit 200"), &[]) {
+        for r in hive.db.all(&format!("select l.id as log_id, l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') and ({lc}) order by l.id desc limit 200"), &[]) {
             let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
             let inf = v["influences"].as_array().or_else(|| v["items"].as_array()).and_then(|arr| arr.iter().find(|x| x["id"].as_i64().is_some_and(|n| ids.contains(&n)) && x["kind"].as_str().unwrap_or("rule").eq_ignore_ascii_case(if want_mem { "memory" } else { "rule" })));
             if inf.is_none() && !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64().is_some_and(|n| ids.contains(&n)))) { continue; }
             let (trig, raw_k) = (s(&v["trigger"]), s(&v["kind"]));
             let ek = match raw_k.as_str() { "exposure" | "" => if inf.is_some() { "influenced" } else if trig.starts_with("check") { "check" } else { "shown" }, other => other };
-            events.push(json!({"at": r["at"], "task_id": r["task_id"].as_i64().unwrap_or(0), "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": trig, "kind": ek, "note": s(&v["note"]), "default_action": inf.map(|x| s(&x["default_action"])).unwrap_or_default(), "changed_to": inf.map(|x| s(&x["changed_to"])).unwrap_or_default()}));
+            events.push(json!({"log_id": r["log_id"].as_i64().unwrap_or(0), "at": r["at"], "task_id": r["task_id"].as_i64().unwrap_or(0), "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": trig, "kind": ek, "note": s(&v["note"]), "default_action": inf.map(|x| s(&x["default_action"])).unwrap_or_default(), "changed_to": inf.map(|x| s(&x["changed_to"])).unwrap_or_default()}));
             if events.len() >= 30 { break; }
         }
         if !want_mem && events.len() < 30 {
             let mut seen: std::collections::HashSet<(i64, String)> = events.iter().map(|e| (e["task_id"].as_i64().unwrap_or(0), s(&e["kind"]))).collect();
             let hc = ids.iter().map(|i| format!("instr(l.text,'[R{i}]')>0 or instr(l.text,'- R{i} ')>0")).collect::<Vec<_>>().join(" or ");
-            for r in hive.db.all(&format!("select l.at, l.task_id, l.who, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('session input','orchestrator input','model','agent','hive') and ({hc}) order by l.id desc limit 120"), &[]) {
+            for r in hive.db.all(&format!("select l.id as log_id, l.at, l.task_id, l.who, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.id > (select coalesce(max(id),0) - 10000 from log) and l.who in ('session input','orchestrator input','model','agent','hive') and ({hc}) order by l.id desc limit 120"), &[]) {
                 let (txt, tid, who) = (s(&r["text"]), r["task_id"].as_i64().unwrap_or(0), s(&r["who"]));
                 let is_ack = ids.iter().any(|i| txt.contains(&format!("[R{i}]")));
                 let is_shown = ids.iter().any(|i| txt.contains(&format!("- R{i} ")));
                 if !is_ack && !is_shown { continue; }
                 let ek = if is_ack && who != "session input" && who != "orchestrator input" { "ack" } else { "shown" };
                 if !seen.insert((tid, ek.into())) { continue; }
-                events.push(json!({"at": r["at"], "task_id": tid, "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": if ek == "ack" { "citation" } else { who.as_str() }, "kind": ek, "note": if ek == "ack" { short(&txt, 220) } else { String::new() }, "default_action": "", "changed_to": ""}));
+                events.push(json!({"log_id": r["log_id"].as_i64().unwrap_or(0), "at": r["at"], "task_id": tid, "session_title": s(&r["title"]), "project": s(&r["project"]), "trigger": if ek == "ack" { "citation" } else { who.as_str() }, "kind": ek, "note": if ek == "ack" { short(&txt, 220) } else { String::new() }, "default_action": "", "changed_to": ""}));
                 if events.len() >= 30 { break; }
             }
         }

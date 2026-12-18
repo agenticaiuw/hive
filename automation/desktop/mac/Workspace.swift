@@ -120,6 +120,11 @@ struct TaskDashboard: NSViewRepresentable {
         c.totalCostLimit = 64 * 1024 * 1024
         return c
     }()
+    private static let htmlCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
     private static let mediaSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpMaximumConnectionsPerHost = 8
@@ -158,16 +163,26 @@ struct TaskDashboard: NSViewRepresentable {
         }
         func show(_ id: Int, _ version: Int64, in view: WKWebView) {
             let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; task = id
+            let path = id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
+            let cacheKey = path as NSString
             let isFirst = html.isEmpty || id != loadedTask
-            if isFirst { loading.wrappedValue = true }
+            // SWR instant paint: if this Workspace/Studio was seen before, show cached HTML in <15ms while revalidating.
+            if isFirst, let cached = TaskDashboard.htmlCache.object(forKey: cacheKey) as Data? {
+                html = cached; loadedTask = id
+                view.alphaValue = 1; loading.wrappedValue = false
+                navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: cached, as: UTF8.self), baseURL: TaskDashboard.base)
+            } else if isFirst {
+                loading.wrappedValue = true
+            }
             Task {
-                let path = id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)" : "/api/tasks/\(id)/view"))
                 let result = await IdeStore.shared.apiData("GET", path)
                 guard key == shown else { return }
                 guard let data = result else { reveal(view); return }
+                TaskDashboard.htmlCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
                 guard data != html || id != loadedTask else { reveal(view); return }
+                let shouldBlank = html.isEmpty
                 html = data; loadedTask = id
-                if isFirst { view.alphaValue = 0; loading.wrappedValue = true }
+                if shouldBlank { view.alphaValue = 0; loading.wrappedValue = true }
                 navigation = view.loadHTMLString(TaskDashboard.lock + String(decoding: data, as: UTF8.self), baseURL: TaskDashboard.base)
                 revealTask?.cancel()
                 revealTask = Task {
@@ -566,7 +581,7 @@ final class QuoteAttachment: NSTextAttachment {
 final class ChatTextView: NSTextView {
     static let quoteStart: Character = "\u{E000}"
     static let quoteEnd: Character = "\u{E001}"
-    var submit: () -> Void = {}
+    var submit: (String) -> Bool = { _ in false }
     var attach: (URL) -> Void = { _ in }
     var attachmentError: () -> Void = {}
     var baseFontSize: CGFloat = 15
@@ -700,17 +715,19 @@ final class ChatTextView: NSTextView {
         ReplyTextView.active?.clearSelection()
         return super.becomeFirstResponder()
     }
+    @discardableResult
+    func triggerSubmit() -> Bool {
+        let live = encodedText
+        guard submit(live) else { return false }
+        inputContext?.discardMarkedText()
+        textStorage?.setAttributedString(NSAttributedString())
+        typingAttributes = baseAttributes
+        setSelectedRange(NSRange(location: 0, length: 0))
+        return true
+    }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 && !hasMarkedText() {
-            if event.modifierFlags.contains(.shift) { insertNewline(nil) } else {
-                submit()
-                if !encodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    inputContext?.discardMarkedText()
-                    textStorage?.setAttributedString(NSAttributedString())
-                    typingAttributes = baseAttributes
-                    setSelectedRange(NSRange(location: 0, length: 0))
-                }
-            }
+        if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
+            if event.modifierFlags.contains(.shift) { insertNewline(nil) } else { _ = triggerSubmit() }
             return
         }
         super.keyDown(with: event)
@@ -721,7 +738,7 @@ struct ChatEditor: NSViewRepresentable {
     @Binding var pendingQuote: (id: Int, text: String)?
     var focusToken = 0
     var fontSize: CGFloat = 15
-    let submit: () -> Void
+    let submit: (String) -> Bool
     let attach: (URL) -> Void
     let attachmentError: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -733,6 +750,7 @@ struct ChatEditor: NSViewRepresentable {
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         view.setAccessibilityLabel("Message"); view.delegate = context.coordinator
+        view.submit = submit; view.attach = attach; view.attachmentError = attachmentError
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.documentView = view
         return scroll
     }
@@ -764,6 +782,16 @@ struct ChatEditor: NSViewRepresentable {
         var lastQuoteId = 0
         init(_ parent: ChatEditor) { self.parent = parent }
         func textDidChange(_ notification: Notification) { if let view = notification.object as? ChatTextView { parent.text = view.encodedText } }
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)),
+               let cv = textView as? ChatTextView, !cv.hasMarkedText(),
+               !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) {
+                parent.text = cv.encodedText
+                _ = cv.triggerSubmit()
+                return true
+            }
+            return false
+        }
     }
 }
 
@@ -858,9 +886,10 @@ struct Composer: View {
         guard !lines.isEmpty, lines.allSatisfy({ $0 == ">" || $0.hasPrefix("> ") }) else { return nil }
         return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
     }
-    private func send() {
-        guard !blank else { return }
-        let raw = s.input, batch = files
+    @discardableResult
+    private func send(_ overrideText: String? = nil) -> Bool {
+        let raw = overrideText ?? s.input, batch = files
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !batch.isEmpty else { return false }
         let composed = Self.formatInlineMessage(raw)
         s.input = ""
         files.removeAll { batch.contains($0) }
@@ -870,6 +899,7 @@ struct Composer: View {
                 files.insert(contentsOf: batch.filter { !files.contains($0) }, at: 0)
             }
         }
+        return true
     }
     private func chooseFiles() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
@@ -933,7 +963,7 @@ struct Composer: View {
                         HStack(alignment: .top) { AttachmentPreview(path: url.path, compact: true); Button { files.remove(at: i) } label: { Image(systemName: "xmark") }.buttonStyle(HandPlain()).help("Remove attachment") }.padding(6).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     } } }
                 }
-                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, focusToken: focusToken, submit: send, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, focusToken: focusToken, submit: { send($0) }, attach: { files.append($0) }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach pictures or files")
                     VoiceMic(target: .composer)
@@ -941,7 +971,7 @@ struct Composer: View {
                     modelMenu
                     effortMenu
                     Spacer()
-                    Button(action: send) {
+                    Button { _ = send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
                             .frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
                     }.buttonStyle(HandPlain()).disabled(blank).help("Send")

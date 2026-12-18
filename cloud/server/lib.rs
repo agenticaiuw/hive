@@ -200,7 +200,14 @@ pub mod http {
         Some(Req { method, path: decode(path), query, headers, body, peer: String::new() })
     }
 
-    fn write(stream: &mut impl Write, res: &Res, keep_alive: bool) -> std::io::Result<()> {
+    fn should_gzip(res: &Res, accept_gzip: bool) -> bool {
+        if !accept_gzip || res.status != 200 || res.body.len() < 1024 || res.upgrade.is_some() { return false; }
+        if res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")) { return false; }
+        let ct = res.ctype.to_ascii_lowercase();
+        ct.starts_with("application/json") || ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.contains("svg")
+    }
+
+    fn write(stream: &mut impl Write, res: &Res, keep_alive: bool, accept_gzip: bool) -> std::io::Result<()> {
         let reason = match res.status {
             200 => "OK",
             202 => "Accepted",
@@ -217,16 +224,22 @@ pub mod http {
             500 => "Internal Server Error",
             _ => "Status",
         };
+        let gz_body = if should_gzip(res, accept_gzip) {
+            let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(res.body.len() / 4), flate2::Compression::fast());
+            (enc.write_all(&res.body).is_ok()).then(|| enc.finish().ok()).flatten().filter(|b| b.len() + 32 < res.body.len())
+        } else { None };
+        let body: &[u8] = gz_body.as_deref().unwrap_or(&res.body);
         let has_cc = res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         let mut head = if res.status == 101 {
             "HTTP/1.1 101 Switching Protocols\r\n".into()
         } else {
             format!(
-                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n{}{}",
-                res.status, res.ctype, res.body.len(),
+                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n{}{}{}",
+                res.status, res.ctype, body.len(),
                 if keep_alive { "keep-alive" } else { "close" },
                 if keep_alive { "Keep-Alive: timeout=30, max=200\r\n" } else { "" },
-                if has_cc { "" } else { "Cache-Control: no-store\r\n" }
+                if has_cc { "" } else { "Cache-Control: no-store\r\n" },
+                if gz_body.is_some() { "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n" } else { "" }
             )
         };
         for (k, v) in &res.headers {
@@ -234,7 +247,7 @@ pub mod http {
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
-        stream.write_all(&res.body)?;
+        stream.write_all(body)?;
         stream.flush()
     }
 
@@ -248,14 +261,15 @@ pub mod http {
                 Ok(_) => {}
             }
             let Some(mut req) = parse_from_line(line, &mut reader, 512 << 20) else {
-                let _ = write(reader.get_mut(), &Res::err(400, "bad request"), false);
+                let _ = write(reader.get_mut(), &Res::err(400, "bad request"), false, false);
                 break;
             };
             let wants_close = req.headers.get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+            let accept_gzip = req.headers.get("accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
             req.peer = peer.clone();
             let mut res = handler(req);
             let keep = !wants_close && res.upgrade.is_none() && res.status != 101;
-            if write(reader.get_mut(), &res, keep).is_err() { break; }
+            if write(reader.get_mut(), &res, keep, accept_gzip).is_err() { break; }
             if let Some(up) = res.upgrade.take() {
                 up(reader.into_inner());
                 break;

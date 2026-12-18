@@ -310,10 +310,10 @@ struct Fact: Identifiable, Equatable {
     }
 }
 struct UsageEvent: Identifiable, Equatable {
-    let id: String; let at: Int64; let taskId: Int; let sessionTitle, project, trigger, kind, note, defaultAction, changedTo: String
+    let id: String; let at: Int64; let taskId, logId: Int; let sessionTitle, project, trigger, kind, note, defaultAction, changedTo: String
     static func parse(_ r: [String: Any], idx: Int) -> UsageEvent {
-        let at = (r["at"] as? NSNumber)?.int64Value ?? 0, tid = (r["task_id"] as? NSNumber)?.intValue ?? 0
-        return UsageEvent(id: "\(at)-\(tid)-\(idx)", at: at, taskId: tid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "", defaultAction: r["default_action"] as? String ?? "", changedTo: r["changed_to"] as? String ?? "")
+        let at = (r["at"] as? NSNumber)?.int64Value ?? 0, tid = (r["task_id"] as? NSNumber)?.intValue ?? 0, lid = (r["log_id"] as? NSNumber)?.intValue ?? 0
+        return UsageEvent(id: "\(at)-\(tid)-\(lid)-\(idx)", at: at, taskId: tid, logId: lid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "", defaultAction: r["default_action"] as? String ?? "", changedTo: r["changed_to"] as? String ?? "")
     }
 }
 struct AlwaysOnAgent: Identifiable, Equatable {

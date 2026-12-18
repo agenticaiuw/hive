@@ -478,12 +478,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 return Res::new(304, "application/json", "").header("ETag", &etag);
             }
             let planning_folders = hive.planning_folders();
-            let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,t.quote,t.nodes,t.level,
+            let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,
                 coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title,
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
-                t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
+                substr(coalesce(t.outcome,''),1,600) as outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
                 (select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,
                 t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
                 coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
@@ -534,7 +534,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 "approvals": ops::list_approvals(hive, "pending"),
                 "auto_allows": ops::list_objects(hive, "approval_allow", "", "open", "", 40),
                 "rules": rules_payload(hive, all_active_rules(hive), "", "", refs),
-                "objects": ops::list_objects(hive, "", "", "", "", 60),
+                "objects": if req.q("full_objects") == "1" { ops::list_objects(hive, "", "", "", "", 60) } else { ops::list_objects(hive, "", "", "", "", 60).into_iter().map(|mut o| { if !matches!(s(&o["kind"]).as_str(), "note" | "nudge" | "approval_allow") { o["data"] = json!({"text": hive_protocol::short(&s(&o["summary"]), 200)}); } o }).collect() },
                 "notes": ops::list_objects(hive, "note", "", "", "", 120),
                 "nudges": ops::list_objects(hive, "nudge", "", "open", "", 6),
                 "object_kinds": ops::object_kinds_summary(hive),
@@ -585,10 +585,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if !st.is_empty() { t["session_title"] = json!(st); }
             }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
-            let (after, before, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), req.q("all") == "1", req.q("session") == "1");
+            let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
             let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
             let mut has_older = false;
-            let local_rows = if is_sess && before == 0 {
+            let local_rows = if is_sess && before == 0 && around == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
                 let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
                 local_session_transcript(std::path::Path::new(&home), &aname, tid, after)
@@ -599,7 +599,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 let scope_sql = if is_sess && aid > 0 { "(task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%'))" } else { "(task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%'))" };
                 let scope_id = if is_sess && aid > 0 { aid } else { tid };
-                if before > 0 {
+                if around > 0 {
+                    let half = (lim / 2).max(30);
+                    let mut pre = hive.db.all(&format!("select * from log where id<=?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?3"), args!(scope_id, around, half + 1));
+                    if pre.len() > half as usize { has_older = true; pre.truncate(half as usize); }
+                    pre.reverse();
+                    let post = hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id asc limit ?3"), args!(scope_id, around, half));
+                    pre.extend(post); pre
+                } else if before > 0 {
                     let mut rows = hive.db.all(&format!("select * from log where id<?2 and {scope_sql} and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit ?3"), args!(scope_id, before, lim + 1));
                     if rows.len() > lim as usize { has_older = true; rows.truncate(lim as usize); }
                     rows.reverse(); rows
@@ -871,6 +878,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
         ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
+        ("GET", ["api", "telemetry", "tools"]) => Res::json(&crate::db::kb_view::tool_telemetry(hive, req.q("tool"))),
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),

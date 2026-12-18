@@ -66,18 +66,30 @@ struct ChatTests {
         let top = ChatScrollPosition(offset: 100, content: 2000, viewport: 600)
         precondition(top.nearTop && !top.nearBottom, "Scrolling near the top should request older messages")
         var sent = 0
-        editor.submit = { sent += 1 }
+        var lastSent = ""
+        var allowSend = true
+        editor.submit = { text in
+            guard allowSend else { return false }
+            sent += 1; lastSent = text; return true
+        }
         editor.string = "first line"
         editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
-        func enter(_ modifiers: NSEvent.ModifierFlags) -> NSEvent {
-            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        func enter(_ modifiers: NSEvent.ModifierFlags, keyCode: UInt16 = 36) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: keyCode)!
         }
         editor.keyDown(with: enter(.shift))
         precondition(editor.string == "first line\n", "Shift+Enter must insert a newline")
         precondition(sent == 0, "Shift+Enter must not send")
+        allowSend = false
         editor.keyDown(with: enter([]))
-        precondition(sent == 1, "Enter must send once")
-        precondition(editor.string.isEmpty, "Enter must clear the native editor immediately")
+        precondition(sent == 0 && editor.string == "first line\n", "Enter must NOT clear text when send returns false")
+        allowSend = true
+        editor.keyDown(with: enter([]))
+        precondition(sent == 1 && lastSent == "first line\n", "Enter must pass live text and send once")
+        precondition(editor.string.isEmpty, "Enter must clear the native editor immediately after accepted send")
+        editor.string = "numpad send"
+        editor.keyDown(with: enter([], keyCode: 76))
+        precondition(sent == 2 && lastSent == "numpad send" && editor.string.isEmpty, "Numpad Enter must also send")
         let rows: [[String: Any]] = [
             ["who": "owner", "text": "Owner reply"],
             ["who": "orchestrator", "text": "Orchestrator instruction"],

@@ -39,7 +39,7 @@ private struct RuleUsageSheet: View {
                                     }
                                 }
                                 Spacer(minLength: 4)
-                                if ev.taskId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId) }.buttonStyle(Pill()).fixedSize() }
+                                if ev.taskId > 0 { Button("Open ›") { close(); s.open(task: ev.taskId, focusLogId: ev.logId) }.buttonStyle(Pill()).fixedSize() }
                             }.padding(.vertical, 9)
                         }
                     }

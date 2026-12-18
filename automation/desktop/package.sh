@@ -43,6 +43,8 @@ if [ "$1" = "mac-install" ]; then
     /usr/bin/pluginkit -a "$dest/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
     /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
   fi
+  # Never interrupt an active voice dictation mid-sentence: wait cleanly while ~/.config/hive/dictating exists.
+  for _ in $(seq 1 45); do [ -f "$HOME/.config/hive/dictating" ] || break; sleep 1; done
   open -g -n "$dest" --args --replace --background
   if launchctl list app.hive.daemon >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/app.hive.daemon" >/dev/null 2>&1 || true

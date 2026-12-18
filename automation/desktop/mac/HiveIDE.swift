@@ -720,6 +720,9 @@ struct HiveIDEApp: App {
             }
         MenuBarExtra {
             Button("Dictate Everywhere (fn)") { VoiceEngine.shared.toggle(.superwhisper) }
+            if !VoiceEngine.shared.lastTranscript.isEmpty {
+                Button("Copy Last Dictation") { VoiceEngine.shared.copyManually(VoiceEngine.shared.lastTranscript) }
+            }
             Button("Quick Bar (fn+Shift)") { QuickBar.shared.toggle() }
             Button("Agents & Tasks") {
                 delegate.openMainWindowAction = { openWindow(id: "main") }

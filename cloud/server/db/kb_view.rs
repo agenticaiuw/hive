@@ -86,7 +86,54 @@ pub fn snapshot(hive: &Hive) -> Value {
         },
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
         "objects": objects, "object_kinds": object_kinds,
-        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief
+        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief,
+        "tools": tool_telemetry(hive, ""),
+    })
+}
+
+pub fn tool_telemetry(hive: &Hive, filter_tool: &str) -> Value {
+    let ft = filter_tool.trim().to_ascii_lowercase();
+    let mut by_tool: std::collections::HashMap<String, (i64, i64, i64, std::collections::HashSet<i64>, Vec<Value>)> = std::collections::HashMap::new();
+    let mut record = |name: String, failed: bool, at: i64, tid: i64, lid: i64, title: String, summary: String| {
+        let key = name.trim().to_string();
+        if key.is_empty() || (!ft.is_empty() && !key.to_ascii_lowercase().contains(&ft)) { return; }
+        let e = by_tool.entry(key).or_insert_with(|| (0, 0, 0, std::collections::HashSet::new(), Vec::new()));
+        e.0 += 1;
+        if failed { e.1 += 1; }
+        if at > e.2 { e.2 = at; }
+        if tid > 0 { e.3.insert(tid); }
+        if e.4.len() < 12 && (tid > 0 || !summary.is_empty()) {
+            e.4.push(json!({"at": at, "task_id": tid, "log_id": lid, "session_title": title, "summary": short(&summary, 160)}));
+        }
+    };
+    for r in hive.db.all("select c.tool, c.status, c.at, coalesce(t.id,0) as tid, coalesce(t.title,'') as title, substr(coalesce(c.args,''),1,160) as args from calls c left join tasks t on t.agent_id=c.agent_id and c.agent_id>0 order by c.id desc limit 1500", &[]) {
+        record(s(&r["tool"]), s(&r["status"]) == "failed", r["at"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), 0, s(&r["title"]), s(&r["args"]));
+    }
+    for r in hive.db.all("select l.id as lid, l.at, l.task_id, l.text, coalesce(t.title,'') as title from log l left join tasks t on t.id=l.task_id where l.who='tool-item' order by l.id desc limit 2000", &[]) {
+        let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
+        let name = { let a = s(&v["tool"]); if !a.is_empty() { a } else { let b = s(&v["command"]); if !b.is_empty() { b } else { s(&v["type"]) } } };
+        if name.is_empty() { continue; }
+        let sum = if let Some(args) = v["arguments"].as_object() {
+            args.iter().take(2).map(|(k, val)| format!("{k}={}", short(val.to_string().trim_matches('"'), 48))).collect::<Vec<_>>().join(", ")
+        } else { short(&s(&v["command"]), 120) };
+        record(name, s(&v["status"]) == "failed", r["at"].as_i64().unwrap_or(0), r["task_id"].as_i64().unwrap_or(0), r["lid"].as_i64().unwrap_or(0), s(&r["title"]), sum);
+    }
+    let mut tools: Vec<Value> = by_tool.into_iter().map(|(name, (calls, failed, last_used, sess, scenarios))| {
+        json!({"name": name, "calls": calls, "failed": failed, "sessions": sess.len(), "last_used": last_used, "scenarios": scenarios})
+    }).collect();
+    tools.sort_by(|a, b| b["calls"].as_i64().unwrap_or(0).cmp(&a["calls"].as_i64().unwrap_or(0)).then_with(|| a["name"].as_str().cmp(&b["name"].as_str())));
+    tools.truncate(40);
+    let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let dep_tasks = hive.db.all("select id, title, status, depends_on, depends_on_json, updated from tasks where coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2 order by updated desc limit 20", &[]);
+    json!({
+        "tools": tools,
+        "summary": {
+            "total_tasks": cnt("select count(*) as n from tasks where coalesce(quote,'')!='Imported session'"),
+            "dependent_tasks": cnt("select count(*) as n from tasks where coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2"),
+            "rules_created": cnt("select count(*) as n from rules where code is null or code=''"),
+            "rules_acked": cnt("select count(*) as n from rules where active=1 and coalesce(acks,0)>0"),
+        },
+        "dependent_tasks": dep_tasks,
     })
 }
 

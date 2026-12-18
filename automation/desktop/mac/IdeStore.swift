@@ -150,7 +150,10 @@ final class IdeStore: ObservableObject {
     @Published var hasOlder = false
     @Published var loadingOlder = false
     @Published var latestRowId = 0
+    @Published var focusLogId = 0
     @Published var ownerSendRevision = 0
+    var logCache: [Int: [[String: Any]]] = [:]
+    var logCacheOrder: [Int] = []
     @Published var connectingHarnesses = false
     @Published var connectResult = ""         // what the last Connect did, shown beside the button on Devices and Accounts
     @Published var connectFailed = false
@@ -598,9 +601,26 @@ final class IdeStore: ObservableObject {
         if newest != latestRowId { latestRowId = newest }
     }
 
-    func resetRemoteChat() {
-        rawRows = []; rawActive = false; rawTarget = nil; rawLocalActive = false; rawLocalOffset = 0; subagents = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
+    func cacheLog(_ tid: Int, _ rows: [[String: Any]]) {
+        guard tid > 0, !rows.isEmpty else { return }
+        logCache[tid] = rows.count > 200 ? Array(rows.suffix(200)) : rows
+        logCacheOrder.removeAll { $0 == tid }
+        logCacheOrder.append(tid)
+        while logCacheOrder.count > 16 {
+            let old = logCacheOrder.removeFirst()
+            logCache.removeValue(forKey: old)
+        }
+    }
+
+    func resetRemoteChat(keepCached tid: Int? = nil) {
+        if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows) }
+        rawLocalActive = false; rawLocalOffset = 0; subagents = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
         hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false
+        if let tid, focusLogId == 0, let cached = logCache[tid], !cached.isEmpty {
+            rawRows = cached; rawTarget = tid; rawActive = true
+        } else {
+            rawRows = []; rawActive = false; rawTarget = nil
+        }
         applyLog(target: selectedChat, folder: chatFolder)
     }
 
@@ -642,7 +662,9 @@ final class IdeStore: ObservableObject {
                     got = rows
                 }
             }
-            if !usedLocal, let tid = target, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
+            let wantAround = (target != nil && focusLogId > 0 && !rawRows.contains(where: { ($0["id"] as? Int) == focusLogId })) ? focusLogId : 0
+            if !usedLocal, let tid = target,
+               let resp = await api("GET", wantAround > 0 ? "/api/tasks/\(tid)?session=1&around=\(wantAround)" : "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
                 got = resp["log"] as? [[String: Any]]
                 serverHasOlder = resp["has_older"] as? Bool
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
@@ -661,13 +683,14 @@ final class IdeStore: ObservableObject {
             if let rows = got {
                 chatError = ""
                 if usedLocal { rawLocalActive = true; rawLocalOffset = nextOffset }
-                if !rawActive || rawTarget != target || after == 0 || resetLocal {
+                if !rawActive || rawTarget != target || after == 0 || resetLocal || wantAround > 0 {
                     rawRows = rows; rawTarget = target; rawActive = true
                     hasOlder = serverHasOlder ?? (target == nil && rows.count >= 25)
                 } else if !rows.isEmpty {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
                 }
+                if let tid = target, wantAround == 0 { cacheLog(tid, rawRows) }
                 pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
                 applyLog(target: target, folder: folder)
             } else if rawRows.isEmpty {
