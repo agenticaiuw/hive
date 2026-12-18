@@ -227,8 +227,8 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     let in_clause = tids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let watermark_at = siblings.iter().map(|r| r["checked_at"].as_i64().unwrap_or(0)).max().unwrap_or(0).max(task["checked_at"].as_i64().unwrap_or(0));
     let watermark_log_id = siblings.iter().map(|r| r["checked_log_id"].as_i64().unwrap_or(0)).max().unwrap_or(0).max(task["checked_log_id"].as_i64().unwrap_or(0));
-    let logs = hive.db.all(&format!("select id, at, task_id, who, text from log where task_id in ({in_clause}) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id asc limit 1200"), &[]);
-    let latest_log_id = logs.iter().filter_map(|r| r["id"].as_i64()).max().unwrap_or(watermark_log_id);
+    let mut logs = hive.db.all(&format!("select id, at, task_id, who, text from log where task_id in ({in_clause}) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id desc limit 1200"), &[]);
+    let latest_log_id = { logs.reverse(); logs.last().and_then(|r| r["id"].as_i64()).unwrap_or(watermark_log_id) };
     // Natural baseline when never explicitly checked: anchor to the latest owner reply before the latest update,
     // or else to the latest completion burst (15-min window) so Catch-Up never dumps 40 old historical tasks.
     let latest_done_at = siblings.iter().filter(|r| s(&r["status"]) == "done").map(|r| r["updated"].as_i64().unwrap_or(0)).max().unwrap_or(0);

@@ -18,15 +18,13 @@ impl Hive {
                 |n, a| self.run_orchestrator_tool(n, a),
             ));
         }
-        let task = self
-            .db
-            .get("select t.* from agents a join tasks t on t.id=a.task_id where a.id=?", args!(agent))
-            .unwrap_or(json!({}));
+        let task = self.db.get("select t.* from agents a join tasks t on t.id=a.task_id where a.id=?", args!(agent)).unwrap_or(json!({}));
         let tid = task["id"].as_i64().unwrap_or(0);
         let tools = || {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
+                p.insert("outcome".into(), json!({"type":"string","description":"Lead in the first <=12 words with the concrete verified deliverable/status (e.g. 'Uploaded all 3 episodes as unpublished drafts on Spotify'), NEVER chronological setup steps first."}));
                 p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }

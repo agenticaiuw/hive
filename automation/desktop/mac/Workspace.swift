@@ -434,32 +434,22 @@ struct ObjectiveDashboardView: View {
     let t: TaskItem
     @State private var loading = true
     @State private var showSpinner = false
+    @State private var showFullStatus = false
     @ObservedObject var s: IdeStore
     private var latestActivityLine: String {
-        for e in s.log.reversed() where ["agent", "done", "needs you"].contains(e.who) { let t = IdeStore.summary(e.text); if !t.isEmpty { return t } }
-        for c in [t.lastLog, t.outcome, t.progress] { let t = IdeStore.summary(c); if !t.isEmpty { return t } }
+        if t.status == "done" { let o = IdeStore.summary(t.outcome); if !o.isEmpty { return o } }
+        for e in s.log.reversed() where ["agent", "done", "needs you"].contains(e.who) { let txt = IdeStore.summary(e.text); if !txt.isEmpty { return txt } }
+        for c in [t.lastLog, t.outcome, t.progress] { let txt = IdeStore.summary(c); if !txt.isEmpty { return txt } }
         return ""
     }
     var body: some View {
-        let proof = t.proofStrip
-        let needsChoice = t.status == "needs" && !t.effectiveNeedsIsError
-        let latest = needsChoice ? "" : latestActivityLine
-        let showLiveView = t.hasView || needsChoice
-        let needsBit: Int64 = needsChoice ? 1 : 0
-        let viewKey: Int64 = (t.viewRev > 0 ? t.viewRev : 1) * 2 + needsBit
+        let proof = t.proofStrip, needsChoice = t.status == "needs" && !t.effectiveNeedsIsError, latest = needsChoice ? "" : latestActivityLine
+        let showLiveView = t.hasView || needsChoice, viewKey: Int64 = (t.viewRev > 0 ? t.viewRev : 1) * 2 + (needsChoice ? 1 : 0)
         let dotColor: Color = t.status == "done" ? Ink.good : (t.status == "working" || t.status == "needs" ? Ink.honey : Ink.faint)
         VStack(spacing: 0) {
             if showLiveView {
-                TaskDashboard(id: t.id, version: viewKey, loading: $loading)
-                    .background(Ink.bg)
-                    .overlay { if showSpinner { Spinner() } }
-                    .task(id: loading) {
-                        showSpinner = false
-                        if loading {
-                            try? await Task.sleep(for: .milliseconds(150))
-                            if !Task.isCancelled { showSpinner = true }
-                        }
-                    }
+                TaskDashboard(id: t.id, version: viewKey, loading: $loading).background(Ink.bg).overlay { if showSpinner { Spinner() } }
+                    .task(id: loading) { showSpinner = false; if loading { try? await Task.sleep(for: .milliseconds(150)); if !Task.isCancelled { showSpinner = true } } }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 10) {
@@ -471,16 +461,21 @@ struct ObjectiveDashboardView: View {
             if !latest.isEmpty || !proof.line.isEmpty || needsChoice {
                 Hair()
                 HStack(spacing: 10) {
-                    Button { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } } label: {
-                        HStack(spacing: 7) {
-                            if !latest.isEmpty { Circle().fill(dotColor).frame(width: 6, height: 6); Text(latest).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail) }
-                            Text("Activity ›").font(inter(11.5, .medium)).foregroundStyle(Ink.faint).fixedSize()
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor().help("Open full Activity log")
+                    if !latest.isEmpty {
+                        Button { showFullStatus.toggle() } label: {
+                            HStack(spacing: 7) { Circle().fill(dotColor).frame(width: 6, height: 6); Text(latest).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail) }.contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor().help("Click to read full status")
+                            .popover(isPresented: $showFullStatus, arrowEdge: .top) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack { Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Spacer(); Button("Open Activity ›") { showFullStatus = false; s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }.buttonStyle(Pill()) }
+                                    ScrollView { Text(latest).font(inter(12.5)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 240)
+                                }.padding(14).frame(width: 440).background(Ink.card)
+                            }
+                    }
+                    Button { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } } label: { Text("Activity ›").font(inter(11.5, .medium)).foregroundStyle(Ink.faint).fixedSize().contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Open full Activity log")
                     Spacer(minLength: 8)
                     if !proof.line.isEmpty {
-                        Text(proof.line).font(inter(11.5).monospacedDigit())
-                            .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
+                        Text(proof.line).font(inter(11.5).monospacedDigit()).foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.faint)
                             .lineLimit(1).truncationMode(.tail).fixedSize(horizontal: latest.isEmpty ? false : true, vertical: false).help(proof.help)
                     }
                 }.padding(.horizontal, 16).frame(height: 32).background(Ink.bg)

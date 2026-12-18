@@ -314,6 +314,7 @@ struct AgentsPage: View {
     @State private var showPlanner = false
     @State private var plannerLoading = false
     @State private var hidReceiptAt: Int64 = 0
+    @State private var expandedSummaryId: Int? = nil
     var body: some View {
         let sessions = s.sessions
         let userSessions = sessions.filter { !$0.focus.isBackgroundService }
@@ -351,7 +352,7 @@ struct AgentsPage: View {
                                             Text(a.name).font(inter(13, .medium)).foregroundStyle(Ink.text)
                                             Tag(text: a.statusLabel, color: live ? Ink.good : Ink.muted, fill: live ? Ink.goodBg : Ink.hover).fixedSize()
                                         }
-                                        let meta = [a.lastRunAt > 0 ? "Last pass \(IdeStore.ago(s.now, a.lastRunAt))" : "Watching live", a.pendingEvents > 0 ? "\(a.pendingEvents) queued" : "", a.openGaps > 0 ? "\(a.openGaps) open gaps" : "", a.summary].filter { !$0.isEmpty }.joined(separator: " · ")
+                                        let meta = [a.lastRunAt > 0 ? "Last pass \(IdeStore.ago(s.now, a.lastRunAt))" : "Watching live", a.pendingEvents > 0 ? "\(a.pendingEvents) queued" : "", a.openGaps > 0 ? "\(a.openGaps) open gap\(a.openGaps == 1 ? "" : "s")" : "", a.summary].filter { !$0.isEmpty }.joined(separator: " · ")
                                         Text(meta).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                                     }
                                     Spacer(minLength: 6)
@@ -469,31 +470,37 @@ struct AgentsPage: View {
     private func reviewRow(_ t: TaskItem) -> some View {
         let preview = [t.outcome, t.progress, t.quote].first { !$0.isEmpty } ?? ""
         return HStack(spacing: 8) {
-            Button { s.open(task: t.id) } label: {
-                VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 3) {
+                Button { s.open(task: t.id) } label: {
                     HStack(spacing: 6) {
                         Circle().fill(Ink.good).frame(width: 7, height: 7)
                         Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
                         Spacer(minLength: 4)
                         if t.unreadUpdates > 0 { Text("\(t.unreadUpdates) new").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
                         Text(IdeStore.ago(s.now, t.updated)).font(inter(11)).foregroundStyle(Ink.faint)
-                    }
-                    if !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
-                    Text(rowMeta(t, includeDevice: false)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
-                }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).help("Catch up on what was done")
+                    }.contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).help("Catch up on what was done")
+                if !preview.isEmpty {
+                    Button { if preview.count > 80 { expandedSummaryId = t.id } else { s.open(task: t.id) } } label: {
+                        Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).help(preview.count > 80 ? "Click to read full summary" : "Open session")
+                        .popover(isPresented: Binding(get: { expandedSummaryId == t.id }, set: { if !$0 { expandedSummaryId = nil } }), arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack { Text(t.displayTitle).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Spacer(); Button("Open ›") { expandedSummaryId = nil; s.open(task: t.id) }.buttonStyle(Pill()) }
+                                ScrollView { Text(preview).font(inter(12.5)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 240)
+                            }.padding(14).frame(width: 420).background(Ink.card)
+                        }
+                }
+                Text(rowMeta(t, includeDevice: false)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
             Button { s.open(task: t.id) } label: { Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Open full Workspace")
             Button { s.markReviewed(t) } label: { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Mark reviewed")
         }.padding(.horizontal, 12).padding(.vertical, 10).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.good.opacity(0.32)))
     }
 
-    // One live agent: harness, project and a single line of what it is doing; one that needs you says both why and what it needs.
     private func agentRow(_ t: TaskItem) -> some View {
-        let warn = t.status == "needs"
-        let sub = t.title != t.displayTitle ? t.title : ""
-        let line = [sub, t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
-        let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24)))
-        let errCard = warn && t.effectiveNeedsIsError
+        let warn = t.status == "needs", sub = t.title != t.displayTitle ? t.title : "", line = [sub, t.progress, t.lastLog, t.quote].first { !$0.isEmpty } ?? ""
+        let showNeed = !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))), errCard = warn && t.effectiveNeedsIsError
         return HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
                 VStack(alignment: .leading, spacing: 4) {
@@ -508,16 +515,13 @@ struct AgentsPage: View {
                         if !t.why.isEmpty { Text(t.why).font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(2) }
                         if showNeed { Text(t.need).font(inter(12.5)).foregroundStyle(Ink.honey).lineLimit(2) }
                         if t.why.isEmpty && t.need.isEmpty { Text("Needs your confirmation").font(inter(12.5)).foregroundStyle(Ink.honey) }
-                    } else if !line.isEmpty {
-                        Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
-                    }
+                    } else if !line.isEmpty { Text(line).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
                     Text(rowMeta(t)).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
-                }
-                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help("Catch up on progress since last check")
+            if warn { Button("Retire") { s.retireTask(t.id, title: t.displayTitle) }.buttonStyle(Pill()).fixedSize().help("Retire this agent") }
             Button { s.open(task: t.id) } label: { Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 26, height: 26).background(Ink.hover, in: Circle()) }.buttonStyle(HandPlain()).help("Open full Workspace")
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
         .background(errCard ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(errCard ? Ink.alertLine : warn ? Ink.honey.opacity(0.42) : Ink.line))
     }

@@ -202,20 +202,16 @@ struct TopBar: View {
             if let t, !s.inFolder {
                 let q = s.catchupQueue
                 let idx = q.firstIndex { $0.id == t.id || (t.agentId > 0 && $0.agentId == t.agentId) }
+                let prevId = idx.flatMap { $0 > 0 ? q[$0 - 1].id : nil }
+                let nextId = idx.flatMap { $0 + 1 < q.count ? q[$0 + 1].id : nil } ?? q.first(where: { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) })?.id
                 if t.status == "working" || t.status == "open" {
-                    Button { s.pauseTask(t.id) } label: {
-                        HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }
-                            .frame(minWidth: 64)
-                    }.buttonStyle(Pill()).fixedSize().help("Pause this agent (keep its progress to resume later)")
+                    Button { s.pauseTask(t.id) } label: { HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }.frame(minWidth: 64) }
+                        .buttonStyle(Pill()).fixedSize().help("Pause this agent (keep its progress to resume later)")
                 } else if t.status == "idle" {
-                    Button { s.resumeTask(t.id) } label: {
-                        HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }
-                            .frame(minWidth: 64)
-                    }.buttonStyle(Pill()).fixedSize().help("Resume this paused agent")
+                    Button { s.resumeTask(t.id) } label: { HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }.frame(minWidth: 64) }
+                        .buttonStyle(Pill()).fixedSize().help("Resume this paused agent")
                 }
                 if q.count > 1 {
-                    let prevId = idx.flatMap { $0 > 0 ? q[$0 - 1].id : nil }
-                    let nextId = idx.flatMap { $0 + 1 < q.count ? q[$0 + 1].id : nil } ?? q.first(where: { $0.id != t.id })?.id
                     HStack(spacing: 2) {
                         Button { if let p = prevId { s.open(task: p) } } label: { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
                             .buttonStyle(HandPlain()).disabled(prevId == nil).foregroundStyle(prevId == nil ? Ink.faint : Ink.muted)
@@ -224,12 +220,13 @@ struct TopBar: View {
                             .buttonStyle(HandPlain()).disabled(nextId == nil).foregroundStyle(nextId == nil ? Ink.faint : Ink.muted)
                     }.padding(.horizontal, 4).padding(.vertical, 2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
                 }
-                if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
-                    let hasNext = q.contains { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }
-                    let cta = t.status == "done" ? (hasNext ? "Reviewed & Next ✓" : "Reviewed ✓") : (hasNext ? "Caught up & Next ✓" : "Caught up ✓")
-                    Button { s.markCaughtUp(t, advance: true) } label: {
-                        Text(cta).frame(minWidth: 126)
-                    }.buttonStyle(Pill(primary: true)).fixedSize().help("Mark caught up and move to the next session")
+                if t.status == "needs" {
+                    Button("Retire") { s.retireTask(t.id, title: t.displayTitle) }.buttonStyle(Pill()).fixedSize().help("Retire this agent and remove from Needs You")
+                    if let nextId { Button("Next ›") { s.open(task: nextId) }.buttonStyle(Pill(primary: true)).fixedSize().help("Skip to the next session") }
+                } else if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
+                    let cta = t.status == "done" ? (nextId != nil ? "Reviewed & Next ✓" : "Reviewed ✓") : (nextId != nil ? "Caught up & Next ✓" : "Caught up ✓")
+                    Button { s.markCaughtUp(t, advance: true) } label: { Text(cta).frame(minWidth: 126) }
+                        .buttonStyle(Pill(primary: true)).fixedSize().help("Mark caught up and move to the next session")
                 }
                 let taskCnt = s.sessions.first { $0.id == t.groupKey }?.tasks.count ?? 1
                 HStack(spacing: 2) {
@@ -245,14 +242,12 @@ struct TopBar: View {
             }
             if t != nil || s.inFolder {
                 Menu {
-                    if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Drop") { s.dropSelectedTask() } }
+                    if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Retire") { s.retireTask(t.id, title: t.displayTitle) } }
                     if s.inFolder {
                         Button("Terminal") { s.showTerm.toggle() }
                         if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
                     }
-                    if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
-                        Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-                    }
+                    if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path { Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) } }
                 } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
                 .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().handCursor().help("Session actions")
             }

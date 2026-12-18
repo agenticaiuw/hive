@@ -251,17 +251,11 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
     <nav class="end" id="actions">
       <button id="pause-btn" class="btn" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="btn" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
-      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px">
-        <button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button>
-        <span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span>
-        <button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button>
-      </div>
-      <button id="review-btn" class="btn primary" hidden style="min-width:136px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
+      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
+      <button id="retire-btn" class="btn" hidden onclick="retireTask(chat)" title="Retire this agent">Retire</button>
+      <button id="review-btn" class="btn primary" hidden style="min-width:110px;justify-content:center" onclick="markCaughtUp(chat,true)">Caught up ✓</button>
       <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks">Tasks<b id="tasks-cnt" hidden></b></button><button class="tab" data-pane="chat">Activity</button></div>
-      <details id="more" hidden><summary class="tab" aria-label="More">⋯</summary><div>
-        <button id="drop" class="tab" hidden>Drop</button>
-        <button id="open-folder" class="tab" hidden>Open Folder</button>
-      </div></details>
+      <details id="more" hidden><summary class="tab" aria-label="More">⋯</summary><div><button id="drop" class="tab" hidden>Retire</button><button id="open-folder" class="tab" hidden>Open Folder</button></div></details>
       <button class="tab" id="search" aria-label="Search" title="Search"><svg viewBox="0 0 16 16"><circle cx="6.7" cy="6.7" r="5"/><path d="m10.5 10.5 4 4"/></svg><kbd>⌘K</kbd></button>
     </nav>
   </header>
@@ -333,21 +327,20 @@ api('/api/drafts').then(r => {
 }).catch(() => {});
 function catchupQueue() {
   const prio = st => st === 'needs' ? 0 : st === 'done' ? 2 : 1;
-  return sessions.filter(([t]) => !isBgSvc(t)).map(([t, list]) => {
-    const maxChk = Math.max(t.checked_at || 0, ...list.map(x => x.checked_at || 0));
-    const unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
-    const keep = t.status === 'done' ? !revDone.isReviewed(t)
-      : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk)
-      : ['working', 'open', 'queued'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
+  return sessions.filter(list => !isBgSvc(list[0])).map(list => {
+    const t = list[0], maxChk = Math.max(...list.map(x => x.checked_at || 0)), unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
+    const keep = t.status === 'done' ? !revDone.isReviewed(t) : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk) : ['working', 'open', 'queued'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
     return keep ? t : null;
   }).filter(Boolean).sort((a, b) => prio(a.status) - prio(b.status) || (b.updated || 0) - (a.updated || 0));
 }
 async function markCaughtUp(id, advance = true) {
-  const t = byId.get(id); if (!t) return;
+  const t = byId.get(id); if (!t || t.status === 'needs') return;
+  const nowTs = Date.now(), seenId = Math.max(t.latest_message || 0, rows[rows.length - 1]?.id || 0, t.checked_log_id || 0);
   if (t.status === 'done') revDone.mark(t);
+  for (const x of state.tasks || []) if (x.id === id || (t.agent_id > 0 && x.agent_id === t.agent_id)) { x.unread_updates = 0; x.checked_at = Math.max(x.checked_at || 0, nowTs); x.checked_log_id = Math.max(x.checked_log_id || 0, seenId); if (t.status === 'done') x.reviewed_at = Math.max(x.reviewed_at || 0, nowTs); }
   const q = catchupQueue(), nextLocal = q.find(x => x.id !== id && (!t.agent_id || x.agent_id !== t.agent_id))?.id || 0;
   try {
-    const r = await api(`/api/tasks/${id}/catchup/action`, { kind: 'mark_caught_up', also_review: t.status === 'done', advance });
+    const r = await api(`/api/tasks/${id}/catchup/action`, { kind: 'mark_caught_up', log_id: seenId, also_review: t.status === 'done', advance });
     await tick();
     if (advance) {
       if (r?.next_task_id && r.next_task_id !== id) return void openChat(r.next_task_id);
@@ -356,6 +349,16 @@ async function markCaughtUp(id, advance = true) {
     }
   } catch (err) { note(err.message); }
 }
+async function retireTask(id) {
+  const t = byId.get(id); if (!t || !confirm(`Retire "${sessionTitle(t) || 'this agent'}"? This stops it and removes it from Needs You / Active Now.`)) return;
+  try { await api(`/api/tasks/${id}/drop`, {}); if (chat === id) await go('agents'); else await tick(); } catch (e) { note(e.message); }
+}
+function showFullText(title, body, openId = 0) {
+  const d = document.createElement('dialog'); d.style.cssText = 'max-width:520px;width:90vw;border:1px solid var(--line-strong);border-radius:14px;background:var(--surface);color:var(--fg);padding:16px';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><strong style="font-size:14px;flex:1">${esc(title || 'Summary')}</strong>${openId ? `<button class="btn" onclick="this.closest('dialog').close();openChat(${openId})">Open ›</button>` : ''}<button class="btn" onclick="this.closest('dialog').close()">Done</button></div><div style="font-size:13px;line-height:1.55;color:var(--muted);white-space:pre-wrap;max-height:60vh;overflow:auto">${esc(body || '')}</div>`;
+  d.onclick = e => { if (e.target === d) d.close(); }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
+}
+function showFullOutcome(id) { const t = byId.get(id); if (t) showFullText(sessionTitle(t), t.outcome || t.progress || t.quote || '', id); }
 const busyNudges = new Set();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
@@ -421,10 +424,15 @@ function renderTop() {
       $('#cu-next').disabled = !nextId; $('#cu-next').onclick = () => nextId && openChat(nextId);
     }
   }
-  const showCuBtn = !!(chat && t && (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t))));
-  const hasNext = q.some(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id));
+  const nextId = qIdx >= 0 && qIdx + 1 < q.length ? q[qIdx + 1].id : (q.find(x => x.id !== t?.id && (!t?.agent_id || x.agent_id !== t.agent_id))?.id || 0);
+  const isNeeds = !!(chat && t && t.status === 'needs');
+  const showCuBtn = !!(chat && t && (isNeeds ? nextId > 0 : (qIdx >= 0 || (t.status === 'done' && !revDone.isReviewed(t)))));
+  if ($('#retire-btn')) $('#retire-btn').hidden = !isNeeds;
   $('#review-btn').hidden = !showCuBtn;
-  if (showCuBtn) $('#review-btn').textContent = t.status === 'done' ? (hasNext ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (hasNext ? 'Caught up & Next ✓' : 'Caught up ✓');
+  if (showCuBtn) {
+    $('#review-btn').textContent = isNeeds ? 'Next ›' : t.status === 'done' ? (nextId ? 'Reviewed & Next ✓' : 'Reviewed ✓') : (nextId ? 'Caught up & Next ✓' : 'Caught up ✓');
+    $('#review-btn').onclick = isNeeds ? () => openChat(nextId) : () => markCaughtUp(chat, true);
+  }
   $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
   $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
   const tc = $('#tasks-cnt'), sCount = chat && t ? siblings(t).length : 0;
@@ -912,7 +920,7 @@ function renderHome() {
     const body = t.status !== 'needs' ? (line ? `<small>${esc(line.slice(0, 160))}</small>` : '')
       : (why ? `<small>${esc(why)}</small>` : '') + (showNeed ? `<small class="need">${esc(need)}</small>` : '') || '<small class="need">Needs your confirmation</small>';
     const newTag = t.unread_updates > 0 ? `<small style="color:var(--honey);font-weight:500">${t.unread_updates} new</small>` : '';
-    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button></div>`;
+    return `<div class="agent ${t.status}${t.status === 'needs' && isNeedsError(t) ? ' err' : ''}" style="display:flex;align-items:center;gap:8px"><button type="button" style="all:unset;flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;cursor:pointer" onclick="openChat(${t.id})" title="${esc(title)}"><span style="display:flex;align-items:center;gap:6px">${t.status === 'working' ? '<i class="spin"></i>' : ''}<b>${esc(title)}</b>${newTag}${when(recent(t))}</span>${body}<small style="font-size:11.5px;color:var(--faint)">${esc(metaLine(t))}</small></button>${t.status === 'needs' ? `<button class="btn" onclick="retireTask(${t.id})" title="Retire this agent">Retire</button>` : ''}</div>`;
   };
   const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${when(recent(t))}</button>`
     + (waiting(t) ? `<button class="btn" onclick="resumeTask(${t.id})">Resume</button><button class="btn" onclick="closeSession(this,${t.id})">Done</button>` : '') + '</div>';
@@ -923,9 +931,9 @@ function renderHome() {
   const digest = !summary ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open">${summary}<span class="end">Digest <i>▾</i></span></summary>`
     + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(digestRow).join('')}</div>` : '')
     + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(digestRow).join('')}</div>` : '') + '</details>';
-  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</button><button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
+  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span><strong>${esc(sessionTitle(t))}</strong>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}${t.outcome.length > 140 ? '…' : ''}</small>` : ''}</span><small>${esc(metaLine(t))}</small>${t.unread_updates > 0 ? `<small style="color:var(--honey)">${t.unread_updates} new</small>` : ''}${when(recent(t))}</button>${t.outcome && t.outcome.length > 100 ? `<button class="btn" onclick="showFullOutcome(${t.id})" title="Read full summary">Full</button>` : ''}<button class="btn" onclick="dismissReviewed(${t.id})" title="Mark reviewed">✓</button></div>`;
   const ao = (state.always_on_agents || []).map(a => {
-    const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gaps` : '', a.summary || ''].filter(Boolean).join(' · ');
+    const meta = [a.last_run_at > 0 ? `Last pass ${ago(now, a.last_run_at)}` : 'Watching live', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? `${a.open_gaps} open gap${a.open_gaps === 1 ? '' : 's'}` : '', a.summary || ''].filter(Boolean).join(' · ');
     const act = a.active_task_id > 0 ? `<button class="btn" onclick="openChat(${a.active_task_id})">Open ›</button>` : `<button class="btn" onclick="openAlwaysOn()">Activity ›</button>`;
     return `<div class="row session"><span style="flex:1;min-width:0"><strong>${esc(a.name)} <i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></strong><small>${esc(meta)}</small></span>${act}</div>`;
   }).join('');
@@ -1026,7 +1034,7 @@ function renderObjectiveDash() {
   if (!t) return paint('<div class="empty">Loading workspace…</div>');
   const proof = taskProof(t), latest = latestActivityText(t), hasWs = !!(t.has_view || (t.status === 'needs' && !isNeedsError(t)));
   const emptyWs = hasWs ? '' : `<div class="empty"><div><div style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px">No visual Workspace for this session</div><div style="font-size:12.5px;color:var(--faint);margin-bottom:12px">Tasks and deliverables live in Tasks; execution logs live in Activity.</div><button class="btn" onclick="setPane('tasks')">Open Tasks ›</button></div></div>`;
-  const liveStrip = latest ? `<button type="button" class="ws-live" onclick="setPane('chat')"><i class="${esc(t.status || '')}"></i><span>${esc(latest)}</span><small>Activity ›</small></button>` : '';
+  const liveStrip = latest ? `<div class="ws-live"><i class="${esc(t.status || '')}"></i><span style="cursor:pointer" onclick="showFullText(sessionTitle(task()),latestActivityText(task()))" title="Click to read full summary">${esc(latest)}</span><button type="button" class="btn" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setPane('chat')">Activity ›</button></div>` : '';
   const proofBar = proof.line ? `<div class="proof${t.has_view ? ' card' : ''}${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` : '';
   paint(emptyWs + liveStrip + proofBar);
 }
@@ -1363,10 +1371,10 @@ $('#ask').onsubmit = e => {
   });
 };
 Object.assign(window, { pauseTask, resumeTask, actOpportunity, setPlannerMode, runPlanner, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, accounts, go, addRule, delRule, overrideRule, toggleRuleRefs, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setRulesTab, toggleRulesAdd, setRulesScope, setRulesSort, setRulesQuery, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, openLifeOS, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, setVoiceSetting,
-  openChat, markCaughtUp, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, scoutOssAddons, openAddonDetail, decide, retry });
+  openChat, markCaughtUp, retireTask, showFullText, showFullOutcome, dismissReviewed, markDone, enableVoice, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, scoutOssAddons, openAddonDetail, decide, retry });
 document.addEventListener('click', e => { if (!e.target.closest('#more summary')) $('#more').open = false; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('#more').open = false; });
-$('#drop').onclick = async () => { await api(`/api/tasks/${chat}/drop`, {}).catch(e => note(e.message)); tick(); };
+$('#drop').onclick = () => retireTask(chat);
 $('#home').onclick = () => go('agents');
 document.querySelectorAll('#panes .tab').forEach(b => b.onclick = () => setPane(b.dataset.pane));
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => go(b.dataset.view));

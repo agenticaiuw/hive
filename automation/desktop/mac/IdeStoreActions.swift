@@ -31,17 +31,23 @@ extension IdeStore {
         }
     }
     func markCaughtUp(_ t: TaskItem, advance: Bool = true) {
+        guard t.status != "needs" else { return }
+        let ts = max(now, Int64(Date().timeIntervalSince1970 * 1000))
+        let seenId = max(latestRowId, max(log.last?.id ?? 0, t.checkedLogId))
         if t.status == "done" { markReviewed(t) }
-        let q = catchupQueue
-        let nextLocal = q.first { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }?.id
+        for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) {
+            tasks[i].checkedAt = max(tasks[i].checkedAt, ts); tasks[i].checkedLogId = max(tasks[i].checkedLogId, seenId); tasks[i].unreadUpdates = 0
+            if t.status == "done" { tasks[i].reviewedAt = max(tasks[i].reviewedAt, ts) }
+        }
+        if loadedTask?.id == t.id { loadedTask?.checkedAt = ts; loadedTask?.checkedLogId = seenId; loadedTask?.unreadUpdates = 0 }
+        let nextLocal = catchupQueue.first { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) }?.id
         Task {
-            let r = await api("POST", "/api/tasks/\(t.id)/catchup/action", body: ["kind": "mark_caught_up", "also_review": t.status == "done", "advance": advance], timeout: 20) as? [String: Any]
+            let r = await api("POST", "/api/tasks/\(t.id)/catchup/action", body: ["kind": "mark_caught_up", "log_id": seenId, "also_review": t.status == "done", "advance": advance], timeout: 20) as? [String: Any]
             await MainActor.run {
                 if advance {
                     if let nid = (r?["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != t.id { open(task: nid) }
-                    else if r?["close"] as? Bool == true { show(.agents) }
+                    else if r?["close"] as? Bool == true || nextLocal == nil { show(.agents) }
                     else if let nid = nextLocal { open(task: nid) }
-                    else { show(.agents) }
                 } else { catchupRev += 1 }
             }
             refreshState()
@@ -504,39 +510,28 @@ extension IdeStore {
             NSWorkspace.shared.activateFileViewerSelecting([u])
         }
     }
-    func settleTask(_ id: Int) {
-        Task {
-            _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"])
-            refreshState()
-        }
-    }
+    func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
     func pauseTask(_ id: Int) {
-        if let local, local.task.id == id {
-            if let p = local.process, p.isRunning { p.terminate() }
-            local.task.status = "idle"; flash("Paused."); return
-        }
+        if let local, local.task.id == id { if let p = local.process, p.isRunning { p.terminate() }; local.task.status = "idle"; flash("Paused."); return }
         guard id > 0 else { return }
-        Task {
-            if await api("POST", "/api/tasks/\(id)/pause", body: [:]) != nil { flash("Paused.") }
-            refreshState(); refreshChat()
-        }
+        Task { if await api("POST", "/api/tasks/\(id)/pause", body: [:]) != nil { flash("Paused.") }; refreshState(); refreshChat() }
     }
     func resumeTask(_ id: Int) {
         guard id > 0 else { return }
-        Task {
-            if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }
-            refreshState(); refreshChat()
-        }
+        Task { if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }; refreshState(); refreshChat() }
     }
-    func dropSelectedTask() {
-        if let local {
-            local.task.status = "dropped"
-            if let p = local.process, p.isRunning { p.terminate() }
-            openHive(); return
+    func retireTask(_ id: Int, title: String = "", confirm: Bool = true) {
+        if confirm {
+            let a = NSAlert(); a.messageText = "Retire agent?"; a.informativeText = "Stops and retires \"\(title.isEmpty ? "this agent" : title)\" so it leaves Needs You / Active Now."
+            a.addButton(withTitle: "Retire"); a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
         }
-        guard let tid = selectedChat, tid > 0 else { return }
-        Task { _ = await api("POST", "/api/tasks/\(tid)/drop"); refreshState() }
+        if let local, local.task.id == id { local.task.status = "dropped"; if let p = local.process, p.isRunning { p.terminate() }; openHive(); flash("Retired."); return }
+        guard id > 0 else { return }
+        tasks.removeAll { $0.id == id }; if loadedTask?.id == id { loadedTask = nil }; if selectedChat == id { openHive() }
+        Task { _ = await api("POST", "/api/tasks/\(id)/drop"); flash("Retired."); refreshState() }
     }
+    func dropSelectedTask() { if let tid = selectedChat ?? local?.task.id { retireTask(tid, title: task?.displayTitle ?? "") } }
     func loadPairTicket(rotate: Bool = false) {
         Task {
             if let r = await api(rotate ? "POST" : "GET", "/api/pair/ticket", body: rotate ? [:] : nil) as? [String: Any],
