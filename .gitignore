@@ -1,6 +1,7 @@
 /target/
-/automation/browser/tailnet.wasm
-/automation/browser/wasm_exec.js
+/cloud/p2p-wasm/target/
+/automation/phone/ios/p2p/target/
+/automation/browser/p2p/
 /automation/phone/ios/HivePhone.xcodeproj/xcshareddata/
 /wearable/
 .env

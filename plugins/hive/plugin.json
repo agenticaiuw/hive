@@ -1,0 +1,41 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "hive",
+  "displayName": "Hive",
+  "version": "1.0.0",
+  "description": "Hand off tasks to Claude, Codex, GPT, or an always-on VM, control your live Safari/Chrome browser, Mac, Windows, and iPhone, and share persistent memory, tasks, and rules across agents.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect my open Safari tabs and summarize what I am looking at",
+    "Hand this task off to Claude or Codex and track progress in Hive",
+    "Check my Mac Calendar and Reminders for today and save key notes to Hive memory"
+  ],
+  "author": {
+    "name": "Agentic AI @ UW-Madison",
+    "url": "https://github.com/agenticaiuw"
+  },
+  "homepage": "https://github.com/agenticaiuw/hive",
+  "repository": "https://github.com/agenticaiuw/hive",
+  "keywords": [
+    "claude",
+    "codex",
+    "gpt",
+    "handoff",
+    "multi-model",
+    "safari",
+    "chrome",
+    "browser",
+    "macos",
+    "windows",
+    "iphone",
+    "desktop",
+    "calendar",
+    "reminders",
+    "memory",
+    "tasks",
+    "rules",
+    "vm",
+    "remote",
+    "mcp"
+  ]
+}

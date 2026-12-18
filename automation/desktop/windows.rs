@@ -21,6 +21,16 @@ fn powershell(script: &str) -> Command {
         .creation_flags(0x0800_0000);
     c
 }
+pub fn tcc_status() -> (bool, bool) { (true, true) }
+pub fn full_disk_access() -> bool { true }
+pub fn developer_mode() -> bool { false }
+pub fn blocks_automation_popup(_cmd: &str) -> bool { false }
+pub fn close_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() { return Err("Give an app name to close.".into()); }
+    let _ = powershell("Get-Process -Name $env:HIVE_APP -ErrorAction SilentlyContinue | Stop-Process").env("HIVE_APP", name).output();
+    Ok(format!("Closed {name}."))
+}
 pub fn shell(cmd: &str) -> Command {
     powershell(cmd)
 }
@@ -191,7 +201,7 @@ pub fn scroll(x: f64, y: f64, dx: i64, dy: i64) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn type_text(text: &str) -> Result<(), String> {
+pub fn type_text(text: &str, _app: &str) -> Result<(), String> {
     for c in text.chars() {
         if c == '\n' {
             tap(0x0D, &[])?;
@@ -204,6 +214,12 @@ pub fn type_text(text: &str) -> Result<(), String> {
         pause(8);
     }
     Ok(())
+}
+pub fn type_password(secret: &str, app: &str, index: Option<usize>, enter: bool) -> Result<String, String> {
+    if secret.is_empty() { return Err("Saved credential is empty.".into()); }
+    if let Some(i) = index { set_value_ui(i, secret)?; } else { type_text(secret, app)?; }
+    if enter { key("enter", app)?; }
+    Ok(if enter { "Entered password and pressed Enter.".into() } else { "Typed password.".into() })
 }
 
 fn modifier(n: &str) -> Option<u16> {
@@ -252,7 +268,7 @@ fn tap(vk: u16, mods: &[u16]) -> Result<(), String> {
     seq.extend(mods.iter().rev().map(|&m| keyboard(m, 0, flags(m) | KUP)));
     send(&seq)
 }
-pub fn key(combo: &str) -> Result<(), String> {
+pub fn key(combo: &str, _app: &str) -> Result<(), String> {
     let parts: Vec<String> = combo.replace(' ', "").split('+').filter(|p| !p.is_empty()).map(String::from).collect();
     let (mut mods, mut vk) = (Vec::new(), None);
     for (i, p) in parts.iter().enumerate() {
@@ -411,6 +427,30 @@ pub fn press_ui(index: usize) -> Result<String, String> {
     Ok(format!("Clicked [{index}] {} {:?} at ({cx:.0}, {cy:.0}).", elem.role, elem.label))
 }
 
+pub fn list_apps() -> String {
+    let out = powershell("Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    format!("Open windows: {}", if out.is_empty() { "(none)".into() } else { out })
+}
+
+pub fn open_app(app: &str) -> Result<String, String> {
+    let name = app.trim();
+    if name.is_empty() {
+        return Err("Give an app name or executable to open.".into());
+    }
+    let out = powershell("Start-Process -FilePath $env:HIVE_APP")
+        .env("HIVE_APP", name)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Opened {name}."))
+}
+
 pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     let (hwnd, rid, elem) = cached_win(index)?;
     if !rid.is_empty() {
@@ -429,7 +469,7 @@ pub fn set_value_ui(index: usize, text: &str) -> Result<String, String> {
     let (cx, cy) = elem.center();
     click(cx, cy, false, 1)?;
     pause(60);
-    type_text(text)?;
+    type_text(text, "")?;
     Ok(format!("Focused and typed into [{index}] {} {:?}.", elem.role, elem.label))
 }
 
