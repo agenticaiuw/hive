@@ -155,7 +155,7 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
         "planner_config" => { let cfg = save_planner_config(hive, body)?; hive.bump(); json!({"ok": true, "config": cfg}) }
         "planner_run" | "plan_week" => {
             let hz = if s(&body["kind"]).trim() == "plan_week" { "week".to_string() } else { s(&body["horizon"]).trim().to_ascii_lowercase() };
-            if !PLANNER_RUNNING.load(Ordering::SeqCst) { let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, true, &hz, ""); }); }
+            if !PLANNER_RUNNING.swap(true, Ordering::SeqCst) { hive.bump(); let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, ""); }); }
             json!({"ok": true, "running": true})
         }
         "planner_steer" => {
@@ -163,7 +163,7 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
             if inst.is_empty() { return Err("Tell Life Planner what to change.".into()); }
             if body["remember"].as_bool() != Some(false) { let _ = add_planner_pref(hive, &inst, "always"); }
             let hz = s(&body["horizon"]).trim().to_ascii_lowercase();
-            if !PLANNER_RUNNING.load(Ordering::SeqCst) { let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle(&h, true, &hz, &inst); }); }
+            if !PLANNER_RUNNING.swap(true, Ordering::SeqCst) { hive.bump(); let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, &inst); }); }
             json!({"ok": true, "running": true})
         }
         "planner_update_items" => update_plan_items(hive, body)?,
@@ -226,7 +226,7 @@ pub fn planner_prefs(hive: &Hive) -> Vec<Value> {
 }
 
 pub fn add_planner_pref(hive: &Hive, text: &str, scope: &str) -> Result<Value, String> {
-    let t = short(text.trim(), 600);
+    let t = short(text.trim(), 4000);
     if t.is_empty() { return Err("Preference text is empty.".into()); }
     let mut list = planner_prefs(hive);
     let pid = format!("p-{}", now());
@@ -400,6 +400,10 @@ fn next_local_day(local_now: &str, tz_off: &str, add_days: i64) -> String {
 
 pub fn run_planner_cycle(hive: &Arc<Hive>, force: bool, horizon_override: &str, steer_instruction: &str) -> Value {
     if PLANNER_RUNNING.swap(true, Ordering::SeqCst) { return json!({"ok": false, "error": "Life Planner is already running."}); }
+    run_planner_cycle_claimed(hive, force, horizon_override, steer_instruction)
+}
+
+fn run_planner_cycle_claimed(hive: &Arc<Hive>, force: bool, horizon_override: &str, steer_instruction: &str) -> Value {
     struct Guard<'a>(&'a Hive);
     impl Drop for Guard<'_> { fn drop(&mut self) { PLANNER_RUNNING.store(false, Ordering::SeqCst); self.0.bump(); } }
     let _g = Guard(hive); hive.bump();
@@ -446,7 +450,12 @@ pub fn run_planner_cycle(hive: &Arc<Hive>, force: bool, horizon_override: &str, 
         "blocks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","start","end","pillar","rationale","notes","reminder_titles"],"properties":{"title":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"pillar":{"type":"string","enum":["health","meals_sleep","club","projects","learning","social","admin"]},"rationale":{"type":"string"},"notes":{"type":"string"},"reminder_titles":{"type":"array","items":{"type":"string"}}}}},
         "reminders":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["title","due","list","priority","pillar","rationale","notes"],"properties":{"title":{"type":"string"},"due":{"type":"string"},"list":{"type":"string"},"priority":{"type":"integer"},"pillar":{"type":"string","enum":["health","meals_sleep","club","projects","learning","social","admin"]},"rationale":{"type":"string"},"notes":{"type":"string"}}}}
     }});
-    let prompt = format!("You are Hive's calm Personal Life Planner using a 2-rhythm model (NEVER overwhelm the owner with multi-day hour-by-hour micromanagement):\n1. **`horizon_days` (Next 4–5 Days High-Level Focus, NO hourly times):** Emit 4–5 upcoming dates starting from `{target_day}` with a 2–3 word `theme` and ONLY 2–4 crisp high-level `focus` items per day (3–7 words each, concrete detail inside `notes`) spanning real priorities (`owner_notes_highest_priority`, `club`, `projects`, `learning`, `health`, `social`). Respect seasonal breaks in `planner_preferences` (NEVER ended semester practices) and keep `admin` to at most 1 lightweight focus item.\n2. **`blocks` (SINGLE DAY ONLY — `{target_day}`):** Plan ONLY `{target_day}` (the night-before schedule for tomorrow) with 5–8 clean, breathable blocks: realistic lunch/dinner (meal idea + estimated spend in `notes`), sleep wind-down anchor, solo movement, and 2–3 priority blocks drawn from `{target_day}`'s horizon focus (max 1 short consolidated `admin` block). For each block, populate `reminder_titles` with the exact titles from `reminders` that belong inside that time block (e.g. banking bills inside the admin free-window block, club agendas inside the club block; empty `[]` if none). Zero overlap with `existing_events`; emit ISO-8601 WITH seconds and exact `tz_offset` strictly on `{target_day}` (and optional wind-down past midnight).\n3. **`reminders` (3–6 ultra-crisp 3–6 word action titles):** Short scannable Things-3 titles (e.g. \"Pay UWCU Visa\", \"Send Hardware agenda\") — put the concrete cue -> first action inside `notes`, NEVER long titles.\n4. **Learn from `planner_preferences`, `steer_instruction`, and `slippage_hints`:** Never repeat corrected assumptions or time slots that consistently slipped. Keep `summary` under 140 chars and `daily_budget_note` under 90 chars.");
+    let steer_head = if steer_instruction.trim().is_empty() {
+        String::new()
+    } else {
+        format!("HIGHEST-PRIORITY OWNER REVISION INSTRUCTION (MUST OBEY LITERALLY — DROP or MODIFY any contradicting items from `previous_plan_items` or `balanced_opportunities`):\n\"\"\"\n{}\n\"\"\"\n\n", steer_instruction.trim())
+    };
+    let prompt = format!("{steer_head}You are Hive's calm Personal Life Planner using a 2-rhythm model (NEVER overwhelm the owner with multi-day hour-by-hour micromanagement):\n0. **OBEY `planner_preferences` AND `steer_instruction` ABOVE ALL ELSE:** If the owner said a meeting/team/activity is paused for a break, REMOVE IT completely from blocks, reminders, and horizon_days. If the owner asked for more time on specific topics (learning, podcasts, long-term strategy, explicit friend names, shorter realistic durations for small tasks), make those concrete changes visibly in BOTH `{target_day}` blocks AND `horizon_days`.\n1. **`horizon_days` (Next 4–5 Days High-Level Focus, NO hourly times):** Emit 4–5 upcoming dates starting from `{target_day}` with a 2–3 word `theme` and ONLY 2–4 crisp high-level `focus` items per day (3–7 words each, concrete detail inside `notes`) spanning real priorities (`owner_notes_highest_priority`, `club`, `projects`, `learning`, `health`, `social`). Respect seasonal breaks in `planner_preferences` and keep `admin` to at most 1 lightweight focus item.\n2. **`blocks` (SINGLE DAY ONLY — `{target_day}`):** Plan ONLY `{target_day}` (the night-before schedule for tomorrow) with 5–8 clean, breathable blocks: realistic lunch/dinner (meal idea + estimated spend in `notes`), sleep wind-down anchor, solo movement, and 2–3 priority blocks drawn from `{target_day}`'s horizon focus (max 1 short consolidated `admin` block). Size every block realistically (never stretch a 15-minute chore into 3 hours) and put explicit concrete actions and specific people names from `contacts` in `notes`. For each block, populate `reminder_titles` with the exact titles from `reminders` that belong inside that time block (empty `[]` if none). Zero overlap with `existing_events`; emit ISO-8601 WITH seconds and exact `tz_offset` strictly on `{target_day}` (and optional wind-down past midnight).\n3. **`reminders` (3–6 ultra-crisp 3–6 word action titles):** Short scannable action titles — put the concrete cue -> first action inside `notes`, NEVER long titles.\n4. **Learn from `planner_preferences`, `steer_instruction`, and `slippage_hints`:** Never repeat corrected assumptions or time slots that consistently slipped. Keep `summary` under 140 chars and `daily_budget_note` under 90 chars.");
     let input = json!({"now_ms": now(), "local_now": local_now, "target_day": target_day, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "steer_instruction": steer_instruction, "planner_preferences": prefs, "slippage_hints": hints, "checkin_history": history.iter().take(12).collect::<Vec<_>>(), "owner_notes_highest_priority": list_kind(hive, "note", 15), "personal_brief": brief["brief_text"], "goals": snap["goals"], "signals": snap["signals"], "learning_tree": learning, "contacts": contacts, "balanced_opportunities": bal_opps, "action_defaults": list_kind(hive, "action_default", 24), "existing_events": events_v, "existing_reminders": reminders_v, "previous_plan_items": if steer_instruction.is_empty() { json!([]) } else { prev["items"].clone() }, "skip_titles": skip_titles}).to_string();
     match runner::plan(&eng, hive.repo.as_deref().unwrap_or(&hive.state), &hive.state, runner::PlanOpts { prompt: &prompt, schema: &schema, input: &input, mcp_url: None, selection: (&sel.0, &sel.1), timeout_secs: 150, read_only: true }) {
         Ok((plan, _)) => {

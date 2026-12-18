@@ -8,7 +8,7 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, reviewed_at integer default 0, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
@@ -122,6 +122,8 @@ impl Db {
             "alter table tasks add column depends_on_json text default ''",
             "alter table tasks add column needs_is_error integer default 0",
             "alter table tasks add column resume_at integer default 0",
+            "alter table tasks add column checked_at integer default 0",
+            "alter table tasks add column checked_log_id integer default 0",
             "alter table nodes add column meta text default '{}'",
         ] {
             c.execute_batch(sql).ok();
@@ -341,6 +343,7 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
 }
 
 pub mod brief;
+pub mod catchup_view;
 pub mod kb_view;
 pub mod life_os;
 pub mod manager;

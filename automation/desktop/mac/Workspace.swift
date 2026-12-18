@@ -356,7 +356,9 @@ struct ObjectiveDashboardView: View {
         let proof = t.proofStrip
         if t.hasView {
             VStack(spacing: 0) {
-                TaskDashboard(id: t.id, version: t.viewRev > 0 ? t.viewRev : t.updated, loading: $loading)
+                let stCode: Int64 = t.status == "needs" ? 1 : (t.status == "done" ? 2 : (t.status == "working" ? 3 : 4))
+                let viewKey: Int64 = t.viewRev > 0 ? (t.viewRev * 8 + stCode) : t.updated
+                TaskDashboard(id: t.id, version: viewKey, loading: $loading)
                     .background(Ink.bg)
                     .overlay { if showSpinner { Spinner() } }
                     .task(id: loading) {

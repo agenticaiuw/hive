@@ -424,7 +424,7 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
         let lc = ids.iter().map(|i| format!("instr(l.text,'{i}')>0")).collect::<Vec<_>>().join(" or ");
         for r in hive.db.all(&format!("select l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') and ({lc}) order by l.id desc limit 200"), &[]) {
             let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
-            let inf = v["influences"].as_array().and_then(|arr| arr.iter().find(|x| x["id"].as_i64().is_some_and(|n| ids.contains(&n)) && x["kind"].as_str().unwrap_or("rule").eq_ignore_ascii_case(if want_mem { "memory" } else { "rule" })));
+            let inf = v["influences"].as_array().or_else(|| v["items"].as_array()).and_then(|arr| arr.iter().find(|x| x["id"].as_i64().is_some_and(|n| ids.contains(&n)) && x["kind"].as_str().unwrap_or("rule").eq_ignore_ascii_case(if want_mem { "memory" } else { "rule" })));
             if inf.is_none() && !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64().is_some_and(|n| ids.contains(&n)))) { continue; }
             let (trig, raw_k) = (s(&v["trigger"]), s(&v["kind"]));
             let ek = match raw_k.as_str() { "exposure" | "" => if inf.is_some() { "influenced" } else if trig.starts_with("check") { "check" } else { "shown" }, other => other };
@@ -1274,6 +1274,8 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
     if !note.trim().is_empty() { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
     hive.message_task(task_id, 0, &reply, "owner")?;
+    hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task_id));
+    hive.bump();
     Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))
 }
 

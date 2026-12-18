@@ -76,7 +76,25 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
   // Out through whoever hosts the page: Hive's Mac app, the dashboard around this frame, or (opened on its own) this view's own two endpoints.
   const send = (type, body) => native ? native.postMessage({ type, body }) : framed ? parent.postMessage({ type: 'hive:' + type, body }, '*')
     : type === 'openNative' && /^https?:/.test(body.target) ? open(body.target, '_blank', 'noopener')
+    : type === 'draft' ? fetch('/api/drafts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     : fetch(`${home}/${type === 'state' ? 'state' : 'action'}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  // Universal draft autosave: survives innerHTML re-renders, tab switches, floating-sheet close, and device switches.
+  const LS_KEY = 'hive_ui_drafts_v1';
+  const loadLs = () => { try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {}; } catch { return {}; } };
+  const drafts = Object.assign({}, about.drafts || {}, loadLs());
+  const dirtyDrafts = new Set(); let draftTimer = 0;
+  const flushDrafts = () => { clearTimeout(draftTimer); draftTimer = 0; for (const k of [...dirtyDrafts]) { dirtyDrafts.delete(k); send('draft', { key: k, text: drafts[k] || '' }); } };
+  const saveDraft = (k, v) => {
+    const key = String(k || '').trim(); if (!key) return;
+    const val = String(v ?? '');
+    if (val.trim()) drafts[key] = val; else delete drafts[key];
+    try { const cur = loadLs(); if (val.trim()) cur[key] = val; else delete cur[key]; localStorage.setItem(LS_KEY, JSON.stringify(cur)); } catch {}
+    dirtyDrafts.add(key); clearTimeout(draftTimer); draftTimer = setTimeout(flushDrafts, 300);
+  };
+  document.addEventListener('input', e => {
+    const el = e.target; if (!el || el.type === 'password' || el.type === 'checkbox' || el.type === 'radio') return;
+    const dk = el.dataset?.draft; if (dk) saveDraft(dk, el.value);
+  }, true);
   // Control positions are saved a beat after the last change; an action carries any still unsaved, so the agent reads what the person sees.
   let unsaved = null, timer = 0;
   const save = () => { clearTimeout(timer); if (unsaved) send('state', unsaved); unsaved = null; };
@@ -193,10 +211,14 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
       if (p.direct === true || p.kind === 'clarify') { run(); } else { confirmAct(p, run); }
     }),
     setState: patch => { Object.assign(hive.state, patch); unsaved = { ...unsaved, ...patch }; clearTimeout(timer); timer = setTimeout(save, 300); },
+    draft: key => String(drafts[String(key || '').trim()] || ''),
+    saveDraft,
+    clearDraft: key => { saveDraft(key, ''); flushDrafts(); },
     openNative: target => send('openNative', { kind: 'open_native', target }),
     point: () => {},
     viz,
   };
-  addEventListener('pagehide', save);
+  addEventListener('pagehide', () => { save(); flushDrafts(); });
+  addEventListener('blur', flushDrafts);
 })();
 </script>

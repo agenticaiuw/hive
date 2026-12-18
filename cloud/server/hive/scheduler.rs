@@ -800,7 +800,7 @@ impl Hive {
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
             self.db.run("update agents set status='working', updated=? where id=?", args!(now(), agent));
-            self.db.run("update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')", args!(now(), task_id));
+            self.db.run("update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')", args!(now(), task_id));
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run(
                 "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)",
@@ -815,7 +815,7 @@ impl Hive {
         }
         if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued") {
             self.db.run(
-                "update tasks set status='working', why=null, need=null, updated=? where id=?",
+                "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?",
                 args!(now(), task_id),
             );
         }
@@ -1123,6 +1123,9 @@ impl Hive {
             }
         }
         if self.finish(agent, task, e) {
+            if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {
+                crate::db::catchup_view::record_influences(self, agent, task, "end_task", infs);
+            }
             Ok(())
         } else {
             Err("Say done with outcome, or needs with why and need.".into())

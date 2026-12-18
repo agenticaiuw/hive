@@ -42,11 +42,7 @@ impl Hive {
                 return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]);
             }
             if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
-                let rids: Vec<i64> = infs.iter().filter(|x| x["kind"].as_str().unwrap_or("rule") == "rule").filter_map(|x| x["id"].as_i64()).collect();
-                let mids: Vec<i64> = infs.iter().filter(|x| x["kind"].as_str() == Some("memory")).filter_map(|x| x["id"].as_i64()).collect();
-                if !rids.is_empty() { ops::record_rule_acks(self, &rids, true); }
-                if !mids.is_empty() { crate::memory::record_acks(&self.db, &mids, true); }
-                self.log(agent, tid, 0, "influence", &json!({"kind":"influenced","trigger":"end_turn","rule_ids":rids,"memory_ids":mids,"influences":infs}).to_string());
+                crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
             self.last.lock().unwrap().insert(
                 agent,

@@ -459,7 +459,7 @@ final class IdeStore: ObservableObject {
                 if let lp = v["life_planner"] as? [String: Any] {
                     let next = LifePlannerState(lp)
                     if next != lifePlanner {
-                        let refreshPlan = lifeViewTab == "plan" && (next.generatedAt != lifePlanner.generatedAt || (lifePlanner.running && !next.running))
+                        let refreshPlan = lifeViewTab == "plan" && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running)
                         lifePlanner = next
                         if refreshPlan { lifeViewRev += 1 }
                     }

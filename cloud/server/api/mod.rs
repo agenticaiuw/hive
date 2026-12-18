@@ -69,7 +69,10 @@ fn file_key(token_hash: &str) -> String {
 }
 /// A task view or mini-app as served: Hive's Design Kit and SDK come first (so the page's own styles win), told which
 /// task or app this is and the state its controls were left in.
-fn with_kit(html: &str, about: Value) -> String {
+fn with_kit(hive: &Hive, html: &str, mut about: Value) -> String {
+    if let Some(o) = about.as_object_mut() {
+        o.entry("drafts").or_insert_with(|| crate::db::catchup_view::get_drafts(&hive.db));
+    }
     format!("<!doctype html>{}{html}", KIT.replace("/*hive*/{}", &about.to_string().replace('<', "\\u003c")))
 }
 /// A stored file, or only the slice a `Range: bytes=a-b` request asks for, read from disk without loading the rest:
@@ -480,7 +483,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
                 t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,
                 coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,
-                t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
+                t.outcome,t.why,t.need,coalesce(t.needs_is_error,0) as needs_is_error,t.at,t.updated,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,
+                (select count(*) from log ml where ml.task_id=t.id and ml.id>coalesce(t.checked_log_id,0) and ml.who in ('agent','progress','done','needs you','subagent','handoff') and ml.text not like '%{"%') as unread_updates,
+                t.every,t.depends_on,t.continue_agent,t.external_ref,t.progress,t.provider,
                 coalesce(t.mode,'worker') as mode,case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,
                 coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id,
                 case when t.agent_id>0 then (select count(*) from calls where agent_id=t.agent_id) else 0 end as tool_calls,
@@ -664,13 +669,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Some(r) if !s(&r["view_html"]).trim().is_empty() || s(&r["status"]) == "done" || (s(&r["status"]) == "needs" && !ops::is_needs_error_row(&r)) => {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                 let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
-                let raw_html = task_view_with_summary(hive, &r);
+                let raw_html = crate::db::catchup_view::task_view_with_summary(hive, &r);
                 if req.q("raw") == "1" {
                     return Res::json(&json!({"task": tid, "title": s(&r["title"]), "html": raw_html, "state": st, "rev": r["view_rev"].as_i64().unwrap_or(0)}));
                 }
                 let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
-                Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state; form-action 'none'"))
+                Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; img-src data: blob: {host}/api/files/; media-src blob: {host}/api/files/; font-src data: {host}/inter.woff2; connect-src {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/drafts; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
@@ -729,10 +734,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "apps", slug, "action"]) => ok_or(ops::update_app_state(hive, slug, &b["state"]).map(|st| json!({"ok":true,"id":hive.owner_request(&format!("{slug} app"), &ops::action_text(&format!("the \"{slug}\" app"), &b, &st["state"]), &json!({"interface":slug}))})), 404),
         ("POST", ["api", "apps", slug, "tweak"]) => ok_or(hive.tweak_app(slug), 404),
         ("GET", ["app", slug]) => match hive.db.get("select html, state_json from apps where slug=?", args!(slug)) {
-            Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(&s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
+            Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
                 .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'"),
             None => Res::err(404, "No such app."),
         },
+        ("GET", ["api", "drafts"]) => Res::json(&crate::db::catchup_view::get_drafts(&hive.db)),
+        ("POST", ["api", "drafts"]) => ok_or(crate::db::catchup_view::set_draft(hive, &s(&b["key"]), &s(&b["text"])), 400),
         ("GET", ["api", "changelog"]) => {
             let changes = hive.repo.as_deref().map(|r| crate::vm::recent_changes(r, "", 10)).unwrap_or_default();
             Res::json(&json!({"commit": hive.version, "changes": changes}))
@@ -799,7 +806,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); crate::db::manager::emit_event(hive, "rule_added", &s(&b["scope"]), rid, &s(&b["text"])); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) }), 400),
         ("POST", ["api", "rules", "consolidate"]) => Res::json(&crate::db::consolidate_rules(hive, &b)),
         ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
-        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(&crate::db::kb_view::render_html(&crate::db::kb_view::snapshot(hive), req.q("tab")), json!({"home":"/api/knowledge"})))
+        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::kb_view::render_html(&crate::db::kb_view::snapshot(hive), req.q("tab")), json!({"home":"/api/knowledge"})))
             .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
         ("POST", ["api", "knowledge", "action"]) => ok_or(crate::db::kb_view::handle_action(hive, &b), 400),
         ("POST", ["api", "knowledge", "state"]) => Res::json(&json!({"ok": true})),
@@ -823,8 +830,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             ops::record_telemetry_event(hive, tid, aid, &trigger, if kind.is_empty() { "shown" } else { &kind }, &ids, &mids, &s(&b["note"]));
             if let Some(infs) = b["influences"].as_array().filter(|a| !a.is_empty()) {
-                hive.log(aid, tid, 0, "influence", &json!({"items": infs, "rule_ids": ids, "memory_ids": mids}).to_string());
-                ops::record_rule_acks(hive, &ids, true); if !mids.is_empty() { crate::memory::record_acks(&hive.db, &mids, true); }
+                crate::db::catchup_view::record_influences(hive, aid, tid, &trigger, infs);
             }
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
@@ -860,7 +866,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "life", "view"]) => {
             let tab = match req.q("tab") { "tree" => "tree", "act" => "act", "plan" => "plan", _ => "goals" };
             let html = if tab == "plan" { crate::db::planner_view::render_html(hive) } else { crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(hive)) };
-            Res::new(200, "text/html; charset=utf-8", with_kit(&html, json!({"home":"/api/life","state":{"tab":tab}})))
+            Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"home":"/api/life","state":{"tab":tab}})))
                 .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
         }
         ("POST", ["api", "life", "action"]) => ok_or(crate::db::life_os::handle_action(hive, &b), 400),
@@ -1400,96 +1406,6 @@ fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         }
     }
     Res::json(&json!({"id":sub_id,"log":rows}))
-}
-
-fn esc_html(raw: &str) -> String { raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
-
-fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarify: &Value, has_custom: bool) -> String {
-    let opts = clarify["options"].as_array().cloned().unwrap_or_default();
-    let prompt = { let n = need.trim(); if !n.is_empty() { n } else { why.trim() } };
-    let init = serde_json::to_string(&json!({"tid":tid,"title":title,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
-    format!(
-        r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Choose an option</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" type="text" placeholder="Optional details or custom answer…" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
-<script>(()=>{{const D={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),qEl=document.getElementById('hd-q'),vEl=document.getElementById('hd-viz'),oEl=document.getElementById('hd-opts'),nEl=document.getElementById('hd-note'),gEl=document.getElementById('hd-go'),mEl=document.getElementById('hd-msg');
-let sel=Math.max(0,D.options.findIndex(o=>o.recommended));
-qEl.textContent=D.prompt||D.title||'Choose how to proceed';
-if(!D.has_custom&&D.options.length>=2&&window.hive?.viz?.graph){{
-  const nodes=[{{id:'ask',label:'Your decision',sub:`${{D.options.length}} paths`,status:'warn'}},...D.options.map((o,i)=>({{id:'o'+i,label:o.label,sub:o.recommended?'Recommended':(o.detail||'Option '+(i+1)),status:o.recommended?'ok':'open'}}))];
-  const edges=D.options.map((_,i)=>['ask','o'+i,'']);
-  window.hive.viz.graph(vEl,{{nodes,edges,selected:'o'+sel,onSelect:n=>{{const m=/^o(\d+)$/.exec(n.id);if(m){{sel=+m[1];paint();}}}}}});
-}}else{{vEl.style.display='none';}}
-function paint(){{
-  if(!D.options.length){{oEl.style.display='none';gEl.textContent='Send reply';return;}}
-  oEl.innerHTML=D.options.map((o,i)=>`<button type="button" class="hive-cell" data-i="${{i}}" aria-selected="${{i===sel?'true':'false'}}" style="display:flex;flex-direction:column;gap:5px;padding:12px 13px;align-items:flex-start;white-space:normal;min-height:auto"><div style="display:flex;align-items:center;gap:6px;width:100%"><strong style="font-size:13.5px;color:var(--fg);text-align:left;flex:1">${{E(o.label)}}</strong>${{o.recommended?'<span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">Recommended</span>':''}}</div>${{o.detail?`<span style="font-size:12.5px;color:var(--muted);text-align:left;line-height:1.45">${{E(o.detail)}}</span>`:''}}</button>`).join('');
-}}
-oEl.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;sel=+b.dataset.i;paint();}};
-gEl.onclick=()=>{{
-  const o=D.options[sel],note=nEl.value.trim(),choice=o?o.label:note;
-  if(!choice){{nEl.focus();return;}}
-  gEl.disabled=true;mEl.style.display='block';mEl.textContent='Choice sent — resuming agent…';
-  window.hive?.action?.({{kind:'clarify',direct:true,option_index:o?sel:null,choice,detail:o?.detail||'',note}});
-}};
-const tg=document.getElementById('hd-tg');
-if(tg)tg.onclick=()=>{{const body=[vEl,oEl,nEl.parentElement];const hide=tg.dataset.c!=='1';tg.dataset.c=hide?'1':'0';tg.textContent=hide?'Show choices':'Hide';body.forEach(x=>x&&(x.style.display=hide?'none':''));if(!hide&&(D.has_custom||D.options.length<2))vEl.style.display='none';}};
-paint();}})();</script>"#,
-        toggle = if has_custom { r#"<button type="button" id="hd-tg" style="min-height:26px;padding:0 10px;font-size:12px">Hide</button>"# } else { "" }
-    )
-}
-
-fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
-    let (tid, aid, status) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]));
-    let mut custom = s(&r["view_html"]);
-    if aid > 0 {
-        let cur_upd = r["updated"].as_i64().unwrap_or(0);
-        if let Some(fresher) = hive.db.get("select id, view_html, updated from tasks where agent_id=? and length(trim(coalesce(view_html,'')))>0 and status!='dropped' order by updated desc, id desc limit 1", args!(aid)) {
-            if custom.trim().is_empty() || fresher["updated"].as_i64().unwrap_or(0) > cur_upd {
-                custom = s(&fresher["view_html"]);
-            }
-        }
-    }
-    if status == "needs" {
-        let (why, need) = (s(&r["why"]), s(&r["need"]));
-        if ops::is_needs_error_row(r) { return custom; }
-        let vst: Value = serde_json::from_str(&s(&r["view_state"])).unwrap_or(Value::Null);
-        if vst["has_clarify"] == true { return custom; }
-        let clarify = ops::open_clarify_for(hive, tid);
-        let panel = render_decision_view(tid, &s(&r["title"]), &why, &need, &clarify, !custom.trim().is_empty());
-        return if custom.trim().is_empty() { panel } else { format!("{panel}\n{custom}") };
-    }
-    if status != "done" { return custom; }
-    let outcome = { let o = s(&r["outcome"]); if !o.trim().is_empty() { o } else { s(&r["progress"]) } };
-    let siblings = if aid > 0 {
-        hive.db.all("select id,title,status,outcome from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id desc limit 24", args!(aid))
-    } else { vec![r.clone()] };
-    let diff = hive.db.get("select text from log where task_id=? and who='diff' order by id desc limit 1", args!(tid)).map(|x| s(&x["text"])).unwrap_or_default();
-    let checks = hive.db.get("select count(*) as n from log where task_id=? and who='check' and lower(text) like 'pass%'", args!(tid)).and_then(|x| x["n"].as_i64()).unwrap_or(0);
-    let steps = hive.db.get("select count(*) as n from log where task_id=? and who in ('tool','command','files','subagent')", args!(tid)).and_then(|x| x["n"].as_i64()).unwrap_or(0);
-    let done_cnt = siblings.iter().filter(|x| s(&x["status"]) == "done").count().max(1);
-    if !custom.trim().is_empty() {
-        if outcome.trim().is_empty() { return custom; }
-        let meta = [if done_cnt > 1 { format!("{done_cnt} deliverables") } else { String::new() }, diff, if checks > 0 { format!("{checks} checks passed") } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-        let banner = format!(
-            r#"<details style="margin:0 0 12px;padding:10px 14px;border-radius:12px;background:var(--surface,#1c1815);border:1px solid var(--line,rgba(255,244,224,.12))"><summary style="cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none"><b style="color:var(--good,#4ec985);font-size:12px">Session Complete</b><span style="color:var(--fg);font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{short_out}</span>{meta_tag}</summary><p style="margin:8px 0 0;font-size:13px;line-height:1.5;color:var(--muted);white-space:pre-wrap">{full_out}</p></details>"#,
-            short_out = esc_html(&hive_protocol::short(outcome.trim(), 140)),
-            meta_tag = if meta.is_empty() { String::new() } else { format!(r#"<small style="color:var(--muted);white-space:nowrap">{}</small>"#, esc_html(&meta)) },
-            full_out = esc_html(outcome.trim())
-        );
-        return format!("{banner}\n{custom}");
-    }
-    let files: Vec<String> = hive.db.all("select distinct text from log where task_id=? and who='files' order by id desc limit 24", args!(tid)).into_iter().map(|x| s(&x["text"])).collect();
-    let items: Vec<Value> = siblings.iter().map(|x| json!({"id":x["id"],"title":s(&x["title"]),"status":s(&x["status"]),"outcome":s(&x["outcome"])})).collect();
-    let init = serde_json::to_string(&json!({"items":items,"files":files,"outcome":outcome})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
-    format!(
-        r#"<div class="hive-kpis"><div class="hive-kpi"><b style="color:var(--good)">Done</b><small>Session status</small></div><div class="hive-kpi"><b>{done_cnt}</b><small>Deliverables</small></div><div class="hive-kpi"><b>{steps}</b><small>Actions logged</small></div><div class="hive-kpi"><b>{diff_lbl}</b><small>{checks} checks passed</small></div></div>
-<div class="hive-split" style="margin-top:12px"><div class="hive-stage"><strong style="display:block;margin-bottom:8px">Completed in this session</strong><div id="ss-list" class="hive-matrix"></div>{files_html}</div><div class="hive-inspector" id="ss-det"><strong>{title}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">{out}</p></div></div>
-<script>const S={init},E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),L=document.getElementById('ss-list'),D=document.getElementById('ss-det');
-L.innerHTML=S.items.map((x,i)=>`<button class="btn" style="justify-content:space-between;width:100%;text-align:left;padding:8px 10px" data-i="${{i}}"><span>${{E(x.title)}}</span><small style="color:var(--good)">${{E(x.status)}}</small></button>`).join('');
-L.onclick=e=>{{const b=e.target.closest('button[data-i]');if(!b)return;const x=S.items[+b.dataset.i];D.innerHTML=`<strong>${{E(x.title)}}</strong><p style="font-size:13px;line-height:1.55;color:var(--muted);margin-top:8px;white-space:pre-wrap">${{E(x.outcome||'Completed.')}}</p>`;}};</script>"#,
-        diff_lbl = esc_html(if diff.is_empty() { "Summary" } else { &diff }),
-        files_html = if files.is_empty() { String::new() } else { format!(r#"<strong style="display:block;margin:14px 0 6px">Files touched</strong><div style="font-size:12px;color:var(--muted);line-height:1.6">{}</div>"#, files.iter().map(|f| esc_html(f)).collect::<Vec<_>>().join("<br>")) },
-        title = esc_html(&s(&r["title"])),
-        out = esc_html(if outcome.trim().is_empty() { "Completed." } else { outcome.trim() })
-    )
 }
 
 pub(crate) use hive_protocol::local_session_transcript;

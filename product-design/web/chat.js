@@ -221,7 +221,7 @@ export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc)
 
 export function influenceMsgHtml(r, esc) {
   let d = null; try { d = JSON.parse(r.text || ''); } catch {}
-  const items = Array.isArray(d?.items) ? d.items : [];
+  const items = Array.isArray(d?.items) ? d.items : (Array.isArray(d?.influences) ? d.influences : []);
   if (!items.length) return '';
   const ids = items.map(i => (i.kind === 'memory' ? `M${i.id}` : `R${i.id}`)).join(', ');
   const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? `M${i.id}` : `R${i.id}`}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--honey)">→</span> ${esc(i.changed_to || '')}</div>`).join('');

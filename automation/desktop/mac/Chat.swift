@@ -417,7 +417,7 @@ struct InfluenceDisclosureView: View {
     @State private var open = false
     private struct Item: Identifiable { let id: String; let refId: Int; let kind, def, changed: String }
     private var items: [Item] {
-        guard let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let arr = o["items"] as? [[String: Any]] else { return [] }
+        guard let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let arr = (o["items"] as? [[String: Any]]) ?? (o["influences"] as? [[String: Any]]) else { return [] }
         return arr.enumerated().map { i, x in
             Item(id: "\(i)-\(x["id"] ?? 0)", refId: (x["id"] as? NSNumber)?.intValue ?? 0, kind: (x["kind"] as? String) ?? "rule", def: (x["default_action"] as? String) ?? "", changed: (x["changed_to"] as? String) ?? "")
         }.filter { !$0.def.isEmpty || !$0.changed.isEmpty }

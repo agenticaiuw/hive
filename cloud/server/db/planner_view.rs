@@ -60,9 +60,11 @@ body{{margin:0!important;padding:0!important;overflow:hidden}}
 .lp-chk.on{{border-color:var(--honey);background:var(--honey)}}
 .lp-disc{{display:flex;align-items:center;gap:6px;min-height:0;padding:9px 12px;border:0;border-radius:0;background:transparent;color:var(--faint);font:500 11.5px/1 inherit;cursor:pointer;text-align:left}}
 .lp-disc:hover{{color:var(--muted)}}
-.lp-steer{{height:40px;flex:none;display:flex;align-items:center;gap:8px;padding:0 12px;border-top:1px solid var(--line);background:var(--surface)}}
-.lp-steer input{{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--fg);font:12.5px/1.3 inherit}}
-.lp-steer input::placeholder{{color:var(--faint)}}
+.lp-steer{{flex:none;display:flex;align-items:flex-end;gap:8px;padding:8px 12px;border-top:1px solid var(--line);background:var(--surface)}}
+.lp-steer-box{{flex:1;min-width:0;display:flex;align-items:flex-end;gap:8px;padding:8px 10px 8px 13px;border-radius:11px;border:1px solid var(--line-strong);background:var(--bg);transition:border-color .12s}}
+.lp-steer-box:focus-within{{border-color:var(--honey)}}
+.lp-steer-box textarea{{flex:1;min-width:0;min-height:22px;max-height:110px;padding:2px 0;border:0;outline:0;resize:none;background:transparent;color:var(--fg);font:13px/1.4 inherit}}
+.lp-steer-box textarea::placeholder{{color:var(--faint)}}
 .lp-tog{{display:inline-flex;align-items:center;gap:6px;min-height:0;height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--muted);font:500 11.5px/1 inherit;cursor:pointer}}
 .lp-tog.on{{border-color:rgba(235,184,82,.45);background:rgba(235,184,82,.12);color:var(--fg)}}
 .lp-pop{{position:fixed;top:48px;z-index:25;width:min(320px,92vw);background:var(--surface);border:1px solid var(--line-strong);border-radius:11px;padding:12px 14px;box-shadow:0 14px 36px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:8px}}
@@ -99,7 +101,7 @@ const BOOT={init};
 const PILLARS={{health:['Health','#34d399','rgba(52,211,153,.11)'],meals_sleep:['Meals & Sleep','#818cf8','rgba(129,140,248,.11)'],club:['Club','#ebb852','rgba(235,184,82,.12)'],projects:['Projects','#38bdf8','rgba(56,189,248,.11)'],learning:['Learning','#c084fc','rgba(192,132,252,.11)'],social:['Social','#fb7185','rgba(251,113,133,.11)'],admin:['Admin','#94a3b8','rgba(148,163,184,.10)']}};
 const E=s=>String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c])),START_HR=6,END_HR=24,H_PX=54,pad2=n=>String(n).padStart(2,'0');
 let LP=BOOT.lp||{{}},PROOFS=BOOT.proofs||{{}},PLAN=LP.plan||{{}},ITEMS=(PLAN.items||[]).map(x=>({{included:x.included!==false,...x}}));
-let viewMode=PLAN.horizon==='horizon'?'horizon':'tomorrow',sideTab='rem',remember=true,showEx=false,openMenu=null,editObj=null,editingForm=false,drag=null,scrolled=false;
+let viewMode=PLAN.horizon==='horizon'?'horizon':'tomorrow',sideTab='rem',remember=true,showEx=false,openMenu=null,editObj=null,editingForm=false,drag=null,scrolled=false,steerDraft=(window.hive?.draft?.('planner:steer')||'');
 const act=p=>window.hive?.action?.({{state:{{tab:'plan'}},...p}}),tzOff=()=>PLAN.tz_offset||'-06:00',ymd=d=>`${{d.getFullYear()}}-${{pad2(d.getMonth()+1)}}-${{pad2(d.getDate())}}`;
 const parseMin=iso=>{{const d=new Date(iso);if(!isNaN(d))return d.getHours()*60+d.getMinutes();const m=String(iso||'').match(/T(\d{{2}}):(\d{{2}})/);return m?(+m[1]*60+ +m[2]):null;}};
 const parseDay=iso=>{{const d=new Date(iso);return !isNaN(d)?ymd(d):String(iso||'').slice(0,10);}};
@@ -129,7 +131,7 @@ function deriveHorizon(){{
 }}
 let HDAYS=deriveHorizon();
 const saveQuiet=()=>act({{kind:'planner_update_items',items:ITEMS,horizon_days:HDAYS,silent:true}});
-const runSteer=text=>{{if(!text||LP.running)return;LP.running=true;editObj=null;editingForm=false;render();act({{kind:'planner_steer',instruction:text,remember,horizon:viewMode}});}};
+const runSteer=(text,draftKey='planner:steer')=>{{if(!text||LP.running)return;LP.running=true;if(draftKey==='planner:steer')steerDraft='';window.hive?.clearDraft?.(draftKey);editObj=null;editingForm=false;render();act({{kind:'planner_steer',instruction:text,remember,horizon:viewMode}});}};
 
 function renderBar(){{
   const td=targetDay(),pend=ITEMS.filter(i=>i.status==='pending'&&i.included!==false),app=ITEMS.filter(i=>i.status==='applied'&&i.external_id);
@@ -137,6 +139,7 @@ function renderBar(){{
   document.getElementById('lp-bar').innerHTML=`<div class="lp-seg"><button type="button" class="${{viewMode==='tomorrow'?'on':''}}" id="v-tmr">Tomorrow</button><button type="button" class="${{viewMode==='horizon'?'on':''}}" id="v-hrz">Next Few Days</button></div>`
     +`<span class="lp-date">${{E(span)}}</span>`
     +`<button type="button" class="lp-ibtn${{openMenu==='info'?' on':''}}" id="b-info" title="Plan summary & budget">ⓘ</button>`
+    +(LP.running?`<span class="lp-date" style="color:var(--honey)">Revising your plan…</span>`:'')
     +`<span style="flex:1"></span>`
     +`<button type="button" class="lp-ibtn${{openMenu==='more'?' on':''}}" id="b-more" title="More actions">···</button>`
     +(LP.running?`<button type="button" class="btn primary" disabled style="height:28px;padding:0 12px">Planning…</button>`
@@ -211,27 +214,44 @@ function renderSide(){{
     document.getElementById('c-dev').onclick=()=>act({{kind:'planner_verify_devices'}});
     B.querySelectorAll('[data-ck]').forEach(b=>b.onclick=()=>{{const it=ITEMS.find(x=>x.id===b.dataset.ck);if(it)it.checkin=b.dataset.oc;act({{kind:'planner_checkin',item_id:b.dataset.ck,outcome:b.dataset.oc,silent:true}});renderSide();}});
   }}else{{
-    B.innerHTML=`<div class="lp-rrow" style="cursor:default"><input id="p-new" placeholder="Add planner rule or future goal…" style="flex:1;border:0;outline:0;background:transparent;color:var(--fg);font:12.5px inherit"><button class="lp-oc" id="p-add" type="button">Add</button></div>`
+    B.innerHTML=`<div class="lp-rrow" style="cursor:default"><input id="p-new" data-draft="planner:rule" placeholder="Add planner rule or future goal…" style="flex:1;border:0;outline:0;background:transparent;color:var(--fg);font:12.5px inherit"><button class="lp-oc" id="p-add" type="button">Add</button></div>`
       +(prefs.length?prefs.map(p=>`<div class="lp-rrow" style="cursor:default;align-items:flex-start"><span style="flex:1;font:12.5px/1.38 inherit">${{E(p.text)}}</span><button class="lp-ibtn" style="width:22px;height:22px" data-pdel="${{E(p.id)}}" type="button">×</button></div>`).join(''):'<div class="lp-mut" style="padding:14px 12px">No saved rules yet.</div>');
-    const add=()=>{{const v=document.getElementById('p-new')?.value.trim();if(v)act({{kind:'planner_pref',action:'add',text:v,scope:'always'}});}};
+    const pn=document.getElementById('p-new');if(pn)pn.value=window.hive?.draft?.('planner:rule')||'';
+    const add=()=>{{const v=pn?.value.trim();if(v){{window.hive?.clearDraft?.('planner:rule');act({{kind:'planner_pref',action:'add',text:v,scope:'always'}});}}}};
     document.getElementById('p-add').onclick=add;
-    document.getElementById('p-new').onkeydown=e=>{{if(e.key==='Enter')add();}};
+    pn.onkeydown=e=>{{if(e.key==='Enter')add();}};
     B.querySelectorAll('[data-pdel]').forEach(b=>b.onclick=()=>act({{kind:'planner_pref',action:'delete',id:b.dataset.pdel}}));
   }}
 }}
 
 function renderSteer(){{
-  document.getElementById('lp-steer').innerHTML=`<input id="s-in" placeholder="Tell Hive what to change or remember for future plans…"><button type="button" class="lp-tog${{remember?' on':''}}" id="s-rem" title="Saves for all future plans & Hive Knowledge Base">${{remember?'✓ Remember':'This plan only'}}</button><button type="button" class="btn" id="s-go" style="height:26px;padding:0 11px" ${{LP.running?'disabled':''}}>${{LP.running?'Revising…':'Revise'}}</button>`;
+  const host=document.getElementById('lp-steer'),curEl=document.getElementById('s-in');
+  if(curEl)steerDraft=curEl.value;
+  host.innerHTML=`<div class="lp-steer-box"><textarea id="s-in" data-draft="planner:steer" rows="1" placeholder="Tell Hive what to change or remember for future plans…"></textarea><button type="button" class="lp-tog${{remember?' on':''}}" id="s-rem" title="Saves for all future plans & Hive Knowledge Base">${{remember?'✓ Remember':'This plan only'}}</button><button type="button" class="btn" id="s-go" style="height:26px;padding:0 11px" ${{LP.running?'disabled':''}}>${{LP.running?'Revising…':'Revise'}}</button></div>`;
+  const ta=document.getElementById('s-in');ta.value=steerDraft;
+  const grow=()=>{{ta.style.height='22px';ta.style.height=Math.min(ta.scrollHeight,110)+'px';}};grow();
+  ta.oninput=()=>{{steerDraft=ta.value;window.hive?.saveDraft?.('planner:steer',steerDraft);grow();}};
   document.getElementById('s-rem').onclick=()=>{{remember=!remember;renderSteer();}};
-  const go=()=>runSteer(document.getElementById('s-in')?.value.trim());
+  const go=()=>{{const v=ta.value.trim();if(!v){{editObj={{kind:'revise'}};renderPop();return;}}runSteer(v,'planner:steer');}};
   document.getElementById('s-go').onclick=go;
-  document.getElementById('s-in').onkeydown=e=>{{if(e.key==='Enter')go();}};
+  ta.onkeydown=e=>{{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){{e.preventDefault();go();}}}};
 }}
 
 function renderPop(){{
   const P=document.getElementById('lp-pop');
   if(editObj){{
     const cl=()=>{{editObj=null;editingForm=false;renderPop();}};
+    if(editObj.kind==='revise'){{
+      P.innerHTML=`<div class="lp-modal-bg" id="m-bg"><div class="lp-card"><div class="lp-chd"><strong style="flex:1;min-width:0;font:600 14px/1.3 inherit">Revise ${{viewMode==='horizon'?'Next Few Days':'Tomorrow'}}</strong><button class="lp-ibtn" id="m-x" type="button">×</button></div><div class="lp-cbd"><textarea id="m-rv" data-draft="planner:steer" rows="4" placeholder="Tell Hive what to move, add, drop, or remember for future plans…"></textarea></div><div class="lp-cft"><button type="button" class="lp-tog${{remember?' on':''}}" id="m-rem">${{remember?'✓ Remember for future plans':'This plan only'}}</button><span style="flex:1"></span><button class="btn primary" id="m-rv-go" type="button" style="height:28px;padding:0 13px" ${{LP.running?'disabled':''}}>${{LP.running?'Revising…':'Revise Plan'}}</button></div></div></div>`;
+      const rv=document.getElementById('m-rv');rv.value=steerDraft;rv.focus();
+      rv.oninput=()=>{{steerDraft=rv.value;window.hive?.saveDraft?.('planner:steer',steerDraft);const s=document.getElementById('s-in');if(s)s.value=steerDraft;}};
+      document.getElementById('m-bg').onclick=e=>{{if(e.target.id==='m-bg')cl();}};document.getElementById('m-x').onclick=cl;
+      document.getElementById('m-rem').onclick=()=>{{remember=!remember;renderSteer();renderPop();}};
+      const send=()=>{{const v=rv.value.trim();if(v)runSteer(v,'planner:steer');else rv.focus();}};
+      document.getElementById('m-rv-go').onclick=send;
+      rv.onkeydown=e=>{{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey||!e.shiftKey)&&!e.isComposing){{e.preventDefault();send();}}}};
+      return;
+    }}
     if(editObj.kind==='focus'){{
       const d=HDAYS[editObj.di],f=d?.focus?.[editObj.fi];if(!f){{cl();return;}}
       const p=PILLARS[f.pillar]||PILLARS.projects;
@@ -257,7 +277,7 @@ function renderPop(){{
         +(isCal?`<div class="lp-row"><input id="m-d" type="date" value="${{parseDay(it.start)}}" style="flex:1"><input id="m-s" type="time" value="${{toTm(stM)}}" style="width:104px"><input id="m-e" type="time" value="${{toTm(enM)}}" style="width:104px"></div>`
           :`<div class="lp-row"><input id="m-due" type="date" value="${{parseDay(it.due)}}" style="flex:1"><input id="m-lst" value="${{E(it.list||'')}}" placeholder="List" style="width:130px"></div>`)
         +`<textarea id="m-n" rows="3" placeholder="Notes…">${{E(it.notes||'')}}</textarea></div><div class="lp-cft"><button class="lp-oc" id="m-del" type="button" style="color:var(--alert)">Remove</button><span style="flex:1"></span><button class="btn primary" id="m-sv" type="button" style="height:26px;padding:0 12px">Save</button></div>`
-        :`<div class="lp-cbd">${{linksHtml}}${{it.notes?`<div class="lp-mut">${{E(it.notes)}}</div>`:(it.rationale?`<div class="lp-mut">${{E(it.rationale)}}</div>`:'')}}<div class="lp-csteer"><input class="lp-bare" id="m-st" placeholder="Ask Hive to change this ${{isCal?'block':'reminder'}}…"><button class="lp-oc" id="m-go" type="button">Ask</button></div></div><div class="lp-cft"><button type="button" class="lp-tog${{it.included!==false?' on':''}}" id="m-inc">${{it.included!==false?'✓ Syncing':'Skipped'}}</button><span style="flex:1"></span><button class="lp-oc" id="m-del" type="button" style="color:var(--alert)">Remove</button></div>`)
+        :`<div class="lp-cbd">${{linksHtml}}${{it.notes?`<div class="lp-mut">${{E(it.notes)}}</div>`:(it.rationale?`<div class="lp-mut">${{E(it.rationale)}}</div>`:'')}}<div class="lp-csteer"><input class="lp-bare" id="m-st" data-draft="planner:item:${{E(it.id)}}" placeholder="Ask Hive to change this ${{isCal?'block':'reminder'}}…"><button class="lp-oc" id="m-go" type="button">Ask</button></div></div><div class="lp-cft"><button type="button" class="lp-tog${{it.included!==false?' on':''}}" id="m-inc">${{it.included!==false?'✓ Syncing':'Skipped'}}</button><span style="flex:1"></span><button class="lp-oc" id="m-del" type="button" style="color:var(--alert)">Remove</button></div>`)
       +`</div></div>`;
     document.getElementById('m-bg').onclick=e=>{{if(e.target.id==='m-bg')cl();}};document.getElementById('m-x').onclick=cl;
     document.getElementById('m-ed').onclick=()=>{{editingForm=!editingForm;renderPop();}};
@@ -267,7 +287,7 @@ function renderPop(){{
     P.querySelectorAll('[data-jblk]').forEach(el=>el.onclick=()=>{{editObj={{kind:'item',id:el.dataset.jblk}};editingForm=false;renderPop();}});
     const inc=document.getElementById('m-inc');if(inc)inc.onclick=()=>{{it.included=it.included===false;saveQuiet();render();}};
     const sv=document.getElementById('m-sv');if(sv)sv.onclick=()=>{{it.title=document.getElementById('m-t').value.trim()||it.title;it.pillar=it.category=document.getElementById('m-p').value;it.notes=document.getElementById('m-n').value.trim();if(isCal){{const d=document.getElementById('m-d').value,svv=document.getElementById('m-s').value,evv=document.getElementById('m-e').value;if(d&&svv&&evv){{it.start=`${{d}}T${{svv}}:00${{tzOff()}}`;it.end=`${{d}}T${{evv}}:00${{tzOff()}}`;}}}}else{{const dv=document.getElementById('m-due').value;it.due=dv?`${{dv}}T09:00:00${{tzOff()}}`:'';it.list=document.getElementById('m-lst').value.trim();}}saveQuiet();cl();render();}};
-    const go=document.getElementById('m-go');if(go){{const send=()=>{{const v=document.getElementById('m-st')?.value.trim();if(v)runSteer(`Regarding "${{it.title}}" (${{sub}}): ${{v}}`);}};go.onclick=send;document.getElementById('m-st').onkeydown=e=>{{if(e.key==='Enter')send();}};}}
+    const go=document.getElementById('m-go');if(go){{const dk=`planner:item:${{it.id}}`,stEl=document.getElementById('m-st');if(stEl)stEl.value=window.hive?.draft?.(dk)||'';const send=()=>{{const v=stEl?.value.trim();if(v)runSteer(`Regarding "${{it.title}}" (${{sub}}): ${{v}}`,dk);}};go.onclick=send;stEl.onkeydown=e=>{{if(e.key==='Enter')send();}};}}
     return;
   }}
   if(openMenu==='info'){{
