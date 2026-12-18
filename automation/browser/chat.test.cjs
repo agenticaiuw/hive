@@ -86,9 +86,10 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   const aHtml = knowledgeManagerHtml(health, true, 'archived', false, x => x, esc);
   assert.ok(aHtml.includes("restoreArchived('rule',3)"));
   // Proactive 1-click clarification cards + provider switch ONLY on errors (never on owner choices!) + Index My Life AI picker.
-  const { clarifyNeedsHtml, isNeedsError, personalAuditCardHtml } = await load();
+  const { clarifyNeedsHtml, isNeedsError, personalAuditCardHtml, autoAllowsHtml } = await load();
   const cHtml = clarifyNeedsHtml({ id: 9, has_view: true, needs_is_error: false, need: 'Choose UI placement', clarify: { options: [{ label: 'Quiet drawer', detail: 'Collapsed', recommended: true }, { label: 'Inline banner', detail: 'Always visible', recommended: false }] } }, 'Choose UI placement', esc, [{ id: 'codex', label: 'Codex', default: false }], true);
-  assert.ok(cHtml.includes('Choose in Workspace') && cHtml.includes('★ Quiet drawer') && cHtml.includes('answerClarify(9,0)') && !cHtml.includes('Switch to Codex'));
+  assert.ok(cHtml.includes('Choose in Workspace') && cHtml.includes('Quiet drawer') && !cHtml.includes('★') && cHtml.includes('answerClarify(9,0)') && !cHtml.includes('Switch to Codex'));
+  assert.ok(autoAllowsHtml([{ id: 1, title: 'mac_authenticate', scope: '' }], esc).includes('Mac admin password'));
   assert.equal(isNeedsError({ status: 'needs', why: 'Owner choice', need: 'Pick Option 1 or 2' }), false);
   const rHtml = clarifyNeedsHtml({ id: 11, agent_role: 'worker', status: 'needs', needs_is_error: true, why: 'Quota limit reached' }, 'Quota limit reached', esc, [{ id: 'antigravity', label: 'Antigravity', default: true }]);
   assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));

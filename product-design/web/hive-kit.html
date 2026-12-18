@@ -15,14 +15,19 @@
 :where(table) { width:100%; border-collapse:collapse; font-size:13.5px; } :where(th,td) { padding:9px 10px; text-align:left; border-bottom:1px solid var(--line); }
 :where(th) { font-size:12px; font-weight:600; color:var(--faint); white-space:nowrap; }
 :where(button,select,input,textarea) { font:inherit; color:inherit; }
-:where(button,select,.hive-pill) { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:32px; padding:0 14px; border-radius:999px; border:1px solid var(--line-strong); background:none; color:var(--muted); font-size:13.5px; font-weight:550; white-space:nowrap; cursor:pointer; transition:background-color .12s, color .12s, border-color .12s; }
+:where(button,select,.hive-pill) { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:28px; padding:0 11px; border-radius:8px; border:1px solid var(--line-strong); background:none; color:var(--muted); font-size:12.5px; font-weight:550; white-space:nowrap; cursor:pointer; transition:background-color .12s, color .12s, border-color .12s; }
+:where(.hive-pill) { border-radius:999px; }
 :where(a[href],summary,label:has(input)) { cursor:pointer; }
 :where(button,select,.hive-pill):hover { color:var(--fg); background:var(--surface-2); } :where(button):disabled { opacity:.45; cursor:default; }
 :where(button.primary) { border-color:transparent; background:var(--honey); color:var(--ink); font-weight:650; } :where(button.primary):hover { background:#f2c76c; color:var(--ink); }
 :where(button[aria-pressed="true"], .hive-pill[aria-pressed="true"]) { border-color:var(--honey); background:var(--honey-surface); color:var(--honey); }
 :where(input:not([type]),input[type=text],input[type=search],input[type=number],textarea) { min-height:34px; padding:6px 12px; border-radius:10px; border:1px solid var(--line-strong); background:var(--surface); }
 :where(input,textarea,select):focus-visible { outline:0; border-color:var(--honey); } :where(button,a,[tabindex]):focus-visible { outline:2px solid var(--honey); outline-offset:2px; }
-:where(input[type=checkbox],input[type=radio]) { width:17px; height:17px; margin:0; accent-color:var(--honey); cursor:pointer; }
+:where(input[type=checkbox],input[type=radio]) { -webkit-appearance:none; appearance:none; width:15px; height:15px; margin:0; flex:none; border:1.5px solid var(--line-strong); border-radius:4px; background:var(--bg); cursor:pointer; display:inline-grid; place-items:center; vertical-align:middle; transition:background-color .12s, border-color .12s; }
+:where(input[type=radio]) { border-radius:50%; }
+:where(input[type=checkbox]:checked,input[type=radio]:checked) { border-color:var(--honey); background:var(--honey); }
+:where(input[type=checkbox]:checked)::after { content:""; width:8px; height:5px; border-left:1.8px solid var(--ink); border-bottom:1.8px solid var(--ink); transform:rotate(-45deg) translate(0.5px,-0.5px); }
+:where(input[type=radio]:checked)::after { content:""; width:5px; height:5px; border-radius:50%; background:var(--ink); }
 /* Sliders you can feel: a hairline track that fills with honey (set --fill:0–100% to show the value) and a thumb that grows under the hand. */
 :where(input[type=range]) { -webkit-appearance:none; appearance:none; width:100%; height:22px; margin:0; background:none; cursor:pointer; }
 input[type=range]::-webkit-slider-runnable-track { height:4px; border-radius:2px; background:linear-gradient(90deg, var(--honey) var(--fill,0%), var(--line-strong) var(--fill,0%)); }

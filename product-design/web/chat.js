@@ -177,7 +177,7 @@ export function clarifyNeedsHtml(task, summary, esc, altProviders = [], inActivi
   if (inActivity && task?.has_view) acts.push(`<button type="button" class="btn primary" onclick="setPane('dashboard')">Choose in Workspace ›</button>`);
   if (Array.isArray(opts) && opts.length) {
     for (const [i, o] of opts.slice(0, 3).entries()) {
-      acts.push(`<button type="button" class="btn${o.recommended && !inActivity ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${o.recommended ? '★ ' : ''}${esc(o.label)}</button>`);
+      acts.push(`<button type="button" class="btn${o.recommended && !inActivity ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${esc(o.label)}</button>`);
     }
   }
   return acts.length ? `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${acts.join('')}</div>` : body;
@@ -205,7 +205,7 @@ export function usageHistoryHtml(events, loading, now, ago, esc) {
     const cls = ev.kind === 'ack' || ev.kind === 'check' || ev.kind === 'influence' ? ' good' : ev.kind === 'fail' ? ' fail' : '';
     const title = ev.session_title || (ev.task_id > 0 ? `Session #${ev.task_id}` : ev.trigger || 'Context');
     const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join(' · ');
-    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:11.5px;color:var(--accent);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
+    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:11.5px;color:var(--honey);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
     const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
     return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(ev.kind || 'shown')}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
   }).join('');
@@ -224,8 +224,8 @@ export function influenceMsgHtml(r, esc) {
   const items = Array.isArray(d?.items) ? d.items : [];
   if (!items.length) return '';
   const ids = items.map(i => (i.kind === 'memory' ? `M${i.id}` : `R${i.id}`)).join(', ');
-  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? `M${i.id}` : `R${i.id}`}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--accent)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
-  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--accent)">Adjusted by ${esc(ids)} (${items.length})</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
+  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? `M${i.id}` : `R${i.id}`}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--honey)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
+  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${esc(ids)} (${items.length})</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
 }
 
 export function auditPlanHtml(p, esc) {
@@ -237,7 +237,7 @@ export function auditPlanHtml(p, esc) {
 
 export function managerBtnHtml(health) {
   const n = health?.open_decisions?.length || 0;
-  return `<button type="button" class="btn${n ? ' primary' : ''}" onclick="toggleManager()">${n ? `Manager · ${n}` : 'Manager'}</button>`;
+  return `<button type="button" class="btn" onclick="toggleManager()">${n ? `Manager · ${n}` : 'Manager'}</button>`;
 }
 
 export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
@@ -251,12 +251,12 @@ export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
   const stats = `${rr.active || 0} rules · ${mm.active || 0} memories · ${(rr.archived || 0) + (mm.archived || 0)} archived`;
   const decHtml = decs.map(d => {
     const dt = d.data || {};
-    return `<div style="padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}${dt.recommendation ? `<div style="font-size:11.5px;color:var(--accent)">Suggested: ${esc(dt.recommendation)}</div>` : ''}<div class="acts"><button type="button" class="btn primary" onclick="resolveDecision(${d.id},'keep_newer')">Keep newer</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_older')">Keep older</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_both')">Keep both</button></div></div>`;
+    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}${dt.recommendation ? `<div style="font-size:11.5px;color:var(--honey)">Suggested: ${esc(dt.recommendation)}</div>` : ''}<div class="acts"><button type="button" class="btn primary" onclick="resolveDecision(${d.id},'keep_newer')">Keep newer</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_older')">Keep older</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_both')">Keep both</button></div></div>`;
   }).join('');
-  const archHtml = sec === 'archived' && archList.length ? `<div style="padding:9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
-  const resHtml = sec === 'research' && res.length ? `<div style="padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(' · '))}</div>` : ''}</div>`).join('')}</div>` : '';
+  const archHtml = sec === 'archived' && archList.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
+  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(' · '))}</div>` : ''}</div>`).join('')}</div>` : '';
   const toggles = `<div class="acts">${archList.length ? `<button type="button" class="btn" onclick="toggleManagerSec('archived')">${sec === 'archived' ? 'Hide' : 'Archived & Undo'} (${archList.length})</button>` : ''}${res.length ? `<button type="button" class="btn" onclick="toggleManagerSec('research')">${sec === 'research' ? 'Hide' : 'Research backing'} (${res.length})</button>` : ''}</div>`;
-  return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:10px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn primary end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
+  return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
 }
 
 export function normalizeMemoryFacts(mem) {
@@ -280,7 +280,7 @@ export function normalizeMemoryFacts(mem) {
 export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem);
   const q = String(query || '').trim().toLowerCase();
-  const topBar = `<div class="rules-bar">${tab !== 'kb_view' && tab !== 'all' ? `<button type="button" class="btn" onclick="setDataTab('kb_view')">← Knowledge Base</button>` : ''}<button type="button" class="btn${tab === 'kb_view' ? ' primary' : ''}" onclick="setDataTab('kb_view')">Knowledge</button><button type="button" class="btn${tab === 'life_os' ? ' primary' : ''}" onclick="openLifeOS()">Life OS</button><button type="button" class="btn${tab === 'vault' ? ' primary' : ''}" onclick="setDataTab('vault')">Saved Logins (${creds.length})</button><span class="end" style="display:flex;gap:8px">${managerBtnHtml(health)}<button type="button" class="btn primary" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
+  const topBar = `<div class="rules-bar" style="margin-bottom:10px"><div class="tabs" style="background:var(--surface);padding:2px;border-radius:9px;border:1px solid var(--line);gap:2px"><button type="button" class="tab${tab === 'kb_view' ? ' on' : ''}" onclick="setDataTab('kb_view')">Knowledge</button><button type="button" class="tab${tab === 'planner' ? ' on' : ''}" onclick="setDataTab('planner')">Planner</button><button type="button" class="tab${tab === 'life_os' ? ' on' : ''}" onclick="setDataTab('life_os')">Life OS</button><button type="button" class="tab${tab === 'vault' ? ' on' : ''}" onclick="setDataTab('vault')">Logins${creds.length ? `<b>${creds.length}</b>` : ''}</button></div><span class="end" style="display:flex;gap:6px">${managerBtnHtml(health)}<button type="button" class="btn" onclick="toggleLearn()">Index My Life</button></span></div>${knowledgeManagerHtml(health, managerOpen, managerSec, managerBusy, scopeName, esc)}${personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true })}`;
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
@@ -323,8 +323,9 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
       + `<div class="label">Personal Knowledge</div><div class="rules-grid">${domCards}</div>`
       + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
-  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;min-height:76vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
-  if (tab === 'life_os') return topBar + `<iframe id="life-frame" class="dash ready" src="/api/life/view" style="width:100%;min-height:74vh;border:0;border-radius:14px;background:var(--bg)"></iframe>`;
+  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;height:calc(100vh - 134px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
+  if (tab === 'planner') return topBar + `<iframe id="life-frame" class="dash ready" src="/api/life/view?tab=plan" style="width:100%;height:calc(100vh - 134px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
+  if (tab === 'life_os') return topBar + `<iframe id="life-frame" class="dash ready" src="/api/life/view" style="width:100%;height:calc(100vh - 134px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
   if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
   if (tab.startsWith('obj:')) {
     const kind = tab.slice(4), list = objects.filter(o => o.kind === kind);
@@ -333,8 +334,8 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
   const rows = facts.filter(f => f.domain === tab || f.section === tab);
   return topBar + `<div class="label">${esc(labelFor(tab))}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
 }
-function autoAllowsHtml(list, esc) {
+export function autoAllowsHtml(list, esc) {
   if (!Array.isArray(list) || !list.length) return '';
   const lbl = t => ({ mac_authenticate: 'Mac admin password', delete_apple: 'Delete Apple Calendar / Reminder' })[String(t || '').trim().toLowerCase()] || String(t || '').replace(/_/g, ' ');
-  return `<div style="margin:6px 0 12px"><div class="label" style="margin-bottom:6px">Auto-approved permissions<span class="count">${list.length}</span></div><div style="display:flex;flex-wrap:wrap;gap:8px">${list.map(o => `<span style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font-size:12px"><b>${esc(lbl(o.title))}</b>${o.scope ? `<small style="color:var(--faint)">${esc(o.scope)}</small>` : ''}<button type="button" class="btn" style="padding:2px 7px;font-size:11px;cursor:pointer" onclick="delObj(this,${o.id})">Ask again ×</button></span>`).join('')}</div></div>`;
+  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">Auto-approved permissions · ${list.length}</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">· ${esc(o.scope)}</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
 }
