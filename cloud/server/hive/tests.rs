@@ -22,6 +22,85 @@ fn mk(repo: Option<PathBuf>) -> Arc<Hive> {
 }
 
 #[test]
+fn antigravity_automatic_selection_uses_advertised_models_and_effort() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let models = parse_agy_models(
+        "Available models:\ngemini-4-hydrogen-low\tHydrogen (Low)\ngemini-4-hydrogen-medium Gemini 4 Hydrogen (Medium)\nother-model  Other\n",
+    );
+    assert_eq!(models, vec!["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let planner = chat_selection_with_models(&agy, &json!({"effort":"high"}), &models).unwrap();
+    assert_eq!(planner, ("gemini-4-hydrogen-medium".into(), "medium".into()));
+    let worker = hive.resolve_worker_selection(&agy, "", "high").unwrap();
+    assert_eq!(worker, planner);
+    assert_eq!(hive.antigravity_default().unwrap(), planner);
+    for (model, effort) in [planner, worker] {
+        // A local CLI echoes the flags shared by the planner and worker runners.
+        let mut fixture = if cfg!(windows) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "echo"]);
+            cmd
+        } else {
+            Command::new("/bin/echo")
+        };
+        runner::agy_model_args(&mut fixture, &model, &effort);
+        let output = fixture.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>(),
+                   ["--model", "gemini-4-hydrogen-medium"]);
+    }
+    hive.seed_agy_models(&["other-model", "gemini-4-neon-high"]);
+    assert_eq!(hive.antigravity_default().unwrap(), ("gemini-4-neon-high".into(), "high".into()));
+    assert_eq!(hive.resolve_worker_selection(&agy, "", "").unwrap(), hive.antigravity_default().unwrap());
+}
+
+#[test]
+fn antigravity_empty_discovery_blocks_only_automatic_selection() {
+    let mut failing = if cfg!(windows) {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "exit", "/B", "1"]);
+        cmd
+    } else {
+        Command::new("/usr/bin/false")
+    };
+    assert!(super::discover_agy_models(&mut failing).is_empty());
+    assert!(parse_agy_models("Available models:\nNo models available.\n").is_empty());
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&[]);
+    assert!(hive.antigravity_default().is_err());
+    assert!(chat_selection_with_models(&agy, &json!({}), &[]).unwrap_err().contains("No Antigravity models"));
+    assert!(hive.resolve_worker_selection(&agy, "", "high").is_err());
+    assert_eq!(hive.resolve_worker_selection(&agy, "future-model", "high").unwrap(), ("future-model".into(), "high".into()));
+    let tid = hive.add_task(0, &json!({"title":"Check provider", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let row = hive.db.get("select status,why,agent_id from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!(row["status"], "needs");
+    assert!(s(&row["why"]).contains("No Antigravity models"));
+    assert!(row["agent_id"].is_null());
+}
+
+#[test]
+fn antigravity_worker_assignment_and_resume_record_selected_family() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy, String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-medium"]);
+    let tid = hive.add_task(0, &json!({"title":"Check assignment", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let selected = || hive.db.get("select model,effort from agents where task_id=?", args!(tid)).unwrap();
+    assert_eq!(selected(), json!({"model":"gemini-4-hydrogen", "effort":"medium"}));
+    hive.seed_agy_models(&["other-model-low"]);
+    hive.db.run("update tasks set status='needs' where id=?", args!(tid));
+    let changed = hive.update_task_config(tid, &json!({"model":"", "resume":true})).unwrap();
+    assert_eq!(changed["resumed"], true);
+    assert_eq!(selected(), json!({"model":"other-model", "effort":"low"}));
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "");
+    hive.update_task_config(tid, &json!({"model":"future-model-high"})).unwrap();
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "future-model-high");
+}
+
+#[test]
 fn chat_model_and_effort_selection_validates_provider_and_defaults() {
     let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
     let parsed_agy = parse_agy_models(

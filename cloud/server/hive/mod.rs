@@ -86,6 +86,13 @@ pub fn strip_effort_suffix(model: &str) -> &str {
 }
 pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model }
 
+fn discover_agy_models(cmd: &mut Command) -> Vec<String> {
+    cmd.arg("models").env("BROWSER", "/usr/bin/false")
+        .output().ok().filter(|res| res.status.success())
+        .map(|res| parse_agy_models(&String::from_utf8_lossy(&res.stdout)))
+        .unwrap_or_default()
+}
+
 type ModelCatalog = (Instant, Vec<String>, HashMap<String, Vec<String>>);
 
 fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
@@ -98,7 +105,12 @@ fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
 pub fn parse_agy_models(stdout: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let id = line.split_whitespace().next().unwrap_or("");
+        let line = line.trim();
+        // agy can include headings and status messages before its model list.
+        let (id, label) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+        if label.starts_with(' ') && !label.starts_with("  ") && !id.contains(['-', '_', '.']) {
+            continue;
+        }
         if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
@@ -221,6 +233,27 @@ pub(crate) fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str)
     raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
 }
 
+// Automatic selections must be advertised by this account. Explicit model IDs
+// retain the provider's forward-compatible passthrough.
+fn automatic_agy_model(models: &[String], effort: &str) -> Result<(String, String), String> {
+    let preferred = strip_effort_suffix(AGY_PLANNER.0);
+    let model = resolve_agy_model(models, preferred, effort)
+        .or_else(|| resolve_agy_model(models, strip_effort_suffix(models.first()?), effort))
+        .ok_or("No Antigravity models are available. Check Accounts or choose another provider.")?;
+    let actual = agy_effort(&model, effort);
+    Ok((model, actual))
+}
+
+fn agy_effort(model: &str, fallback: &str) -> String {
+    let suffix = &model[strip_effort_suffix(model).len()..];
+    suffix.strip_prefix('-').unwrap_or(fallback).to_owned()
+}
+
+// The picker and persisted agent metadata use a family and effort separately.
+fn model_family<'a>(eng: &Engine, model: &'a str) -> &'a str {
+    if matches!(eng, Engine::Antigravity { .. }) { strip_effort_suffix(model) } else { model }
+}
+
 pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> String {
     let eff = match raw.trim().to_ascii_lowercase().as_str() {
         "" | "default" => fallback,
@@ -253,9 +286,9 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
     let effort = normalize_effort(eng, raw_eff, default.1);
     let raw_m = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
     if matches!(eng, Engine::Antigravity { .. }) {
-        let base = raw_m.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
-        let resolved = resolve_agy_model(raw_models, base, &effort)
-            .unwrap_or_else(|| raw_m.unwrap_or(default.0).to_string());
+        let Some(requested) = raw_m else { return automatic_agy_model(raw_models, &effort) };
+        let resolved = resolve_agy_model(raw_models, strip_effort_suffix(requested), &effort)
+            .unwrap_or_else(|| requested.to_string());
         return Ok((resolved, effort));
     }
     Ok((raw_m.unwrap_or(default.0).into(), effort))
@@ -392,9 +425,7 @@ impl Hive {
                 if !self.is_stub() {
                     if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
                         if !cfg!(test) || bin.starts_with(&self.state) {
-                            if let Ok(res) = Command::new(bin).arg("models").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(&self.state, "antigravity")).output() {
-                                if res.status.success() { out = parse_agy_models(&String::from_utf8_lossy(&res.stdout)); }
-                            }
+                            out = discover_agy_models(Command::new(bin).envs(crate::setup::engine_env(&self.state, "antigravity")));
                         }
                     }
                 }
@@ -431,14 +462,18 @@ impl Hive {
             }
             _ => {}
         }
-        let live_agy = provider == "antigravity" && !out.is_empty();
-        if !live_agy { for m in static_raw_models(provider) { push_unique(&mut out, m); } }
+        if provider != "antigravity" || self.is_stub() {
+            for m in static_raw_models(provider) { push_unique(&mut out, m); }
+        }
+        self.cache_provider_catalog(provider, out, effs)
+    }
+
+    fn cache_provider_catalog(&self, provider: &str, out: Vec<String>, mut effs: HashMap<String, Vec<String>>) -> (Vec<String>, HashMap<String, Vec<String>>) {
         if provider == "antigravity" {
             for m in &out {
                 let base = strip_effort_suffix(m);
                 if base != m { push_unique(effs.entry(base.to_string()).or_default(), m[base.len() + 1..].to_ascii_lowercase()); }
             }
-            if live_agy { for m in static_raw_models(provider) { if !out.iter().any(|x| strip_effort_suffix(x) == strip_effort_suffix(&m)) { push_unique(&mut out, m); } } }
             for v in effs.values_mut() { sort_efforts(v); }
             if !effs.contains_key("*") {
                 let mut all: Vec<String> = effs.values().flatten().cloned().collect();
@@ -451,6 +486,14 @@ impl Hive {
     }
 
     pub fn raw_provider_models(&self, provider: &str) -> Vec<String> { self.load_provider_catalog(provider).0 }
+    pub(crate) fn antigravity_default(&self) -> Result<(String, String), String> {
+        automatic_agy_model(&self.raw_provider_models("antigravity"), AGY_PLANNER.1)
+    }
+    #[cfg(test)]
+    pub(crate) fn seed_agy_models(&self, slugs: &[&str]) {
+        let models = slugs.iter().map(|s| (*s).to_owned()).collect();
+        self.cache_provider_catalog("antigravity", models, HashMap::new());
+    }
     pub fn provider_models(&self, provider: &str) -> Vec<String> { display_models(provider, &self.raw_provider_models(provider)) }
     pub fn provider_efforts(&self, provider: &str) -> HashMap<String, Vec<String>> { self.load_provider_catalog(provider).1 }
     pub fn all_provider_efforts(&self) -> HashMap<String, HashMap<String, Vec<String>>> {
@@ -509,10 +552,13 @@ impl Hive {
             _ => Engine::Codex { cmd, env },
         }
     }
-    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> (String, String) {
+    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> Result<(String, String), String> {
         let (def_m, def_e) = Self::default_for_engine(eng);
         let mut effort = normalize_effort(eng, raw_effort, def_e);
         let (prov, raw) = (Self::engine_id(eng), raw_model.trim());
+        if raw.is_empty() && matches!(eng, Engine::Antigravity { .. }) {
+            return automatic_agy_model(&self.raw_provider_models(prov), &effort);
+        }
         let base = if raw.is_empty() { strip_effort_suffix(def_m) } else { strip_effort_suffix(raw) };
         let allowed = self.efforts_for(prov, if prov == "antigravity" { base } else if raw.is_empty() { def_m } else { raw });
         if !allowed.is_empty() && !allowed.iter().any(|x| x == &effort) {
@@ -521,10 +567,11 @@ impl Hive {
         }
         if matches!(eng, Engine::Antigravity { .. }) {
             let resolved = resolve_agy_model(&self.raw_provider_models("antigravity"), base, &effort)
-                .unwrap_or_else(|| if raw.is_empty() { def_m.into() } else { raw.into() });
-            return (resolved, effort);
+                .unwrap_or_else(|| raw.into());
+            let actual = agy_effort(&resolved, &effort);
+            return Ok((resolved, actual));
         }
-        (if raw.is_empty() { def_m.into() } else { raw.into() }, effort)
+        Ok((if raw.is_empty() { def_m.into() } else { raw.into() }, effort))
     }
     pub(crate) fn fallback_provider(&self, exclude: &str) -> Option<&'static str> {
         if self.is_stub() { return None; }
