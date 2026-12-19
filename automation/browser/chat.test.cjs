@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { runInNewContext } = require('node:vm');
 const path = require('node:path');
 const moduleSource = fs.readFileSync(path.join(__dirname, '../../product-design/web/chat.js'), 'utf8');
 const load = () => import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
@@ -106,4 +107,110 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   assert.ok(drHtml.includes('Would have: skip check') && drHtml.includes('Changed to: ran full suite') && drHtml.includes('openChat(9)'));
   const infHtml = influenceMsgHtml({ text: JSON.stringify({ items: [{ kind: 'rule', id: 4, default_action: 'used stub', changed_to: 'verified live' }] }) }, esc);
   assert.ok(infHtml.includes('Adjusted by R4') && infHtml.includes('used stub') && infHtml.includes('verified live'));
+});
+
+// Run the dashboard's inline Activity and pagination code against a minimal display.
+async function activityView(id = 4) {
+  const page = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
+  const inline = page.slice(page.indexOf('const esc ='), page.indexOf("$('#scroll').onscroll"));
+  const scroll = { scrollHeight: 600, clientHeight: 300, scrollTop: 120 };
+  const prompt = { value: 'unsent draft' };
+  const stats = { parses: 0, renders: 0, sidebar: 0, html: '' };
+  const display = {
+    set innerHTML(html) { stats.html = html; stats.renders++; scroll.scrollHeight = 600 + html.length; },
+  };
+  const sandbox = {
+    ...await load(), id,
+    $: selector => ({ '#view': display, '#scroll': scroll, '#prompt': prompt })[selector],
+    JSON: { parse(text) { stats.parses++; return JSON.parse(text); }, stringify: JSON.stringify },
+    renderSubRail() { stats.sidebar++; },
+    renderObjectiveDash() { display.innerHTML = 'Workspace'; },
+    renderSessionTasks() { display.innerHTML = 'Tasks'; },
+    async fetch(url) {
+      if (url === '/api/drafts') return { ok: true, json: async () => ({}) };
+      if (sandbox.reply instanceof Error) throw sandbox.reply;
+      return { ok: true, json: async () => sandbox.reply };
+    },
+  };
+  const chat = runInNewContext(inline + `
+    view = 'chat'; chat = id; panes[id] = 'chat';
+    ({
+      loadChat, loadOlder, opened, byId, state,
+      get subagents() { return subagents; },
+      switchPane(p) { gen++; panes[chat] = p; viewSig = null; },
+      switchChat(next) { chat = next; rows = []; older = false; this.switchPane('chat'); }
+    })`, sandbox);
+  return {
+    chat, stats, scroll, prompt,
+    poll(reply) { sandbox.reply = reply; return chat.loadChat(); },
+    earlier(reply) { sandbox.reply = reply; return chat.loadOlder(); },
+  };
+}
+
+test('idle activity skips tool parsing while refreshing subagents, speaker labels and status', async () => {
+  const { chat, stats, prompt, poll } = await activityView();
+  chat.byId.set(4, { status: 'working' });
+  const tool = { id: 1, who: 'tool-item', text: '{"id":"test","tool":"fixture","output":"ok"}' };
+  await poll({ log: [tool, { id: 2, task_id: 7, who: 'agent', text: 'A reply' }] });
+  assert.equal(stats.parses, 1);
+  assert.match(stats.html, /class="typing"/);
+  chat.opened.add(1);
+  await poll({ log: [], subagents: [{ id: 3 }] });
+  assert.equal(stats.parses, 1);
+  assert.equal(stats.renders, 1);
+  assert.equal(stats.sidebar, 2);
+  assert.equal(chat.subagents[0].id, 3);
+  chat.byId.set(7, { agent_role: 'external', agent_name: 'codex:fixture' });
+  await poll({ log: [] });
+  assert.match(stats.html, /Codex/);
+  assert.match(stats.html, /class="steps" open/);
+  chat.byId.set(4, { status: 'done' });
+  await poll({ log: [] });
+  assert.doesNotMatch(stats.html, /class="typing"/);
+  await poll({ log: [{ id: 3, who: 'done', text: 'Finished' }] });
+  assert.match(stats.html, /Finished/);
+  for (const pane of ['dashboard', 'tasks']) {
+    chat.switchPane(pane);
+    await poll({ log: [] });
+    assert.equal(stats.html, pane === 'dashboard' ? 'Workspace' : 'Tasks');
+    chat.switchPane('chat');
+    await poll({ log: [] });
+    assert.match(stats.html, /Finished/);
+  }
+  assert.equal(prompt.value, 'unsent draft');
+});
+
+test('earlier activity preserves scroll position and updates history availability on empty pages', async () => {
+  const { stats, scroll, poll, earlier } = await activityView();
+  await poll({ log: [{ id: 2, who: 'owner', text: 'Second message' }], has_older: true });
+  const height = scroll.scrollHeight;
+  await earlier({ log: [{ id: 1, who: 'owner', text: 'First message' }], has_older: true });
+  assert.match(stats.html, /First message.*Second message/);
+  assert.equal(scroll.scrollTop, 120 + scroll.scrollHeight - height);
+  assert.match(stats.html, /Load earlier activity/);
+  await earlier({ log: [], has_older: false });
+  assert.doesNotMatch(stats.html, /Load earlier activity/);
+});
+
+test('switching sessions with equal row counts replaces the previous activity', async () => {
+  const { chat, stats, poll } = await activityView();
+  await poll({ log: [{ id: 1, who: 'owner', text: 'First session' }] });
+  chat.switchChat(5);
+  await poll({ log: [{ id: 2, who: 'owner', text: 'Second session' }] });
+  assert.match(stats.html, /Second session/);
+  assert.doesNotMatch(stats.html, /First session/);
+});
+
+test('empty activity recovers from connection errors and reflects planner status', async () => {
+  const { chat, stats, poll } = await activityView(0);
+  await poll([]);
+  assert.match(stats.html, /icon\.png/);
+  await poll(new Error('Offline'));
+  assert.match(stats.html, /Offline/);
+  await poll([]);
+  assert.doesNotMatch(stats.html, /Offline/);
+  assert.match(stats.html, /icon\.png/);
+  chat.state.planning = true;
+  await poll([]);
+  assert.match(stats.html, /class="typing"/);
 });
