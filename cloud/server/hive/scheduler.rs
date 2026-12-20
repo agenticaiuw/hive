@@ -895,7 +895,7 @@ impl Hive {
             let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e)?;
             let stored_m = super::model_family(&eng, &resolved_m).to_owned();
             // Keep automatic requests unpinned across account changes and preserve explicit IDs.
-            let requested = if matches!(eng, super::Engine::Antigravity { .. }) { raw_m.trim() } else { &stored_m };
+            let requested = raw_m.trim();
             let new_title = s(&b["title"]);
             if !new_title.trim().is_empty() {
                 self.db.run("update tasks set title=?, updated=? where id=?", args!(short(new_title.trim(), 96), now(), tid));

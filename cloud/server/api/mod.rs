@@ -202,13 +202,14 @@ fn safe_origin_and_host(req: &Req) -> bool {
 }
 
 fn with_account_defaults(hive: &Hive, mut status: Value) -> Value {
-    if let Some(account) = status["accounts"].as_array_mut()
-        .and_then(|rows| rows.iter_mut().find(|row| row["id"] == "antigravity"))
-    {
-        let (model, effort) = hive.antigravity_default().unwrap_or_default();
-        account["default_model"] = json!(crate::hive::strip_effort_suffix(&model));
+    for account in status["accounts"].as_array_mut().into_iter().flatten() {
+        let id = s(&account["id"]);
+        let (model, effort) = hive.catalog_default(&id).unwrap_or_default();
+        let family = if id == "antigravity" { crate::hive::strip_effort_suffix(&model) } else { &model };
+        account["default_model"] = json!(family);
         account["default_effort"] = json!(effort);
     }
+    status["efforts"] = json!(hive.all_provider_efforts());
     status
 }
 
@@ -995,17 +996,21 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "objects", _]) => ok_or(ops::delete_object(hive, id(2)).map(|()| json!({"ok":true})), 404),
         ("GET", ["api", "feedback"]) => Res::json(&json!(ops::list_objects(hive, "feedback", "", req.q("status"), req.q("q"), 100))),
         ("POST", ["api", "feedback"]) => ok_or(ops::report_feedback(hive, &s(&b["category"]), &s(&b["summary"]), &s(&b["detail"]), &s(&b["component"])), 400),
-        ("GET", ["api", "accounts"]) => {
-            let mut v = with_account_defaults(hive, crate::setup::accounts_status(&hive.state));
-            v["efforts"] = json!(hive.all_provider_efforts());
-            Res::json(&v)
+        ("GET", ["api", "accounts"]) => Res::json(&with_account_defaults(hive, crate::setup::accounts_status(&hive.state))),
+        ("POST", ["api", "accounts", action @ ("default" | "login" | "code")]) => {
+            let provider = s(&b["provider"]);
+            let updated = match *action {
+                "default" => crate::setup::set_default_account(&hive.state, &provider),
+                "login" => crate::setup::start_account_login(&hive.state, &provider),
+                _ => crate::setup::submit_account_code(&hive.state, &provider, &s(&b["code"])),
+            };
+            ok_or(updated.map(|v| {
+                if let Some(id) = crate::setup::normalize_engine(&provider) {
+                    hive.invalidate_model_catalog(id);
+                }
+                with_account_defaults(hive, v)
+            }), 400)
         }
-        ("POST", ["api", "accounts", "default"]) => ok_or(
-            crate::setup::set_default_account(&hive.state, &s(&b["provider"])).map(|v| with_account_defaults(hive, v)), 400),
-        ("POST", ["api", "accounts", "login"]) => ok_or(
-            crate::setup::start_account_login(&hive.state, &s(&b["provider"])).map(|v| with_account_defaults(hive, v)), 400),
-        ("POST", ["api", "accounts", "code"]) => ok_or(
-            crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])).map(|v| with_account_defaults(hive, v)), 400),
         ("GET", ["api", "credentials"]) => ok_or(crate::cred::list_safe().map(|c| json!({"credentials": c})), 500),
         ("POST", ["api", "credentials"]) => ok_or(crate::cred::add_login(&s(&b["site"]), &s(&b["username"]), &s(&b["password"])).map(|c| json!({"ok": true, "credential": c})), 400),
         ("DELETE", ["api", "credentials"]) => {

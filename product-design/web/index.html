@@ -1248,16 +1248,20 @@ function copyLink(btn, slug) {
 }
 
 let catalog = {}, effortCatalog = {}, syncingPickers = false;
+let catalogDue = 0, catalogRequest = 0, loadingCatalog = false;
 const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
-function populateEfforts(p, m = model.value) {
+function populateEfforts(p, m = model.value, selected) {
   const prev = effortSel.value, opts = effortCatalog[p]?.[m] || effortCatalog[p]?.['*'] || ['low', 'medium', 'high'];
   effortSel.replaceChildren(new Option('Effort',''), ...opts.map(v => new Option(v === 'xhigh' ? 'extra high' : v, v)));
-  effortSel.value = opts.includes(prev) ? prev : '';
+  if (selected && !opts.includes(selected)) effortSel.append(new Option(selected, selected));
+  effortSel.value = selected ?? (opts.includes(prev) ? prev : '');
 }
-function populateModels(p) {
+function populateModels(p, selected = '', effort) {
   model.dataset.provider = p;
   model.replaceChildren(new Option('Model',''), ...(catalog[p] || []).map(m => new Option(m,m)));
-  populateEfforts(p);
+  if (selected && !catalog[p]?.includes(selected)) model.append(new Option(selected, selected));
+  model.value = selected;
+  populateEfforts(p, selected, effort);
 }
 function syncTaskPickers(t) {
   syncingPickers = true;
@@ -1266,33 +1270,53 @@ function syncTaskPickers(t) {
   if (provider.value !== model.dataset.provider) populateModels(provider.value);
   if (m && ![...model.options].some(o => o.value === m)) model.append(new Option(m, m));
   model.value = m;
-  populateEfforts(provider.value, m);
-  effortSel.value = e && e !== 'default' ? e : '';
+  populateEfforts(provider.value, m, e === 'default' ? '' : e);
   syncingPickers = false;
 }
-async function saveTaskConfig() {
+async function saveTaskConfig(changes = { provider: provider.value, model: model.value, effort: effortSel.value }) {
   if (syncingPickers || !chat) return;
   try {
-    const r = await api(`/api/tasks/${chat}/config`, { provider: provider.value, model: model.value, effort: effortSel.value });
+    const r = await api(`/api/tasks/${chat}/config`, changes);
     const t = task(); if (t) { t.provider = r.provider; t.agent_model = r.model; t.agent_effort = r.effort; }
     note(r.resumed ? 'Switched — resuming now' : (t?.status === 'working' ? 'Updated — applies on next turn' : 'Updated'));
     if (r.resumed) tick();
   } catch (e) { note(e.message); }
 }
 provider.onchange = () => { populateModels(provider.value); saveTaskConfig(); };
-model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); }; effortSel.onchange = saveTaskConfig;
+model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); };
+// A task in automatic mode also displays its resolved model. Changing effort must keep it automatic.
+effortSel.onchange = () => saveTaskConfig({ effort: effortSel.value });
 async function accounts(action = '', id) {
+  if (!action && (document.hidden || $('main').inert || loadingCatalog || Date.now() < catalogDue)) return;
   const code = action === 'code' ? prompt('Paste the sign-in code or callback URL') : '';
   if (action === 'code' && !code) return;
+  const request = ++catalogRequest, initialProvider = provider.value;
+  loadingCatalog = true;
   try {
     const info = await api('/api/accounts' + (action ? '/' + action : ''), action ? {provider:id,code} : undefined);
+    const models = await api('/api/models').catch(() => null);
+    if (request !== catalogRequest) return;
+    if (models) catalog = models;
     accountList = info.accounts || []; effortCatalog = info.efforts || {};
-    const selected = action === 'default' ? info.default : provider.value || info.default;
-    provider.replaceChildren(...info.accounts.map(a => new Option(a.label,a.id,false,a.id === selected)));
-    if (selected !== model.dataset.provider) provider.onchange(); else populateEfforts(provider.value, model.value);
+    // Read the current selection after the requests finish. Refreshing options must never save a task.
+    const prev = provider.value;
+    const selected = action === 'default' && !chat && prev === initialProvider ? info.default : prev || info.default;
+    provider.replaceChildren(...accountList.map(a => new Option(a.label,a.id,false,a.id === selected)));
+    if (prev && prev === provider.value) populateModels(prev, model.value, effortSel.value);
+    else if (chat && task()) syncTaskPickers(task());
+    else populateModels(provider.value);
+    catalogDue = Date.now() + (models ? 300000 : 30000);
     if (view === 'devices' || view === 'accounts') { viewSig = null; renderDevices(); }
-  } catch (e) { if (view === 'devices' || view === 'accounts') action && alert(e.message); }
+  } catch (e) {
+    if (request !== catalogRequest) return;
+    catalogDue = Date.now() + 30000;
+    if (action && (view === 'devices' || view === 'accounts')) alert(e.message);
+  } finally {
+    if (request === catalogRequest) loadingCatalog = false;
+  }
 }
+addEventListener('focus', () => accounts());
+document.addEventListener('visibilitychange', () => accounts());
 const note = t => { const el = $('#note'); if (el) el.textContent = t; };
 const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; $('#send').disabled = !b.value.trim() && !files.count; syncComposer(); };
 let sendQueue = Promise.resolve();
@@ -1433,6 +1457,7 @@ addEventListener('keydown', e => {
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $('#search kbd').textContent = 'Ctrl K';
 
 async function tick() {
+  accounts();
   try {
     const s = await api('/api/state?view=dashboard');
     for (const t of s.tasks || []) {
@@ -1463,7 +1488,6 @@ async function start() {
   if (chat) view = 'chat';
   renderTop(); await tick(); setInterval(tick, 4000);
   if (view === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
-  api('/api/models').catch(() => ({})).then(m => { catalog = m; accounts(); });
   fetch('/api/vm/screen').then(r => { screenAvailable = r.ok; }).catch(() => {});
 }
 addEventListener('hashchange', () => { const id = linkedTask(); if (Number.isFinite(id)) openChat(id); });

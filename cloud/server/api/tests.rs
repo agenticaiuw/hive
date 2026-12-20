@@ -22,6 +22,7 @@ fn antigravity_picker_and_account_defaults_use_the_same_catalog() {
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let status = json!({"accounts":[{"id":"antigravity", "default_model":"gemini-4-neon", "default_effort":"medium"}]});
     for (models, picker, model, effort) in [
+        (vec!["gemini-helium-medium", "gemini-4-hydrogen-low"], json!(["gemini-helium", "gemini-4-hydrogen"]), "gemini-helium", "medium"),
         (vec!["gemini-4-hydrogen-low"], json!(["gemini-4-hydrogen"]), "gemini-4-hydrogen", "low"),
         (vec![], json!([]), "", ""),
     ] {
