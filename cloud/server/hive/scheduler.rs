@@ -739,8 +739,12 @@ impl Hive {
         {
             return;
         }
-        let eng = match self.resolve_engine(&s(&task["provider"])) {
-            Ok(e) => e,
+        let selection = self.resolve_engine(&s(&task["provider"])).and_then(|eng| {
+            let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))?;
+            Ok((eng, model, effort))
+        });
+        let (eng, resolved_m, effort) = match selection {
+            Ok(selection) => selection,
             Err(e) => {
                 self.db.run(
                     "update tasks set status='needs', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
@@ -752,8 +756,7 @@ impl Hive {
             }
         };
         let kind = Self::worker_kind_for(&eng);
-        let (resolved_m, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]));
-        let model = if matches!(eng, super::Engine::Antigravity { .. }) { super::strip_effort_suffix(&resolved_m).to_string() } else { resolved_m };
+        let model = super::model_family(&eng, &resolved_m);
         let owner = task["agent_id"].as_i64().or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0
@@ -889,19 +892,21 @@ impl Hive {
             let prov_changed = !old_prov.eq_ignore_ascii_case(canon_prov) || old_agent.as_ref().is_some_and(|a| !is_external && s(&a["kind"]) != new_kind);
             let raw_m = if !b["model"].is_null() { s(&b["model"]) } else if prov_changed { String::new() } else { s(&t["model"]) };
             let raw_e = if !b["effort"].is_null() { s(&b["effort"]) } else { s(&t["effort"]) };
-            let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e);
-            let stored_m = if matches!(eng, super::Engine::Antigravity { .. }) { super::strip_effort_suffix(&resolved_m).to_string() } else { resolved_m };
+            let (resolved_m, effort) = self.resolve_worker_selection(&eng, &raw_m, &raw_e)?;
+            let stored_m = super::model_family(&eng, &resolved_m).to_owned();
+            // Keep automatic requests unpinned across account changes and preserve explicit IDs.
+            let requested = raw_m.trim();
             let new_title = s(&b["title"]);
             if !new_title.trim().is_empty() {
                 self.db.run("update tasks set title=?, updated=? where id=?", args!(short(new_title.trim(), 96), now(), tid));
             }
-            self.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(canon_prov, stored_m, effort, now(), tid));
+            self.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(canon_prov, requested, effort, now(), tid));
             if aid > 0 && !is_external {
                 if prov_changed { self.db.run("update agents set kind=?, model=?, effort=?, thread=NULL, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
                 else { self.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
             }
             let st = s(&t["status"]);
-            let want_resume = b["resume"].as_bool().unwrap_or(prov_changed || stored_m != s(&t["model"]) || effort != s(&t["effort"]));
+            let want_resume = b["resume"].as_bool().unwrap_or(prov_changed || requested != s(&t["model"]) || effort != s(&t["effort"]));
             let mode = if want_resume && !is_external && matches!(st.as_str(), "needs" | "queued" | "idle") {
                 self.db.run("update tasks set why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
                 if aid > 0 { self.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); 1u8 } else { 2u8 }

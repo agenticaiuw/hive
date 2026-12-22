@@ -22,6 +22,180 @@ fn mk(repo: Option<PathBuf>) -> Arc<Hive> {
 }
 
 #[test]
+fn antigravity_automatic_selection_uses_advertised_models_and_effort() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let models = parse_agy_models(
+        "Available models:\ngemini-4-hydrogen-low\tHydrogen (Low)\ngemini-4-hydrogen-medium Gemini 4 Hydrogen (Medium)\nother-model  Other\n",
+    );
+    assert_eq!(models, vec!["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let planner = chat_selection_with_models(&agy, &json!({"effort":"high"}), &models).unwrap();
+    assert_eq!(planner, ("gemini-4-hydrogen-medium".into(), "medium".into()));
+    let worker = hive.resolve_worker_selection(&agy, "", "high").unwrap();
+    assert_eq!(worker, planner);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), planner);
+    for (model, effort) in [planner, worker] {
+        // A local CLI echoes the flags shared by the planner and worker runners.
+        let mut fixture = if cfg!(windows) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "echo"]);
+            cmd
+        } else {
+            Command::new("/bin/echo")
+        };
+        runner::agy_model_args(&mut fixture, &model, &effort);
+        let output = fixture.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>(),
+                   ["--model", "gemini-4-hydrogen-medium"]);
+    }
+    hive.seed_agy_models(&["other-model", "gemini-4-neon-high"]);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), ("gemini-4-neon-high".into(), "high".into()));
+    assert_eq!(hive.resolve_worker_selection(&agy, "", "").unwrap(), hive.catalog_default("antigravity").unwrap());
+}
+
+#[test]
+fn release_catalog_handles_helium_and_future_families_without_a_version_pattern() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    let listing = "gemini-helium-high\tHelium (High)\ngemini-helium-xhigh\tHelium (Extra High)\n\
+                   gemini-helium-medium\tHelium (Medium)\ngemini-helium-low\tHelium (Low)\n\
+                   gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-medium\tHydrogen (Medium)";
+    let models = parse_agy_models(listing);
+    hive.cache_provider_catalog("antigravity", models.clone(), Default::default());
+    assert_eq!(hive.provider_models("antigravity"), ["gemini-helium", "gemini-4-hydrogen"]);
+    assert_eq!(hive.efforts_for("antigravity", "gemini-helium"), ["low", "medium", "high", "xhigh"]);
+    let auto = hive.catalog_default("antigravity").unwrap();
+    assert_eq!(auto, ("gemini-helium-medium".into(), "medium".into()));
+    assert_eq!(chat_selection_with_models(&agy, &json!({}), &models).unwrap(), auto);
+    assert_eq!(hive.resolve_worker_selection(&agy, "", "default").unwrap(), auto);
+    for (choice, expected) in [
+        ("gemini-helium-high", "gemini-helium-high"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen-medium"),
+        ("future-model-preview", "future-model-preview"),
+    ] {
+        let selected = chat_selection_with_models(&agy, &json!({"model":choice}), &models).unwrap();
+        assert_eq!(selected.0, expected);
+        assert_eq!(hive.resolve_worker_selection(&agy, choice, "default").unwrap(), selected);
+    }
+    hive.seed_agy_models(&["next.family-2027-high"]);
+    assert_eq!(hive.provider_models("antigravity"), ["next.family-2027"]);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), ("next.family-2027-high".into(), "high".into()));
+}
+
+#[test]
+fn release_catalog_refreshes_codex_and_claude_defaults_after_expiry_and_account_changes() {
+    let state = std::env::temp_dir().join(format!("hive-catalog-{}", crate::api::random(12)));
+    let codex = Engine::Codex { cmd: "fixture".into(), env: vec![] };
+    let claude = Engine::Claude { cmd: "fixture".into(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, codex.clone(), String::new(), String::new());
+    for (provider, engine, file) in [
+        ("codex", &codex, "models_cache.json"),
+        ("claude", &claude, "settings.json"),
+    ] {
+        let dir = state.join(provider);
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = |slug: &str| {
+            let data = if provider == "codex" {
+                json!({"models":[{"slug":"retired","visibility":"hide"},{"slug":slug,"visibility":"list"}]})
+            } else {
+                json!({"model":slug,"availableModels":[slug]})
+            };
+            std::fs::write(dir.join(file), data.to_string()).unwrap();
+        };
+        if provider == "claude" {
+            assert_eq!(hive.catalog_default(provider).unwrap().0, "sonnet");
+            hive.invalidate_model_catalog(provider);
+        }
+        install("first-release");
+        assert_eq!(hive.provider_models(provider), ["first-release"]);
+        install("next-release");
+        assert_eq!(hive.provider_models(provider), ["first-release"]);
+        hive.model_cache.lock().unwrap().get_mut(provider).unwrap().0 -= super::MODEL_CACHE_TTL;
+        let models = hive.raw_provider_models(provider);
+        assert_eq!(models, ["next-release"]);
+        let selected = hive.catalog_default(provider).unwrap();
+        assert_eq!(selected.0, "next-release");
+        assert_eq!(chat_selection_with_models(engine, &json!({}), &models).unwrap(), selected);
+        assert_eq!(hive.resolve_worker_selection(engine, "", "default").unwrap(), selected);
+        assert_eq!(hive.resolve_worker_selection(engine, "explicit-future", "medium").unwrap().0, "explicit-future");
+        install("after-login");
+        hive.invalidate_model_catalog(provider);
+        assert_eq!(hive.provider_models(provider), ["after-login"]);
+    }
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn release_catalog_effort_changes_preserve_auto_and_explicit_task_choices() {
+    for engine in [
+        Engine::Codex { cmd: String::new(), env: vec![] },
+        Engine::Claude { cmd: String::new(), env: vec![] },
+    ] {
+        let provider = Hive::engine_id(&engine);
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, engine, String::new(), String::new());
+        let tid = hive.add_task(0, &json!({"title":"Compatibility", "provider":provider}));
+        let requested = || hive.db.get("select model from tasks where id=?", args!(tid)).unwrap();
+        for slug in ["old-release", "new-release"] {
+            hive.cache_provider_catalog(provider, vec![slug.into()], Default::default());
+            let updated = hive.update_task_config(tid, &json!({"effort":"high","resume":false})).unwrap();
+            assert_eq!(updated["model"], slug);
+            assert_eq!(requested()["model"], "");
+        }
+        hive.update_task_config(tid, &json!({"model":"pinned-version","resume":false})).unwrap();
+        let updated = hive.update_task_config(tid, &json!({"effort":"low","resume":false})).unwrap();
+        assert_eq!(updated["model"], "pinned-version");
+        assert_eq!(requested()["model"], "pinned-version");
+    }
+}
+
+#[test]
+fn antigravity_empty_discovery_blocks_only_automatic_selection() {
+    let mut failing = if cfg!(windows) {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "exit", "/B", "1"]);
+        cmd
+    } else {
+        Command::new("/usr/bin/false")
+    };
+    assert!(super::discover_agy_models(&mut failing).is_empty());
+    assert!(parse_agy_models("Available models:\nNo models available.\n").is_empty());
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&[]);
+    assert!(hive.catalog_default("antigravity").is_err());
+    assert!(chat_selection_with_models(&agy, &json!({}), &[]).unwrap_err().contains("No Antigravity models"));
+    assert!(hive.resolve_worker_selection(&agy, "", "high").is_err());
+    assert_eq!(hive.resolve_worker_selection(&agy, "future-model", "high").unwrap(), ("future-model".into(), "high".into()));
+    let tid = hive.add_task(0, &json!({"title":"Check provider", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let row = hive.db.get("select status,why,agent_id from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!(row["status"], "needs");
+    assert!(s(&row["why"]).contains("No Antigravity models"));
+    assert!(row["agent_id"].is_null());
+}
+
+#[test]
+fn antigravity_worker_assignment_and_resume_record_selected_family() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy, String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-medium"]);
+    let tid = hive.add_task(0, &json!({"title":"Check assignment", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let selected = || hive.db.get("select model,effort from agents where task_id=?", args!(tid)).unwrap();
+    assert_eq!(selected(), json!({"model":"gemini-4-hydrogen", "effort":"medium"}));
+    hive.seed_agy_models(&["other-model-low"]);
+    hive.db.run("update tasks set status='needs' where id=?", args!(tid));
+    let changed = hive.update_task_config(tid, &json!({"model":"", "resume":true})).unwrap();
+    assert_eq!(changed["resumed"], true);
+    assert_eq!(selected(), json!({"model":"other-model", "effort":"low"}));
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "");
+    hive.update_task_config(tid, &json!({"model":"future-model-high"})).unwrap();
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "future-model-high");
+}
+
+#[test]
 fn chat_model_and_effort_selection_validates_provider_and_defaults() {
     let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
     let parsed_agy = parse_agy_models(

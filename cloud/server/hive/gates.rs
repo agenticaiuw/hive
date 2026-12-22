@@ -1,7 +1,7 @@
 //! Completion verification gates, TurnEvidence tracking, prompt instruction assembly, and post-turn recovery.
 
 use super::{
-    ended, runner, Engine, Hive, TurnEvidence, AGY_PLANNER, CLAUDE_PLANNER, PLANNER_MODEL,
+    ended, runner, Hive, TurnEvidence,
     RECHECK, VM_NOTES,
 };
 use crate::{args, db::now, ops};
@@ -249,7 +249,8 @@ impl Hive {
             ["claude", "codex", "antigravity"].into_iter().filter(|&p| p != cur).chain(std::iter::once(cur))
                 .find_map(|p| self.resolve_engine(p).ok()).ok_or_else(|| "no verifier engine available".to_string())?
         };
-        let sel = match &eng { Engine::Codex { .. } => PLANNER_MODEL, Engine::Claude { .. } => CLAUDE_PLANNER, Engine::Antigravity { .. } => AGY_PLANNER };
+        let selection = self.catalog_default(Self::engine_id(&eng))?;
+        let sel = (selection.0.as_str(), selection.1.as_str());
         let schema = json!({"type":"object","additionalProperties":false,"required":["approve","issues"],"properties":{"approve":{"type":"boolean"},"issues":{"type":"string"}}});
         let input = format!("Task: {title}\nRequest: {}\n\nGit diff ({ref_arg}):\n{}", short(quote, 500), short(&diff, 12_000));
         let (v, _) = runner::plan(&eng, cwd, &self.state, runner::PlanOpts {

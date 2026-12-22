@@ -340,7 +340,7 @@ pub mod setup {
         }
     }
 
-    fn home() -> PathBuf {
+    pub(crate) fn home() -> PathBuf {
         PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default())
     }
 

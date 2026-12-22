@@ -429,6 +429,13 @@ pub struct PlanOpts<'a> {
     pub read_only: bool,
 }
 
+pub(super) fn agy_model_args(cmd: &mut Command, model: &str, effort: &str) {
+    cmd.args(["--model", model]);
+    if super::agy_needs_effort_flag(model) {
+        cmd.args(["--effort", effort]);
+    }
+}
+
 pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(Value, Option<Value>), String> {
     let (prompt, schema, input, mcp_url, selection, timeout_secs, read_only) =
         (o.prompt, o.schema, o.input, o.mcp_url, o.selection, o.timeout_secs, o.read_only);
@@ -517,8 +524,8 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
             let (agy_home, e) = agy_env(state, env, &crate::api::random(12), mcp_url)?;
             let mut c = base_cmd(cmd, &e, cwd);
-            c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands", "--model", selection.0]);
-            if super::agy_needs_effort_flag(selection.0) { c.args(["--effort", selection.1]); }
+            c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands"]);
+            agy_model_args(&mut c, selection.0, selection.1);
             c.args(["--print", &short(&format!("{prompt}\n\n{input}"), 110_000)]);
             if !read_only {
                 c.arg("--dangerously-skip-permissions");
@@ -660,7 +667,7 @@ impl Hive {
                 }
             }
         }
-        let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]));
+        let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))?;
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let thread_tok = (!thread.is_empty()).then(|| serde_json::from_str::<Value>(&s(&a["usage"])).ok().and_then(|u| u[&thread]["total"].as_i64()).unwrap_or(0)).unwrap_or(0);
@@ -682,8 +689,9 @@ impl Hive {
             s
         };
         self.log(agent, tid, 0, "model input", text);
+        let family = super::model_family(&eng, &model);
         self.db
-            .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, model, effort, now(), agent));
+            .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, family, effort, now(), agent));
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));
@@ -754,8 +762,8 @@ impl Hive {
                 let (h, e) = agy_env(&self.state, env, &token, Some(&mcp_url))?;
                 agy_home = h;
                 let mut c = base_cmd(cmd, &e, &cwd);
-                c.args(["--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--model", &model, "--json-schema", &schema_file.to_string_lossy()]);
-                if super::agy_needs_effort_flag(&model) { c.args(["--effort", &effort]); }
+                c.args(["--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--json-schema", &schema_file.to_string_lossy()]);
+                agy_model_args(&mut c, &model, &effort);
                 if !fresh {
                     c.args(["--conversation", &thread]);
                 }
