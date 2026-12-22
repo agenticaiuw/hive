@@ -38,6 +38,42 @@ fn antigravity_picker_and_account_defaults_use_the_same_catalog() {
 }
 
 #[test]
+fn popup_task_view_returns_only_the_latest_visible_excerpt() {
+    let (hive, state) = test_hive("popup-task-view", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    hive.db.run("insert into tasks(id,title,status,agent_id) values(1,'Fixture','working',1), (2,'Other','open',null)", &[]);
+    hive.db.run("insert into agents(id,task_id,status) values(1,1,'idle')", &[]);
+    let get = |path: &str, query: &[(&str, &str)]| {
+        handle(&hive, req("GET", path, query, &[("authorization", &auth)], &[], "127.0.0.1"))
+    };
+    let popup = [("view", "popup")];
+    let card = || serde_json::from_slice::<Value>(&get("/api/tasks/1", &popup).body).unwrap();
+    assert_eq!(card(), json!({"task":{"id":1,"title":"Fixture","status":"idle"},"latest":null}));
+    assert_eq!(get("/api/tasks/9", &popup).status, 404);
+
+    hive.log(1, 1, 0, "agent", "Visible reply\n{\"done\":true,\"outcome\":\"private metadata\"}");
+    hive.log(1, 1, 0, "tool-item", "Internal tool trace");
+    hive.log(2, 2, 0, "done", "Another worker's outcome");
+    assert_eq!(card()["latest"], "Visible reply");
+    let detail: Value = serde_json::from_slice(&get("/api/tasks/1", &[]).body).unwrap();
+    assert_eq!(detail["log"][0]["text"], card()["latest"]);
+    assert_eq!(detail["log"][1]["text"], "Internal tool trace");
+    for key in ["usage", "receipt", "subagents", "has_older"] {
+        assert!(detail.get(key).is_some());
+    }
+
+    let excerpt = "🐝".repeat(240);
+    hive.log(1, 1, 0, "needs you", &format!("{excerpt} beyond the preview"));
+    assert_eq!(card()["latest"], excerpt);
+    hive.log(1, 1, 0, "done", "Finished");
+    for _ in 0..125 {
+        hive.log(1, 1, 0, "tool-item", "Internal trace after reply");
+    }
+    assert_eq!(card()["latest"], "Finished");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
 fn requested_worker_inputs_remain_available_alongside_task_context() {
     let (hive, state) = test_hive("requested-worker-inputs", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));

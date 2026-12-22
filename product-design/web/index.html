@@ -575,7 +575,7 @@ function blocks() {
   return out;
 }
 
-function message(r) {
+function message(r, sources) {
   if (r.steps) {
     const single = r.steps.length === 1;
     if (single && !r.steps[0].detail) return `<div class="step">${esc(r.steps[0].label)}</div>`;
@@ -583,7 +583,9 @@ function message(r) {
     const title = single ? esc(r.steps[0].label) : `${r.steps.length} steps`;
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
-  const t = byId.get(r.task_id || chat), src = t ? sourceLabel(t) : 'Orchestrator', ext = !['Orchestrator', 'Direct'].includes(src);
+  const id = r.task_id || chat, src = sourceLabel(byId.get(id));
+  sources.set(id, src);
+  const ext = !['Orchestrator', 'Direct'].includes(src);
   if (['session input', 'model input'].includes(r.who)) return `<details class="input-record"><summary>${r.who === 'session input' ? `Worker instructions · ${esc(src)}` : 'Worker turn input'}</summary><pre style="white-space:pre-wrap">${esc(r.text)}</pre></details>`;
   if (r.who === 'influence') return influenceMsgHtml(r, esc);
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<a class="shot" href="${u}" target="_blank"><img src="${u}" loading="lazy" alt=""></a>`; } catch { return ''; }
@@ -603,16 +605,31 @@ function message(r) {
   return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${md(text)}</div>`;
 }
 
+// Within a view generation, rows only grow by appending new activity or prepending history.
+let lastActivity = null;
+function sameSpeakers(sources) {
+  for (const [id, label] of sources) {
+    if (sourceLabel(byId.get(id)) !== label) return false;
+  }
+  return true;
+}
+
 function renderChat(stick) {
   renderSubRail();
+  const status = chat ? task()?.status : undefined;
+  const waiting = chat ? status === 'working' : !!state.planning;
+  const key = JSON.stringify([gen, chat, rows.length, older, status, waiting]);
+  if (lastActivity?.key === key && sameSpeakers(lastActivity.sources)) return;
+
+  const sources = new Map();
   const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  let html = (chat && older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder()">Load earlier activity</button></div>' : '') + list.map(message).join('');
-  const waiting = chat ? task()?.status === 'working' : !!state.planning;
+  let html = (chat && older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder()">Load earlier activity</button></div>' : '') + list.map(row => message(row, sources)).join('');
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting) {
-    const st = chat ? STATUS[task()?.status] : '';
+    const st = chat ? STATUS[status] : '';
     html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:13.5px">${esc(st)}</div>` : ''}</div></div>`;
   }
+  lastActivity = { key, sources };
   if (html === viewSig) return;
   $('#view').innerHTML = viewSig = html;
   if (atEnd) el.scrollTop = el.scrollHeight;
@@ -640,7 +657,12 @@ async function loadChat(stick) {
       rows.push(...got.filter(r => !seen.has(r.id)));
     }
     if (pane() === 'dashboard') renderObjectiveDash(); else if (pane() === 'tasks') renderSessionTasks(); else renderChat(stick);
-  } catch (e) { if (g === gen && pane() === 'chat' && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
+  } catch (e) {
+    if (g === gen && pane() === 'chat' && !rows.length) {
+      lastActivity = null;
+      $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
   finally { busy = false; }
   if (g === gen && pane() === 'chat' && !chat) loadOlder();
 }

@@ -498,6 +498,27 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             for r in &mut rows { r["device"] = json!(task_device_label(r, &nodes)); }
             Res::json(&json!(rows))
         }
+        ("GET", ["api", "tasks", _]) if req.q("view") == "popup" => {
+            let Some(card) = hive.db.get(
+                "select t.id, t.title, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
+                        l.who, l.text
+                 from tasks t left join agents a on a.id=t.agent_id
+                 left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','needs you','done')
+                                          order by id desc limit 1)
+                 where t.id=?",
+                args!(id(2)),
+            ) else {
+                return Res::err(404, "There is no such task.");
+            };
+            let latest = card["text"].as_str().map(|text| {
+                let visible = if card["who"] == "agent" { crate::hive::split_trailing_end_turn(text).0 } else { text };
+                visible.chars().take(240).collect::<String>()
+            });
+            Res::json(&json!({
+                "task": {"id": card["id"], "title": card["title"], "status": card["status"]},
+                "latest": latest,
+            }))
+        }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
             let mut task = hive.db.get("select t.*, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));

@@ -389,3 +389,41 @@ test('browser_type_password matches www and apex subdomains safely, rejects spoo
   await assert.rejects(() => runPw('evil.login.example.com', 'login.example.com'), /not on the requested login site/);
   await assert.rejects(() => runPw('example.com', 'login.example.com'), /not on the requested login site/);
 });
+
+test('popup task cards support compact and older server responses', async () => {
+  const workSource = code('popup.js').match(/async function work\(c\)[\s\S]*?\n}/)[0];
+  const elements = {
+    work: { replaceChildren(...rows) { this.rows = rows; } },
+    workBox: {},
+  };
+  const calls = [];
+  const cards = new Map([
+    [1, { task: { id: 1, title: 'Compact', status: 'working' }, latest: 'a'.repeat(239) + '🐝!' }],
+    [2, { task: { id: 2, title: 'Legacy' }, log: [
+      { who: 'agent', text: 'old' }, { who: 'done', text: 'latest visible' },
+      { who: 'tool-item', text: 'not visible' },
+    ] }],
+    [3, { task: null, log: [] }],
+    [5, { task: { id: 5, title: 'Empty' }, latest: null }],
+  ]);
+  const work = vm.runInNewContext(workSource + '\nwork', {
+    $: (id) => elements[id],
+    chrome: { storage: { local: { get: async () => ({ last: [1, 2, 3, 4, 5] }) } } },
+    api: async (_, path) => {
+      calls.push(path);
+      const id = Number(path.match(/\/([^/]+)\?view=popup$/)?.[1]);
+      if (!cards.has(id)) throw new Error('Missing task');
+      return cards.get(id);
+    },
+    document: { createElement: (tag) => ({ tag, children: [], append(child) { this.children.push(child); } }) },
+  });
+  await work({});
+  assert.deepEqual(calls, [1, 2, 3, 4, 5].map((id) => `/api/tasks/${id}?view=popup`));
+  const [compact, legacy, empty] = elements.work.rows;
+  assert.equal(elements.work.rows.length, 3);
+  assert.equal(compact.children[0].className, 'spin');
+  assert.equal(compact.children[1].children[0].textContent, 'a'.repeat(239) + '🐝');
+  assert.equal(legacy.children[0].children[0].textContent, 'latest visible');
+  assert.equal(empty.children[0].children.length, 0);
+  assert.equal(elements.workBox.hidden, false);
+});
