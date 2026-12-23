@@ -33,7 +33,69 @@ pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'stati
             "Files were edited without a verifying command/check afterward. Verify it, then end again.".into(),
         ));
     }
+    if let Some(prompt) = &ev.needs_add_task {
+        return Some((
+            "done:true untracked prompt",
+            format!("You ended with done=true without recording the owner's latest request via `add_tasks` (\"{prompt}\"). Record it with `add_tasks`, verify/close it via `end_tasks`, then end again."),
+        ));
+    }
     None
+}
+
+pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix: bool) -> Option<String> {
+    let mut body = text.trim();
+    if body.starts_with("[Active owner rules you MUST obey on this turn:") {
+        if let Some((_, rest)) = body.split_once("\n]\n") {
+            body = rest.trim();
+        }
+    }
+    let has_owner_prefix = if let Some(rest) = body.strip_prefix("Message from owner:") {
+        body = rest.trim();
+        true
+    } else if let Some(rest) = body.strip_prefix("Owner follow-up:") {
+        body = rest.trim();
+        true
+    } else {
+        false
+    };
+    if require_owner_prefix && !has_owner_prefix {
+        return None;
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let skip_prefixes = [
+        "You are a Hive worker",
+        "Message from orchestrator:",
+        "Orchestrator follow-up:",
+        "Check-in on ",
+        "Watchdog check-in",
+        "Quick check-in:",
+        "Approved & running ",
+        "The task isn't finished",
+        "Your previous provider turn",
+        "Quota limit reset window reached",
+        "Goal mode (/goal)",
+        "Attack the Premise:",
+        "Hive task tracker:",
+        "Unfinished tracked tasks remain",
+        "You ended with done=true",
+        "Last action failed",
+        "Files were edited without",
+        "Your Workspace HTML is stale",
+        "Blocked:",
+        "<SYSTEM_MESSAGE>",
+        "<CONTEXT_SUMMARY>",
+        "Wait — check your work",
+    ];
+    if skip_prefixes.iter().any(|p| body.starts_with(p)) {
+        return None;
+    }
+    let clean = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.len() < 10 || clean.split_whitespace().count() < 2 {
+        return None;
+    }
+    Some(short(&clean, 140))
 }
 
 pub(super) fn active_session_state(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, proj: &str) -> (usize, String) {
@@ -59,17 +121,35 @@ pub(super) fn active_session_state(hive: &Hive, nodes: &[String], site: &str, ap
     (objs.len(), out)
 }
 
+pub(super) fn is_bg_service_task(task: &Value, ctx: &Value) -> bool {
+    let title_low = s(&task["title"]).trim().to_ascii_lowercase();
+    title_low == "life coach"
+        || title_low.starts_with("life coach lookup")
+        || title_low.starts_with("life coach device check")
+        || title_low.starts_with("index my life")
+        || title_low.starts_with("learn about me")
+        || !s(&ctx["personal_audit_mode"]).trim().is_empty()
+        || !s(&ctx["personal_audit_depth"]).trim().is_empty()
+}
+
 impl Hive {
     pub(super) fn instructions(&self, task: &Value) -> String {
         let nodes = self.task_kinds(task);
         let req =
             self.db.get("select * from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-        let (proj, site, app, folder) =
+        let (proj, site, raw_app, raw_folder) =
             (s(&task["project"]).trim().to_string(), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]));
+        let folder = if !raw_folder.trim().is_empty() {
+            raw_folder.clone()
+        } else if nodes.iter().any(|n| n == "hive") {
+            self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut t = format!(
             "{}\n\nTask #{} {}\nOwner words: \"{}\"\nRequest (from {}): {}\n",
-            self.prompt("worker").unwrap_or_default(),
+            self.prompt_for("worker", &nodes),
             task["id"],
             s(&task["title"]),
             s(&task["quote"]),
@@ -79,15 +159,45 @@ impl Hive {
         if !proj.is_empty() {
             t += &format!("Project: {proj}\n");
         }
-        for e in self.db.all(
-            "select who,text from log where task_id=? and who in ('owner','orchestrator') order by id",
-            args!(task["id"].clone()),
-        ) {
-            t += &format!(
-                "\n{} follow-up: {}\n",
-                if e["who"] == "owner" { "Owner" } else { "Orchestrator" },
-                s(&e["text"])
+        let mut fups: Vec<(String, String)> = self
+            .db
+            .all(
+                "select who,text from log where task_id=? and who in ('owner','orchestrator') order by id",
+                args!(task["id"].clone()),
+            )
+            .into_iter()
+            .map(|e| (if e["who"] == "owner" { "Owner" } else { "Orchestrator" }.to_string(), s(&e["text"])))
+            .collect();
+        // Keep newest follow-ups completely intact (never silently drop the tail of the latest owner turn when history is long).
+        let mut kept = Vec::new();
+        let mut fup_chars = 0usize;
+        for (idx, item) in fups.drain(..).rev().enumerate() {
+            let len = item.1.chars().count();
+            if idx == 0 || fup_chars + len <= 40_000 {
+                fup_chars += len;
+                kept.push(item);
+            } else if idx < 12 && fup_chars < 44_000 {
+                let s_txt = short(&item.1, 600);
+                fup_chars += s_txt.chars().count();
+                kept.push((item.0, s_txt));
+            }
+        }
+        kept.reverse();
+        for (who_lbl, txt) in kept {
+            t += &format!("\n{who_lbl} follow-up: {txt}\n");
+        }
+        let aid_for_tasks = task["agent_id"].as_i64().unwrap_or(0);
+        if aid_for_tasks > 0 {
+            let open_items = self.db.all(
+                "select id, title, status from tasks where agent_id=? and mode='checklist' and status in ('open','working','queued') order by id",
+                args!(aid_for_tasks),
             );
+            if !open_items.is_empty() {
+                t += "\nOpen tracked tasks for this session (close each via `end_tasks` once verified):\n";
+                for it in &open_items {
+                    t += &format!("- #{} [{}] {}\n", it["id"], s(&it["status"]), s(&it["title"]));
+                }
+            }
         }
         for m in self.db.all(
             "select from_task, kind, text from messages where to_task=? and kind!='inbox' order by id limit 10",
@@ -118,8 +228,13 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        t += "\nUse `memory`, `history`, `handoff` (action='list'|'send'), `ui` (live HTML task dashboard / shareable apps), `request_help` on demand.\n";
-        let prompt_low = format!("{} {} {} {}", s(&task["title"]), s(&task["quote"]), s(&req["text"]), proj).to_lowercase();
+        t += "\nUse `add_tasks`/`end_tasks` (session ledger), `spawn_subagent` (proactively fan out 2+ independent tasks/modules in parallel instead of bottlenecking sequentially), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+        let followups: String = self.db.all(
+            "select text from log where task_id=? and who='owner' order by id desc limit 6",
+            args!(task["id"].clone()),
+        ).into_iter().map(|r| s(&r["text"])).collect::<Vec<_>>().join(" ");
+        let prompt_low = format!("{} {} {} {} {}", s(&task["title"]), s(&task["quote"]), s(&req["text"]), followups, proj).to_lowercase();
+        let app = raw_app.clone();
         let target_path = if !folder.trim().is_empty() {
             folder.clone()
         } else if !proj.is_empty() {
@@ -129,7 +244,7 @@ impl Hive {
             String::new()
         };
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
-        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 1400);
+        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 3200);
         if !rule_ids.is_empty() {
             ops::record_rule_exposures(self, &rule_ids);
         }
@@ -203,12 +318,61 @@ impl Hive {
                 t += &format!("\n- Hive repo at {}; lock files before editing, verify tests, then reinstall.", repo.display());
             }
         }
+        let mut seen_notes = std::collections::HashSet::new();
         for n in self.db.all("select kind, notes from nodes order by seen desc", &[]) {
-            if nodes.contains(&s(&n["kind"])) && !s(&n["notes"]).is_empty() {
-                t += &format!("\n- {}", s(&n["notes"]));
+            let note = s(&n["notes"]);
+            if nodes.contains(&s(&n["kind"])) && !note.is_empty() && seen_notes.insert((s(&n["kind"]), note.clone())) {
+                t += &format!("\n- {note}");
             }
         }
         t
+    }
+
+    pub(super) fn with_followup_rules(&self, task: &Value, sys: &str, text: &str) -> String {
+        let nodes = self.task_kinds(task);
+        let req = self.db.get("select * from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
+        let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+        let (proj, site, raw_app, raw_folder) = (s(&task["project"]).trim().to_string(), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]));
+        let folder = if !raw_folder.trim().is_empty() {
+            raw_folder
+        } else if nodes.iter().any(|n| n == "hive") {
+            self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let prompt_low = text.to_ascii_lowercase();
+        let app = raw_app;
+        let target_path = if !folder.trim().is_empty() {
+            folder.clone()
+        } else if !proj.is_empty() {
+            self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj.clone()))
+                .map(|r| s(&r["path"])).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
+        let (_, matched_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "on_prompt", &target_path, &prompt_low, false, 900);
+        let mut add_lines: Vec<String> = Vec::new();
+        let mut add_ids: Vec<i64> = Vec::new();
+        for r in &scoped_rules {
+            let id = r["id"].as_i64().unwrap_or(0);
+            if id <= 0 || add_ids.contains(&id) || !matched_ids.contains(&id) { continue; }
+            if sys.contains(&format!("- R{id} ")) { continue; }
+            let sc = s(&r["scope"]);
+            let line = if sc.trim().is_empty() {
+                format!("- R{id} {}", s(&r["text"]))
+            } else {
+                format!("- R{id} [{sc}] {}", s(&r["text"]))
+            };
+            add_ids.push(id);
+            add_lines.push(line);
+            if add_lines.len() >= 3 { break; }
+        }
+        if add_lines.is_empty() { return text.to_string(); }
+        ops::record_rule_exposures(self, &add_ids);
+        let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
+        ops::record_telemetry_event(self, tid, aid, "on_prompt", "shown", &add_ids, &[], &format!("followup_rules:{}", add_ids.len()));
+        format!("[Relevant owner rules for this follow-up:\n{}\n]\n\n{text}", add_lines.join("\n"))
     }
 
     pub(crate) fn record_evidence(&self, agent: i64, edited: bool, cmd: &str, failed: Option<String>) {
@@ -219,13 +383,15 @@ impl Hive {
         let ev = map.entry(agent).or_default();
         if edited {
             ev.edited = true;
+            ev.ever_edited = true;
         } else if let Some(e) = failed {
             ev.last_failed = Some(e);
         } else if hive_protocol::rules::is_verify_command(cmd) {
             ev.last_failed = None; ev.edited = false;
         } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
             let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
+            let browser_recovered = prev.starts_with("browser_screenshot:") && matches!(cmd, "browser_js" | "browser_read" | "browser_verify");
+            browser_recovered || prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
         }) {
             ev.last_failed = None;
         }
@@ -259,12 +425,39 @@ impl Hive {
         Ok((v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?, s(&v["issues"])))
     }
 
+    pub(super) fn protected_file_hash(cwd: &Path, rel: &str) -> Option<String> {
+        std::fs::read(cwd.join(rel)).ok().map(|b| crate::api::hash(&String::from_utf8_lossy(&b)))
+    }
+
+    pub(super) fn snapshot_protected_files(cwd: &Path, base_ref: &str) -> std::collections::HashMap<String, Option<String>> {
+        let mut snap = std::collections::HashMap::new();
+        for f in hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref) {
+            if hive_protocol::rules::is_protected_path(&f) {
+                snap.insert(f.clone(), Self::protected_file_hash(cwd, &f));
+            }
+        }
+        snap
+    }
+
     pub(super) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
-        let (edited, base_head) = {
+        let (edited, ever_edited, had_baseline_diff, base_head, protected_baseline) = {
             let ev = self.evidence.lock().unwrap().get(&agent).cloned().unwrap_or_default();
             if let Some(hit) = gate_completion(end, &ev) { return Err(hit); }
-            (ev.edited, ev.base_head)
+            (ev.edited, ev.ever_edited, ev.had_baseline_diff, ev.base_head, ev.protected_baseline)
         };
+        if agent > 0 {
+            let open_sub = self.db.all(
+                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and status in ('open','working','queued') order by id",
+                args!(agent, task),
+            );
+            if !open_sub.is_empty() {
+                let list = open_sub.iter().map(|r| format!("- #{} {}", r["id"], s(&r["title"]))).collect::<Vec<_>>().join("\n");
+                return Err((
+                    "unfinished session tasks",
+                    format!("Unfinished tracked tasks remain in this session:\n{list}\nClose every completed task via `end_tasks(task=ID, done=true, outcome=...)`, finish remaining items, or pause explicitly via `end_turn(done=false, why=..., need=...)`."),
+                ));
+            }
+        }
         let base_ref = base_head.as_deref().unwrap_or("HEAD");
         let task_row = self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
@@ -277,7 +470,14 @@ impl Hive {
         let diff_files = if is_git { hive_protocol::rules::diff_files_from(&cwd_str, base_ref) } else { vec![] };
         let is_external = s(&task_row["mode"]) == "external";
         if !is_external {
-            if let Some(prot) = diff_files.iter().find(|f| hive_protocol::rules::is_protected_path(f)) {
+            let violated = diff_files.iter().find(|f| {
+                if !hive_protocol::rules::is_protected_path(f) { return false; }
+                match &protected_baseline {
+                    Some(base) => base.get(*f) != Some(&Self::protected_file_hash(&cwd, f)),
+                    None => true,
+                }
+            });
+            if let Some(prot) = violated {
                 return Err(("protected path modified", format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again.")));
             }
         }
@@ -299,8 +499,22 @@ impl Hive {
             }
         }
         let (mut diff_stat, mut needs_review) = (String::new(), false);
-        if is_git {
-            if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, 0, "") { return Err(("anti-bloat guard", report)); }
+        let head_changed = base_head.as_deref().is_some_and(|b| {
+            Command::new("git").args(["-C", &cwd_str, "rev-parse", "HEAD"]).output().ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .is_some_and(|cur| !cur.is_empty() && cur != b)
+        });
+        // Skip bloat/diff/verifier checks for read-only tasks that started on a pre-existing dirty git tree and made zero edits/commits.
+        let run_diff_gates = is_git && (ever_edited || edited || head_changed || !had_baseline_diff);
+        if run_diff_gates {
+            if !is_external {
+                let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref);
+                if !repo_viols.is_empty() {
+                    let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
+                    return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
+                }
+            }
+            if let Some(report) = hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, &[]) { return Err(("anti-bloat guard", report)); }
             let (review, stat, review_files) = hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref);
             diff_stat = stat; needs_review = review;
             let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
@@ -313,17 +527,22 @@ impl Hive {
             }
         }
         let outcome_txt = s(&end["outcome"]);
+        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
+            return Err(("n-layer taxonomy framing", err));
+        }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
             ops::record_telemetry_event(self, task, agent, "end_turn", "ack", &cited_rules, &cited_mems, &short(&outcome_txt, 240));
         }
+        let is_bg_service = is_bg_service_task(&task_row, &ctx);
         if !cited_rules.is_empty() {
-            ops::record_rule_acks(self, &cited_rules, true);
+            // Do not let recurring background sync jobs farm ack scores and starve standing owner rules.
+            if !is_bg_service { ops::record_rule_acks(self, &cited_rules, true); }
             self.log(agent, task, 0, "cite", &format!("Acknowledged rules: {}", cited_rules.iter().map(|id| format!("[R{id}]")).collect::<Vec<_>>().join(", ")));
         }
         if !cited_mems.is_empty() {
-            crate::memory::record_acks(&self.db, &cited_mems, true);
+            if !is_bg_service { crate::memory::record_acks(&self.db, &cited_mems, true); }
             self.log(agent, task, 0, "cite", &format!("Acknowledged memory: {}", cited_mems.iter().map(|id| format!("[M{id}]")).collect::<Vec<_>>().join(", ")));
         }
         if (!diff_files.is_empty() || edited) && cited_rules.is_empty() && needs_review {
@@ -337,24 +556,24 @@ impl Hive {
                 self.log(agent, task, 0, "cite", &format!("warn: sensitive diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
             }
         }
-        let view_missing = s(&task_row["view_html"]).trim().is_empty();
+        let raw_view = s(&task_row["view_html"]);
+        let view_missing = if crate::db::view_guard::is_clarify_only_view(&raw_view) {
+            let _ = crate::db::ops::set_task_view_checked(self, task, "", &Value::Null, false);
+            true
+        } else {
+            raw_view.trim().is_empty()
+        };
         let edited_work = !diff_files.is_empty() || edited;
-        if !is_external && !self.is_stub() && (view_missing || edited_work) {
-            let tool_calls = self.db.get("select count(*) as n from calls where agent_id=?", args!(agent)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-            if edited_work || (view_missing && tool_calls >= 2) {
-                let mut m = self.evidence.lock().unwrap();
-                let ev = m.entry(agent).or_default();
-                if !ev.workspace_updated && !ev.workspace_nudged {
-                    ev.workspace_nudged = true;
-                    return Err((
-                        if view_missing { "missing workspace" } else { "stale workspace" },
-                        if view_missing {
-                            "Publish a domain-native interactive Workspace via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with live visual/interactive controls directly relevant to the work (NEVER put task completion checklists or test-count summary cards here — task completion belongs in the Tasks tab), then end again.".into()
-                        } else {
-                            "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", idiom=..., controls=..., html=...)` with domain-native interactive controls/data relevant to the work (NEVER task completion checklists or test-count cards), then end again.".into()
-                        },
-                    ));
-                }
+        // Only nudge stale Workspace refreshes when a task already has a non-clarify Workspace view; never force fake HTML dashboards on browser/CLI/message tasks.
+        if !is_external && !is_bg_service && !self.is_stub() && !view_missing && edited_work {
+            let mut m = self.evidence.lock().unwrap();
+            let ev = m.entry(agent).or_default();
+            if !ev.workspace_updated && !ev.workspace_nudged {
+                ev.workspace_nudged = true;
+                return Err((
+                    "stale workspace",
+                    "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", html=...)` (or clear it with `ui(action=\"clear_view\")` if no longer relevant), then end again.".into(),
+                ));
             }
         }
         Ok(diff_stat)
@@ -374,12 +593,26 @@ impl Hive {
 
     fn goal_nudge_cap(&self, _task: i64) -> usize { 12 }
 
+    pub(super) fn has_goal_command(text: &str) -> bool {
+        text.lines().any(|line| {
+            let t = line.trim_start();
+            if t.starts_with('>') {
+                return false;
+            }
+            let low = t.to_ascii_lowercase();
+            low == "/goal" || low.starts_with("/goal ") || low.starts_with("/goal\t")
+        })
+    }
+
     pub(super) fn is_goal_task(&self, task: i64) -> bool {
         let Some(row) = self.db.get("select request_id, title, quote from tasks where id=?", args!(task)) else { return false };
-        if s(&row["title"]).to_ascii_lowercase().contains("/goal") || s(&row["quote"]).to_ascii_lowercase().contains("/goal") { return true; }
+        if Self::has_goal_command(&s(&row["title"])) || Self::has_goal_command(&s(&row["quote"])) { return true; }
         let rid = row["request_id"].as_i64().unwrap_or(0);
-        if rid > 0 && self.db.get("select text, context from requests where id=?", args!(rid)).is_some_and(|req| s(&req["text"]).to_ascii_lowercase().contains("/goal") || serde_json::from_str::<Value>(&s(&req["context"])).ok().is_some_and(|c| c["goal"] == true)) { return true; }
-        self.db.get("select 1 from log where task_id=? and who='owner' and lower(text) like '%/goal%' limit 1", args!(task)).is_some()
+        if rid > 0 && self.db.get("select text, context from requests where id=?", args!(rid)).is_some_and(|req| Self::has_goal_command(&s(&req["text"])) || serde_json::from_str::<Value>(&s(&req["context"])).ok().is_some_and(|c| c["goal"] == true)) { return true; }
+        self.db
+            .all("select text from log where task_id=? and who='owner' and lower(text) like '%/goal%'", args!(task))
+            .into_iter()
+            .any(|r| Self::has_goal_command(&s(&r["text"])))
     }
 
     pub(super) fn schedule_quota_resume(self: &Arc<Self>, task: i64, wait_secs: u64) {
@@ -403,10 +636,12 @@ impl Hive {
         let end = self.last.lock().unwrap().remove(&agent).and_then(|m| ended(&m));
         if t != "working" {
             self.db.run("update agents set status=?, updated=? where id=?", args!(if t == "done" { "done" } else { "idle" }, now(), agent));
-            self.bump(); return;
+            self.bump();
+            let _ = self.drain_queued_messages(agent, task);
+            return;
         }
         let is_goal = self.is_goal_task(task);
-        let total_tokens = self.db.usage_for(agent).and_then(|u| u["total"].as_i64()).unwrap_or(0);
+        let active_tokens = self.db.active_thread_tokens(agent);
         let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
         match (end, gate) {
             (Some(_), Some(Err((tag, mut msg)))) => {
@@ -417,33 +652,62 @@ impl Hive {
                     ev.last_gate_tag = tag.into(); (ev.gate_rejections, same)
                 };
                 self.log(agent, task, 0, "gate", tag);
-                if rejections >= 3 || (!is_goal && total_tokens > 600_000) {
-                    let why = short(&msg, 600);
-                    let need = if !is_goal && total_tokens > 600_000 { "Agent exceeded 600k token limit while failing completion gate; inspect output and reply to retry or drop." } else { "3 completion gate attempts failed; fix the failing check or reply to retry/drop." };
-                    self.mark_needs(agent, task, &why, need);
-                    self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+                let token_cap_hit = !is_goal && active_tokens > 600_000;
+                if rejections >= 3 || token_cap_hit {
+                    let clean_detail = msg
+                        .replace("Fix the failure, verify, and end again.", "")
+                        .replace("Fix these issues, verify, and end again.", "")
+                        .replace("Fix or retry before marking done.", "")
+                        .trim().to_string();
+                    let prefix = match tag {
+                        "protected path modified" => "Paused because a human-owned file was edited",
+                        "check_cmd failed" => "Paused because an automated verification check failed",
+                        "anti-bloat guard" => "Paused because the diff exceeded Hive's file-size or diff-growth guard",
+                        "independent verifier rejected" => "Paused because the independent code verifier flagged issues",
+                        "independent verifier unavailable" => "Paused because the independent code verifier could not run",
+                        _ => "Paused because a final verification check did not pass",
+                    };
+                    let user_summary = if clean_detail.is_empty() {
+                        format!("{prefix}.")
+                    } else {
+                        format!("{prefix}: {}", short(&clean_detail, 460))
+                    };
+                    let need = if token_cap_hit {
+                        "Auto-retry paused to save session tokens (not your provider quota). Inspect the latest checks and reply to continue or drop."
+                    } else {
+                        "Verification failed 3 times. Inspect the check log and reply to continue or drop."
+                    };
+                    self.mark_needs_gate(agent, task, &user_summary, need);
+                    self.log(agent, task, 0, "needs you", &format!("{user_summary} {need}"));
                     self.evidence.lock().unwrap().remove(&agent);
                 } else {
                     if same_twice { msg = format!("Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
                     self.spawn_turn(agent, msg);
                 }
             }
-            (Some(e), None) if e["done"] != true && (is_goal || total_tokens <= 600_000) && (self.rechecked.lock().unwrap().insert(agent) || is_goal) => {
+            (Some(e), None) if e["done"] != true && (is_goal || active_tokens <= 600_000) && (self.rechecked.lock().unwrap().insert(agent) || is_goal) => {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
                 let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty());
                 let cap = self.goal_nudge_cap(task) as u32;
-                if is_goal && (human_only || goal_n > cap) { let _ = self.finish(agent, task, &e); }
+                if human_only || (is_goal && goal_n > cap) { let _ = self.finish(agent, task, &e); }
                 else {
                     self.log(agent, task, 0, "gate", if is_goal { "goal continue" } else { "done:false recheck" });
                     self.spawn_turn(agent, if is_goal { "Goal mode (/goal) is active — never stop early. Record what you proved or ruled out, pick a genuinely new concrete angle, verify formally, and keep going." } else { RECHECK }.into());
                 }
             }
             (Some(e), Some(Ok(diff_stat))) => {
+                let row = self.db.get("select provider from tasks where id=?", args!(task)).unwrap_or(json!({}));
+                let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().into() } else { p } };
+                super::router::record_provider_healthy(self, &cur_p);
                 if !diff_stat.is_empty() { self.log(agent, task, 0, "diff", &diff_stat); }
                 self.nudges.lock().unwrap().remove(&agent);
                 let _ = self.finish(agent, task, &e);
             }
-            (Some(e), None) if self.finish(agent, task, &e) => {}
+            (Some(e), None) if self.finish(agent, task, &e) => {
+                let row = self.db.get("select provider from tasks where id=?", args!(task)).unwrap_or(json!({}));
+                let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().into() } else { p } };
+                super::router::record_provider_healthy(self, &cur_p);
+            }
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
                 let low_err = why.to_ascii_lowercase();
@@ -458,23 +722,31 @@ impl Hive {
                         self.bump(); return;
                     }
                 }
-                if is_goal {
-                    let is_quota = low_err.contains("429") || low_err.contains("rate_limit") || low_err.contains("quota");
-                    let is_transient = is_quota || ["502", "503", "504", "timed out", "connection reset", "unexpected eof", "stream disconnected"].iter().any(|k| low_err.contains(k));
-                    if is_quota {
-                        if let Some(next_prov) = self.quota_failover_provider(task) {
-                            let row = self.db.get("select provider, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
-                            let cur_lbl = { let p = s(&row["provider"]); crate::setup::label(if p.is_empty() { self.engine_name() } else { &p }) };
-                            self.db.run("update tasks set status='queued', resume_at=0, updated=? where id=? and status!='dropped'", args!(now(), task));
-                            if let Ok(sw) = self.update_task_config(task, &json!({"provider": next_prov, "effort": s(&row["effort"]), "resume": true})) {
-                                let nl = crate::setup::label(next_prov);
-                                let note = format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after quota limit ({why}). Switch back anytime from the model menu.", s(&sw["model"]));
-                                self.db.run("update tasks set progress=?, updated=? where id=?", args!(format!("[failover] Switched to {nl} after {cur_lbl} quota limit"), now(), task));
-                                self.log(agent, task, 0, "hive", &note);
-                                self.bump(); return;
-                            }
+                let row = self.db.get("select provider, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
+                let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().to_string() } else { p } };
+                let err_kind = super::router::record_provider_failure(self, &cur_p, &why);
+                let is_quota = matches!(err_kind, super::router::ProviderErrorKind::Cooldown(_));
+                let is_expired = matches!(err_kind, super::router::ProviderErrorKind::Expired);
+                if is_quota || is_expired {
+                    let cand = ["antigravity", "claude", "codex"];
+                    let next_prov = super::router::pick_healthy_failover(self, &cur_p, &cand)
+                        .filter(|p| crate::setup::probe_account(&self.state, p).1)
+                        .or_else(|| self.quota_failover_provider(task).map(String::from).filter(|p| super::router::is_provider_available(self, p)));
+                    if let Some(next_prov) = next_prov {
+                        let cur_lbl = crate::setup::label(&cur_p);
+                        self.db.run("update tasks set status='queued', resume_at=0, updated=? where id=? and status!='dropped'", args!(now(), task));
+                        if let Ok(sw) = self.update_task_config(task, &json!({"provider": next_prov.as_str(), "effort": s(&row["effort"]), "resume": true})) {
+                            let nl = crate::setup::label(&next_prov);
+                            let cause = if is_expired { "expired subscription or sign-in error" } else { "quota/rate limit" };
+                            let note = format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after {cause} ({why}). Re-sign in or switch back anytime in Settings → AI & Harnesses.", s(&sw["model"]));
+                            self.db.run("update tasks set progress=?, updated=? where id=?", args!(format!("[failover] Switched to {nl} after {cur_lbl} {cause}"), now(), task));
+                            self.log(agent, task, 0, "hive", &note);
+                            self.bump(); return;
                         }
                     }
+                }
+                if is_goal {
+                    let is_transient = is_quota || ["502", "503", "504", "timed out", "connection reset", "unexpected eof", "stream disconnected"].iter().any(|k| low_err.contains(k));
                     if is_transient {
                         let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
                         if n <= 8 {
@@ -493,13 +765,13 @@ impl Hive {
             }
             _ => {
                 let n = { let mut m = self.nudges.lock().unwrap(); let e = m.entry(agent).or_insert(0); *e += 1; *e };
-                if n <= (if is_goal { 8 } else { 2 }) && (is_goal || total_tokens <= 600_000) {
+                if n <= (if is_goal { 8 } else { 2 }) && (is_goal || active_tokens <= 600_000) {
                     self.log(agent, task, 0, "gate", "missing structured end_turn");
                     self.spawn_turn(agent, "The task isn't finished and you didn't say why you stopped and what you need. Keep going.".into());
                 } else {
                     let words = self.db.get("select text from log where agent_id=? and who in ('agent','hive','progress','command') and trim(text)!='' order by id desc limit 1", args!(agent)).map(|r| s(&r["text"])).unwrap_or_default();
                     let why = if words.trim().is_empty() { "Agent exited 3 times without producing output or calling end_turn.".into() } else { format!("Agent stopped 3 times without finishing: {}", short(words.trim(), 500)) };
-                    self.mark_needs(agent, task, &why, "Check provider sign-in/usage limits in Devices, or reply to retry, switch model, or drop.");
+                    self.mark_needs(agent, task, &why, "Check provider sign-in/usage limits in Settings, or reply to retry, switch model, or drop.");
                 }
             }
         }
@@ -509,6 +781,15 @@ impl Hive {
     fn mark_needs(&self, agent: i64, task: i64, why: &str, need: &str) {
         self.db.run(
             "update tasks set status='needs', needs_is_error=1, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
+        );
+        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+    }
+
+    fn mark_needs_gate(&self, agent: i64, task: i64, why: &str, need: &str) {
+        // Completion-gate pauses are Hive harness checks, NOT model/provider crashes — keep needs_is_error=0 so UI doesn't show "Switch to Codex".
+        self.db.run(
+            "update tasks set status='needs', needs_is_error=0, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
             args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
         );
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));

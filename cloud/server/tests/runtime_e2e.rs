@@ -267,7 +267,7 @@ proptest! {
             let scrubbed = ops::scrub_privacy(&sample);
             prop_assert!(!scrubbed.contains(&tok_suffix) && !scrubbed.contains(&dotted) && !scrubbed.contains("u:p@"), "leaked in {scrubbed}");
         }
-        prop_assert!(!memory::looks_like_secret("note", "2026 608-555-0199"));
+        prop_assert!(!memory::looks_like_secret("note", "2026 555-0199"));
         let path_scrub = ops::scrub_privacy(r#"err at "/Users/user/secret/a.rs" and C:\Users\owner\docs\b.txt"#);
         prop_assert!(!path_scrub.contains("/Users/user") && !path_scrub.contains("\\Users\\owner") && path_scrub.contains("~/secret") && path_scrub.contains("~\\docs"));
 

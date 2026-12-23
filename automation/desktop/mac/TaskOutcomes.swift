@@ -1,0 +1,866 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// MARK: - Unified Continuous-Selection Markdown (Headings, Lists, Code & Native NSTextTable) + Rich Multi-Format Task Outcomes
+
+enum UnifiedMarkdownBuilder {
+    private static let bodyFont = NSFont(name: "Inter", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5)
+    private static let boldFont = NSFont(name: "Inter-SemiBold", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5, weight: .semibold)
+    private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    private static let fgColor = NSColor(Ink.text)
+    private static let mutedColor = NSColor(Ink.muted)
+    private static let linkColor = NSColor(Ink.link)
+    private static let codeBg = NSColor(Ink.card)
+    private static let headBg = NSColor(Ink.hover)
+    private static let borderColor = NSColor(Ink.line)
+
+    private static func isTableRow(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        return t.hasPrefix("|") && t.hasSuffix("|") && t.filter({ $0 == "|" }).count >= 2
+    }
+
+    private static func isTableSep(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard isTableRow(t) else { return false }
+        let cells = t.trimmingCharacters(in: CharacterSet(charactersIn: "|")).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        return !cells.isEmpty && cells.allSatisfy { !$0.isEmpty && $0.allSatisfy({ $0 == "-" || $0 == ":" }) }
+    }
+
+    private static func splitCells(_ line: String) -> [String] {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("|") { t.removeFirst() }
+        if t.hasSuffix("|") { t.removeLast() }
+        return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil) -> NSMutableAttributedString {
+        let out = NSMutableAttributedString()
+        var baseAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: color]
+        if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
+        // Parse inline markdown: [label](url), `code`, **bold**, *italic*
+        let pattern = #"\[([^\]]+)\]\(((?:hive://|https?://)[^)\s]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\n]+)\*"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else {
+            return NSMutableAttributedString(string: raw, attributes: baseAttrs)
+        }
+        let ns = raw as NSString
+        var cursor = 0
+        for m in re.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+            if m.range.location > cursor {
+                out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), attributes: baseAttrs))
+            }
+            if m.range(at: 1).location != NSNotFound, m.range(at: 2).location != NSNotFound {
+                let lbl = ns.substring(with: m.range(at: 1))
+                let href = ns.substring(with: m.range(at: 2))
+                var a = baseAttrs
+                a[.foregroundColor] = linkColor
+                a[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                if let url = URL(string: href) { a[.link] = url }
+                out.append(NSAttributedString(string: lbl, attributes: a))
+            } else if m.range(at: 3).location != NSNotFound {
+                var a = baseAttrs
+                a[.font] = monoFont
+                a[.backgroundColor] = codeBg
+                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 3)), attributes: a))
+            } else if m.range(at: 4).location != NSNotFound {
+                var a = baseAttrs
+                a[.font] = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 4)), attributes: a))
+            } else if m.range(at: 5).location != NSNotFound {
+                var a = baseAttrs
+                a[.font] = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 5)), attributes: a))
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            out.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
+        }
+        return out
+    }
+
+    private static func appendTable(headers: [String], rows: [[String]], to doc: NSMutableAttributedString) {
+        let cols = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
+        let table = NSTextTable()
+        table.numberOfColumns = cols
+        table.collapsesBorders = true
+        table.hidesEmptyCells = false
+        table.setContentWidth(100, type: .percentageValueType)
+        let allRows: [(isHeader: Bool, cells: [String])] = [(true, headers)] + rows.map { (false, $0) }
+        for (rIdx, row) in allRows.enumerated() {
+            for cIdx in 0..<cols {
+                let block = NSTextTableBlock(table: table, startingRow: rIdx, rowSpan: 1, startingColumn: cIdx, columnSpan: 1)
+                block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor)
+                for e: NSRectEdge in [.minX, .maxX] { block.setWidth(8, type: .absoluteValueType, for: .padding, edge: e) }
+                for e: NSRectEdge in [.minY, .maxY] { block.setWidth(6, type: .absoluteValueType, for: .padding, edge: e) }
+                block.backgroundColor = row.isHeader ? headBg : codeBg
+                let ps = NSMutableParagraphStyle()
+                ps.textBlocks = [block]
+                ps.lineSpacing = 3
+                let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
+                let f = row.isHeader ? boldFont : bodyFont
+                let attr = inlineAttributed(cellText.isEmpty ? " " : cellText, baseFont: f, color: row.isHeader ? fgColor : mutedColor, paraStyle: ps)
+                attr.append(NSAttributedString(string: "\n", attributes: [.font: f, .paragraphStyle: ps]))
+                doc.append(attr)
+            }
+        }
+    }
+
+    static func build(_ markdown: String) -> NSAttributedString {
+        let doc = NSMutableAttributedString()
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var i = 0
+        var inCode = false
+        var codeBuf: [String] = []
+        let appendBreakIfNeeded = {
+            if doc.length > 0 && !doc.string.hasSuffix("\n") {
+                doc.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont]))
+            }
+        }
+        while i < lines.count {
+            let line = lines[i]
+            let trim = line.trimmingCharacters(in: .whitespaces)
+            if trim.hasPrefix("```") {
+                if inCode {
+                    appendBreakIfNeeded()
+                    let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3; ps.paragraphSpacing = 10; ps.firstLineHeadIndent = 10; ps.headIndent = 10
+                    let block = NSTextBlock()
+                    block.backgroundColor = codeBg
+                    block.setWidth(1, type: .absoluteValueType, for: .border)
+                    block.setBorderColor(borderColor)
+                    block.setWidth(10, type: .absoluteValueType, for: .padding)
+                    ps.textBlocks = [block]
+                    doc.append(NSAttributedString(string: codeBuf.joined(separator: "\n") + "\n", attributes: [.font: monoFont, .foregroundColor: mutedColor, .paragraphStyle: ps]))
+                    codeBuf.removeAll(); inCode = false
+                } else {
+                    inCode = true
+                }
+                i += 1
+                continue
+            }
+            if inCode { codeBuf.append(line); i += 1; continue }
+            if i + 1 < lines.count && isTableRow(line) && isTableSep(lines[i + 1]) {
+                appendBreakIfNeeded()
+                let headers = splitCells(line)
+                i += 2
+                var tRows: [[String]] = []
+                while i < lines.count && isTableRow(lines[i]) {
+                    tRows.append(splitCells(lines[i]))
+                    i += 1
+                }
+                appendTable(headers: headers, rows: tRows, to: doc)
+                continue
+            }
+            if trim.isEmpty { i += 1; continue }
+            if trim == "---" || trim == "***" { i += 1; continue }
+            if trim.hasPrefix("### ") || trim.hasPrefix("## ") || trim.hasPrefix("# ") {
+                appendBreakIfNeeded()
+                let lvl = trim.prefix(while: { $0 == "#" }).count
+                let txt = String(trim.dropFirst(lvl)).trimmingCharacters(in: .whitespaces)
+                let size: CGFloat = lvl == 1 ? 18 : (lvl == 2 ? 15.5 : 14)
+                let hf = NSFont(name: "Inter-SemiBold", size: size) ?? NSFont.systemFont(ofSize: size, weight: .semibold)
+                let ps = NSMutableParagraphStyle()
+                ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0
+                ps.paragraphSpacing = 6
+                let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps)
+                attr.append(NSAttributedString(string: "\n", attributes: [.font: hf, .paragraphStyle: ps]))
+                doc.append(attr)
+                i += 1
+                continue
+            }
+            appendBreakIfNeeded()
+            let isBullet = trim.hasPrefix("- ") || trim.hasPrefix("* ") || trim.hasPrefix("• ")
+            let ps = NSMutableParagraphStyle()
+            ps.lineSpacing = 4
+            ps.paragraphSpacing = isBullet ? 5 : 9
+            if isBullet {
+                let indent = CGFloat(line.prefix(while: { $0 == " " }).count) * 4
+                ps.firstLineHeadIndent = 6 + indent
+                ps.headIndent = 18 + indent
+                let content = "• " + String(trim.dropFirst(2))
+                let attr = inlineAttributed(content, baseFont: bodyFont, color: fgColor, paraStyle: ps)
+                attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
+                doc.append(attr)
+            } else {
+                let attr = inlineAttributed(line, baseFont: bodyFont, color: fgColor, paraStyle: ps)
+                attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
+                doc.append(attr)
+            }
+            i += 1
+        }
+        if inCode && !codeBuf.isEmpty {
+            let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3
+            doc.append(NSAttributedString(string: codeBuf.joined(separator: "\n"), attributes: [.font: monoFont, .foregroundColor: mutedColor, .paragraphStyle: ps]))
+        }
+        // Trim trailing newline cleanly
+        while doc.length > 0 && doc.string.hasSuffix("\n") {
+            doc.deleteCharacters(in: NSRange(location: doc.length - 1, length: 1))
+        }
+        return doc
+    }
+}
+
+struct UnifiedMarkdownView: NSViewRepresentable {
+    let markdown: String
+    let onQuote: (String) -> Void
+    var onOpenLink: ((String) -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator(onOpenLink: onOpenLink) }
+
+    func makeNSView(context: Context) -> ReplyTextView {
+        let view = ReplyTextView(frame: .zero)
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = true
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.linkTextAttributes = [
+            .foregroundColor: NSColor(Ink.link),
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand,
+        ]
+        view.delegate = context.coordinator
+        apply(view)
+        return view
+    }
+
+    func updateNSView(_ view: ReplyTextView, context: Context) {
+        view.onQuote = onQuote
+        view.wraps = true
+        context.coordinator.onOpenLink = onOpenLink
+        if view.sourceText != markdown {
+            apply(view)
+        }
+    }
+
+    private func apply(_ view: ReplyTextView) {
+        view.sourceText = markdown
+        view.isCode = false
+        view.wraps = true
+        view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown))
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
+        guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
+        if let pw = proposal.width, pw <= 1 { return CGSize(width: max(0, pw), height: 20) }
+        let fallback: CGFloat = nsView.bounds.width > 1 ? nsView.bounds.width : 640
+        let targetWidth: CGFloat = (proposal.width?.isFinite == true) ? max(80, proposal.width!) : fallback
+        tc.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        if nsView.bounds.width > 1 && abs(targetWidth - nsView.bounds.width) > 0.5 {
+            tc.containerSize = NSSize(width: nsView.bounds.width, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+        }
+        return CGSize(width: targetWidth, height: max(20, ceil(used.height) + 4))
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var onOpenLink: ((String) -> Void)?
+        init(onOpenLink: ((String) -> Void)?) { self.onOpenLink = onOpenLink }
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? ReplyTextView else { return }
+            let snippet = view.selectedSnippet
+            if snippet.isEmpty {
+                QuoteFloatingPanel.shared.hide(ifOwner: view)
+                if ReplyTextView.active === view { ReplyTextView.active = nil }
+            } else {
+                if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }
+                ReplyTextView.active = view
+                QuoteFloatingPanel.shared.show(for: view, snippet: snippet)
+            }
+        }
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            let target = (link as? URL)?.absoluteString ?? (link as? String) ?? ""
+            guard !target.isEmpty else { return false }
+            if let onOpenLink { onOpenLink(target); return true }
+            if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") {
+                NSWorkspace.shared.open(url); return true
+            }
+            return false
+        }
+    }
+}
+
+enum RichOutcomeBlock: Equatable {
+    case document(String)
+    case diff(String)
+    case image(String, String)
+}
+
+enum RichOutcomeParser {
+    /// Coalesce all contiguous headings, paragraphs, bullets, links, code, and tables into one continuous
+    /// `.document` block so drag-selection for Quote spans across every paragraph and table cell uninterrupted.
+    static func parse(_ raw: String) -> [RichOutcomeBlock] {
+        var blocks: [RichOutcomeBlock] = []
+        var docLines: [String] = []
+        var codeLines: [String] = []
+        var codeLang = ""
+        var inCode = false
+        let flushDoc = {
+            let txt = docLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty { blocks.append(.document(txt)) }
+            docLines.removeAll()
+        }
+        let imgRe = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#)
+        let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
+        for line in stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trim = line.trimmingCharacters(in: .whitespaces)
+            if trim.hasPrefix("```") {
+                if inCode {
+                    let body = codeLines.joined(separator: "\n")
+                    if codeLang == "diff" || looksLikeUnifiedDiff(body) {
+                        flushDoc()
+                        blocks.append(.diff(body))
+                    } else {
+                        docLines.append("```" + codeLang)
+                        docLines.append(contentsOf: codeLines)
+                        docLines.append("```")
+                    }
+                    codeLines.removeAll(); codeLang = ""; inCode = false
+                } else {
+                    codeLang = String(trim.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                    inCode = true
+                }
+                continue
+            }
+            if inCode { codeLines.append(line); continue }
+            if let imgRe, let m = imgRe.firstMatch(in: trim, range: NSRange(trim.startIndex..., in: trim)),
+               let r1 = Range(m.range(at: 1), in: trim), let r2 = Range(m.range(at: 2), in: trim) {
+                flushDoc()
+                blocks.append(.image(String(trim[r1]), String(trim[r2])))
+                continue
+            }
+            docLines.append(line)
+        }
+        if inCode && !codeLines.isEmpty {
+            let body = codeLines.joined(separator: "\n")
+            if codeLang == "diff" || looksLikeUnifiedDiff(body) {
+                flushDoc()
+                blocks.append(.diff(body))
+            } else {
+                docLines.append("```" + codeLang)
+                docLines.append(contentsOf: codeLines)
+                docLines.append("```")
+            }
+        }
+        flushDoc()
+        return blocks
+    }
+
+    static func looksLikeUnifiedDiff(_ text: String) -> Bool {
+        let lines = text.components(separatedBy: "\n")
+        return lines.contains(where: { $0.hasPrefix("@@ ") })
+            && (lines.contains(where: { $0.hasPrefix("+++ ") || $0.hasPrefix("diff --git ") }))
+    }
+}
+
+struct DiffFileSection: Identifiable, Equatable {
+    let id: Int
+    let path: String
+    let added: Int
+    let removed: Int
+    let lines: [String]
+}
+
+enum DiffParser {
+    static func split(_ raw: String) -> [DiffFileSection] {
+        var files: [DiffFileSection] = []
+        var curPath = "Changes"
+        var curLines: [String] = []
+        let flush = {
+            if !curLines.isEmpty {
+                let adds = curLines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count
+                let dels = curLines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count
+                files.append(DiffFileSection(id: files.count, path: curPath, added: adds, removed: dels, lines: curLines))
+                curLines = []
+            }
+        }
+        for line in raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            if line.hasPrefix("diff --git ") {
+                flush()
+                let parts = line.components(separatedBy: " b/")
+                curPath = parts.count > 1 ? parts[1] : String(line.dropFirst("diff --git ".count))
+            } else if line.hasPrefix("+++ b/") && curLines.isEmpty {
+                curPath = String(line.dropFirst("+++ b/".count))
+            } else if line.hasPrefix("+++ ") && curLines.isEmpty {
+                curPath = String(line.dropFirst(4))
+            }
+            curLines.append(line)
+        }
+        flush()
+        return files
+    }
+}
+
+struct DiffOutcomeView: View {
+    let diff: String
+    @State private var collapsed: Set<Int> = []
+    var body: some View {
+        let sections = DiffParser.split(diff)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(sections) { sec in
+                let isClosed = collapsed.contains(sec.id)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isClosed ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                            Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
+                            Spacer()
+                            if sec.added > 0 { Text("+\(sec.added)").font(mono(11.5)).foregroundStyle(Ink.good) }
+                            if sec.removed > 0 { Text("-\(sec.removed)").font(mono(11.5)).foregroundStyle(Ink.alert) }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Ink.hover)
+                        .contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                    if !isClosed {
+                        Hair()
+                        ScrollView(.horizontal) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(sec.lines.enumerated()), id: \.offset) { _, line in
+                                    let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+                                    let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                                    let isHunk = line.hasPrefix("@@")
+                                    Text(line.isEmpty ? " " : line)
+                                        .font(mono(12))
+                                        .foregroundStyle(isAdd ? Ink.good : (isDel ? Ink.alert : (isHunk ? Ink.honey : Ink.muted)))
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 12).padding(.vertical, 1.5)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(isAdd ? Ink.goodBg.opacity(0.45) : (isDel ? Ink.alertBg.opacity(0.55) : Color.clear))
+                                }
+                            }.padding(.vertical, 6)
+                        }
+                    }
+                }
+                .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+            }
+        }
+    }
+}
+
+struct RichOutcomeView: View {
+    let markdown: String
+    let onQuote: (String) -> Void
+    let onOpenLink: (String) -> Void
+    var body: some View {
+        let blocks = RichOutcomeParser.parse(markdown)
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case let .document(doc):
+                    UnifiedMarkdownView(markdown: doc, onQuote: onQuote, onOpenLink: onOpenLink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case let .diff(patch):
+                    DiffOutcomeView(diff: patch)
+                case let .image(caption, path):
+                    VStack(alignment: .leading, spacing: 5) {
+                        AttachmentPreview(path: path)
+                        if !caption.isEmpty { Text(caption).font(inter(11.5)).foregroundStyle(Ink.muted) }
+                    }
+                    .padding(8)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                }
+            }
+        }
+    }
+}
+
+struct TaskSettingControl: Identifiable, Equatable {
+    let key, title, detail, consequence, section, kind, currentText, targetValue, undoValue: String; let active: Bool
+    let buttonLabel, extraJson: String
+    var id: String { "\(key):\(targetValue)" }
+}
+
+struct TaskOutcomeWorkspaceView: View {
+    let item: TaskItem; var sessionTasks: [TaskItem] = []; let hasCustomApp, keptUnread: Bool
+    @ObservedObject var s: IdeStore
+    let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
+    let onBack: (() -> Void)?; let onToggleKeepUnread: () -> Void
+    @State private var showOriginalQuote = false; @State private var showRecalled = false
+    @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
+    @State private var expandedThreadIds: Set<Int> = []; @State private var showSteps = false
+    @State private var expandedStepIds: Set<Int> = []; @State private var htmlLoading = false
+
+    static func sidebarIconName(for item: TaskItem, hasUnmetDeps: Bool = false) -> String {
+        if item.status == "waiting_on" || (hasUnmetDeps && item.status != "done" && item.status != "needs") { return "clock" }
+        return item.status == "done" ? "checkmark.circle.fill" : (item.status == "needs" ? "exclamationmark.circle.fill" : "circle")
+    }
+    static func upNextSummary(for item: TaskItem, unmetDeps: [TaskItem]) -> String? {
+        guard item.status == "waiting_on" || (!unmetDeps.isEmpty && item.status != "done") else { return nil }
+        return unmetDeps.isEmpty ? "Up next" : "Up next · after \(unmetDeps.map(\.title).joined(separator: ", "))"
+    }
+    static func stripBlockedPrefix(_ raw: String) -> String { raw.replacingOccurrences(of: #"^\s*\[blocked\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines) }
+    static func isDuplicateWaitingCopy(_ candidate: String, of references: [String]) -> Bool {
+        let norm: (String) -> String = { var s = stripBlockedPrefix($0).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); while s.hasSuffix("…") || s.hasSuffix(".") { s.removeLast() }; return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let c = norm(candidate); guard !c.isEmpty else { return true }
+        return references.contains { let r = norm($0); return !r.isEmpty && (c == r || r.hasPrefix(c) || c.hasPrefix(r) || (c.count >= 20 && r.contains(c)) || (r.count >= 20 && c.contains(r))) }
+    }
+    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool) {
+        let fullOutcome = (detail?.outcome.isEmpty == false) ? detail!.outcome : item.outcome
+        guard item.status == "needs" else { return ("", "", item.status == "done" ? fullOutcome : (!item.progress.isEmpty ? item.progress : fullOutcome), false) }
+        let hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty), prompt = item.decisionPrompt
+        let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
+        let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
+        let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
+        let refs = [cleanNeed, cleanWhy, prompt], bodyText = [stripBlockedPrefix(fullOutcome), stripBlockedPrefix(item.progress)].first { !$0.isEmpty && !isDuplicateWaitingCopy($0, of: refs) } ?? ""
+        return (showWhy, showNeed, bodyText, hasClarify)
+    }
+
+    var body: some View {
+        let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isUnread = IdeStore.isPanelTaskUnread(item)
+        let statusText = isWaitingOn ? "Up next" : (isNeeds ? "Waiting" : (isDone ? "Done" : (item.status == "working" ? "Working" : "Open")))
+        let statusColor = isNeeds ? Ink.honey : (isDone ? Ink.good : Ink.muted), statusFill = isNeeds ? Ink.honeyBg : (isDone ? Ink.goodBg : Ink.hover)
+        let fullHtml = detail?.outcomeHtml ?? "", fullDiff = detail?.outcomeDiff ?? "", fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
+        let w = Self.waitingDisplay(item: item, detail: detail), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let onBack, hasCustomApp {
+                    Button(action: onBack) {
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Live App").font(inter(12.5, .medium)) }
+                            .foregroundStyle(Ink.muted).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                }
+                if isWaitingOn {
+                    HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 10.5, weight: .medium)); Text(statusText).font(inter(11.5, .semibold)).lineLimit(1) }
+                        .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
+                } else { Tag(text: statusText, color: statusColor, fill: statusFill).fixedSize() }
+                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5)).foregroundStyle(Ink.faint) }
+                Spacer(minLength: 8)
+                Button { s.speakTaskOutcome(item) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
+                        Text(s.ttsSpeaking ? "Stop" : "Listen").font(inter(12, .medium))
+                        Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.85) : Ink.faint)
+                            .padding(.horizontal, 4).padding(.vertical, 1).background(s.ttsSpeaking ? Ink.alert.opacity(0.18) : Ink.hover, in: RoundedRectangle(cornerRadius: 4))
+                    }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).padding(.horizontal, 10).frame(height: 28)
+                        .background(s.ttsSpeaking ? Ink.alertBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(s.ttsSpeaking ? Ink.alertLine : Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
+                let isQueued = s.replyTargets.contains { $0.id == item.id }
+                Button { s.toggleFollowUp(task: item) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isQueued ? "checkmark" : "arrowshape.turn.up.left").font(.system(size: 10.5, weight: .semibold))
+                        Text(isQueued ? "In prompt" : "Follow up").font(inter(12, .semibold))
+                        Text("⇧⌘R").font(mono(9.5)).foregroundStyle(isQueued ? Ink.honey : Ink.faint)
+                            .padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4))
+                    }.foregroundStyle(isQueued ? Ink.honey : Ink.text).padding(.horizontal, 10).frame(height: 28)
+                        .background(isQueued ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isQueued ? Ink.honey.opacity(0.5) : Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("r", modifiers: [.command, .shift]).help("Add or remove this task in your next prompt (⇧⌘R)")
+                if isDone || isNeeds {
+                    Button {
+                        if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
+                        else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
+                    } label: {
+                        HStack(spacing: 5) { Image(systemName: isUnread ? "envelope.open" : "envelope.badge").font(.system(size: 11)); Text(isUnread ? "Mark read" : "Mark unread").font(inter(12, .medium)) }
+                            .foregroundStyle(isUnread ? Ink.honey : Ink.muted).padding(.horizontal, 10).frame(height: 28)
+                            .background(isUnread ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isUnread ? Ink.honey.opacity(0.45) : Ink.line))
+                    }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
+                } else { Button("Mark done") { s.settleTask(item.id) }.buttonStyle(Pill()).fixedSize() }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 10)
+            Hair()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    let priorChain = (detail?.threadChain ?? []).filter { $0.id != item.id }
+                    if !priorChain.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(priorChain) { prev in
+                                let isOpen = expandedThreadIds.contains(prev.id)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            if isOpen { expandedThreadIds.remove(prev.id) } else { expandedThreadIds.insert(prev.id) }
+                                        } label: {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                                Text(prev.title).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                if prev.updated > 0 { Text(IdeStore.ago(s.now, prev.updated)).font(inter(10.5)).foregroundStyle(Ink.faint) }
+                                            }.contentShape(Rectangle())
+                                        }.buttonStyle(HandPlain()).handCursor()
+                                        Button("Open") {
+                                            if let onSelectTask { onSelectTask(prev.id) } else { s.open(task: prev.id) }
+                                        }.buttonStyle(Pill()).fixedSize()
+                                    }
+                                    if isOpen && !prev.outcome.isEmpty {
+                                        Hair()
+                                        RichOutcomeView(markdown: prev.outcome, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) })
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(Ink.card.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                            }
+                        }
+                    }
+                    Text(item.title).font(inter(19, .semibold)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
+                    let unmetDeps = depIds.compactMap { did in sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }.filter { $0.status != "done" }
+                    let upNextText = Self.upNextSummary(for: item, unmetDeps: unmetDeps)
+                    if upNextText != nil || !depIds.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let upNextText {
+                                HStack(spacing: 6) { Image(systemName: "clock").font(.system(size: 11.5)).foregroundStyle(Ink.muted); Text(upNextText).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(2) }
+                            }
+                            if !depIds.isEmpty {
+                                HStack(spacing: 6) {
+                                    if upNextText == nil { Image(systemName: "link").font(.system(size: 11)).foregroundStyle(Ink.faint); Text("Depends on:").font(inter(11.5, .medium)).foregroundStyle(Ink.faint) }
+                                    ForEach(depIds, id: \.self) { did in
+                                        let depTask = sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }), depDone = depTask?.status == "done"
+                                        Button {
+                                            if let onSelectTask, sessionTasks.contains(where: { $0.id == did }) { onSelectTask(did) } else { s.open(task: did) }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: depDone ? "checkmark.circle.fill" : "link").font(.system(size: 10)).foregroundStyle(depDone ? Ink.good : Ink.muted)
+                                                Text(depTask?.title ?? "Prerequisite task").font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                            }.padding(.horizontal, 8).padding(.vertical, 3).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                                        }.buttonStyle(HandPlain()).handCursor()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let controls = detail?.controls ?? []
+                    if !controls.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "slider.horizontal.3").font(.system(size: 11)).foregroundStyle(Ink.honey)
+                                Text("Quick Settings for This Task").font(inter(12, .semibold)).foregroundStyle(Ink.muted)
+                            }
+                            ForEach(controls) { ctrl in
+                                HStack(alignment: .center, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(ctrl.title).font(inter(13, .semibold)).foregroundStyle(Ink.text).textSelection(.enabled)
+                                            if ctrl.active {
+                                                Tag(text: "Active", color: Ink.good, fill: Ink.goodBg).fixedSize()
+                                            } else if !ctrl.currentText.isEmpty {
+                                                Tag(text: "Now: \(ctrl.currentText)", color: Ink.muted, fill: Ink.hover).fixedSize()
+                                            }
+                                        }
+                                        if !ctrl.detail.isEmpty {
+                                            Text(ctrl.detail).font(inter(12)).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                    HStack(spacing: 6) {
+                                        if ctrl.active {
+                                            Button("Undo") { s.applyTaskSetting(key: ctrl.key, value: ctrl.undoValue, taskId: item.id) }.buttonStyle(Pill()).fixedSize()
+                                        } else {
+                                            Button(ctrl.buttonLabel) { s.applyTaskSetting(key: ctrl.key, value: ctrl.targetValue, extraJson: ctrl.extraJson, taskId: item.id) }.buttonStyle(Pill(primary: true)).fixedSize()
+                                        }
+                                        Button("Settings") { s.openHiveTarget("hive://settings?tab=\(ctrl.section)") }.buttonStyle(Pill()).fixedSize()
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 10)
+                                .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ctrl.active ? Ink.good.opacity(0.4) : Ink.honey.opacity(0.35)))
+                            }
+                        }
+                    }
+                    if isNeeds && !showWhy.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) { Text("Context").font(inter(12, .semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showWhy, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                    }
+                    if isNeeds && !showNeed.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) { Text("Waiting on").font(inter(12, .semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showNeed, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                    }
+                    if !fullHtml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        TaskDashboard(id: item.id, version: max(item.updated, 1), customPath: "/api/tasks/\(item.id)/outcome/view", loading: $htmlLoading)
+                            .frame(minHeight: 360, idealHeight: 460).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        let stale = !item.outcomeComplete && (detail == nil || (item.updated > 0 && detail!.updated < item.updated)), isFetching = s.loadingTaskOutcomes.contains(item.id)
+                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                        if isFetching && stale {
+                            HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(inter(12.5)).foregroundStyle(Ink.muted) }
+                        } else if s.taskOutcomeErrors.contains(item.id) && detail == nil && stale {
+                            HStack(spacing: 10) { Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Couldn’t load remaining details.").font(inter(12.5)).foregroundStyle(Ink.muted); Button("Retry") { s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()) }
+                        } else if bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
+                            Text(isNeeds ? (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.") : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
+                                .font(inter(13)).foregroundStyle(Ink.faint)
+                        }
+                        if !fullDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Code Diff").font(inter(12.5, .semibold)).foregroundStyle(Ink.muted)
+                                DiffOutcomeView(diff: fullDiff)
+                            }.padding(.top, 4)
+                        }
+                    }
+                    let followUps = detail?.followUps ?? []
+                    if !followUps.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("Follow-ups").font(inter(11.5, .medium)).foregroundStyle(Ink.faint)
+                            ForEach(followUps) { fu in
+                                Button {
+                                    if let onSelectTask { onSelectTask(fu.id) } else { s.open(task: fu.id) }
+                                } label: {
+                                    Text(fu.title).font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                        .padding(.horizontal, 9).padding(.vertical, 4)
+                                        .background(Ink.card, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Ink.line))
+                                }.buttonStyle(HandPlain()).handCursor()
+                            }
+                        }
+                    }
+                    let deltaRecalled = (detail?.recalled ?? []).filter { $0.source == "influence" }
+                    if !deltaRecalled.isEmpty {
+                        Hair()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button { showRecalled.toggle() } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                        .rotationEffect(.degrees(showRecalled ? 90 : 0))
+                                    Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Spacer()
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if showRecalled {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(deltaRecalled) { rec in
+                                        let isExp = expandedRecalledIds.contains(rec.id)
+                                        let showMenu = openRecalledMenuId == rec.id
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(alignment: .center, spacing: 8) {
+                                                Button {
+                                                    if isExp { expandedRecalledIds.remove(rec.id) } else { expandedRecalledIds.insert(rec.id) }
+                                                } label: {
+                                                    Text(rec.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                                }.buttonStyle(HandPlain()).handCursor()
+                                                Button {
+                                                    openRecalledMenuId = showMenu ? nil : rec.id
+                                                } label: {
+                                                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted)
+                                                        .frame(width: 26, height: 24).background(showMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                                }.buttonStyle(HandPlain()).handCursor().help("More options")
+                                            }
+                                            if isExp {
+                                                if !rec.changedTo.isEmpty { Text(rec.changedTo).font(inter(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                                else if !rec.detail.isEmpty { Text(rec.detail).font(inter(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                                if !rec.quote.isEmpty { Text("“\(rec.quote)”").font(inter(11)).foregroundStyle(Ink.faint).textSelection(.enabled) }
+                                            }
+                                            if showMenu {
+                                                HStack(spacing: 8) {
+                                                    Spacer()
+                                                    Button("Edit in Settings") {
+                                                        openRecalledMenuId = nil
+                                                        s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules")
+                                                    }.buttonStyle(Pill()).fixedSize()
+                                                    Button(rec.kind == "memory" ? "Forget" : "Remove") {
+                                                        openRecalledMenuId = nil
+                                                        s.removeTaskRecalled(rec, taskId: item.id)
+                                                    }.buttonStyle(Pill()).fixedSize()
+                                                }.padding(.top, 2)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10).padding(.vertical, 8)
+                                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        .contextMenu {
+                                            Button(rec.kind == "memory" ? "Forget" : "Remove") { s.removeTaskRecalled(rec, taskId: item.id) }
+                                            Button("Edit") { s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let steps = detail?.steps ?? []
+                    if !steps.isEmpty {
+                        Hair()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button { showSteps.toggle() } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
+                                        .rotationEffect(.degrees(showSteps ? 90 : 0))
+                                    Text("Activity & logs").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Tag(text: "\(steps.count)", color: Ink.muted, fill: Ink.hover).fixedSize()
+                                    Spacer()
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if showSteps {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(steps.enumerated()), id: \.element.id) { idx, st in
+                                        let parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
+                                        let label = (parsed?.text.isEmpty == false) ? parsed!.text : st.text
+                                        let hasDetail = (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false)
+                                        let isExp = expandedStepIds.contains(st.id)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Button {
+                                                guard hasDetail else { return }
+                                                if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
+                                            } label: {
+                                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                    if hasDetail {
+                                                        Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
+                                                    }
+                                                    Text(label).font(mono(11.5)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(10.5)).foregroundStyle(Ink.good).fixedSize() }
+                                                    if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(10.5)).foregroundStyle(Ink.alert).fixedSize() }
+                                                    if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(inter(10.5)).foregroundStyle(Ink.faint).fixedSize() }
+                                                }.contentShape(Rectangle())
+                                            }.buttonStyle(HandPlain()).handCursor()
+                                            if isExp, let p = parsed {
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    if !p.stepInput.isEmpty {
+                                                        Text(p.stepInput).font(mono(11)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                                    }
+                                                    if !p.stepOutput.isEmpty {
+                                                        Text(p.stepOutput).font(mono(11)).foregroundStyle(Ink.faint).textSelection(.enabled)
+                                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                                    }
+                                                }
+                                                .padding(.leading, 12)
+                                                .overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+                                            }
+                                        }
+                                        .padding(.vertical, 6)
+                                        if idx + 1 < steps.count { Hair().opacity(0.45) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Hair()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button { showOriginalQuote.toggle() } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
+                                        .rotationEffect(.degrees(showOriginalQuote ? 90 : 0))
+                                    Text("Original instruction").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Spacer()
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if showOriginalQuote {
+                                UnifiedMarkdownView(markdown: fullQuote, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) })
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 24).padding(.vertical, 20)
+            }
+            .background(Ink.bg)
+        }
+        .background(Ink.bg)
+        .onAppear { s.activeOutcomeTaskId = item.id }
+        .onChange(of: item.id) { _, next in s.activeOutcomeTaskId = next }
+        .onDisappear { if s.activeOutcomeTaskId == item.id { s.activeOutcomeTaskId = nil } }
+        .task(id: "\(item.id)-\(item.updated)") {
+            if s.taskOutcomes[item.id]?.updated != item.updated && !s.loadingTaskOutcomes.contains(item.id) {
+                s.fetchTaskOutcome(item.id)
+            }
+        }
+    }
+}

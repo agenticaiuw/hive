@@ -237,7 +237,7 @@ fn state_graph_model_checks_core_hive_machines() {
     }, |&(d, app, ex)| ex <= app && (d != 2 || ex < app), |&(d, ..)| d == 0, |&(d, app, ex)| format!("D{d}_a{app}_e{ex}")).unwrap();
     let (gs, ge, gm) = check_state_graph("task_recording_gate", (false, false, false), |&(p, pr, c)| vec![
         ("substantive_prompt", if pr { (false, false, c) } else { (true, false, c) }), ("trivial_ack", if p { (false, false, true) } else { (false, pr, c) }),
-        ("add_task", if p { (false, false, true) } else if !c { (false, true, false) } else { (false, pr, c) }), ("task_status", if p { (false, false, true) } else { (false, pr, c) }),
+        ("add_tasks", if p { (false, false, true) } else if !c { (false, true, false) } else { (false, pr, c) }), ("task_status", if p { (false, false, true) } else { (false, pr, c) }),
         ("read_only", (p, pr, c)), ("work_tool", (p, if p { false } else { pr }, c)), ("ttl_expire", (false, false, false)),
     ], |&(p, pr, _)| !(p && pr), |&(p, ..)| !p, |&(p, pr, c)| format!("G{}{}{}", p as u8, pr as u8, c as u8)).unwrap();
     assert!(check_state_graph("bad_safety", 0u8, |&s| vec![("step", s + 1)], |&s| s < 2, |_| true, |s| format!("S{s}")).unwrap_err().contains("--step-->"));
