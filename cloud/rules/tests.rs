@@ -1,0 +1,368 @@
+use super::*;
+use serde_json::json;
+
+use proptest::prelude::*;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn mk_git_temp(tag: &str) -> std::path::PathBuf {
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("hive-rules-{tag}-{}-{n}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let st = Command::new("git").args(["-C", &root.to_string_lossy(), "init", "-q"]).status().unwrap();
+    assert!(st.success());
+    root
+}
+
+fn git_cmd(root: &Path, args: &[&str]) {
+    let st = Command::new("git").arg("-C").arg(root).args(args).status().unwrap();
+    assert!(st.success(), "git {args:?} failed");
+}
+
+#[test]
+fn bloat_guard_allows_clean_modular_files_and_blocks_staged_or_suppressed_bloat() {
+    assert!(bloat::is_over_budget(20_000, 10_000, true));
+    assert!(!bloat::is_over_budget(20_000, 20_000, true));
+    let root = mk_git_temp("bloat");
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    std::fs::write(root.join("src/module.rs"), "pub fn x() {}\n".repeat(40_000)).unwrap();
+    assert!(bloat_report(&root.to_string_lossy()).is_some());
+    std::fs::write(root.join("src/module.rs"), "pub fn x() {}\n".repeat(310)).unwrap();
+    assert!(bloat_report(&root.to_string_lossy()).is_none());
+
+    std::fs::write(root.join("src/module.rs"), "pub fn x() {}\n".repeat(360)).unwrap();
+    git_cmd(&root, &["add", "src/module.rs"]);
+    assert!(bloat_report_staged(&root.to_string_lossy()).is_some());
+    assert!(bloat_report(&root.to_string_lossy()).is_some());
+
+    std::fs::write(root.join("src/module.rs"), format!("{}\npub fn dead() {{}}\n", concat!("#[allow(", "dead_", "code)]"))).unwrap();
+    git_cmd(&root, &["add", "src/module.rs"]);
+    assert!(bloat_report_staged(&root.to_string_lossy()).unwrap().contains("dead-code suppression"));
+    assert!(bloat_report(&root.to_string_lossy()).unwrap().contains("dead-code suppression"));
+
+    std::fs::write(root.join("src/module.rs"), "pub fn clean() {}\n").unwrap();
+    git_cmd(&root, &["add", "src/module.rs"]);
+    for (rel, body) in [
+        ("src/ui.ts", format!("// {}\nexport const x = 1;\n", concat!("@ts", "-ignore"))),
+        ("src/all.tsx", format!("// {}\nexport const y = 2;\n", concat!("@ts", "-nocheck"))),
+        ("src/app.js", format!("// {}\nconsole.log(1);\n", concat!("eslint", "-disable-next-line"))),
+        ("src/mod_a.py", format!("x = 1  {}\n", concat!("# type:", " ignore"))),
+        ("src/mod_b.py", format!("y = 2  {}\n", concat!("# ", "noqa"))),
+    ] {
+        std::fs::write(root.join(rel), &body).unwrap();
+        assert!(bloat_report(&root.to_string_lossy()).is_some(), "untracked {rel} must block");
+        git_cmd(&root, &["add", rel]);
+        assert!(bloat_report_staged(&root.to_string_lossy()).is_some(), "staged {rel} must block");
+        git_cmd(&root, &["reset", "-q", "--", rel]);
+        std::fs::remove_file(root.join(rel)).unwrap();
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn scans_rule_refs_orphans_globs_citations_and_intent_audit() {
+    let root = mk_git_temp("scan");
+    for i in 0..10 {
+        let tag = if i == 0 { format!("// {}R1 keep fast\n// {}R99 old\n", concat!("@hive-rule", ":"), concat!("@hive-rule", ":")) } else { String::new() };
+        std::fs::write(root.join(format!("src/f{i}.rs")), format!("{tag}pub fn f{i}() {{}}\n")).unwrap();
+    }
+    std::fs::write(root.join("src/hack.rs"), format!("{}\nfn unused() {{}}\n", concat!("#[allow(", "dead_", "code)]"))).unwrap();
+    std::fs::write(root.join("src/app.js"), format!("// {}\nconsole.log(1);\n", concat!("eslint", "-disable-next-line"))).unwrap();
+    std::fs::write(root.join("src/huge.txt"), "line\n".repeat(2005)).unwrap();
+    std::fs::write(root.join("README.md"), "# Demo\nTODO: remove stale note\n").unwrap();
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    let rules = vec![
+        json!({"id": 1, "active": 1, "scope": "", "text": "Keep fast", "when_json": "{\"path_glob\":\"src/*.rs\"}"}),
+        json!({"id": 99, "active": 0, "scope": "", "text": "Old rule"}),
+    ];
+    let (refs_map, orphans) = scan_rule_refs(&root.to_string_lossy(), &rules);
+    let r1_refs = refs_map.get(&1).unwrap();
+    assert_eq!(r1_refs.iter().filter(|x| x["kind"] == "tag").count(), 1);
+    assert_eq!(r1_refs.iter().filter(|x| x["kind"] == "glob").count(), 8, "glob hits capped at 8");
+    assert_eq!(orphans.len(), 1);
+    assert_eq!((orphans[0]["rule_id"].as_i64(), orphans[0]["reason"].as_str()), (Some(99), Some("inactive rule")));
+
+    let findings = intent_audit(&root.to_string_lossy(), &rules);
+    let kinds: Vec<&str> = findings.iter().filter_map(|f| f["kind"].as_str()).collect();
+    assert!(kinds.contains(&"orphan_rule_tag") && kinds.contains(&"suppression_hack") && kinds.contains(&"monolith") && kinds.contains(&"stale_todo"), "got: {findings:?}");
+    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 99 && f["reason"] == "inactive rule"));
+    assert_eq!(findings.iter().filter(|f| f["kind"] == "suppression_hack").count(), 2);
+    assert_eq!(extract_rule_citations("Applied [R1] and verified [R42] ([R1] again) and [r7][R9]"), vec![1, 42, 7, 9]);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn workspace_pins_survive_ranking_but_respect_conditions() {
+    let rules = vec![
+        json!({"id":1,"text":"Ordinary","utility":1.0}),
+        json!({"id":2,"text":"Essential","when_json":r#"{"pin_workspace":true}"#,"unused_noise":true}),
+        json!({"id":3,"when":{"pin_workspace":true,"event":"stop"}}),
+        json!({"id":4,"when":{"pin_workspace":true,"path_glob":"*.rs"}}),
+        json!({"id":5,"when":{"pin_workspace":true},"check_cmd":"true"}),
+        json!({"id":6,"when":{"pin_workspace":true,"keywords":["other"]}}),
+    ];
+    for event in ["session_start", "after_compact", "task_start"] {
+        let (_, ids) = select_context_rules(&rules, event, "/repo", "", true, 1);
+        assert_eq!(ids, [2, 1]);
+    }
+    assert!(workspace_pins(&rules, "", "task_start", "").is_empty() && workspace_pins(&rules, "/repo", "before_edit", "") == [&rules[1]]);
+    let dr = vec![json!({"id":268,"scope":"","text":"Follow the Bitter Lesson","when_json":r#"{"pin_workspace":true}"#}), json!({"id":278,"scope":"","text":"Before shipping any new or redesigned UI, inspect a screenshot and run subtractive pass","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":292,"scope":"","text":"For Mac computer control, keep virtual displays closed","when_json":r#"{"pin_workspace":true,"category":"mac_control"}"#})];
+    assert_eq!((workspace_pins(&dr, "/repo/demo_app", "task_start", "GPU Strategy A scale-up").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), workspace_pins(&dr, "/repo/demo_app", "task_start", "Design demoapp.example dashboard").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/index.html", "edit_file", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/train.py", "edit_file", "", "").len()), (vec![268], vec![268, 278], vec![278], 0)); }
+
+#[test]
+fn negative_guardrails_never_starve_and_rank_by_prompt_relevance() {
+    assert_eq!(
+        infer_enforcement_mode("For any communication on the owner's behalf, give feedback only. Never compose or rewrite even one sentence.", ""),
+        "negative_guardrail"
+    );
+    assert_eq!(infer_enforcement_mode("Prefer concise lists in dashboards.", ""), "active_guidance");
+    let mut rules: Vec<Value> = (1..=14).map(|i| json!({
+        "id": i, "scope": "", "utility": 0.95,
+        "text": format!("High-utility UI guidance rule #{i} with lots of formatting detail to consume character budget easily across layouts"),
+    })).collect();
+    rules.push(json!({
+        "id": 284, "scope": "", "utility": 0.05, "unused_noise": true,
+        "text": "For any communication on the owner's behalf, give feedback and suggestions only. Never compose or rewrite even one sentence, including in emails, announcements, or newsletters.",
+    }));
+    rules.push(json!({
+        "id": 275, "scope": "", "utility": 0.04,
+        "text": "Never send any email or message as the owner without explicit owner approval.",
+    }));
+    let (out, ids) = select_context_rules(
+        &rules, "task_start", "",
+        "send the same announcement I sent to Discord through our email Google group",
+        true, 1400,
+    );
+    assert!(ids.contains(&284) && ids.contains(&275), "negative guardrails must never starve behind 14 high-utility rules: {ids:?}");
+    assert_eq!(ids[0], 284, "prompt-matching communication guardrail must rank first on email announcement prompt: {ids:?}");
+    assert!(out.contains("Never compose or rewrite even one sentence"));
+}
+
+#[test]
+fn precision_globs_jit_triggers_stopword_filtering_and_one_way_guards() {
+    assert!(glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "product-design/web/index.html"));
+    assert!(glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "automation/desktop/mac/Pages.swift"));
+    assert!(!glob_matches("**/*.{html,css,tsx,jsx,swift,cs}", "cloud/server/db.rs"));
+    assert!(glob_matches("*Pages.swift|*index.html|*HiveIDE.cs", "automation/desktop/mac/Pages.swift"));
+    assert!(!glob_matches("*Pages.swift|*index.html|*HiveIDE.cs", "automation/desktop/mac/VoiceEngine.swift"));
+
+    let rules = vec![
+        json!({"id":1,"scope":"","text":"Always use CLI subscription logins"}),
+        json!({"id":2,"scope":"","text":"Pointing hand cursor","when_json":r#"{"path_glob":"**/*.{html,css,swift}"}"#}),
+        json!({"id":3,"scope":"","text":"Use Opus 5.5 for UI design","when_json":r#"{"event":"on_prompt|session_start","keywords":["ui","design"]}"#}),
+        json!({"id":4,"scope":"","text":"Attribute agent on outreach emails","when_json":r#"{"tool_glob":"*send_email*|*reply*"}"#}),
+        json!({"id":5,"scope":"","text":"Block reels on instagram","when_json":r#"{"domain":"instagram.com|tiktok.com"}"#}),
+        json!({"id":6,"scope":"","text":"Build exactly what owner said (hey hive wake word)"}),
+        json!({"id":7,"scope":"","text":"Use CSS text-wrap balance","when_json":r#"{"workspace_only":true}"#}),
+    ];
+    let (s_out, s_ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 900);
+    assert!(s_ids.contains(&1) && s_ids.contains(&7) && !s_ids.contains(&2) && !s_ids.contains(&3) && !s_ids.contains(&4) && !s_ids.contains(&5));
+    assert!(s_out.contains("JIT/extra rules"));
+    let (_, blank_ids) = select_context_rules(&rules, "session_start", "", "", true, 900);
+    assert!(blank_ids.contains(&1) && !blank_ids.contains(&7), "workspace_only rule leaked into blank personal chat: {blank_ids:?}");
+
+    let (_, junk_ids) = select_context_rules(&rules, "on_prompt", "/repo", "what is this hive task rule?", false, 400);
+    assert!(junk_ids.is_empty(), "generic prompt falsely matched rules: {junk_ids:?}");
+
+    let (_, ui_ids) = select_context_rules(&rules, "on_prompt", "/repo", "redesign the UI layout", false, 400);
+    assert_eq!(ui_ids, vec![3]);
+
+    assert_eq!(match_jit_rules(&rules, "web/index.html", "edit_file", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(match_jit_rules(&rules, "", "send_email", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![4]);
+    assert_eq!(match_jit_rules(&rules, "", "browser_open", "", "www.instagram.com").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![5]);
+
+    assert!(is_one_way_shell("killall HiveIDE").is_some());
+    assert!(is_one_way_shell("killall HiveIDE && open -g -a /Applications/Hive.app --args --background").is_some());
+    assert!(is_one_way_shell("open -g -n /Applications/Hive.app --args --replace --background").is_some());
+    assert!(is_one_way_shell("cp -R target/Hive.app /Applications/Hive.app").is_some());
+    assert!(is_one_way_shell("sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app").is_some());
+    assert!(is_one_way_shell("sh automation/desktop/package.sh mac-install --if-closed target/Hive.app /Applications/Hive.app").is_none());
+    // Discarding temporary files and quoted grep mentions must NOT trigger destructive shell approvals.
+    assert!(destructive_rm_targets("rm -rf /tmp/hive-verify-1325 /tmp/hive-verify-1325.tar.gz").is_empty());
+    assert!(destructive_rm_targets("TMPD=$(mktemp -d) && curl -o \"$HOME/Desktop/a.pkg\" https://x && rm -rf \"$TMPD\"").is_empty());
+    assert!(destructive_rm_targets("rm -rf $TMPDIR/build-cache /private/tmp/stage /var/folders/ab/cd/T/work").is_empty());
+    assert!(destructive_rm_targets("cd ~/hive && rg -n \"approval|rm -rf|reinstall\" cloud/").is_empty());
+    assert!(destructive_rm_targets("echo \"rm -rf /\"").is_empty());
+    assert!(!destructive_rm_targets("rm -rf ~/Documents /tmp/ok").is_empty());
+    assert!(!destructive_rm_targets("rm -rf /tmp/*").is_empty());
+    assert!(!destructive_rm_targets("rm -rf /tmp/../Users/me").is_empty());
+    assert!(!destructive_rm_targets("rm -rf \"$HOME/old clips\"").is_empty());
+    // UI publish / send / post actions must trigger approval while filter tabs & draft saves pass cleanly.
+    assert!(classify_ui_publish_action("Publish", "button", "https://creators.spotify.com/pod/show/1/wizard").is_some());
+    assert!(classify_ui_publish_action("Publish now", "button", "https://creators.spotify.com").is_some());
+    assert!(classify_ui_publish_action("Send announcement", "button", "https://hub.example.org").is_some());
+    assert!(classify_ui_publish_action("Email everyone", "button", "https://hub.example.org/meetings/122").is_some());
+    assert!(classify_ui_publish_action("Email settings", "button", "https://hub.example.org").is_none());
+    assert!(classify_ui_publish_action("Published", "tab", "https://creators.spotify.com").is_none());
+    assert!(classify_ui_publish_action("Save draft", "button", "https://creators.spotify.com").is_none());
+    assert!(classify_ui_publish_action("Next", "button", "https://creators.spotify.com").is_none());
+    assert!(classify_browser_js_publish("fetch('/api/publish', {method: 'POST'})", "https://creators.spotify.com").is_some());
+    assert!(classify_browser_js_publish("fetch('/meetings/122?/announce', { method: 'POST', body: new FormData() })", "https://hub.example.org/meetings/122").is_some());
+    assert!(classify_browser_js_publish("document.title", "https://creators.spotify.com").is_none());
+    assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to send msg'").is_some());
+    assert!(is_one_way_shell("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'").is_none());
+    assert!(is_one_way_shell("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"Bob\"'").is_some());
+    assert_eq!(git_push_target("git -C /repo -c credential.helper= push origin audit/foo"), Some((false, "origin audit/foo".into())));
+    assert_eq!(git_push_target("git push --force origin main"), Some((true, "origin main".into())));
+    assert_eq!(git_push_target("git push --dry-run origin main"), None);
+    assert_eq!(git_push_target("echo 'git push origin main'"), None);
+}
+
+#[test]
+fn verify_command_accepts_any_repo_runner_and_skips_read_only_shell() {
+    assert!(is_verify_command("cargo test"));
+    assert!(is_verify_command("make test"));
+    assert!(is_verify_command("zig test src/main.zig"));
+    assert!(is_verify_command("swift test"));
+    assert!(is_verify_command("lake build"));
+    assert!(!is_verify_command("echo ok"));
+    assert!(!is_verify_command("git status && git diff"));
+    assert!(!is_verify_command("ls -la && cat README.md"));
+}
+
+#[test]
+fn perf_rules_hot_paths_within_budget() {
+    let mut rules = Vec::with_capacity(200);
+    for i in 1..=200i64 {
+        let when_json = match i % 4 {
+            0 => r#"{"path_glob":"**/*.{rs,ts,swift}"}"#,
+            1 => r#"{"tool_glob":"*shell*|*edit*"}"#,
+            2 => r#"{"event":"on_prompt|session_start","keywords":["latency","security"]}"#,
+            _ => "",
+        };
+        rules.push(json!({
+            "id": i,
+            "scope": if i % 3 == 0 { "project:hive" } else { "" },
+            "text": format!("Deterministic engineering guardrail #{i} for security and latency"),
+            "when_json": when_json,
+        }));
+    }
+    let scale = if cfg!(debug_assertions) { 10 } else { 1 };
+    let t_sel = Instant::now();
+    let (_, ids) = select_context_rules(&rules, "session_start", "cloud/rules.rs", "improve latency security", true, 900);
+    let d_sel = t_sel.elapsed();
+    assert!(!ids.is_empty());
+    assert!(d_sel < Duration::from_millis(15 * scale), "select_context_rules took {d_sel:?}");
+    let t_jit = Instant::now();
+    let jit = match_jit_rules(&rules, "cloud/rules.rs", "edit_file", "cargo test", "");
+    let d_jit = t_jit.elapsed();
+    assert!(!jit.is_empty());
+    assert!(d_jit < Duration::from_millis(10 * scale), "match_jit_rules took {d_jit:?}");
+    let bad_glob = "{a,b}".repeat(20);
+    let t_glob = Instant::now();
+    assert!(!glob_matches(&bad_glob, "z"));
+    let d_glob = t_glob.elapsed();
+    assert!(d_glob < Duration::from_millis(5 * scale), "glob_matches took {d_glob:?}");
+    eprintln!("PERF rules: select_context_rules={d_sel:?} match_jit_rules={d_jit:?} glob_matches={d_glob:?}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn prop_path_lock_and_protected_invariants(
+        segs in prop::collection::vec(prop_oneof![
+            Just("".to_string()), Just(".".to_string()), Just("..".to_string()),
+            Just("cloud".to_string()), Just("server".to_string()), Just("file ".to_string()),
+            Just("SPECS.md".to_string()), Just("specs.MD".to_string()),
+            Just("AGENTS.md".to_string()), Just("agents.Md".to_string()),
+            "[a-zA-Z0-9_ -]{1,8}",
+        ], 0..8),
+        prefix in prop_oneof![Just(""), Just("file "), Just("  file  "), Just("./"), Just("/"), Just("//"), Just("\\")],
+        sep in prop_oneof![Just("/"), Just("//"), Just("\\"), Just("/./")],
+        prot in prop_oneof![Just("SPECS.md"), Just("specs.md"), Just("SpEcS.Md"), Just("AGENTS.md"), Just("agents.md"), Just("Agents.MD")],
+        tail in prop_oneof![Just(""), Just("/"), Just("/.")],
+    ) {
+        let raw = format!("{prefix}{}", segs.join(sep));
+        let n1 = crate::normalize_rel_path(&raw);
+        let n2 = crate::normalize_rel_path(&n1);
+        prop_assert_eq!(&n1, &n2, "not idempotent for raw={:?}", raw);
+        prop_assert!(!n1.contains("//"), "double slash in {n1:?}");
+        prop_assert!(!n1.split('/').any(|s| s == ".."), "parent traversal in {n1:?}");
+
+        let nested_prot = format!("{prefix}{}/{prot}{tail}", segs.join(sep));
+        prop_assert!(is_protected_path(&nested_prot), "missed protected path: {nested_prot:?}");
+        let flat_prot = format!("{prefix}{prot}{tail}");
+        prop_assert!(is_protected_path(&flat_prot), "missed flat protected path: {flat_prot:?}");
+    }
+
+    #[test]
+    fn prop_shell_guards_never_panic_and_block_evasions(
+        arb in ".*",
+        prefix in prop_oneof![Just(""), Just("  "), Just("\t"), Just("sudo "), Just("env   "), Just("sudo\t")],
+        ws in prop_oneof![Just(" "), Just("   "), Just("\t"), Just(" \\\n ")],
+        key_val in "[a-zA-Z0-9_-]{4,12}",
+    ) {
+        let _ = is_destructive_shell(&arb);
+        let _ = is_one_way_shell(&arb);
+
+        for bad_destr in [
+            format!("{prefix}rm{ws}-rf{ws}/"),
+            format!("{prefix}rm{ws}-fr{ws}~"),
+            format!("{prefix}rm{ws}-r{ws}-f{ws}.."),
+            format!("{prefix}git{ws}push{ws}--force"),
+            format!("{prefix}git{ws}push{ws}origin{ws}main{ws}-f"),
+            format!("{prefix}DROP{ws}TABLE{ws}tasks"),
+        ] {
+            prop_assert!(is_destructive_shell(&bad_destr).is_some(), "missed destructive: {bad_destr:?}");
+        }
+
+        for bad_owd in [
+            format!("{prefix}ANTHROPIC_API_KEY={key_val}{ws}claude"),
+            format!("{prefix}curl{ws}https://api.anthropic.com/v1/messages"),
+            format!("{prefix}oci{ws}compute{ws}instance{ws}launch"),
+            format!("{prefix}killall{ws}HiveIDE"),
+            format!("{prefix}sendmail{ws}user@example.com"),
+        ] {
+            prop_assert!(is_one_way_shell(&bad_owd).is_some(), "missed one-way: {bad_owd:?}");
+        }
+
+        let swap = format!("{prefix}killall{ws}HiveIDE{ws}&&{ws}open -g -a /Applications/Hive.app --args --background");
+        prop_assert!(is_one_way_shell(&swap).is_some(), "missed Hive restart swap: {swap:?}");
+        let safe_if_closed = format!("{prefix}sh{ws}automation/desktop/package.sh{ws}mac-install{ws}--if-closed{ws}target/Hive.app{ws}/Applications/Hive.app");
+        prop_assert!(is_one_way_shell(&safe_if_closed).is_none(), "blocked --if-closed install: {safe_if_closed:?}");
+        let safe_tmp = format!("{prefix}rm{ws}-rf{ws}/tmp/scratch-{key_val}");
+        prop_assert!(is_destructive_shell(&safe_tmp).is_none(), "blocked temp cleanup: {safe_tmp:?}");
+    }
+}
+
+#[test]
+fn bloat_guard_blocks_uncommitted_file_growing_over_1500_lines() {
+    let dir = std::env::temp_dir().join(format!("hive-oversized-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = (0..1495).map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}\n")).collect::<String>();
+    std::fs::write(dir.join("big.rs"), &big).unwrap();
+    let git = |a: &[&str]| Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status().unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    assert!(bloat_report(&dir.to_string_lossy()).is_none());
+    let grown = format!("{big}{}", (0..25).map(|i| format!("pub fn g{i}() -> i32 {{ {i} }}\n")).collect::<String>());
+    std::fs::write(dir.join("big.rs"), grown).unwrap();
+    let msg = bloat_report(&dir.to_string_lossy()).expect("growing past 1500 LOC must block even without commit");
+    assert!(msg.contains("big.rs") && (msg.contains("1,500") || msg.contains("1500")), "got: {msg}");
+    git(&["add", "big.rs"]);
+    assert!(bloat_report_staged(&dir.to_string_lossy()).is_some(), "staged file growing past 1500 LOC must block");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+#[cfg(kani)]
+#[kani::proof]
+fn prove_protected_path_case_and_prefix_invariance() {
+    let prefixes = ["", "./", "sub/", "a/b/c/", r"win\dir\"];
+    let names = ["SPECS.md", "specs.md", "Specs.MD", "AGENTS.md", "agents.md", "Agents.Md"];
+    let safe = ["MY_SPECS.md", "SPECS.md.bak", "AGENTS.txt", "src/lib.rs"];
+    let (pi, ni, si): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
+    kani::assume(pi < prefixes.len() && ni < names.len() && si < safe.len());
+    assert!(super::is_protected_path(&format!("{}{}", prefixes[pi], names[ni])));
+    assert!(!super::is_protected_path(&format!("{}{}", prefixes[pi], safe[si])));
+}
+}

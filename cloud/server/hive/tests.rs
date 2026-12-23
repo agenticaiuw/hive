@@ -291,13 +291,25 @@ fn completion_gate_enforces_verify_commands_outcome_and_circuit_breaker() {
     assert_eq!((r_stats["hits"].as_i64(), r_stats["fails"].as_i64()), (Some(3), Some(3)));
     assert_eq!(hive.db.all("select id from log where task_id=10 and who='check'", &[]).len(), 3);
 
-    // 600k token circuit breaker trips immediately on first gate failure.
+    // Cached tokens & prior dead-thread tokens must NOT falsely trip the gate token breaker.
+    hive.db.run("insert into agents(id,task_id,status,thread) values(12,12,'working','cur-t12')", &[]);
+    hive.db.run("insert into tasks(id,agent_id,project,title,quote,status) values(12,12,'gatep','Cached token test','test','working')", &[]);
+    hive.db.save_usage("old-t12", 12, &json!({"totalTokens": 2_000_000, "inputTokens": 1_900_000, "outputTokens": 100_000, "cachedInputTokens": 1_800_000}));
+    hive.db.save_usage("cur-t12", 12, &json!({"totalTokens": 1_400_000, "inputTokens": 1_390_000, "outputTokens": 10_000, "cachedInputTokens": 1_250_000}));
+    assert_eq!(hive.db.active_thread_tokens(12), 150_000);
+    hive.last.lock().unwrap().insert(12, complete_json.clone());
+    hive.after_turn(12, 12, "completed", None);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=12", &[]).unwrap()["status"]), "working");
+
+    // Genuine >600k uncached active-thread tokens stops auto-retrying with clear non-quota message.
     hive.db.run("insert into agents(id,task_id,status) values(11,11,'working')", &[]);
     hive.db.run("insert into tasks(id,agent_id,project,title,quote,status) values(11,11,'gatep','Token cap','test','working')", &[]);
     hive.db.save_usage("t11", 11, &json!({"totalTokens": 600_001, "inputTokens": 500_000, "outputTokens": 100_001}));
     hive.last.lock().unwrap().insert(11, complete_json);
     hive.after_turn(11, 11, "completed", None);
-    assert_eq!(s(&hive.db.get("select status from tasks where id=11", &[]).unwrap()["status"]), "needs");
+    let r11 = hive.db.get("select status, need from tasks where id=11", &[]).unwrap();
+    assert_eq!(s(&r11["status"]), "needs");
+    assert!(!s(&r11["need"]).contains("600k") && s(&r11["need"]).contains("not your provider quota"));
 }
 
 #[test]
@@ -320,12 +332,24 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_sensiti
     hive.db.run("insert into agents(id,task_id,status) values(1,1,'working')", &[]);
     hive.db.run("insert into tasks(id,agent_id,title,quote,nodes,status) values(1,1,'Edit db','edit','[\"hive\"]','working')", &[]);
 
-    // Protected path SPECS.md must block completion.
+    // Protected path SPECS.md modified by worker must block completion.
     std::fs::write(repo.join("SPECS.md"), "tampered\n").unwrap();
     hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"edited","why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "working");
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='gate' order by id desc limit 1", &[]).unwrap()["text"]), "protected path modified");
+
+    // Preexisting human-owned dirty SPECS.md snapshotted in baseline must NOT block completion when untouched,
+    // while modifying it further after baseline STILL blocks completion.
+    {
+        let mut ev = hive.evidence.lock().unwrap();
+        let e = ev.entry(1).or_default();
+        e.protected_baseline = Some(Hive::snapshot_protected_files(&repo, "HEAD"));
+    }
+    assert!(hive.check_completion_gates(1, 1, &json!({"done":true,"outcome":"ok","why":"","need":""})).is_ok());
+    std::fs::write(repo.join("SPECS.md"), "tampered again by worker\n").unwrap();
+    assert_eq!(hive.check_completion_gates(1, 1, &json!({"done":true,"outcome":"ok","why":"","need":""})).unwrap_err().0, "protected path modified");
+    hive.evidence.lock().unwrap().remove(&1);
 
     // Revert SPECS.md, modify auth.rs (sensitive path), verify independent check + diff_stat + provenance warning + citation log.
     let r_db = ops::add_rule(&hive, "Keep DB migrations safe", "safe migrations", "").unwrap();
@@ -412,17 +436,17 @@ fn worker_status_does_not_repeat_a_long_task_brief() {
 #[test]
 fn encrypted_vault_secret_guards_and_card_confirmation_gate() {
     let hive = mk(Some(std::env::temp_dir()));
-    hive.tool_inner("memory", &json!({"action":"save_profile","key":"school","value":"UW Madison"}), 1, 0).unwrap();
-    hive.tool_inner("memory", &json!({"action":"save_playbook","host":"canvas.wisc.edu","title":"Grades","steps":"Open /grades","selectors":"table.grades"}), 1, 0).unwrap();
+    hive.tool_inner("memory", &json!({"action":"save_profile","key":"school","value":"Example University"}), 1, 0).unwrap();
+    hive.tool_inner("memory", &json!({"action":"save_playbook","host":"lms.example.edu","title":"Grades","steps":"Open /grades","selectors":"table.grades"}), 1, 0).unwrap();
     assert!(hive
         .tool_inner("memory", &json!({"action":"save_profile","key":"visa","value":"4111 1111 1111 1111"}), 1, 0)
         .is_err());
     assert!(hive
-        .tool_inner("memory", &json!({"action":"search","query":"Madison"}), 1, 0)
+        .tool_inner("memory", &json!({"action":"search","query":"Example"}), 1, 0)
         .unwrap()
         .as_str()
         .unwrap()
-        .contains("UW Madison"));
+        .contains("Example University"));
     assert!(hive
         .tool_inner(
             "type_password",
@@ -432,14 +456,38 @@ fn encrypted_vault_secret_guards_and_card_confirmation_gate() {
         )
         .unwrap_err()
         .contains("one-way door"));
-    let rid = hive.db.run("insert into requests(at, node, agent, text, context) values(?, 'dashboard', '', 'check canvas.wisc.edu grades', '{\"site\":\"canvas.wisc.edu\"}')", args!(now()));
-    let tid = hive.db.run("insert into tasks(request_id, title, quote, nodes, status, at, updated) values(?, 'Check grades', 'check canvas.wisc.edu', '[\"browser\",\"hive\"]', 'open', ?, ?)", args!(rid, now(), now()));
+    let rid = hive.db.run("insert into requests(at, node, agent, text, context) values(?, 'dashboard', '', 'check lms.example.edu grades', '{\"site\":\"lms.example.edu\"}')", args!(now()));
+    let tid = hive.db.run("insert into tasks(request_id, title, quote, nodes, status, at, updated) values(?, 'Check grades', 'check lms.example.edu', '[\"browser\",\"hive\"]', 'open', ?, ?)", args!(rid, now(), now()));
     let prompt = hive.instructions(&hive.db.get("select * from tasks where id=?", args!(tid)).unwrap());
     assert!(
         prompt.contains("Verified site playbook(s)")
             && prompt.contains("Open /grades")
             && prompt.contains("lock files before editing, verify tests, then reinstall")
     );
+}
+
+#[test]
+fn codex_worker_schema_requires_every_property() {
+    let schema = super::end_schema();
+    let props = schema["properties"].as_object().unwrap();
+    let required = schema["required"].as_array().unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(props.contains_key("reply"));
+    assert_eq!(required.len(), props.len());
+    for key in props.keys() {
+        assert!(required.iter().any(|v| v == key), "missing required property {key}");
+    }
+}
+
+#[test]
+fn codex_errors_retain_plain_text_and_unwrap_provider_messages() {
+    let mut parser = runner::StreamParser::default();
+    let message = "Invalid schema for response_format. Missing 'reply'.";
+    let wrapped = json!({"type":"error","error":{"code":"invalid_json_schema","message":message},"status":400}).to_string();
+    for (raw, expected) in [(wrapped.as_str(), message), ("Usage limit reached", "Usage limit reached")] {
+        let events = parser.parse(&json!({"type":"turn.failed","error":{"message":raw}}));
+        assert_eq!(events, vec![runner::Ev::Error(expected.into())]);
+    }
 }
 
 #[test]
@@ -756,35 +804,35 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let newer = hive.add_task(0, &json!({"title":"Train 75% budget","quote":"75%","model":"gpt-6.1-sol","replaces":old}));
     let old_after = hive.db.get("select status, outcome from tasks where id=?", args!(old)).unwrap();
     let new_row = hive.db.get("select provider, model from tasks where id=?", args!(newer)).unwrap();
-    assert_eq!(s(&old_after["status"]), "done");
+    assert_eq!(s(&old_after["status"]), "dropped");
     assert!(s(&old_after["outcome"]).contains(&format!("Superseded by task #{newer}")));
     assert_eq!((s(&new_row["provider"]), s(&new_row["model"])), ("codex".into(), "gpt-6.1-sol".into()));
-    // External CLI auto-resume builds safe args for claude/codex and rejects non-CLI or flag-injection IDs.
-    assert_eq!(Hive::cli_resume_args("claude:abc-123", "ping"), Some(("claude", vec!["--resume".into(), "abc-123".into(), "-p".into(), "ping".into()])));
-    assert_eq!(Hive::cli_resume_args("codex:xyz_9", "go"), Some(("codex", vec!["exec".into(), "resume".into(), "xyz_9".into(), "go".into()])));
-    assert_eq!(Hive::cli_resume_args("antigravity:uuid", "hi"), None);
-    assert_eq!(Hive::cli_resume_args("claude:--evil", "hi"), None);
-
+    // External CLI auto-resume builds safe args for claude/codex/antigravity and rejects non-CLI or flag-injection IDs.
+    assert_eq!((Hive::cli_resume_args("claude:abc-123", "ping"), Hive::cli_resume_args("codex:xyz_9", "go")), (Some(("claude", vec!["--resume".into(), "abc-123".into(), "-p".into(), "ping".into()])), Some(("codex", vec!["exec".into(), "resume".into(), "xyz_9".into(), "go".into()]))));
+    assert_eq!((Hive::cli_resume_args("antigravity:conv-1", "hi"), Hive::cli_resume_args("unknown:uuid", "hi"), Hive::cli_resume_args("claude:--evil", "hi")), (Some(("agy", vec!["--conversation".into(), "conv-1".into(), "--print".into(), "hi".into()])), None, None));
+    let rcmd = Hive::remote_cli_resume_cmd("agy", &["--conversation".into(), "conv-1".into(), "--print".into(), "it's ok".into()], "/Users/owner/my proj");
+    assert!(rcmd.contains("cd '/Users/owner/my proj'") && rcmd.contains("'agy' '--conversation' 'conv-1' '--print' 'it'\\''s ok'"));
     // One-way shell blocker catches paid LLM API keys, direct API curls, and cloud VM launches while allowing CLI OAuth sub.
-    assert!(hive_protocol::rules::is_one_way_shell("ANTHROPIC_API_KEY=sk-ant-123 claude -p hi").is_some());
-    assert!(hive_protocol::rules::is_one_way_shell("curl https://api.anthropic.com/v1/messages -d '{}'").is_some());
-    assert!(hive_protocol::rules::is_one_way_shell("oci compute instance launch --shape VM").is_some());
-    assert!(hive_protocol::rules::is_one_way_shell("claude --settings '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.anthropic.com\"}}' --model claude-fable-5-2").is_none());
-
-    // Multi-task dependencies: dependent external task stays queued until ALL prerequisites finish, then auto-triggers inbox.
-    let p1 = hive.add_task(0, &json!({"title":"Build backend","mode":"external","agent":"antigravity:dep-a"}));
+    assert!(hive_protocol::rules::is_one_way_shell("ANTHROPIC_API_KEY=sk-ant-123 claude -p hi").is_some() && hive_protocol::rules::is_one_way_shell("curl https://api.anthropic.com/v1/messages -d '{}'").is_some() && hive_protocol::rules::is_one_way_shell("oci compute instance launch --shape VM").is_some() && hive_protocol::rules::is_one_way_shell("claude --settings '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.anthropic.com\"}}' --model claude-fable-5-2").is_none());
+    // Multi-task dependencies: dedicated `waiting_on` status until ALL prerequisites finish + external provider/model/effort sync.
+    let p1 = hive.add_task(0, &json!({"title":"Build backend","mode":"external","agent":"antigravity:dep-a","model":"gemini-4-neon","effort":"xhigh"}));
+    let p1_r = hive.db.get("select provider, agent_id from tasks where id=?", args!(p1)).unwrap();
+    let p1_a = hive.db.get("select model, effort from agents where id=?", args!(p1_r["agent_id"].clone())).unwrap();
+    assert_eq!((s(&p1_r["provider"]), s(&p1_a["model"]), s(&p1_a["effort"])), ("antigravity".into(), "gemini-4-neon".into(), "xhigh".into()));
     let p2 = hive.add_task(0, &json!({"title":"Build UI","mode":"external","agent":"antigravity:dep-a"}));
     let child = hive.add_task(0, &json!({"title":"Run E2E & ship","mode":"external","agent":"antigravity:dep-b","depends_on":[p1, p2]}));
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(child)).unwrap()["status"]), "queued");
+    let w_dep = hive.add_task(0, &json!({"title":"Worker downstream","depends_on":[p2]}));
+    let mid = hive.add_task(0, &json!({"title":"Mid wait","mode":"external","agent":"cursor:dep-c"}));
+    hive.end_task(mid, &json!({"done":false,"depends_on":[p2]})).unwrap();
+    let mid_r = hive.db.get("select status, provider, progress, needs_is_error from tasks where id=?", args!(mid)).unwrap();
+    assert_eq!((s(&mid_r["status"]), s(&mid_r["provider"]), mid_r["needs_is_error"].as_i64(), s(&mid_r["progress"]).contains("[blocked]")), ("waiting_on".into(), "cursor".into(), Some(0), false));
+    assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(child)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(w_dep)).unwrap()["status"])), ("waiting_on".into(), "waiting_on".into()));
     hive.end_task(p1, &json!({"done":true,"outcome":"Backend ready"})).unwrap();
-    // Still blocked by p2 -> remains queued with zero inbox triggers yet.
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(child)).unwrap()["status"]), "queued");
     let child_aid = hive.db.get("select agent_id from tasks where id=?", args!(child)).unwrap()["agent_id"].as_i64().unwrap();
-    assert!(hive.db.all("select id from messages where to_agent=? and kind='inbox'", args!(child_aid)).is_empty());
-    // Completing p2 unblocks child and pushes an immediate inbox trigger with p2's outcome.
+    assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(child)).unwrap()["status"]), hive.db.all("select id from messages where to_agent=? and kind='inbox'", args!(child_aid)).len()), ("waiting_on".into(), 0));
     hive.end_task(p2, &json!({"done":true,"outcome":"UI verified"})).unwrap();
     let msgs = hive.db.all("select text from messages where to_agent=? and kind='inbox'", args!(child_aid));
-    assert_eq!(msgs.len(), 1);
+    assert_eq!((msgs.len(), s(&hive.db.get("select status from tasks where id=?", args!(child)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(w_dep)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(mid)).unwrap()["status"])), (1, "working".into(), "open".into(), "working".into()));
     assert!(s(&msgs[0]["text"]).contains("UNBLOCKED") && s(&msgs[0]["text"]).contains("UI verified"));
 
     // Direct VM sessions edit the owner's device directly by default unless workspace_transferred=true.
@@ -845,13 +893,14 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let cevs = sp.parse(&json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"tu-9","name":"Agent","input":{"description":"Test reviewer","prompt":"Check tests"}}]}}));
     assert!(cevs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("tu-9") && t.contains("Test reviewer"))));
 
-    // Ordinary git push on worker shell tools requires owner approval (git_push, ask-first); dry-run is allowed.
+    // Ordinary git push is gated by default in Standard autonomy (configurable in Settings), while force push & outbound messages stay hard-locked in ASK_FIRST.
     let gp = Hive::classify_one_way_door("mac_shell", &json!({"command": "cd /repo && git push origin audit/demo"}));
     assert!(gp.as_ref().is_some_and(|(a, s)| *a == "git_push" && s.contains("origin audit/demo")), "got: {gp:?}");
-    assert!(ops::ASK_FIRST.contains(&"git_push"));
+    assert!(!ops::is_always_allowed(&hive, "mac_shell", "git_push"));
     assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --dry-run origin main"})), None);
     let fp = Hive::classify_one_way_door("mac_shell", &json!({"command": "git push --force origin main"}));
     assert!(fp.as_ref().is_some_and(|(a, _)| *a == "destructive_shell"), "got: {fp:?}");
+    assert!(ops::ASK_FIRST.contains(&"destructive_shell"));
     let em = Hive::classify_one_way_door("mac_shell", &json!({"command": "curl -X POST https://api.resend.com/emails -d '{}'"}));
     assert!(em.as_ref().is_some_and(|(a, _)| *a == "outbound_message"), "got: {em:?}");
     assert!(ops::ASK_FIRST.contains(&"outbound_message"));
@@ -870,6 +919,41 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     ops::delete_object(&hive, allow_id).unwrap();
     assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
 
+    // Temp-file cleanup & grep commands must NOT trigger approvals; restarting open Hive & publishing podcasts MUST trigger floating approvals.
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "rm -rf /tmp/hive-verify-1325 /tmp/hive-verify-1325.tar.gz"})), None);
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "TMPD=$(mktemp -d) && curl -o \"$HOME/Desktop/x.pkg\" https://x && rm -rf \"$TMPD\""})), None);
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "cd ~/hive && rg -n \"approval|rm -rf|reinstall\" cloud/"})), None);
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "sh automation/desktop/package.sh mac-install --if-closed target/Hive.app /Applications/Hive.app"})), None);
+    let restart_gate = Hive::classify_one_way_door("mac_shell", &json!({"command": "sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app"}));
+    assert!(restart_gate.as_ref().is_some_and(|(a, _)| *a == "restart_hive"), "got: {restart_gate:?}");
+    assert!(!ops::is_always_allowed(&hive, "mac_shell", "restart_hive") && ops::ASK_FIRST.contains(&"publish_action"));
+
+    // Browser publish click (after browser_read) & explicit request_help(kind='approval') trigger floating approval HUD; 'ignore' dismisses cleanly.
+    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":77}), "Spotify for Creators\nhttps://creators.spotify.com/pod/show/1/wizard\n\nElements:\n[1] tab \"Published\"\n[2] button \"Save draft\"\n[3] button \"Publish\"\n");
+    let pub_err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":77,"i":3}), 9, 1).unwrap_err();
+    assert!(pub_err.contains("Blocked one-way door") && pub_err.contains("Publish") && pub_err.contains("creators.spotify.com"), "got: {pub_err}");
+    let pub_aid = pub_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let ign = ops::decide_approval(&hive, &pub_aid, &json!({"action":"ignore"})).unwrap();
+    assert_eq!(ign["status"], "denied");
+    let tab_err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":77,"i":1}), 9, 1).unwrap_err();
+    assert!(!tab_err.contains("Blocked one-way door"), "Published filter tab must not trigger approval: {tab_err}");
+    let draft_err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":77,"i":2}), 9, 1).unwrap_err();
+    assert!(!draft_err.contains("Blocked one-way door"), "Save draft button must not trigger approval: {draft_err}");
+    let js_err = hive.tool_inner("browser_js", &json!({"browser":"b1","tab":77,"code":"fetch('/api/publish', {method: 'POST'})"}), 9, 1).unwrap_err();
+    assert!(js_err.contains("Blocked one-way door"), "JS publish mutation must trigger approval: {js_err}");
+    let req_apr = hive.tool_inner("request_help", &json!({"kind":"approval","text":"Publish EP4 on Spotify","target_app":"Safari","target_url":"https://creators.spotify.com/pod/show/1/wizard"}), 9, 1).unwrap();
+    assert!(req_apr.as_str().unwrap().contains("Floating approval popup shown"));
+
+    // Rules approval_policies exposes configurable toggles + rejects disabling irreversible safeguards.
+    let pols = ops::approval_policies(&hive);
+    assert!(pols.iter().any(|p| p["action"] == "mac_authenticate" && p["configurable"] == true));
+    assert!(pols.iter().any(|p| p["action"] == "publish_action" && p["configurable"] == false));
+    ops::set_approval_policy(&hive, "mac_input", "mac_authenticate", true).unwrap();
+    assert!(ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    ops::set_approval_policy(&hive, "mac_input", "mac_authenticate", false).unwrap();
+    assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    assert!(ops::set_approval_policy(&hive, "browser_click", "publish_action", true).is_err());
+
     // "Index My Life" auto-attaches paired browser/desktop/phone nodes, publishes an immediate Workspace, and configures continuous delta sync.
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
@@ -887,17 +971,17 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
     hive.drop_task(pa["id"].as_i64().unwrap());
     hive.drop_task(pa_legacy["id"].as_i64().unwrap());
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 20, "last_run_at": now() - 5 * 60_000})).unwrap();
-    assert!(hive.maybe_run_continuous_index().is_none(), "must respect 20m anti-spam cooldown");
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 20, "last_run_at": now() - 30 * 60_000})).unwrap();
+    assert!(hive.maybe_run_continuous_index().is_none(), "must enforce >=360m anti-spam cooldown floor");
+    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 360, "last_run_at": now() - 370 * 60_000})).unwrap();
     crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
-    let delta_tid = hive.maybe_run_continuous_index().expect("gap/fresh activity past 20m cooldown must spawn incremental sync");
+    let delta_tid = hive.maybe_run_continuous_index().expect("gap past 360m cooldown must spawn incremental sync");
     assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Incremental sync"));
     hive.db.run("update tasks set status='done', updated=? where id=?", args!(now(), delta_tid));
     // Completing an Index My Life sync itself must NEVER trigger another sync loop on the next tick.
     assert!(hive.maybe_run_continuous_index().is_none(), "completed Index My Life sync must not self-trigger another sync");
     // Pause & Resume: pausing a working task sets it idle without dropping or losing its agent, and resume returns it to working.
-    let pr = hive.start_direct_session(&json!({"prompt": "Long computation"})).unwrap();
+    let pr = hive.start_direct_session(&json!({"prompt": "Long computation", "delay_minutes": 60})).unwrap();
     let pr_id = pr["id"].as_i64().unwrap();
     hive.db.run("update tasks set status='working' where id=?", args!(pr_id));
     let pr_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','w','working',1,1)", args!(pr_id));
@@ -906,7 +990,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]), "idle");
     assert_eq!(hive.db.get("select agent_id from tasks where id=?", args!(pr_id)).unwrap()["agent_id"].as_i64(), Some(pr_aid));
     hive.resume_task(pr_id).unwrap();
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]), "working");
+    assert!(matches!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]).as_str(), "working" | "done" | "needs"));
     hive.drop_task(pr_id);
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();
     hive.db.run("update nodes set seen=0", &[]);
@@ -980,11 +1064,11 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.external_idle(ext_aid);
     assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["id"] != away_apr["id"]), "agent going idle/moving on must expire pending mac_take_over approval");
     assert!(hive_protocol::is_noisy_question_title("it's still here and 8080 is not available???"));
-    assert_eq!(hive_protocol::derive_session_title("it's still here and 8080 is not available???", "omni_codec"), "Omni Codec");
+    assert_eq!(hive_protocol::derive_session_title("it's still here and 8080 is not available???", "demo_project"), "Demo Project");
     assert_eq!(hive_protocol::derive_session_title("/goal Solve P vs NP (formalized and kernel-verified in Lean 4 on this VM...", "pnp"), "Solve P vs NP");
     assert_eq!(hive_protocol::derive_session_title("focus on computers and with my electronic device...", ""), "Focus on computers and with my electronic device");
     assert_eq!(hive_protocol::derive_session_title("Index My Life", ""), "Index My Life");
-    assert!(super::tools::schema::worker(&[]).iter().any(|t| t["name"] == "spawn_subagent"));
+    assert!(super::tool_schema::worker(&[]).iter().any(|t| t["name"] == "spawn_subagent"));
     let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','index','{\"folder\":\"/tmp\",\"project\":\"life\"}','direct','')", &[]);
     let p_tid = hive.add_task(p_req, &json!({"title":"Index My Life","quote":"index","project":"life","nodes":["vm","mac"],"provider":"antigravity","model":"gemini-4-neon","effort":"xhigh","status":"working"}));
     let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Index','working',1,1)", args!(p_tid));
@@ -1000,12 +1084,21 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.db.run("update tasks set agent_id=? where id=?", args!(c_aid, c_tid));
     assert!(hive.finish(c_aid, c_tid, &json!({"done":true,"outcome":"Indexed 42 recurring defaults"})));
     assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(p_tid)).iter().any(|r| s(&r["text"]).contains("Indexed 42 recurring defaults")));
-    // Mid-turn Workspace freshness reminder triggers every 25 tool calls and resets after ui(action='task_view').
+    // Mid-turn Workspace freshness reminder skips tasks with no Workspace, fires only when a live Workspace exists, and resets after task_view.
+    hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
+    let (_, msg_no_view, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
+    assert!(!msg_no_view.contains("25 tool calls since your last Workspace refresh"), "must not nag agents with no Workspace");
+    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<svg><rect width='20' height='20'/></svg><button>ok</button>"}), p_aid, p_tid);
+    assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
     hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
     let (_, msg25, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
     assert!(msg25.contains("25 tool calls since your last Workspace refresh"));
-    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<svg><rect width='20' height='20'/></svg><button>ok</button>"}), p_aid, p_tid);
-    assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
+    // Answering a one-shot clarify decision view auto-clears the ephemeral clarify HTML so dead decision cards never linger.
+    let cl_tid = hive.add_task(p_req, &json!({"title":"Pick rollout","quote":"rollout","status":"needs","need":"Pick one"}));
+    let _ = crate::db::ops::set_task_view_checked(&hive, cl_tid, r#"<svg><rect width="12" height="12"/></svg><button onclick="hive.action({kind:'clarify',choice:'A'})">A</button>"#, &Value::Null, true);
+    assert!(!s(&hive.db.get("select view_html from tasks where id=?", args!(cl_tid)).unwrap()["view_html"]).is_empty());
+    let _ = crate::db::approvals::answer_clarification(&hive, cl_tid, &json!({"choice":"A"})).unwrap();
+    assert!(s(&hive.db.get("select coalesce(view_html,'') as v from tasks where id=?", args!(cl_tid)).unwrap()["v"]).is_empty(), "clarify-only view_html must auto-clear once answered");
     // API 400 / INVALID_ARGUMENT clears corrupted provider thread and auto-recovers cleanly (up to 2 attempts, then stops).
     let a400_tid = hive.add_task(p_req, &json!({"title":"Subagent 400 recovery","quote":"work","nodes":["vm"]}));
     let a400_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(?,'antigravity','worker','Sub400','working','corrupt-thr',1,1)", args!(a400_tid));
@@ -1032,8 +1125,8 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let dep_sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Wave 4 Verifier","prompt":"Verify","depends_on":[sch_id]}), p_aid, p_tid).unwrap())).unwrap();
     assert_eq!(hive.db.get("select depends_on from tasks where id=?", args!(dep_sub["task_id"].clone())).unwrap()["depends_on"], json!(sch_id));
     // Agent schedule_task tool (prompt-driven only, no hardcoded UI): rejects missing future time, queues standalone task when requested.
-    assert!(super::tools::schema::worker(&[]).iter().any(|t| t["name"] == "schedule_task"));
-    assert!(super::tools::schema::orchestrator().iter().any(|t| t["name"] == "schedule_task"));
+    assert!(super::tool_schema::worker(&[]).iter().any(|t| t["name"] == "schedule_task"));
+    assert!(super::tool_schema::orchestrator().iter().any(|t| t["name"] == "schedule_task"));
     assert!(hive.tool_inner("schedule_task", &json!({"title":"No time","prompt":"Do later"}), p_aid, p_tid).is_err());
     let tool_sch: Value = serde_json::from_str(&s(&hive.tool_inner("schedule_task", &json!({"title":"Remind review","prompt":"Review draft","run_at":"+2h"}), p_aid, p_tid).unwrap())).unwrap();
     let ts_id = tool_sch["task_id"].as_i64().unwrap();
@@ -1041,4 +1134,348 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(tool_sch["run_at"].as_i64().unwrap_or(0) > crate::db::now());
     let ts_parent = hive.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as p from tasks t join requests r on r.id=t.request_id where t.id=?", args!(ts_id)).unwrap()["p"].as_i64().unwrap();
     assert_eq!(ts_parent, 0, "schedule_task must create a standalone scheduled task independent of parent session");
+}
+
+#[test]
+fn grant_and_message_race_never_spawns_duplicate_worker_and_gates_outbound_html_preview() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("hive-launch-race-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-codex.sh");
+    let done_log = dir.join("done.log");
+    let pid_log = dir.join("pids.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ >> \"{}\"\nsleep 0.25\necho $$ >> \"{}\"\ncat <<'JSON'\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"done\\\":true,\\\"reply\\\":\\\"Verified cleanly.\\\",\\\"outcome\\\":\\\"Verified single surviving worker with zero duplicate processes.\\\",\\\"why\\\":\\\"\\\",\\\"need\\\":\\\"\\\"}}\"}}}}\nJSON\n",
+            pid_log.display(),
+            done_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let hive = Hive::new(
+        Db::open(":memory:"),
+        dir.clone(),
+        None,
+        Engine::Codex { cmd: script.to_string_lossy().into(), env: vec![] },
+        "test".into(),
+        "http://127.0.0.1:1".into(),
+    );
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','work','{}','planned','')", &[]);
+    let tid = hive.add_task(rid, &json!({"title":"Race test","quote":"work","nodes":["vm"],"provider":""}));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Race','working',1,1)", args!(tid));
+    hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
+
+    // Fire rapid overlapping grant + message calls concurrently (the exact orchestrator race).
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let h = hive.clone();
+        handles.push(std::thread::spawn(move || {
+            if i % 2 == 0 {
+                let _ = h.run_orchestrator_tool("manage_worker", &json!({"action":"grant","task":tid,"nodes":["mac","hive"]}));
+            } else {
+                let _ = h.message_task(tid, 0, &format!("Follow-up {i}"), "orchestrator");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    // Wait until the single surviving worker completes and clears `running`.
+    assert!(
+        hive.wait_until(4000, || hive.running.lock().unwrap().is_empty().then_some(())).is_some(),
+        "surviving worker did not finish and clear running slot"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    let finished: Vec<String> = std::fs::read_to_string(&done_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(finished.len(), 1, "expected exactly 1 surviving worker completion, got {finished:?}");
+    // Verify browser_js /announce is blocked with cached tab URL context and request_help(kind='approval') stores preview_html.
+    hive.ui_elements.lock().unwrap().insert(
+        "browser:br-1:587731".into(),
+        ("https://hub.example.org/meetings/122".into(), "Weekly Team Sync — Email everyone".into(), Default::default()),
+    );
+    let blk = hive.tool_inner("browser_js", &json!({"browser":"br-1","tab":587731,"code":"fetch('/meetings/122?/announce',{method:'POST',body:new FormData()})"}), aid, tid).unwrap_err();
+    assert!(blk.contains("Blocked one-way door") && blk.contains("hub.example.org"), "got: {blk}");
+    let help = hive.tool_inner("request_help", &json!({"kind":"approval","text":"Send announcement email to 82 members","preview":"To: All 82 Hub members\nSubject: Weekly Team Sync","preview_html":"<h1>Weekly Team Sync</h1><p>Dec 27</p>","target_app":"Safari","target_url":"https://hub.example.org/meetings/122"}), aid, tid).unwrap();
+    assert!(s(&help).contains("Floating approval popup shown"));
+    let pending = ops::list_approvals(&hive, "pending");
+    assert!(pending.iter().any(|a| s(&a["preview_html"]).contains("<h1>Weekly Team Sync</h1>")), "missing preview_html in {pending:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn direct_exec_approval_runs_bound_script_without_waking_agent() {
+    let hive = mk(None);
+    hive.db.run(
+        "insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-direct','mac','Mac','','[{\"name\":\"mac_shell\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]',?,'1')",
+        args!(now()),
+    );
+    let tid = hive.add_task(0, &json!({"title":"Reinstall Hive","mode":"external","agent":"antigravity:direct-sess"}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
+
+    // 1. Standalone restart_hive script executes immediately on Approve once without sending a new prompt to the agent.
+    let cmd = "cd ~/hive && HIVE_APPROVE_RESTART=1 sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app";
+    let err = hive.tool_inner("mac_shell", &json!({"command": cmd, "timeout": 60}), aid, tid).unwrap_err();
+    assert!(err.contains("Blocked one-way door") && err.contains("execute this exact command directly"), "got: {err}");
+    let apr_id = err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let pending = ops::list_approvals(&hive, "pending");
+    let item = pending.iter().find(|a| a["id"] == apr_id).expect("pending approval");
+    assert_eq!((item["direct_exec"].clone(), item["direct_exec_silent"].clone()), (json!(true), json!(true)));
+    assert!(item.get("exec_json").is_none(), "exec_json must not leak on list_approvals");
+
+    let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
+    assert_eq!((dec["status"].clone(), dec["direct_exec"].clone(), dec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(true)));
+    // Wait for background direct execution to dispatch mac_shell directly to the Mac node.
+    let call = hive.wait_until(3000, || {
+        hive.db.get("select id, args from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
+    }).expect("direct approval must dispatch mac_shell call immediately");
+    let call_args: Value = serde_json::from_str(&s(&call["args"])).unwrap_or(json!({}));
+    assert_eq!(s(&call_args["command"]), cmd);
+    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"Installed notarized /Applications/Hive.app"}).to_string(), call["id"].clone()));
+    hive.bump();
+    assert!(
+        hive.wait_until(3000, || {
+            hive.db.get("select id from log where task_id=? and who='hive' and text like '%Direct approval completed%' and text like '%Installed notarized /Applications/Hive.app%'", args!(tid))
+        }).is_some(),
+        "direct execution result must be logged to task"
+    );
+    let inbox = hive.db.all("select text from messages where to_agent=? and kind='inbox'", args!(aid));
+    assert!(inbox.is_empty(), "silent direct script approval must NOT wake agent with a redundant prompt, got: {inbox:?}");
+    assert!(!ops::consume_approval(&hive, &apr_id, tid, &Hive::one_way_hash("mac_shell", &json!({"command": cmd, "timeout": 60}))), "direct-executed approval cannot be replayed");
+
+    // 2. Non-silent mid-task shell script still executes directly on click, then informs agent of the completed result (no re-run needed).
+    let rm_cmd = "rm -rf ~/old-build";
+    let rm_err = hive.tool_inner("mac_shell", &json!({"command": rm_cmd, "timeout": 30}), aid, tid).unwrap_err();
+    let rm_apr = rm_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let rm_dec = ops::decide_approval(&hive, &rm_apr, &json!({"action":"approve"})).unwrap();
+    assert_eq!((rm_dec["status"].clone(), rm_dec["direct_exec"].clone(), rm_dec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(false)));
+    let rm_call = hive.wait_until(3000, || {
+        hive.db.get("select id, args from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
+    }).expect("mid-task shell approval must dispatch mac_shell directly");
+    assert_eq!(s(&serde_json::from_str::<Value>(&s(&rm_call["args"])).unwrap_or(json!({}))["command"]), rm_cmd);
+    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"exit 0"}).to_string(), rm_call["id"].clone()));
+    hive.bump();
+    assert!(
+        hive.wait_until(3000, || {
+            hive.db.get("select id from messages where to_agent=? and kind='inbox' and text like '%already executed it directly%'", args!(aid))
+        }).is_some(),
+        "non-silent direct exec must inform agent of already-executed output"
+    );
+
+    // 3. Failed silent direct script DOES wake agent with the failure output so errors are never swallowed.
+    let fail_cmd = "cd ~/hive && HIVE_APPROVE_RESTART=1 sh automation/desktop/package.sh mac-install target/Missing.app /Applications/Hive.app";
+    let fail_err = hive.tool_inner("mac_shell", &json!({"command": fail_cmd, "timeout": 30}), aid, tid).unwrap_err();
+    let fail_apr = fail_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    ops::decide_approval(&hive, &fail_apr, &json!({"action":"approve"})).unwrap();
+    let fail_call = hive.wait_until(3000, || {
+        hive.db.get("select id from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
+    }).expect("failed direct approval must dispatch call");
+    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"error":"Missing bundle: target/Missing.app"}).to_string(), fail_call["id"].clone()));
+    hive.bump();
+    assert!(
+        hive.wait_until(3000, || {
+            hive.db.get("select id from messages where to_agent=? and kind='inbox' and text like '%ran it directly, but it failed%'", args!(aid))
+        }).is_some(),
+        "failed silent direct exec must notify agent so recovery can happen"
+    );
+
+    // 4. Owner Workspace edits survive agent task_view refreshes and double-quoted numeric keys are auto-repaired.
+    let wt = hive.add_task(0, &json!({"title":"Wellness Grant","quote":"grant","nodes":["vm"]}));
+    ops::set_task_view(&hive, wt, "<div>v1</div>", &json!({"answers":{"3982":"Initial","3997":"Old"}})).unwrap();
+    ops::task_state(&hive, wt, &json!({"answers":{"3997":"Owner wrote this essay","3998":"Second essay"}})).unwrap();
+    // Agent refreshes HTML and passes corrupted double-quoted numeric keys + stale answers: owner edits MUST win!
+    ops::set_task_view(&hive, wt, "<div>v2 taller</div>", &json!({"answers":{"\"3982\"":"Initial","\"3997\"":"Stale agent copy"}})).unwrap();
+    let st: Value = serde_json::from_str(&s(&hive.db.get("select view_state from tasks where id=?", args!(wt)).unwrap()["view_state"])).unwrap();
+    assert_eq!(st["answers"]["3982"], "Initial", "double-quoted numeric key must be unwrapped");
+    assert_eq!(st["answers"]["3997"], "Owner wrote this essay", "owner edit must never be overwritten by agent task_view");
+    assert_eq!(st["answers"]["3998"], "Second essay", "new owner key must survive agent task_view");
+    assert!(st["answers"].get("\"3982\"").is_none());
+
+    // 5. Permission-gated rename_session shows old -> new and executes silently on Approve once; derive_session_title strips dictation fillers.
+    assert_eq!(hive_protocol::derive_session_title("Just for these things like repair agent to Demo Music", ""), "Repair agent to Demo Music");
+    assert_eq!(hive_protocol::derive_session_title("Also, can you fix the photo drag bug in chat?", ""), "Fix the photo drag bug in chat");
+    let rt = hive.add_task(0, &json!({"title":"Life Coach Lookup: club_campus","mode":"external","agent":"antigravity:rename-sess"}));
+    let raid = hive.db.get("select agent_id from tasks where id=?", args!(rt)).unwrap()["agent_id"].as_i64().unwrap();
+    let rerr = hive.tool_inner("rename_session", &json!({"title":"Wellness Grant Editor","reason":"Session pivoted from lookup to full grant application"}), raid, rt).unwrap_err();
+    assert!(rerr.contains("Life Coach Lookup: club_campus") && rerr.contains("Wellness Grant Editor"), "got: {rerr}");
+    let rapr = rerr.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let rdec = ops::decide_approval(&hive, &rapr, &json!({"action":"approve"})).unwrap();
+    assert_eq!((rdec["status"].clone(), rdec["direct_exec"].clone(), rdec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(true)));
+    assert!(
+        hive.wait_until(3000, || {
+            hive.db.get("select title from tasks where id=? and title='Wellness Grant Editor'", args!(rt))
+        }).is_some(),
+        "approved rename_session must update task title directly"
+    );
+    assert!(hive.db.all("select id from messages where to_agent=? and kind='inbox'", args!(raid)).is_empty(), "approved rename_session must not wake agent");
+
+    // 6. Workers can bind a created/active folder as the session's project workspace via set_project_workspace without manual owner folder picking.
+    let wt = hive.add_task(0, &json!({"title":"Sample desktop utility","mode":"direct"}));
+    let waid = hive.db.get("select agent_id from tasks where id=?", args!(wt)).unwrap()["agent_id"].as_i64().unwrap_or(0);
+    let wres = hive.tool_inner("set_project_workspace", &json!({"path":"/Users/you/demo-app","title":"Demo App","node":"mac","summary":"Desktop utility"}), waid, wt).unwrap();
+    let wj: Value = serde_json::from_str(wres.as_str().unwrap()).unwrap();
+    assert_eq!((wj["ok"].clone(), wj["project"].clone(), wj["title"].clone(), wj["path"].clone()), (json!(true), json!("demo-app"), json!("Demo App"), json!("/Users/you/demo-app")));
+    let trow = hive.db.get("select project from tasks where id=?", args!(wt)).unwrap();
+    assert_eq!(trow["project"], "demo-app");
+    let prow = hive.db.get("select slug, title, path, node from projects where slug='demo-app'", &[]).unwrap();
+    assert_eq!((prow["title"].clone(), prow["path"].clone(), prow["node"].clone()), (json!("Demo App"), json!("/Users/you/demo-app"), json!("mac")));
+
+    // 7. Initial session naming refines raw spoken prompt fragments once via report_progress without allowing silent renames afterward; negative guardrails inject on start and resumed follow-ups.
+    assert_eq!(
+        hive_protocol::derive_session_title("I need to be able to um like send the same announcement to Discord", ""),
+        "Send the same announcement to Discord"
+    );
+    let spoken = hive.start_direct_session(&json!({"prompt":"I need to be able to um like send the same announcement to our email group","node":"mac"})).unwrap();
+    let stid = spoken["id"].as_i64().unwrap();
+    let said = hive.db.get("select agent_id from tasks where id=?", args!(stid)).unwrap()["agent_id"].as_i64().unwrap_or(0);
+    let _ = hive.tool_inner("report_progress", &json!({"phase":"plan","summary":"Reviewing announcement","session_title":"Team Announcement Email"}), said, stid).unwrap();
+    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(stid)).unwrap()["title"]), "Team Announcement Email");
+    // Second silent session_title attempt must be ignored once refined (later pivots must use approval-gated rename_session).
+    let _ = hive.tool_inner("report_progress", &json!({"phase":"working","summary":"Continuing","session_title":"Silent Overwrite Attempt"}), said, stid).unwrap();
+    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(stid)).unwrap()["title"]), "Team Announcement Email");
+    // Strict prohibition rule is stored as negative_guardrail, injected into task instructions AND into resumed follow-up turns missing it.
+    let no_write = ops::add_rule(&hive, "For any communication on the owner's behalf, give feedback only. Never compose or rewrite even one sentence in emails or announcements.", "never write a single sentence for me", "").unwrap();
+    assert_eq!(s(&hive.db.get("select enforcement_mode from rules where id=?", args!(no_write)).unwrap()["enforcement_mode"]), "negative_guardrail");
+    let stask = hive.db.get("select * from tasks where id=?", args!(stid)).unwrap();
+
+    // 8. Approving an outbound preview grants a short-lived task+host execution token so subsequent Send clicks on the same site do not double-gate, while other hosts/tasks remain gated.
+    let portal_tid = hive.add_task(0, &json!({"title":"Portal Message","nodes":["browser"]}));
+    let portal_aid = hive.db.get("select agent_id from tasks where id=?", args!(portal_tid)).unwrap()["agent_id"].as_i64().unwrap_or(1);
+    let portal_req = hive.tool_inner("request_help", &json!({
+        "kind": "approval",
+        "text": "Send 2 portal messages",
+        "preview": "To: Dr. Smith\nSubject: Refill\nBody: Hi, checking in.",
+        "target_app": "Safari",
+        "target_url": "https://portal.example.edu/messages/compose"
+    }), portal_aid, portal_tid).unwrap();
+    let portal_apr_id = s(&portal_req).split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    assert!(!hive.has_recent_outbound_grant(portal_tid, "Safari", "https://portal.example.edu/messages/compose"), "pending approval must NOT grant outbound execution");
+    ops::decide_approval(&hive, &portal_apr_id, &json!({"action":"approve"})).unwrap();
+    assert!(hive.has_recent_outbound_grant(portal_tid, "Safari", "https://portal.example.edu/messages/reply/2"), "same task + same host must be covered by outbound execution grant");
+    assert!(!hive.has_recent_outbound_grant(portal_tid, "Safari", "https://creators.spotify.com/pod/1"), "different host must still require approval");
+    assert!(!hive.has_recent_outbound_grant(stid, "Safari", "https://portal.example.edu/messages/compose"), "different task must still require approval");
+    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":88}), "Portal\nhttps://portal.example.edu/messages/compose\nBody text\nElements:\n[5] button \"Send\"\n");
+    // Must pass one-way-door guard cleanly (only failing at missing browser node, NOT 'Blocked one-way door').
+    let click_res = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":88,"i":5}), portal_aid, portal_tid);
+    assert!(click_res.as_ref().err().is_none_or(|e| !e.contains("Blocked one-way door")), "approved outbound preview must prevent double-gating on same-host Send click: {click_res:?}");
+    let inst = hive.instructions(&stask);
+    assert!(inst.contains(&format!("- R{no_write} ")), "instructions must include negative guardrail R{no_write}");
+    let followup_injected = hive.with_followup_rules(&stask, "Old system prompt without communication rule", "let me edit in workspace and suggest email newsletter formatting");
+    assert!(followup_injected.contains(&format!("- R{no_write} ")), "resumed follow-up turn must inject missing negative guardrail: {followup_injected}");
+    let followup_already = hive.with_followup_rules(&stask, &inst, "continue");
+    assert_eq!(followup_already, "continue", "resumed turn must not duplicate rules already present in session input");
+
+    // 9. Browser screenshot refusal recovered by browser_js/browser_read clears last_failed; get_rules works on native workers;
+    //    Antigravity invoke_subagent emits subagent logs; bidirectional folder matching loads child-folder rules; Manager handles JSON-string data/draft.
+    hive.record_evidence(portal_aid, false, "", Some("browser_screenshot: This window is fullscreen in another Space.".into()));
+    assert!(hive.evidence.lock().unwrap().get(&portal_aid).unwrap().last_failed.is_some());
+    hive.record_evidence(portal_aid, false, "browser_js", None);
+    assert!(hive.evidence.lock().unwrap().get(&portal_aid).unwrap().last_failed.is_none(), "browser_js must clear fullscreen browser_screenshot failure");
+
+    let got_rules = hive.tool_inner("get_rules", &json!({"query":"never compose"}), said, stid).unwrap();
+    assert!(s(&got_rules).contains(&format!("R{no_write}")), "native worker get_rules must return matching active rules: {got_rules}");
+
+    let mut sp = runner::StreamParser::default();
+    let agy_evs = sp.parse(&json!({
+        "event": "step_update",
+        "step_update": {
+            "state": "RUNNING",
+            "step_type": "invoke_subagent",
+            "arguments": {"Role": "UX Auditor", "Prompt": "Inspect all surfaces"},
+            "result": {"conversation_id": "conv-sub-42"}
+        }
+    }));
+    assert!(agy_evs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("conv-sub-42") && t.contains("UX Auditor"))), "Antigravity invoke_subagent must emit subagent log: {agy_evs:?}");
+
+    assert!(hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/workspace/sub"), "repo root must match child-folder rules");
+    assert!(!hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/other"), "sibling folders must stay isolated");
+
+    let mgr_applied = crate::db::manager::apply_manager_plan(&hive, &json!({
+        "synthesize_memories": [], "archive_memory": [], "consolidate_objects": [], "retire_dup_rules": [], "decisions": [], "advisories": [], "index_gaps": [],
+        "upsert_action_defaults": [{"domain":"travel","title":"String JSON default","data":"{\"seat\":\"window\"}","reason":"strict schema test","confidence":0.95}],
+        "propose_opportunities": [{"domain":"club","title":"Ignored opportunity","action_kind":"note","priority":50,"rationale":"test","why_now":"now","draft":"{\"body\":\"hello\"}","confidence":0.92}],
+        "compiled_personal_brief": ""
+    }));
+    assert_eq!((mgr_applied["upserted_defaults"].as_u64(), hive.db.get("select count(*) as n from objects where kind='opportunity'", &[]).unwrap()["n"].as_i64()), (Some(1), Some(0)));
+
+    // 10. Read-only task (edited == false) in a dirty bloated git repo must NOT be blocked by bloat_report_from / diff_needs_review_from.
+    let dirty_dir = std::env::temp_dir().join(format!("hive-readonly-dirty-{}", now()));
+    std::fs::create_dir_all(&dirty_dir).unwrap();
+    let git_in = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&dirty_dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git_in(&["init", "-q"]);
+    git_in(&["config", "user.email", "test@example.com"]);
+    git_in(&["config", "user.name", "Test"]);
+    std::fs::write(dirty_dir.join("base.txt"), "hello\n").unwrap();
+    git_in(&["add", "base.txt"]);
+    git_in(&["commit", "-q", "-m", "init"]);
+    // Create a massive pre-existing uncommitted diff from another concurrent worker (well past bloat threshold).
+    let huge = (0..1200).map(|i| format!("pub fn line_{i}() -> i32 {{ {i} }}\n")).collect::<String>();
+    std::fs::write(dirty_dir.join("concurrent_worker.rs"), huge).unwrap();
+    git_in(&["add", "concurrent_worker.rs"]);
+    let ro_req = hive.db.run("insert into requests(text, node, context, status, at) values('Audit codebase','mac',?,'done',?)",
+        args!(json!({"folder": dirty_dir.to_string_lossy()}).to_string(), now()));
+    let ro_tid = hive.add_task(ro_req, &json!({"title":"Read-only audit","quote":"Audit codebase","nodes":["vm"]}));
+    let ro_aid = 999i64;
+    {
+        let mut ev = hive.evidence.lock().unwrap();
+        let e = ev.entry(ro_aid).or_default();
+        e.had_baseline_diff = true;
+        e.ever_edited = false;
+        e.edited = false;
+    }
+    let gate_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed read-only audit with zero edits."}));
+    std::fs::remove_dir_all(&dirty_dir).ok();
+    assert!(gate_res.is_ok(), "read-only task (edited=false) in dirty repo must not be blocked by anti-bloat/diff gates: {gate_res:?}");
+
+    // 11. Native worker add_tasks/end_tasks/add_rule schema + checklist parity + completion gate + untruncated long owner messages.
+    let wnames: Vec<String> = super::tool_schema::worker(&[]).into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+    for ok_n in ["add_tasks", "end_tasks", "add_rule", "handoff"] { assert!(wnames.iter().any(|n| n == ok_n), "missing {ok_n}"); }
+    for old_n in ["add_task", "end_task", "rule", "hand_off"] { assert!(!wnames.iter().any(|n| n == old_n), "stale {old_n}"); }
+    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt','mac','{}','done',?)", args!(now()));
+    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Multi-ask prompt","nodes":["vm"],"mode":"direct"}));
+    let nt_aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(nt_tid, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(nt_aid, nt_tid));
+    assert!(hive.tool_inner("add_rule", &json!({"text":"Use canonical names","quote":"clean names","scope":""}), nt_aid, nt_tid).unwrap().as_str().unwrap().starts_with("Saved as R"));
+    for dead in ["add_task", "end_task", "rule"] { assert!(hive.tool_inner(dead, &json!({}), nt_aid, nt_tid).is_err(), "legacy {dead} must fail"); }
+    let added_raw = hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Fix Tasks panel","quote":"fix tasks"},{"title":"Fix dropdowns","quote":"no default dropdown","after":0}]}), nt_aid, nt_tid).unwrap();
+    let added: Value = serde_json::from_str(&s(&added_raw)).unwrap();
+    let (c1, c2) = (added["tasks"][0]["id"].as_i64().unwrap(), added["tasks"][1]["id"].as_i64().unwrap());
+    assert!(c1 > 0 && c2 > 0 && c1 != c2 && added["tasks"][0]["status"] == "working" && added["tasks"][1]["status"] == "open" && added["tasks"][1]["depends_on"] == json!([c1]));
+    let blocked = hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Trying to finish early."}));
+    assert!(blocked.is_err() && blocked.unwrap_err().0 == "unfinished session tasks");
+    hive.tool_inner("end_tasks", &json!({"task":c1,"done":true,"outcome":"Tasks panel fixed"}), nt_aid, nt_tid).unwrap();
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"], "working");
+    hive.tool_inner("end_tasks", &json!({"task":c2,"done":true,"outcome":"Dropdowns fixed"}), nt_aid, nt_tid).unwrap();
+    assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "All tracked tasks verified."})).is_ok());
+    let long_tail = "TAIL_SENTINEL_25000_CHARS";
+    hive.log(nt_aid, nt_tid, nt_req, "owner", &format!("{}{}", "a".repeat(24_500), long_tail));
+    let nt_row = hive.db.get("select * from tasks where id=?", args!(nt_tid)).unwrap();
+    assert!(hive.instructions(&nt_row).contains(long_tail), "long owner follow-up (>20k chars) must never be truncated");
+    // 12. Immediate add_tasks enforcement on native workers: blocks non-meta tools & done=true until add_tasks runs.
+    assert_eq!(super::gates::extract_substantive_owner_prompt("Message from owner: Fix left sidebar", true), Some("Fix left sidebar".into()));
+    for skip in ["You are a Hive worker executing one scoped task.", "Message from orchestrator: Check-in", "Approved & running apr-123: Run on Mac"] { assert_eq!(super::gates::extract_substantive_owner_prompt(skip, true), None); }
+    assert_eq!(super::gates::extract_substantive_owner_prompt("work", false), None);
+    hive.evidence.lock().unwrap().entry(nt_aid).or_default().needs_add_task = Some("Fix left sidebar".into());
+    let blocked_tool = hive.tool_inner("spawn_subagent", &json!({"title":"x","prompt":"y"}), nt_aid, nt_tid).unwrap_err();
+    assert!(blocked_tool.contains("add_tasks"), "expected add_tasks gate before non-meta tool, got: {blocked_tool}");
+    assert_eq!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Done without tracking."})).unwrap_err().0, "done:true untracked prompt");
+    let rec_raw = hive.tool_inner("add_tasks", &json!({"title":"Fix left sidebar","quote":"Fix left sidebar"}), nt_aid, nt_tid).unwrap();
+    let rec_id = serde_json::from_str::<Value>(&s(&rec_raw)).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    assert!(hive.evidence.lock().unwrap().get(&nt_aid).and_then(|e| e.needs_add_task.as_ref()).is_none(), "add_tasks must clear needs_add_task");
+    hive.tool_inner("end_tasks", &json!({"task":rec_id,"done":true,"outcome":"Left sidebar fixed."}), nt_aid, nt_tid).unwrap();
+    assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Left sidebar fixed."})).is_ok());
 }

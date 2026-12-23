@@ -1,1018 +1,314 @@
-//! Peer-to-peer Hive transport over Iroh (QUIC + Ed25519 keys, zero accounts or port forwarding)
-//! with zero-company direct UDP + Ed25519-pinned direct TLS-443 fallback when `*.iroh.link` relays are blocked.
-//!
-//! Wire contract (`ALPN = b"hive/http/1"`): each QUIC stream or direct TLS-443 connection carries raw HTTP/1.1
-//! (including WebSocket upgrade on `/phone/device`). Servers bridge streams to an internal-only loopback
-//! socket tagged with `IROH <bridge_secret> <remote_endpoint_id>\n`; clients expose a local loopback TCP
-//! port (`127.0.0.1:8791` on desktop, ephemeral on iOS) that forwards over QUIC or direct Ed25519-pinned TLS.
+//! Cloudflare Edge WebSocket host tunnel for Hive servers (`wss://<worker>/ws/host`).
+//! Forwards HTTP requests over a single outbound TLS WebSocket with chunked large-body support.
 
-use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
-pub const ALPN: &[u8] = b"hive/http/1";
+#[derive(Clone, Debug)]
+pub struct EdgeHttpReq { pub method: String, pub path: String, pub headers: HashMap<String, String>, pub body: Vec<u8> }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ticket {
-    pub endpoint_id: String,
-    pub code: Option<String>,
-    pub direct: Vec<String>,
-}
+#[derive(Clone, Debug)]
+pub struct EdgeHttpRes { pub status: u16, pub headers: HashMap<String, String>, pub body: Vec<u8> }
 
-/// Parses a Hive pairing ticket (`hive://<id>#<code>`, `hive://<id>?d=1.2.3.4:443#<code>`,
-/// `hive://<id>?code=<code>&d=1.2.3.4:443`), saved peer address (`iroh://<id>`), or bare 64-hex Iroh EndpointId.
-pub fn parse_ticket(raw: &str) -> Option<Ticket> {
-    let s = raw.trim();
-    let rest = s
-        .strip_prefix("hive://")
-        .or_else(|| s.strip_prefix("iroh://"))
-        .unwrap_or(s);
-    let (before_hash, hash) = match rest.split_once('#') {
-        Some((l, r)) => (l, Some(r)),
-        None => (rest, None),
+/// Parses `https://` / `wss://` / `http://` / `ws://` worker URL into `(use_tls, host, port, base_path)`.
+pub fn parse_edge_url(raw: &str) -> Result<(bool, String, u16, String), String> {
+    let s = raw.trim().trim_end_matches('/');
+    let (tls, rest) = if let Some(r) = s.strip_prefix("https://").or_else(|| s.strip_prefix("wss://")) { (true, r) }
+        else if let Some(r) = s.strip_prefix("http://").or_else(|| s.strip_prefix("ws://")) { (false, r) }
+        else { return Err("Edge URL must start with https://, wss://, http://, or ws://".into()); };
+    let (auth, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], rest[i..].split(['?', '#']).next().unwrap_or("").trim_end_matches('/')),
+        None => (rest, ""),
     };
-    let (host, query) = match before_hash.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (before_hash, None),
+    let (host, port) = if let Some(v6) = auth.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']').ok_or_else(|| "Invalid IPv6 host".to_string())?;
+        let p = match tail { "" => if tls { 443 } else { 80 }, t if t.starts_with(':') => t[1..].parse().map_err(|_| "Invalid port".to_string())?, _ => return Err("Invalid port".into()) };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = auth.rsplit_once(':') {
+        (h.to_string(), p.parse().map_err(|_| "Invalid port".to_string())?)
+    } else {
+        (auth.to_string(), if tls { 443 } else { 80 })
     };
-    let (hash_code, hash_query) = match hash {
-        Some(h) => match h.split_once('?') {
-            Some((c, q)) => (Some(c), Some(q)),
-            None => (Some(h), None),
-        },
-        None => (None, None),
-    };
-    let mut code = hash_code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    let mut direct = Vec::new();
-    for qs in [query, hash_query].into_iter().flatten() {
-        for kv in qs.split('&') {
-            if let Some(c) = kv.strip_prefix("code=") {
-                if code.is_none() && !c.trim().is_empty() {
-                    code = Some(c.trim().to_string());
-                }
-            } else if let Some(d) = kv.strip_prefix("d=").or_else(|| kv.strip_prefix("direct=")) {
-                for part in d.split(',') {
-                    if let Ok(sa) = part.trim().parse::<SocketAddr>() {
-                        if !sa.ip().is_unspecified() {
-                            let s = sa.to_string();
-                            if !direct.contains(&s) {
-                                direct.push(s);
-                            }
-                        }
-                    }
-                }
-            }
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) { return Err("Invalid Edge host".into()); }
+    Ok((tls, host, port, path.to_string()))
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut m = data.to_vec();
+    m.push(0x80);
+    while m.len() % 64 != 56 { m.push(0); }
+    m.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    let mut h = [0x67452301u32, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    for ch in m.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 { w[i] = u32::from_be_bytes([ch[4*i], ch[4*i+1], ch[4*i+2], ch[4*i+3]]); }
+        for i in 16..80 { w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1); }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i { 0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32), 20..=39 => (b ^ c ^ d, 0x6ED9EBA1), 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC), _ => (b ^ c ^ d, 0xCA62C1D6) };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = t;
         }
+        for (hv, v) in h.iter_mut().zip([a, b, c, d, e]) { *hv = hv.wrapping_add(v); }
     }
-    let id = host.trim_end_matches('/').to_ascii_lowercase();
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(Ticket { endpoint_id: id, code, direct })
+    let mut out = [0u8; 20];
+    for (i, hv) in h.iter().enumerate() { out[4*i..4*i+4].copy_from_slice(&hv.to_be_bytes()); }
+    out
 }
 
-pub fn format_ticket(endpoint_id: &str, code: &str) -> String {
-    format!("hive://{endpoint_id}#{code}")
-}
-
-pub fn format_ticket_with_direct(endpoint_id: &str, code: &str, direct: &[String]) -> String {
-    match direct.first().filter(|s| !s.is_empty()) {
-        Some(d) => format!("hive://{endpoint_id}?d={d}#{code}"),
-        None => format_ticket(endpoint_id, code),
-    }
-}
-
-pub fn is_global_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
-                && !v4.is_broadcast()
-                && !v4.is_multicast()
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (v6.segments()[0] & 0xfe00) != 0xfc00
-                && (v6.segments()[0] & 0xffc0) != 0xfe80
-        }
-    }
-}
-
-fn clean_addrs(list: &[String]) -> Vec<String> {
-    let mut global = Vec::new();
-    let mut local = Vec::new();
-    for raw in list {
-        let Ok(sa) = raw.trim().parse::<SocketAddr>() else { continue };
-        if sa.ip().is_unspecified() || sa.ip().is_loopback() || sa.port() == 0 {
-            continue;
-        }
-        let s = sa.to_string();
-        if is_global_ip(sa.ip()) {
-            if !global.contains(&s) {
-                global.push(s);
-            }
-        } else if !local.contains(&s) {
-            local.push(s);
-        }
-    }
-    global.extend(local);
-    global.truncate(12);
-    global
-}
-
-pub fn hints_path_for(key_path: Option<&Path>) -> PathBuf {
-    if let Some(dir) = key_path.and_then(|p| p.parent()) {
-        return dir.join("p2p-hints.json");
-    }
-    crate::conf_path("p2p-hints")
-}
-
-type HintsMap = HashMap<PathBuf, (Option<SystemTime>, u64, Value)>;
-static HINTS_CACHE: OnceLock<Mutex<HintsMap>> = OnceLock::new();
-fn hints_cache() -> &'static Mutex<HintsMap> { HINTS_CACHE.get_or_init(Default::default) }
-
-fn hints_doc(path: &Path) -> Option<Value> {
-    let Ok(meta) = std::fs::metadata(path) else { hints_cache().lock().unwrap().remove(path); return None; };
-    let key = (meta.modified().ok(), meta.len());
-    if let Some((m, l, doc)) = hints_cache().lock().unwrap().get(path) {
-        if (*m, *l) == key { return Some(doc.clone()); }
-    }
-    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    hints_cache().lock().unwrap().insert(path.to_path_buf(), (key.0, key.1, doc.clone()));
-    Some(doc)
-}
-
-/// Persists cached direct UDP and Ed25519-pinned TLS socket addresses for `endpoint_id`.
-pub fn save_hints(path: &Path, endpoint_id: &str, udp: &[String], tls: &[String]) {
-    let id = endpoint_id.trim().to_ascii_lowercase();
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return;
-    }
-    let mut root = hints_doc(path).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let prev = root.get(&id).cloned().unwrap_or_else(|| json!({}));
-    let mut all_udp = udp.to_vec();
-    if let Some(arr) = prev["udp"].as_array() {
-        all_udp.extend(arr.iter().filter_map(Value::as_str).map(String::from));
-    }
-    let mut all_tls = tls.to_vec();
-    if let Some(arr) = prev["tls"].as_array() {
-        all_tls.extend(arr.iter().filter_map(Value::as_str).map(String::from));
-    }
-    let (u, t) = (clean_addrs(&all_udp), clean_addrs(&all_tls));
-    if u.is_empty() && t.is_empty() {
-        return;
-    }
-    root[id] = json!({ "udp": u, "tls": t });
-    if crate::write_private_atomic(path, root.to_string().as_bytes()).is_ok() {
-        if let Ok(m) = std::fs::metadata(path) {
-            hints_cache().lock().unwrap().insert(path.to_path_buf(), (m.modified().ok(), m.len(), root));
-        }
-    }
-}
-
-/// Loads cached `(udp_addrs, tls_addrs)` for `endpoint_id` (empty if none cached yet).
-pub fn load_hints(path: &Path, endpoint_id: &str) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
-    let id = endpoint_id.trim().to_ascii_lowercase();
-    let Some(root) = hints_doc(path) else {
-        return (Vec::new(), Vec::new());
-    };
-    let parse = |k: &str| {
-        root[&id][k]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str()?.parse::<SocketAddr>().ok())
-            .collect::<Vec<_>>()
-    };
-    (parse("udp"), parse("tls"))
-}
-
-fn could_be_pair_post(b: &[u8]) -> bool {
-    const P: &[u8] = b"POST /api/pair";
-    if b.len() <= P.len() { P.starts_with(b) } else { b.starts_with(P) && matches!(b[P.len()], b' ' | b'?') }
-}
-
-/// Injects `Authorization: Bearer <token>\r\n` on loopback `POST /api/pair` from browser extensions when absent.
-pub fn inject_extension_pair_auth(req: &[u8], token: &str) -> Option<Vec<u8>> {
-    let tok = token.trim();
-    if tok.is_empty() || tok.bytes().any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control()) || req.len() <= 14 || !could_be_pair_post(req) { return None; }
-    let end = req.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let (mut origins, mut ext_ok) = (0usize, false);
-    for (i, line) in std::str::from_utf8(&req[..end]).ok()?.split("\r\n").enumerate() {
-        if line.contains('\r') || line.contains('\n') { return None; }
-        let Some((k, v)) = (i > 0).then(|| line.split_once(':')).flatten().map(|(k, v)| (k.trim(), v.trim())) else { continue };
-        if k.eq_ignore_ascii_case("authorization") { return None; }
-        if k.eq_ignore_ascii_case("origin") {
-            origins += 1;
-            ext_ok = !v.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                && ["safari-web-extension://", "chrome-extension://", "moz-extension://"].iter().any(|p| v.starts_with(p) && v.len() > p.len());
-        }
-    }
-    if origins != 1 || !ext_ok { return None; }
-    let auth = format!("Authorization: Bearer {tok}\r\n");
-    Some([&req[..end + 2], auth.as_bytes(), &req[end + 2..]].concat())
-}
+pub fn ws_accept_key(key: &str) -> String { crate::b64::encode(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes())) }
 
 #[cfg(feature = "p2p")]
 mod runtime {
-    use super::{clean_addrs, hints_path_for, is_global_ip, load_hints, ALPN};
-    use iroh::{
-        address_lookup::AddrFilter,
-        endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
-        protocol::{AcceptError, ProtocolHandler, Router},
-        Endpoint, EndpointAddr, EndpointId, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, Signature,
-    };
-    use iroh_mainline_address_lookup::DhtAddressLookup;
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-    use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig, SignatureScheme};
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
-    use std::path::{Path, PathBuf};
-    use std::sync::{mpsc, Arc, Mutex as StdMutex};
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::oneshot;
-    use tokio::task::JoinSet;
-    use tokio_rustls::{TlsAcceptor, TlsConnector};
+    use rustls::ClientConfig;
+    use rustls_pki_types::ServerName;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    use tokio::sync::{mpsc as async_mpsc, oneshot};
+    use tokio_rustls::TlsConnector;
 
-    const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
-    const ED25519_PKCS8_PREFIX: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    const EDGE_CHUNK_BYTES: usize = 450 * 1024;
+    const EDGE_MAX_FRAME: usize = 4 * 1024 * 1024;
 
-    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(body.len() + 4);
-        out.push(tag);
-        if body.len() < 128 { out.push(body.len() as u8); }
-        else if body.len() < 256 { out.extend_from_slice(&[0x81, body.len() as u8]); }
-        else { out.extend_from_slice(&[0x82, (body.len() >> 8) as u8, (body.len() & 0xff) as u8]); }
-        out.extend_from_slice(body); out
+    pub struct EdgeHostHandle { online: Arc<AtomicBool>, stop: Option<oneshot::Sender<()>> }
+    impl EdgeHostHandle {
+        pub fn is_online(&self) -> bool { self.online.load(Ordering::Relaxed) }
+        pub fn online_flag(&self) -> Arc<AtomicBool> { self.online.clone() }
     }
-    fn der_seq(parts: &[&[u8]]) -> Vec<u8> { let mut b = Vec::new(); for p in parts { b.extend_from_slice(p); } der_tlv(0x30, &b) }
-    fn der_bit_string(bytes: &[u8]) -> Vec<u8> { let mut b = Vec::with_capacity(bytes.len() + 1); b.push(0); b.extend_from_slice(bytes); der_tlv(0x03, &b) }
-    fn ed25519_cert_and_key(key: &SecretKey) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let alg = der_seq(&[&[0x06u8, 0x03, 0x2b, 0x65, 0x70]]);
-        let spki = [&ED25519_SPKI_PREFIX[..], key.public().as_bytes()].concat();
-        let cn = der_seq(&[&der_tlv(0x31, &der_seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0c, b"hive")]))]);
-        let validity = der_seq(&[&der_tlv(0x18, b"20200101000000Z"), &der_tlv(0x18, b"20991231235959Z")]);
-        let tbs = der_seq(&[&der_tlv(0xa0, &der_tlv(0x02, &[2])), &der_tlv(0x02, &[1]), &alg, &cn, &validity, &cn, &spki]);
-        let cert = der_seq(&[&tbs, &alg, &der_bit_string(&key.sign(&tbs).to_bytes())]);
-        let pkcs8 = [&ED25519_PKCS8_PREFIX[..], &key.to_bytes()].concat();
-        (CertificateDer::from(cert), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)))
-    }
-    fn extract_ed25519_pubkey(der: &[u8]) -> Option<[u8; 32]> {
-        let start = der.windows(ED25519_SPKI_PREFIX.len()).position(|w| w == ED25519_SPKI_PREFIX)? + ED25519_SPKI_PREFIX.len();
-        der.get(start..start + 32)?.try_into().ok()
-    }
-    fn verify_ed25519_tls13(message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct, pinned: Option<[u8; 32]>) -> Result<HandshakeSignatureValid, TlsError> {
-        if dss.scheme != SignatureScheme::ED25519 { return Err(TlsError::InvalidCertificate(CertificateError::BadSignature)); }
-        let pk_bytes = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        if pinned.is_some_and(|want| pk_bytes != want) { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }
-        let pk = PublicKey::from_bytes(&pk_bytes).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-        let sig: [u8; 64] = dss.signature().try_into().map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-        pk.verify(message, &Signature::from_bytes(&sig)).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    #[derive(Debug)] struct Ed25519ServerPin([u8; 32]);
-    impl ServerCertVerifier for Ed25519ServerPin {
-        fn verify_server_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
-            let pk = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-            if pk != self.0 { return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName)); }
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::InvalidCertificate(CertificateError::BadSignature)) }
-        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_ed25519_tls13(msg, cert, dss, Some(self.0)) }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { vec![SignatureScheme::ED25519] }
-    }
-    #[derive(Debug)] struct Ed25519ClientAuth;
-    impl ClientCertVerifier for Ed25519ClientAuth {
-        fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] }
-        fn verify_client_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> {
-            let pk = extract_ed25519_pubkey(cert.as_ref()).ok_or(TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-            PublicKey::from_bytes(&pk).map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-            Ok(ClientCertVerified::assertion())
-        }
-        fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { Err(TlsError::InvalidCertificate(CertificateError::BadSignature)) }
-        fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_ed25519_tls13(msg, cert, dss, None) }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { vec![SignatureScheme::ED25519] }
-    }
-    fn tls_server_config(key: &SecretKey) -> Result<Arc<ServerConfig>, String> {
-        let (cert, pk) = ed25519_cert_and_key(key);
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?
-            .with_client_cert_verifier(Arc::new(Ed25519ClientAuth)).with_single_cert(vec![cert], pk).map(Arc::new).map_err(|e| e.to_string())
-    }
-    fn tls_client_config(key: &SecretKey, expected_server: EndpointId) -> Result<Arc<ClientConfig>, String> {
-        let (cert, pk) = ed25519_cert_and_key(key);
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?
-            .dangerous().with_custom_certificate_verifier(Arc::new(Ed25519ServerPin(*expected_server.as_bytes())))
-            .with_client_auth_cert(vec![cert], pk).map(Arc::new).map_err(|e| e.to_string())
+    impl Drop for EdgeHostHandle { fn drop(&mut self) { self.online.store(false, Ordering::Relaxed); if let Some(tx) = self.stop.take() { let _ = tx.send(()); } } }
+    enum WsMsg { Text(String), Bin(Vec<u8>), Ping(Vec<u8>), Pong, Close }
+
+    fn edge_tls_config() -> Result<Arc<ClientConfig>, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().map_err(|e| e.to_string())?.with_root_certificates(roots).with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(cfg))
     }
 
-    async fn inspect_pair_prefix(local: &mut TcpStream) -> Vec<u8> {
-        let mut probe = [0u8; 15];
-        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), local.peek(&mut probe)).await else { return Vec::new() };
-        if n == 0 || !super::could_be_pair_post(&probe[..n]) { return Vec::new(); }
-        let (mut buf, mut tmp, deadline) = (Vec::with_capacity(1024), [0u8; 2048], tokio::time::Instant::now() + Duration::from_secs(2));
-        while buf.len() < 16 * 1024 {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() { break; }
-            let want = tmp.len().min(16 * 1024 - buf.len());
-            let Ok(Ok(k)) = tokio::time::timeout(rem, local.read(&mut tmp[..want])).await else { break };
-            if k == 0 { break; }
-            buf.extend_from_slice(&tmp[..k]);
-            if !super::could_be_pair_post(&buf) || buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
-        }
-        crate::load("node").and_then(|c| super::inject_extension_pair_auth(&buf, &c.token)).unwrap_or(buf)
+    async fn write_ws_frame<W: AsyncWrite + Unpin>(wr: &mut W, op: u8, payload: &[u8], rng: &mut u64) -> std::io::Result<()> {
+        *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
+        let mask = ((*rng >> 16) as u32).to_be_bytes();
+        let (mut out, len) = (Vec::with_capacity(payload.len() + 14), payload.len());
+        out.push(0x80 | (op & 0x0f));
+        if len < 126 { out.push(0x80 | len as u8); } else if len <= 65535 { out.push(0x80 | 126); out.extend_from_slice(&(len as u16).to_be_bytes()); } else { out.push(0x80 | 127); out.extend_from_slice(&(len as u64).to_be_bytes()); }
+        out.extend_from_slice(&mask);
+        out.extend(payload.iter().enumerate().map(|(i, &b)| b ^ mask[i & 3]));
+        wr.write_all(&out).await?; wr.flush().await
     }
 
-    async fn pump(mut local: TcpStream, prefix: &[u8], mut send: SendStream, mut recv: RecvStream) {
-        let (mut lr, mut lw) = local.split();
-        let to_quic = async {
-            if !prefix.is_empty() && send.write_all(prefix).await.is_err() { return; }
-            let _ = tokio::io::copy(&mut lr, &mut send).await;
-            let _ = send.finish();
-            let _ = send.stopped().await;
-        };
-        let to_tcp = async {
-            let _ = tokio::io::copy(&mut recv, &mut lw).await;
-            let _ = lw.shutdown().await;
-        };
-        let _ = tokio::join!(to_quic, to_tcp);
-    }
-
-    async fn pump_duplex<A, B>(mut a: A, prefix: &[u8], mut b: B)
-    where
-        A: AsyncRead + AsyncWrite + Unpin,
-        B: AsyncRead + AsyncWrite + Unpin,
-    {
-        if !prefix.is_empty() && (b.write_all(prefix).await.is_err() || b.flush().await.is_err()) { return; }
-        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
-    }
-
-    pub fn load_or_create_key(path: &Path) -> Result<SecretKey, String> {
-        if let Ok(bytes) = std::fs::read(path) {
-            if bytes.len() == 32 {
-                let arr: [u8; 32] = bytes.try_into().unwrap();
-                return Ok(SecretKey::from_bytes(&arr));
-            }
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if let Ok(key) = text.trim().parse::<SecretKey>() {
-                    return Ok(key);
-                }
-            }
-        }
-        let key = SecretKey::generate();
-        crate::write_private_atomic(path, &key.to_bytes()).map_err(|e| e.to_string())?;
-        Ok(key)
-    }
-
-    #[derive(Clone, Debug)]
-    struct BridgeHandler {
-        bridge_addr: SocketAddr,
-        bridge_secret: String,
-    }
-
-    impl ProtocolHandler for BridgeHandler {
-        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-            let remote_id = connection.remote_id().to_string();
-            while let Ok((send, recv)) = connection.accept_bi().await {
-                let addr = self.bridge_addr;
-                let header = format!("IROH {} {}\n", self.bridge_secret, remote_id);
-                tokio::spawn(async move {
-                    let Ok(mut local) = TcpStream::connect(addr).await else { return };
-                    if local.write_all(header.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    pump(local, &[], send, recv).await;
-                });
-            }
-            Ok(())
-        }
-    }
-
-    pub struct ServerHandle {
-        pub endpoint_id: String,
-        pub addr: EndpointAddr,
-        pub tls_port: Option<u16>,
-        endpoint: Endpoint,
-        stop: Option<oneshot::Sender<()>>,
-    }
-
-    impl ServerHandle {
-        /// Returns live `(udp_addrs, tls_addrs)` preferring globally routable IPs first (plus optional `HIVE_PUBLIC_IP`).
-        pub fn direct_hints(&self) -> (Vec<String>, Vec<String>) {
-            let mut udp = Vec::new();
-            let mut ips: Vec<IpAddr> = Vec::new();
-            if let Ok(raw) = std::env::var("HIVE_PUBLIC_IP") {
-                for part in raw.split(',') {
-                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                        if !ips.contains(&ip) {
-                            ips.push(ip);
-                        }
-                    }
-                }
-            }
-            let mut udp_port = None;
-            for sa in self.endpoint.addr().ip_addrs() {
-                if sa.ip().is_loopback() || sa.ip().is_unspecified() {
-                    continue;
-                }
-                if udp_port.is_none() {
-                    udp_port = Some(sa.port());
-                }
-                if !ips.contains(&sa.ip()) {
-                    ips.push(sa.ip());
-                }
-                udp.push(sa.to_string());
-            }
-            if let Some(up) = udp_port {
-                for &ip in &ips {
-                    if is_global_ip(ip) {
-                        udp.push(SocketAddr::new(ip, up).to_string());
-                    }
-                }
-            }
-            let tls: Vec<String> = match self.tls_port {
-                Some(tp) => ips.into_iter().map(|ip| SocketAddr::new(ip, tp).to_string()).collect(),
-                None => Vec::new(),
+    async fn read_ws_msg<R: AsyncRead + Unpin>(rd: &mut R, frag: &mut Option<(u8, Vec<u8>)>) -> Result<WsMsg, String> {
+        loop {
+            let mut h = [0u8; 2]; rd.read_exact(&mut h).await.map_err(|e| e.to_string())?;
+            let (fin, op, masked, len7) = ((h[0] & 0x80) != 0, h[0] & 0x0f, (h[1] & 0x80) != 0, h[1] & 0x7f);
+            let len: usize = match len7 {
+                126 => { let mut b = [0u8; 2]; rd.read_exact(&mut b).await.map_err(|e| e.to_string())?; u16::from_be_bytes(b) as usize }
+                127 => { let mut b = [0u8; 8]; rd.read_exact(&mut b).await.map_err(|e| e.to_string())?; u64::from_be_bytes(b) as usize }
+                n => n as usize,
             };
-            (clean_addrs(&udp), clean_addrs(&tls))
-        }
-    }
-
-    impl Drop for ServerHandle {
-        fn drop(&mut self) {
-            if let Some(tx) = self.stop.take() {
-                let _ = tx.send(());
+            if len > EDGE_MAX_FRAME { return Err("WS frame too large".into()); }
+            let mut mask = [0u8; 4]; if masked { rd.read_exact(&mut mask).await.map_err(|e| e.to_string())?; }
+            let mut data = vec![0u8; len]; rd.read_exact(&mut data).await.map_err(|e| e.to_string())?;
+            if masked { for (i, b) in data.iter_mut().enumerate() { *b ^= mask[i & 3]; } }
+            match op {
+                0x8 => return Ok(WsMsg::Close), 0x9 => return Ok(WsMsg::Ping(data)), 0xA => return Ok(WsMsg::Pong),
+                0x1 | 0x2 if fin && frag.is_none() => return Ok(if op == 0x1 { WsMsg::Text(String::from_utf8_lossy(&data).into_owned()) } else { WsMsg::Bin(data) }),
+                0x1 | 0x2 => *frag = Some((op, data)),
+                0x0 => if let Some((fop, mut buf)) = frag.take() {
+                    if buf.len() + data.len() > EDGE_MAX_FRAME { return Err("WS message too large".into()); }
+                    buf.extend_from_slice(&data);
+                    if fin { return Ok(if fop == 0x1 { WsMsg::Text(String::from_utf8_lossy(&buf).into_owned()) } else { WsMsg::Bin(buf) }); }
+                    *frag = Some((fop, buf));
+                },
+                _ => return Err(format!("Unsupported WS opcode {op}")),
             }
         }
     }
 
-    fn endpoint_builder(publish_direct: bool) -> iroh::endpoint::Builder {
-        let mut tcfg = QuicTransportConfig::builder().keep_alive_interval(Duration::from_secs(5));
-        if let Ok(idle) = Duration::from_secs(15).try_into() { tcfg = tcfg.max_idle_timeout(Some(idle)); }
-        let mut b = Endpoint::builder(presets::N0).transport_config(tcfg.build());
-        if !cfg!(test) {
-            let dht = if publish_direct {
-                DhtAddressLookup::builder().addr_filter(AddrFilter::unfiltered())
+    fn json_headers(v: &serde_json::Value) -> HashMap<String, String> {
+        v.as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.to_ascii_lowercase(), s.to_string()))).collect()).unwrap_or_default()
+    }
+
+    fn dispatch_edge_http(id: String, req: super::EdgeHttpReq, handler: Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>, tx: async_mpsc::Sender<(u8, Vec<u8>)>) {
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || handler(req)).await.unwrap_or_else(|_| super::EdgeHttpRes { status: 500, headers: HashMap::new(), body: br#"{"error":"host handler failed"}"#.to_vec() });
+            let hdrs: serde_json::Map<String, serde_json::Value> = res.headers.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+            if res.body.len() <= EDGE_CHUNK_BYTES {
+                let _ = tx.send((0x1, serde_json::json!({ "type": "http_res", "id": id, "status": res.status, "headers": hdrs, "body_b64": crate::b64::encode(&res.body) }).to_string().into_bytes())).await;
             } else {
-                DhtAddressLookup::builder().no_publish()
-            };
-            b = b.address_lookup(dht);
-        }
-        if let Ok(raw) = std::env::var("HIVE_RELAY_URL") {
-            let urls: Vec<RelayUrl> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if !urls.is_empty() {
-                b = b.relay_mode(RelayMode::Custom(RelayMap::from_iter(urls)));
-            }
-        }
-        b
-    }
-
-    async fn bind_server_endpoint(key: SecretKey) -> Result<Endpoint, String> {
-        let ports: Vec<u16> = if cfg!(test) {
-            vec![0]
-        } else if let Ok(p) = std::env::var("HIVE_P2P_PORT").and_then(|s| s.trim().parse::<u16>().map_err(|_| std::env::VarError::NotPresent)) {
-            vec![p, 0]
-        } else {
-            vec![443, 41641, 0]
-        };
-        let mut last_err = String::new();
-        for port in ports {
-            let mut b = endpoint_builder(true).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]);
-            if port > 0 {
-                if let Ok(bound) = b.bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
-                    b = bound;
-                } else {
-                    continue;
+                if tx.send((0x1, serde_json::json!({ "type": "http_res_start", "id": id, "status": res.status, "headers": hdrs }).to_string().into_bytes())).await.is_err() { return; }
+                for ch in res.body.chunks(EDGE_CHUNK_BYTES) {
+                    if tx.send((0x1, serde_json::json!({ "type": "http_res_chunk", "id": id, "data_b64": crate::b64::encode(ch) }).to_string().into_bytes())).await.is_err() { return; }
                 }
+                let _ = tx.send((0x1, serde_json::json!({ "type": "http_res_end", "id": id }).to_string().into_bytes())).await;
             }
-            match b.bind().await {
-                Ok(ep) => return Ok(ep),
-                Err(e) => last_err = e.to_string(),
-            }
-        }
-        Err(if last_err.is_empty() { "Couldn't bind Hive P2P endpoint.".into() } else { last_err })
+        });
     }
 
-    fn bind_direct_tls_listener(explicit: Option<&str>) -> Option<StdTcpListener> {
-        let target = match explicit {
-            Some("off") => return None,
-            Some(a) => a.to_string(),
-            None => match std::env::var("HIVE_TLS_ADDR") {
-                Ok(v) if v.trim().eq_ignore_ascii_case("off") => return None,
-                Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-                _ if cfg!(test) => "127.0.0.1:0".to_string(),
-                _ => "0.0.0.0:443".to_string(),
+    fn handle_edge_text(txt: &str, pending: &mut HashMap<String, super::EdgeHttpReq>, handler: &Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>, tx: &async_mpsc::Sender<(u8, Vec<u8>)>) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) else { return };
+        match v["type"].as_str().unwrap_or("") {
+            "ping" => { let _ = tx.try_send((0x1, serde_json::json!({ "type": "pong", "ts": v["ts"] }).to_string().into_bytes())); }
+            "http_req" => if let Some(id) = v["id"].as_str() {
+                dispatch_edge_http(id.into(), super::EdgeHttpReq { method: v["method"].as_str().unwrap_or("GET").into(), path: v["path"].as_str().unwrap_or("/").into(), headers: json_headers(&v["headers"]), body: v["body_b64"].as_str().and_then(crate::b64::decode).unwrap_or_default() }, handler.clone(), tx.clone());
             },
-        };
-        let l = StdTcpListener::bind(&target).ok()?;
-        l.set_nonblocking(true).ok()?;
-        Some(l)
-    }
-
-    /// Starts the server-side Iroh endpoint + optional direct Ed25519-pinned TLS-443 fallback listener.
-    pub fn start_server(
-        key_path: PathBuf,
-        bridge_addr: SocketAddr,
-        bridge_secret: String,
-    ) -> Result<ServerHandle, String> {
-        start_server_with_tls(key_path, bridge_addr, bridge_secret, None)
-    }
-
-    pub fn start_server_with_tls(
-        key_path: PathBuf,
-        bridge_addr: SocketAddr,
-        bridge_secret: String,
-        tls_bind: Option<&str>,
-    ) -> Result<ServerHandle, String> {
-        let key = load_or_create_key(&key_path)?;
-        let tls_cfg = tls_server_config(&key).ok();
-        let tls_std = tls_cfg.as_ref().and_then(|_| bind_direct_tls_listener(tls_bind));
-        let tls_port = tls_std.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, EndpointAddr, Endpoint), String>>();
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        std::thread::Builder::new()
-            .name("hive-p2p-server".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let ep = match bind_server_endpoint(key).await {
-                        Ok(ep) => ep,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let id = ep.id().to_string();
-                    let ep_handle = ep.clone();
-                    let router = Router::builder(ep)
-                        .accept(ALPN, BridgeHandler { bridge_addr, bridge_secret: bridge_secret.clone() })
-                        .spawn();
-                    let addr = router.endpoint().addr();
-                    let tls_task = match (tls_std, tls_cfg) {
-                        (Some(std_l), Some(cfg)) => TcpListener::from_std(std_l).ok().map(|listener| {
-                            let acceptor = TlsAcceptor::from(cfg);
-                            let secret = bridge_secret.clone();
-                            tokio::spawn(async move {
-                                while let Ok((tcp, _)) = listener.accept().await {
-                                    let acceptor = acceptor.clone();
-                                    let secret = secret.clone();
-                                    tokio::spawn(async move {
-                                        let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp)).await else { return };
-                                        let Some(certs) = tls.get_ref().1.peer_certificates() else { return };
-                                        let Some(pk) = certs.first().and_then(|c| extract_ed25519_pubkey(c.as_ref())) else { return };
-                                        let Ok(remote_id) = EndpointId::from_bytes(&pk) else { return };
-                                        let Ok(mut local) = TcpStream::connect(bridge_addr).await else { return };
-                                        let header = format!("IROH {secret} {remote_id}\n");
-                                        if local.write_all(header.as_bytes()).await.is_err() {
-                                            return;
-                                        }
-                                        pump_duplex(local, &[], tls).await;
-                                    });
-                                }
-                            })
-                        }),
-                        _ => None,
-                    };
-                    let _ = ready_tx.send(Ok((id, addr, ep_handle)));
-                    let _ = (&mut stop_rx).await;
-                    if let Some(t) = tls_task {
-                        t.abort();
-                    }
-                    let _ = router.shutdown().await;
-                });
-            })
-            .map_err(|e| e.to_string())?;
-        let (endpoint_id, addr, endpoint) = ready_rx
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "Timed out starting Hive P2P endpoint.".to_string())??;
-        Ok(ServerHandle { endpoint_id, addr, tls_port, endpoint, stop: Some(stop_tx) })
-    }
-
-    pub struct ProxyHandle {
-        pub port: u16,
-        stop: Option<oneshot::Sender<()>>,
-    }
-
-    impl Drop for ProxyHandle {
-        fn drop(&mut self) {
-            if let Some(tx) = self.stop.take() {
-                let _ = tx.send(());
-            }
+            "http_req_start" => if let Some(id) = v["id"].as_str() {
+                if pending.len() < 64 { pending.insert(id.into(), super::EdgeHttpReq { method: v["method"].as_str().unwrap_or("GET").into(), path: v["path"].as_str().unwrap_or("/").into(), headers: json_headers(&v["headers"]), body: Vec::new() }); }
+            },
+            "http_req_chunk" => if let (Some(id), Some(b64)) = (v["id"].as_str(), v["data_b64"].as_str()) {
+                if let (Some(req), Some(chunk)) = (pending.get_mut(id), crate::b64::decode(b64)) { if req.body.len() + chunk.len() <= 64 * 1024 * 1024 { req.body.extend_from_slice(&chunk); } }
+            },
+            "http_req_end" => if let Some(id) = v["id"].as_str() { if let Some(req) = pending.remove(id) { dispatch_edge_http(id.into(), req, handler.clone(), tx.clone()); } },
+            _ => {}
         }
     }
 
-    #[derive(Default)]
-    struct ProxyState { conn: Option<Connection>, prefer_tls: bool, iroh_cooldown_until: Option<Instant>, tls_cooldown_until: Option<Instant>, good_tls: Option<SocketAddr> }
-
-    async fn open_iroh_stream(ep: &Endpoint, remote: &EndpointAddr, st: &StdMutex<ProxyState>, connect_timeout: Option<Duration>) -> Result<(SendStream, RecvStream), String> {
-        for attempt in 0..2 {
-            let (cached, cooled) = {
-                let g = st.lock().unwrap();
-                (g.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned(), g.iroh_cooldown_until.is_some_and(|t| Instant::now() < t))
-            };
-            let (conn, reused) = if let Some(c) = cached {
-                (c, true)
-            } else if cooled && connect_timeout.is_some() {
-                return Err("Iroh in cooldown after recent failure".into());
-            } else {
-                let dial = ep.connect(remote.clone(), ALPN);
-                let res = match connect_timeout {
-                    Some(limit) => tokio::time::timeout(limit, dial).await.map_err(|_| "Iroh P2P timed out (UDP/relay blocked)".to_string()).and_then(|r| r.map_err(|e| format!("P2P connect failed: {e}"))),
-                    None => dial.await.map_err(|e| format!("P2P connect failed: {e}")),
-                };
-                match res {
-                    Ok(c) => { let mut g = st.lock().unwrap(); g.conn = Some(c.clone()); g.iroh_cooldown_until = None; (c, false) }
-                    Err(e) => { st.lock().unwrap().iroh_cooldown_until = Some(Instant::now() + Duration::from_secs(20)); return Err(e); }
-                }
-            };
-            let open = if reused {
-                tokio::time::timeout(Duration::from_secs(2), conn.open_bi()).await.map_err(|_| "stale QUIC timed out".to_string()).and_then(|r| r.map_err(|e| e.to_string()))
-            } else {
-                conn.open_bi().await.map_err(|e| e.to_string())
-            };
-            match open {
-                Ok(pair) => return Ok(pair),
-                Err(e) => {
-                    st.lock().unwrap().conn = None;
-                    if attempt == 1 { return Err(format!("P2P stream failed: {e}")); }
+    async fn run_edge_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        stream: S, host: &str, port: u16, tls: bool, base_path: &str, edge_token: &str, device_id: &str,
+        handler: Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>, online: Arc<AtomicBool>, stop_rx: &mut oneshot::Receiver<()>,
+    ) -> Result<bool, String> {
+        let (rd, mut wr) = tokio::io::split(stream);
+        let mut rd = BufReader::new(rd);
+        let mut nonce = [0u8; 24];
+        rustls::crypto::ring::default_provider().secure_random.fill(&mut nonce).map_err(|_| "OS randomness unavailable".to_string())?;
+        let ws_key = crate::b64::encode(&nonce[..16]);
+        let dev: String = device_id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(64).collect();
+        let dev = if dev.is_empty() { "hive-host" } else { dev.as_str() };
+        let host_hdr = if (tls && port == 443) || (!tls && port == 80) { host.to_string() } else { format!("{host}:{port}") };
+        let tok: String = edge_token.trim().chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let auth_hdr = if tok.is_empty() { String::new() } else { format!("Authorization: Bearer {tok}\r\n") };
+        let req = format!("GET {base_path}/ws/host?device={dev}&deviceId={dev}&name={dev}&platform={} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n{auth_hdr}\r\n", std::env::consts::OS);
+        wr.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?; wr.flush().await.map_err(|e| e.to_string())?;
+        let (mut status_line, mut accept_hdr, mut total) = (String::new(), String::new(), 0usize);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            rd.read_line(&mut status_line).await.map_err(|e| e.to_string())?;
+            if !status_line.contains(" 101 ") { return Err(format!("WS upgrade failed: {}", status_line.trim())); }
+            loop {
+                let mut line = String::new(); let n = rd.read_line(&mut line).await.map_err(|e| e.to_string())?; total += n;
+                if n == 0 || line.trim().is_empty() || total > 16384 { break; }
+                if let Some((k, v)) = line.split_once(':') { if k.trim().eq_ignore_ascii_case("sec-websocket-accept") { accept_hdr = v.trim().to_string(); } }
+            }
+            Ok::<_, String>(())
+        }).await.map_err(|_| "WS handshake timed out".to_string())??;
+        if accept_hdr != super::ws_accept_key(&ws_key) { return Err("Invalid Sec-WebSocket-Accept".into()); }
+        online.store(true, Ordering::Relaxed);
+        let (tx, mut rx) = async_mpsc::channel::<(u8, Vec<u8>)>(256);
+        let mut seed = u64::from_le_bytes(nonce[16..24].try_into().unwrap()) | 1;
+        let writer = tokio::spawn(async move { while let Some((op, data)) = rx.recv().await { if write_ws_frame(&mut wr, op, &data, &mut seed).await.is_err() { break; } } });
+        let (mut frag, mut pending, mut last_rx, mut ping_tick, mut stopped) = (None, HashMap::new(), Instant::now(), tokio::time::interval(Duration::from_secs(20)), false);
+        ping_tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut *stop_rx => { stopped = true; let _ = tx.try_send((0x8, Vec::new())); break; }
+                _ = ping_tick.tick() => { if last_rx.elapsed() > Duration::from_secs(60) { break; } let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0); let _ = tx.try_send((0x1, serde_json::json!({ "type": "ping", "ts": ts }).to_string().into_bytes())); }
+                msg = read_ws_msg(&mut rd, &mut frag) => match msg {
+                    Ok(WsMsg::Ping(p)) => { last_rx = Instant::now(); let _ = tx.try_send((0xA, p)); }
+                    Ok(WsMsg::Pong) => last_rx = Instant::now(),
+                    Ok(WsMsg::Text(t)) => { last_rx = Instant::now(); handle_edge_text(&t, &mut pending, &handler, &tx); }
+                    Ok(WsMsg::Bin(b)) => { last_rx = Instant::now(); if let Ok(t) = String::from_utf8(b) { handle_edge_text(&t, &mut pending, &handler, &tx); } }
+                    Ok(WsMsg::Close) | Err(_) => break,
                 }
             }
         }
-        Err("P2P stream failed".into())
+        online.store(false, Ordering::Relaxed); drop(tx);
+        let _ = tokio::time::timeout(Duration::from_millis(300), writer).await;
+        Ok(stopped)
     }
 
-    async fn dial_one_tls(cfg: Arc<ClientConfig>, addr: SocketAddr) -> Result<(SocketAddr, tokio_rustls::client::TlsStream<TcpStream>), String> {
-        let sni = ServerName::try_from("hive.internal").map_err(|e| e.to_string())?;
-        let step = async {
-            let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
-            let _ = tcp.set_nodelay(true);
-            TlsConnector::from(cfg).connect(sni, tcp).await.map_err(|e| e.to_string())
-        };
-        tokio::time::timeout(Duration::from_millis(1500), step).await.map_err(|_| format!("{addr}: timed out"))?.map(|t| (addr, t))
-    }
-
-    async fn connect_direct_tls(cfg: &Arc<ClientConfig>, addrs: &[SocketAddr], st: &StdMutex<ProxyState>) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-        if addrs.is_empty() { return Err("no direct TLS addresses cached".into()); }
-        let good = st.lock().unwrap().good_tls.filter(|a| addrs.contains(a));
-        if let Some(a) = good {
-            if let Ok((_, tls)) = dial_one_tls(cfg.clone(), a).await { return Ok(tls); }
-            st.lock().unwrap().good_tls = None;
-        }
-        let mut js = JoinSet::new();
-        for &a in addrs { if good != Some(a) { js.spawn(dial_one_tls(cfg.clone(), a)); } }
-        let mut last_err = String::from("direct TLS failed");
-        while let Some(res) = js.join_next().await {
-            match res {
-                Ok(Ok((a, tls))) => { st.lock().unwrap().good_tls = Some(a); js.abort_all(); return Ok(tls); }
-                Ok(Err(e)) => last_err = e,
-                Err(_) => {}
-            }
-        }
-        Err(format!("Direct TLS-443 fallback failed ({last_err})"))
-    }
-
-    /// Binds a local loopback TCP listener (`listen_addr`) that forwards each connection over Iroh QUIC
-    /// (with cached direct UDP addrs + automatic Ed25519-pinned direct TLS-443 fallback) to `remote_id`.
-    pub fn start_proxy(
-        key_path: Option<PathBuf>,
-        remote_id: &str,
-        listen_addr: &str,
-    ) -> Result<ProxyHandle, String> {
-        let hints_file = hints_path_for(key_path.as_deref());
-        let (clean_id, ticket_direct) = match super::parse_ticket(remote_id) {
-            Some(t) => (t.endpoint_id, t.direct),
-            None => (remote_id.trim().to_string(), Vec::new()),
-        };
-        if !ticket_direct.is_empty() {
-            super::save_hints(&hints_file, &clean_id, &ticket_direct, &ticket_direct);
-        }
-        let remote: EndpointId = clean_id
-            .parse()
-            .map_err(|e| format!("Invalid Hive server ID: {e}"))?;
-        start_proxy_with_hints(key_path, EndpointAddr::new(remote), Some(hints_file), Vec::new(), listen_addr)
-    }
-
-    pub fn start_proxy_addr(
-        key_path: Option<PathBuf>,
-        remote: EndpointAddr,
-        listen_addr: &str,
-    ) -> Result<ProxyHandle, String> {
-        let hints_file = hints_path_for(key_path.as_deref());
-        start_proxy_with_hints(key_path, remote, Some(hints_file), Vec::new(), listen_addr)
-    }
-
-    pub fn start_proxy_with_hints(
-        key_path: Option<PathBuf>,
-        remote: EndpointAddr,
-        hints_file: Option<PathBuf>,
-        extra_tls: Vec<SocketAddr>,
-        listen_addr: &str,
-    ) -> Result<ProxyHandle, String> {
-        let key = match key_path {
-            Some(p) => load_or_create_key(&p)?,
-            None => SecretKey::generate(),
-        };
-        let tls_cfg = tls_client_config(&key, remote.id).ok();
-        let std_listener = StdTcpListener::bind(listen_addr).map_err(|e| format!("Couldn't bind {listen_addr}: {e}"))?;
-        std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let port = std_listener.local_addr().map_err(|e| e.to_string())?.port();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        std::thread::Builder::new()
-            .name("hive-p2p-proxy".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let ep = match endpoint_builder(false).secret_key(key).bind().await {
-                        Ok(ep) => ep,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
-                            return;
+    pub fn spawn_edge_host(worker_url: String, edge_token: String, device_id: String, handler: Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>) -> EdgeHostHandle {
+        let (online, (stop_tx, mut stop_rx)) = (Arc::new(AtomicBool::new(false)), oneshot::channel::<()>());
+        let online_bg = online.clone();
+        let _ = std::thread::Builder::new().name("hive-edge-tunnel".into()).spawn(move || {
+            let Ok((tls, host, port, base_path)) = super::parse_edge_url(&worker_url) else { return };
+            let tls_cfg = if tls { edge_tls_config().ok() } else { None };
+            if tls && tls_cfg.is_none() { return; }
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else { return };
+            rt.block_on(async move {
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    let connected_at = Instant::now();
+                    let res = async {
+                        let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host.as_str(), port))).await.map_err(|_| "connect timeout".to_string())?.map_err(|e| e.to_string())?;
+                        let _ = tcp.set_nodelay(true);
+                        if let Some(cfg) = tls_cfg.as_ref() {
+                            let sni = ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
+                            let stream = tokio::time::timeout(Duration::from_secs(15), TlsConnector::from(cfg.clone()).connect(sni, tcp)).await.map_err(|_| "TLS timeout".to_string())?.map_err(|e| e.to_string())?;
+                            run_edge_ws(stream, &host, port, true, &base_path, &edge_token, &device_id, handler.clone(), online_bg.clone(), &mut stop_rx).await
+                        } else {
+                            run_edge_ws(tcp, &host, port, false, &base_path, &edge_token, &device_id, handler.clone(), online_bg.clone(), &mut stop_rx).await
                         }
-                    };
-                    let listener = match TcpListener::from_std(std_listener) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
-                            ep.close().await;
-                            return;
-                        }
-                    };
-                    let _ = ready_tx.send(Ok(()));
-                    let pstate = Arc::new(StdMutex::new(ProxyState::default()));
-                    let remote_id_str = remote.id.to_string();
-                    loop {
-                        tokio::select! {
-                            _ = &mut stop_rx => break,
-                            accepted = listener.accept() => {
-                                let Ok((mut local, peer)) = accepted else { break };
-                                let _ = local.set_nodelay(true);
-                                let (ep, pstate, tls_cfg) = (ep.clone(), pstate.clone(), tls_cfg.clone());
-                                let (mut target, mut tls_addrs) = (remote.clone(), extra_tls.clone());
-                                if let Some(ref hf) = hints_file {
-                                    let (udp_h, tls_h) = load_hints(hf, &remote_id_str);
-                                    for sa in udp_h { target = target.with_ip_addr(sa); }
-                                    for sa in tls_h { if !tls_addrs.contains(&sa) { tls_addrs.push(sa); } }
-                                }
-                                tokio::spawn(async move {
-                                    let prefix = if peer.ip().is_loopback() { inspect_pair_prefix(&mut local).await } else { Vec::new() };
-                                    let has_tls = !tls_addrs.is_empty() && tls_cfg.is_some();
-                                    let tls_cooled = pstate.lock().unwrap().tls_cooldown_until.is_some_and(|t| Instant::now() < t);
-                                    // Always prefer direct Ed25519-pinned TLS-443 first when direct IP hints exist so clients never get trapped on a slow public Iroh relay.
-                                    if has_tls && !tls_cooled {
-                                        match connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
-                                            Ok(tls) => {
-                                                { let mut g = pstate.lock().unwrap(); g.prefer_tls = true; g.tls_cooldown_until = None; }
-                                                pump_duplex(local, &prefix, tls).await;
-                                                return;
-                                            }
-                                            Err(_) => {
-                                                let mut g = pstate.lock().unwrap();
-                                                g.prefer_tls = false;
-                                                g.tls_cooldown_until = Some(Instant::now() + Duration::from_secs(30));
-                                            }
-                                        }
-                                    }
-                                    let timeout = has_tls.then(|| Duration::from_secs(3));
-                                    match open_iroh_stream(&ep, &target, &pstate, timeout).await {
-                                        Ok((send, recv)) => pump(local, &prefix, send, recv).await,
-                                        Err(iroh_err) => {
-                                            if has_tls {
-                                                match connect_direct_tls(tls_cfg.as_ref().unwrap(), &tls_addrs, &pstate).await {
-                                                    Ok(tls) => {
-                                                        { let mut g = pstate.lock().unwrap(); g.prefer_tls = true; g.tls_cooldown_until = None; }
-                                                        pump_duplex(local, &prefix, tls).await;
-                                                        return;
-                                                    }
-                                                    Err(tls_err) => { eprintln!("hive-p2p: {iroh_err}; {tls_err}"); return; }
-                                                }
-                                            }
-                                            eprintln!("hive-p2p: {iroh_err}");
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    ep.close().await;
-                });
-            })
-            .map_err(|e| e.to_string())?;
-        ready_rx
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "Timed out starting Hive P2P proxy.".to_string())??;
-        Ok(ProxyHandle { port, stop: Some(stop_tx) })
+                    }.await;
+                    online_bg.store(false, Ordering::Relaxed);
+                    if matches!(res, Ok(true)) { break; }
+                    if connected_at.elapsed() >= Duration::from_secs(5) { backoff = Duration::from_secs(1); }
+                    tokio::select! { _ = &mut stop_rx => break, _ = tokio::time::sleep(backoff) => {} }
+                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                }
+            });
+        });
+        EdgeHostHandle { online, stop: Some(stop_tx) }
     }
 }
 
 #[cfg(feature = "p2p")]
-pub use runtime::{
-    load_or_create_key, start_proxy, start_proxy_addr, start_proxy_with_hints, start_server, start_server_with_tls,
-    ProxyHandle, ServerHandle,
-};
+pub use runtime::{spawn_edge_host, EdgeHostHandle};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn parses_pairing_tickets_and_peer_addresses() {
-        let id = "a".repeat(64);
-        assert_eq!(
-            parse_ticket(&format!("hive://{id}#secret123")),
-            Some(Ticket { endpoint_id: id.clone(), code: Some("secret123".into()), direct: vec![] })
-        );
-        assert_eq!(
-            parse_ticket(&format!("hive://{id}?d=203.0.113.10:443#secret123")),
-            Some(Ticket {
-                endpoint_id: id.clone(),
-                code: Some("secret123".into()),
-                direct: vec!["203.0.113.10:443".into()],
-            })
-        );
-        assert_eq!(
-            parse_ticket(&format!("hive://{id}?code=abc&d=1.2.3.4:443")),
-            Some(Ticket {
-                endpoint_id: id.clone(),
-                code: Some("abc".into()),
-                direct: vec!["1.2.3.4:443".into()],
-            })
-        );
-        assert_eq!(
-            parse_ticket(&format!("iroh://{}", id.to_uppercase())),
-            Some(Ticket { endpoint_id: id.clone(), code: None, direct: vec![] })
-        );
-        assert_eq!(parse_ticket(&id), Some(Ticket { endpoint_id: id, code: None, direct: vec![] }));
-        assert_eq!(parse_ticket("http://127.0.0.1:8790"), None);
-        assert_eq!(parse_ticket("hive://short#code"), None);
+    fn edge_url_and_rfc6455_accept_key() {
+        assert_eq!(parse_edge_url("https://hive-edge.example.workers.dev/").unwrap(), (true, "hive-edge.example.workers.dev".into(), 443, "".into()));
+        assert_eq!(parse_edge_url("http://127.0.0.1:8787/sub/").unwrap(), (false, "127.0.0.1".into(), 8787, "/sub".into()));
+        assert!(parse_edge_url("ftp://bad.invalid").is_err());
+        assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
-
-    #[test]
-    fn hints_are_saved_privately_and_reloaded_when_updated() {
-        let dir = std::env::temp_dir().join(format!("hive-p2p-hints-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("p2p-hints.json");
-        let id = "b".repeat(64);
-        save_hints(&path, &id, &["1.2.3.4:443".into()], &["1.2.3.4:8443".into()]);
-        assert_eq!(load_hints(&path, &id), (vec!["1.2.3.4:443".parse().unwrap()], vec!["1.2.3.4:8443".parse().unwrap()]));
-        save_hints(&path, &id, &["5.6.7.8:443".into()], &[]);
-        let (udp, tls) = load_hints(&path, &id);
-        assert!(udp.contains(&"5.6.7.8:443".parse().unwrap()) && tls.contains(&"1.2.3.4:8443".parse().unwrap()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn injects_extension_pair_auth_only_for_extension_origins() {
-        for origin in ["safari-web-extension://A1-B2", "chrome-extension://abcdef", "moz-extension://12-34"] {
-            let req = format!("POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:8791\r\nOrigin: {origin}\r\n\r\n{{\"kind\":\"browser\"}}");
-            assert!(String::from_utf8(inject_extension_pair_auth(req.as_bytes(), "desk-tok").unwrap()).unwrap().ends_with(&format!("Origin: {origin}\r\nAuthorization: Bearer desk-tok\r\n\r\n{{\"kind\":\"browser\"}}")));
-        }
-        assert!(String::from_utf8(inject_extension_pair_auth(b"POST /api/pair?x=1 HTTP/1.1\r\norigin: safari-web-extension://abc\r\n\r\n{}", "t").unwrap()).unwrap().contains("Authorization: Bearer t\r\n\r\n{}"));
-        for bad in ["POST /api/pair HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: http://127.0.0.1:8791\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:8791\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: https://evil.example\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\nAuthorization: Bearer old\r\n\r\n{}", "GET /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n", "POST /api/pair/sub HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/requests HTTP/1.1\r\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nX-A: 1\nOrigin: chrome-extension://x\r\n\r\n{}", "POST /api/pair HTTP/1.1\r\nOrigin: chrome-extension://x\r\n"] {
-            assert_eq!(inject_extension_pair_auth(bad.as_bytes(), "desk-tok"), None, "rejected: {bad:?}");
-        }
-        assert_eq!((inject_extension_pair_auth(b"POST /api/pair HTTP/1.1\r\nOrigin: safari-web-extension://a\r\n\r\n{}", ""), inject_extension_pair_auth(b"POST /api/pair HTTP/1.1\r\nOrigin: safari-web-extension://a\r\n\r\n{}", "a\r\nb")), (None, None));
-    }
-
     #[cfg(feature = "p2p")]
-    fn start_test_bridge(
-        tag: &str,
-        secret: &str,
-        payload: &'static [u8],
-        reply_prefix: &'static str,
-    ) -> (PathBuf, SocketAddr, std::thread::JoinHandle<()>) {
+    #[test]
+    fn edge_host_ws_roundtrip_and_chunked_bodies() {
+        use serde_json::{json, Value};
         use std::io::{BufRead, BufReader, Read, Write};
-        let tmp = std::env::temp_dir().join(format!("hive-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let bridge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let bridge_addr = bridge.local_addr().unwrap();
-        let expected_secret = secret.to_string();
-        let srv_thread = std::thread::spawn(move || {
-            let (mut stream, _) = bridge.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            let mut body = vec![0u8; payload.len()];
-            reader.read_exact(&mut body).unwrap();
-            assert!(header.starts_with(&format!("IROH {expected_secret} ")), "bad header: {header}");
-            let peer_id = header.split_whitespace().nth(2).unwrap().to_string();
-            assert_eq!(peer_id.len(), 64);
-            assert_eq!(body.as_slice(), payload);
-            stream.write_all(format!("{reply_prefix}:{peer_id}").as_bytes()).unwrap();
-            stream.flush().unwrap();
+        fn srv_send(s: &mut std::net::TcpStream, txt: &str) {
+            let (b, mut f) = (txt.as_bytes(), vec![0x81u8]);
+            if b.len() < 126 { f.push(b.len() as u8); } else if b.len() <= 65535 { f.push(126); f.extend_from_slice(&(b.len() as u16).to_be_bytes()); } else { f.push(127); f.extend_from_slice(&(b.len() as u64).to_be_bytes()); }
+            f.extend_from_slice(b); s.write_all(&f).unwrap(); s.flush().unwrap();
+        }
+        fn srv_recv(r: &mut impl Read) -> Value {
+            let mut h = [0u8; 2]; r.read_exact(&mut h).unwrap();
+            assert_eq!(h[0] & 0x0f, 0x1); assert_ne!(h[1] & 0x80, 0);
+            let len: usize = match h[1] & 0x7f { 126 => { let mut b = [0u8; 2]; r.read_exact(&mut b).unwrap(); u16::from_be_bytes(b) as usize } 127 => { let mut b = [0u8; 8]; r.read_exact(&mut b).unwrap(); u64::from_be_bytes(b) as usize } n => n as usize };
+            let mut mask = [0u8; 4]; r.read_exact(&mut mask).unwrap(); let mut data = vec![0u8; len]; r.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() { *b ^= mask[i & 3]; }
+            serde_json::from_slice(&data).unwrap()
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap(); let mut rd = BufReader::new(stream.try_clone().unwrap());
+            let (mut req_line, mut ws_key, mut auth) = (String::new(), String::new(), String::new());
+            rd.read_line(&mut req_line).unwrap();
+            assert!(req_line.starts_with("GET /ws/host?") && req_line.contains("device=vm-test") && req_line.contains("deviceId=vm-test"));
+            loop { let mut l = String::new(); rd.read_line(&mut l).unwrap(); if l.trim().is_empty() { break; } if let Some((k, v)) = l.split_once(':') { if k.trim().eq_ignore_ascii_case("sec-websocket-key") { ws_key = v.trim().into(); } if k.trim().eq_ignore_ascii_case("authorization") { auth = v.trim().into(); } } }
+            assert_eq!(auth, "Bearer test-edge-secret");
+            stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws_accept_key(&ws_key)).as_bytes()).unwrap(); stream.flush().unwrap();
+            srv_send(&mut stream, &json!({ "type": "http_req", "id": "r1", "method": "GET", "path": "/api/ping", "headers": { "x-test": "42" }, "body_b64": "" }).to_string());
+            let r1 = srv_recv(&mut rd); assert_eq!((r1["type"].as_str(), r1["id"].as_str(), r1["status"].as_u64()), (Some("http_res"), Some("r1"), Some(200)));
+            assert_eq!(crate::b64::decode(r1["body_b64"].as_str().unwrap()).unwrap(), b"pong:42");
+            srv_send(&mut stream, &json!({ "type": "http_req_start", "id": "r2", "method": "POST", "path": "/api/big", "headers": {} }).to_string());
+            srv_send(&mut stream, &json!({ "type": "http_req_chunk", "id": "r2", "data_b64": crate::b64::encode(b"big-") }).to_string());
+            srv_send(&mut stream, &json!({ "type": "http_req_chunk", "id": "r2", "data_b64": crate::b64::encode(b"upload") }).to_string());
+            srv_send(&mut stream, &json!({ "type": "http_req_end", "id": "r2" }).to_string());
+            let start = srv_recv(&mut rd); assert_eq!((start["type"].as_str(), start["id"].as_str(), start["status"].as_u64()), (Some("http_res_start"), Some("r2"), Some(201)));
+            let mut got = Vec::new();
+            loop { let f = srv_recv(&mut rd); match f["type"].as_str().unwrap_or("") { "http_res_chunk" => got.extend_from_slice(&crate::b64::decode(f["data_b64"].as_str().unwrap()).unwrap()), "http_res_end" => break, other => panic!("unexpected frame {other}") } }
+            assert_eq!(got.len(), 500_000); assert!(got.starts_with(b"big-upload"));
         });
-        (tmp, bridge_addr, srv_thread)
-    }
-
-    #[cfg(feature = "p2p")]
-    #[test]
-    fn bridges_tcp_streams_over_iroh_quic_with_authenticated_peer_header() {
-        use std::io::{Read, Write};
-        let (tmp, bridge_addr, srv_thread) = start_test_bridge("p2p-test", "bridge-test-secret", b"hello", "pong");
-        let srv = start_server(tmp.join("server.key"), bridge_addr, "bridge-test-secret".into()).unwrap();
-        let proxy = start_proxy_addr(Some(tmp.join("client.key")), srv.addr.clone(), "127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
-        client.write_all(b"hello").unwrap();
-        client.flush().unwrap();
-        let _ = client.shutdown(std::net::Shutdown::Write);
-        let mut resp = String::new();
-        client.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("pong:") && resp.len() == 5 + 64, "unexpected resp: {resp}");
-        srv_thread.join().unwrap();
-        drop((proxy, srv));
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[cfg(feature = "p2p")]
-    #[test]
-    fn direct_tls_fallback_bridges_with_ed25519_pinning_without_iroh_relay() {
-        use std::io::{Read, Write};
-        let (tmp, bridge_addr, srv_thread) = start_test_bridge("tls-fallback", "tls-fallback-secret", b"ping", "tls");
-        let srv = start_server_with_tls(tmp.join("server.key"), bridge_addr, "tls-fallback-secret".into(), Some("127.0.0.1:0")).unwrap();
-        let tls_port = srv.tls_port.expect("direct TLS listener must bind");
-        // Dial with ONLY the EndpointId + direct TLS socket: verifies Ed25519-pinned direct TLS-443 fallback without relay.
-        let tls_addr: SocketAddr = format!("127.0.0.1:{tls_port}").parse().unwrap();
-        let proxy = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(srv.addr.id), None, vec![tls_addr], "127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
-        client.write_all(b"ping").unwrap();
-        client.flush().unwrap();
-        let _ = client.shutdown(std::net::Shutdown::Write);
-        let mut resp = String::new();
-        client.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("tls:") && resp.len() == 4 + 64, "unexpected tls fallback resp: {resp}");
-        srv_thread.join().unwrap();
-
-        // Concurrent Happy Eyeballs regression: 4 parallel clients over sticky direct TLS never serialize behind dead Iroh dials.
-        let bridge2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let b2_addr = bridge2.local_addr().unwrap();
-        let b2_t = std::thread::spawn(move || {
-            for _ in 0..4 {
-                if let Ok((mut s, _)) = bridge2.accept() {
-                    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
-                    let mut h = String::new(); let _ = std::io::BufRead::read_line(&mut r, &mut h);
-                    let mut b = [0u8; 2]; let _ = r.read_exact(&mut b);
-                    let _ = s.write_all(b"ok");
-                }
-            }
-        });
-        let srv2 = start_server_with_tls(tmp.join("server2.key"), b2_addr, "sec2".into(), Some("127.0.0.1:0")).unwrap();
-        let tls2: SocketAddr = format!("127.0.0.1:{}", srv2.tls_port.unwrap()).parse().unwrap();
-        let proxy2 = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(srv2.addr.id), None, vec![tls2], "127.0.0.1:0").unwrap();
-        let t0 = std::time::Instant::now();
-        let hs: Vec<_> = (0..4).map(|_| {
-            let p = proxy2.port;
-            std::thread::spawn(move || {
-                let mut c = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
-                c.write_all(b"hi").unwrap(); let _ = c.shutdown(std::net::Shutdown::Write);
-                let mut out = String::new(); c.read_to_string(&mut out).unwrap();
-                assert_eq!(out, "ok");
-            })
-        }).collect();
-        for h in hs { h.join().unwrap(); }
-        assert!(t0.elapsed() < std::time::Duration::from_secs(4), "concurrent Happy Eyeballs took too long: {:?}", t0.elapsed());
-        b2_t.join().unwrap(); drop((proxy2, srv2));
-
-        // Wrong pinned EndpointId MUST be rejected by Ed25519 TLS pinning!
-        let wrong_id = load_or_create_key(&tmp.join("wrong.key")).unwrap().public();
-        let bad_proxy = start_proxy_with_hints(Some(tmp.join("client.key")), iroh::EndpointAddr::new(wrong_id), None, vec![tls_addr], "127.0.0.1:0").unwrap();
-        let mut bad_client = std::net::TcpStream::connect(("127.0.0.1", bad_proxy.port)).unwrap();
-        bad_client.write_all(b"ping").unwrap();
-        let _ = bad_client.shutdown(std::net::Shutdown::Write);
-        let mut bad_resp = String::new();
-        let _ = bad_client.read_to_string(&mut bad_resp);
-        assert!(bad_resp.is_empty(), "wrong EndpointId must be rejected, got: {bad_resp}");
-
-        drop((bad_proxy, proxy, srv));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let handler = std::sync::Arc::new(|req: EdgeHttpReq| if req.path == "/api/ping" { EdgeHttpRes { status: 200, headers: HashMap::from([("content-type".into(), "text/plain".into())]), body: format!("pong:{}", req.headers.get("x-test").cloned().unwrap_or_default()).into_bytes() } } else { let mut body = req.body; body.resize(500_000, b'Z'); EdgeHttpRes { status: 201, headers: HashMap::from([("content-type".into(), "application/octet-stream".into())]), body } });
+        let handle = spawn_edge_host(format!("http://127.0.0.1:{port}"), "test-edge-secret".into(), "vm-test".into(), handler);
+        let t0 = std::time::Instant::now(); while !handle.is_online() && t0.elapsed() < std::time::Duration::from_secs(5) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(handle.is_online()); srv.join().unwrap(); drop(handle);
     }
 }
