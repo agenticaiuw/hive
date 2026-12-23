@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hive Tasks &amp; Workspace</title>
+<style>
+html,body,iframe{margin:0;width:100%;height:100%;border:0;display:block;background:#141210;color:#f4efe4;font:14px system-ui}
+</style>
+<iframe sandbox="allow-scripts" title="Hive Tasks and Workspace"></iframe>
+<script>
+// Host the same MCP app in a browser pane. The page inside the sandbox cannot
+// access the daemon directly or select a different conversation.
+const frame = document.querySelector('iframe');
+const thread = location.hash.slice(1);
+if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread)) {
+  document.body.textContent = 'Open this panel from a Codex session.';
+} else {
+  let tasks = new Map();
+  async function handle({id,method,params}) {
+    if (method === 'ui/initialize') return {
+      protocolVersion:params.protocolVersion, hostInfo:{name:'Hive',version:'1'},
+      hostContext:{sessionId:thread},hostCapabilities:{serverTools:{}}
+    };
+    if (method !== 'tools/call' || !['tasks_panel_action','task_status'].includes(params.name)) throw Error('Unsupported panel request');
+    const {action,task,title,payload} = params.name === 'task_status' ? {action:'list'} : params.arguments;
+    if (action === 'ui_html') return {structuredContent:{html:await (await fetch('/panel/app')).text()}};
+    if (!['list','add','view','view_state','view_action','resume','done','clarify','open_app'].includes(action)) throw Error('Unknown action');
+    if (!['list','add'].includes(action) && !tasks.has(task)) throw Error('Task outside this conversation');
+    if (!['list','view','view_state'].includes(action)) {
+      const label = {add:'Add',done:'Complete',resume:'Resume',clarify:'Reply to',view_action:'Apply the change to',open_app:'Open in Hive'}[action];
+      if (!confirm(label + ' “' + (tasks.get(task)?.title || title) + '”?')) throw Error('Cancelled');
+    }
+    const args = {action,task,title,payload,session:'codex:'+thread,project:tasks.values().next().value?.project};
+    const resp = await fetch('/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      jsonrpc:'2.0',id,method,params:{name:'tasks_panel_action',arguments:args}
+    })});
+    if (!resp.ok) throw Error('Cannot connect to Hive');
+    const {result,error} = await resp.json();
+    if (error || result?.isError) throw Error(error?.message || result?.content?.[0]?.text || 'Hive request failed');
+    const data = result.structuredContent;
+    if (data.session !== thread) throw Error('Conversation changed');
+    if (data.refreshError) return result;
+    data.tasks = data.tasks.filter(t => t.agent_name === 'codex:'+thread);
+    tasks = new Map(data.tasks.map(t=>[t.id,t]));
+    return result;
+  }
+  addEventListener('message',async e=>{
+    if (e.source !== frame.contentWindow || e.origin !== 'null' || e.data?.jsonrpc !== '2.0' || !Number.isInteger(e.data.id)) return;
+    const reply = {jsonrpc:'2.0',id:e.data.id};
+    try { reply.result = await handle(e.data); }
+    catch (error) { reply.error = {code:-32000,message:error.message}; }
+    frame.contentWindow.postMessage(reply,'*');
+  });
+  frame.src = '/panel/app';
+}
+</script>
+</html>

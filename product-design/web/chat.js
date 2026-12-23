@@ -3,21 +3,51 @@ export const MAX_ATTACHMENT = 25 * 1024 * 1024;
 export function stripTrailingEndTurn(raw) {
   const s = String(raw || '').trim();
   if (!s.endsWith('}')) return s;
-  for (let i = s.lastIndexOf('{'); i >= 0; i = s.lastIndexOf('{', i - 1)) {
+  for (let i = s.lastIndexOf('{'); i >= 0; i = i ? s.lastIndexOf('{', i - 1) : -1) {
     const tail = s.slice(i);
     if (!tail.includes('"done"')) continue;
     try { const v = JSON.parse(tail); if (v && typeof v.done === 'boolean') return s.slice(0, i).trim(); } catch {}
   }
   return s;
 }
-export function reviewedDoneStore() {
-  const map = {};
-  return {
-    seed() {},
-    isReviewed: t => !t || t.status !== 'done' || Math.max(t.reviewed_at || 0, map[t.id] || 0) >= (t.updated || 0),
-    mark(t) { if (!t) return; map[t.id] = Math.max(map[t.id] || 0, t.reviewed_at || 0, t.updated || 1); },
-  };
+// Route the selected Hive task's replies without changing the source transcript
+// or its pagination cursors. External sessions keep their original transcript.
+export function sessionContent(task, rows) {
+  const replies = [], logs = [];
+  const managed = task?.id > 0 && task.agent_role !== 'external' && task.mode !== 'external';
+  if (!managed) return { replies, logs: rows };
+  const seen = new Set();
+  for (const row of rows) {
+    if (row.task_id && row.task_id !== task.id) { logs.push(row); continue; }
+    if (row.who === 'agent') {
+      const text = stripTrailingEndTurn(row.text).replace(/<!--[\s\S]*?-->/g, '').trim();
+      if (text && text !== replies.at(-1)?.text) replies.push({ ...row, text });
+      if (text) { seen.add(text); logs.push({ ...row, text }); }
+    } else if (row.who === 'model input') {
+      continue;
+    } else if (row.who !== 'done' || !seen.has(String(row.text || '').trim())) {
+      logs.push(row);
+    }
+  }
+  if (task.status === 'needs' && !isNeedsError(task)) {
+    const question = logs.findLastIndex(r => r.who === 'needs you' && (!r.task_id || r.task_id === task.id));
+    if (question >= 0) logs.splice(question, 1);
+  }
+  return { replies: replies.reverse(), logs };
 }
+
+export function splitWorkspaceReplies(rows, replies, checkedLogId = 0, pinnedIds = null) {
+  if (!replies?.length) return { visible: [], earlier: [] };
+  let lastOwnerId = 0;
+  for (let i = (rows?.length || 0) - 1; i >= 0; i--) if (String(rows[i]?.who || '').startsWith('owner')) { lastOwnerId = Number(rows[i].id) || 0; break; }
+  const visIds = new Set(pinnedIds ? [...pinnedIds].map(Number).filter(n => n > 0) : []);
+  for (const r of replies) { const id = Number(r.id) || 0; if ((checkedLogId > 0 && id > checkedLogId) || (lastOwnerId > 0 && id > lastOwnerId)) visIds.add(id); }
+  if (!visIds.size) visIds.add(Number(replies[0].id));
+  return { visible: replies.filter(r => visIds.has(Number(r.id))).sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)), earlier: replies.filter(r => !visIds.has(Number(r.id))) };
+}
+export const isPanelTaskUnread = t => !!t && (t.status === 'done' || t.status === 'needs') && !(Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated));
+export const sortPanelTasks = tasks => [...(tasks || [])].sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0) || (Number(b.id) || 0) - (Number(a.id) || 0));
+export const isReviewed = t => !t || t.status !== 'done' || (t.reviewed_at > 0 && t.reviewed_at >= t.updated);
 export function sendsOnEnter(e) { return e.key === 'Enter' && !e.shiftKey && !e.isComposing; }
 export function voiceWav(blocks, rate) {
   if (!blocks.length) throw new Error('No audio captured. Try recording again.');
@@ -38,25 +68,42 @@ export function voiceWav(blocks, rate) {
   for (let i = 0; i < wav.length; i += 12288) data += btoa(String.fromCharCode(...wav.subarray(i, i + 12288)));
   return data;
 }
-export function attachments({ root, picker, list, upload, changed = () => {}, error }) {
+export function attachments({ root, picker, list, upload, changed = () => {}, error, onPreview }) {
+  const buckets = new Map();
+  let curKey = 'default';
   let items = [];
+  buckets.set(curKey, items);
   const render = () => {
+    let imgIdx = 0;
     list.replaceChildren(...items.map(item => {
-      const row = document.createElement('span'); row.className = 'attachment';
-      if (item.preview) { const img = document.createElement('img'); img.src = item.preview; img.alt = ''; row.append(img); }
-      row.append(document.createTextNode(item.file.name));
-      const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.ariaLabel = `Remove ${item.file.name}`;
-      remove.onclick = () => { items = items.filter(x => x !== item); if (item.preview) URL.revokeObjectURL(item.preview); render(); };
+      const isImg = Boolean(item.preview);
+      const row = document.createElement('span'); row.className = isImg ? 'attachment attachment-img' : 'attachment';
+      if (isImg) {
+        imgIdx += 1;
+        const label = `Image ${imgIdx}`;
+        const open = document.createElement('button');
+        open.type = 'button'; open.className = 'att-open'; open.textContent = label;
+        open.title = `${label} — ${item.file.name || 'Photo'} (Click to view)`;
+        if (onPreview) open.onclick = () => onPreview(item.preview, item.file.name || 'Photo');
+        row.append(open);
+      } else {
+        row.append(document.createTextNode(item.file.name));
+      }
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'att-x'; remove.textContent = '×'; remove.ariaLabel = `Remove ${item.file.name}`;
+      remove.onclick = e => { e?.stopPropagation?.(); items = items.filter(x => x !== item); buckets.set(curKey, items); if (item.preview) URL.revokeObjectURL(item.preview); render(); };
       row.append(remove); return row;
     })); changed();
   };
-  const add = files => {
+  const addTo = (key, files) => {
+    const target = buckets.get(key) || [];
     for (const file of files) {
       if (file.size > MAX_ATTACHMENT) { error(`${file.name}: attachments must be 25 MB or smaller`); continue; }
-      items.push({ file, preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null });
+      target.push({ file, preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null });
     }
-    render();
+    buckets.set(key, target);
+    if (key === curKey) { items = target; render(); }
   };
+  const add = files => addTo(curKey, files);
   picker.onchange = () => { add(picker.files); picker.value = ''; };
   root.addEventListener('dragover', e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   root.addEventListener('drop', e => { if (e.dataTransfer?.files.length) { e.preventDefault(); add(e.dataTransfer.files); } });
@@ -67,6 +114,12 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
   });
   return {
     get count() { return items.length; },
+    switchKey(key) {
+      curKey = String(key || 'default');
+      items = buckets.get(curKey) || [];
+      buckets.set(curKey, items);
+      render();
+    },
     snapshot: () => [...items],
     async text(batch) {
       const paths = [];
@@ -79,23 +132,19 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
       }
       return paths.join('\n');
     },
-    clear(batch) { for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview); items = items.filter(x => !batch.includes(x)); render(); },
-    restore(batch) { add(batch.map(x => x.file)); },
+    clear(batch, key = curKey) {
+      const target = buckets.get(key) || [];
+      for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview);
+      const next = target.filter(x => !batch.includes(x));
+      buckets.set(key, next);
+      if (key === curKey) { items = next; render(); }
+    },
+    restore(batch, key = curKey) { addTo(key, batch.map(x => x.file)); },
   };
 }
 
-export const LEARN_EXCLUSIONS = [
-  { id: 'photos', title: 'Photos' },
-  { id: 'finances', title: 'Finances' },
-  { id: 'messages', title: 'Private messages' },
-  { id: 'public_web', title: 'Public web' },
-];
-export function factDomain(section, _key, category = '') {
-  if (section === 'contacts') return 'contacts';
-  if (section === 'playbooks') return 'playbooks';
-  const cat = String(category || '').trim().toLowerCase();
-  return cat || 'general';
-}
+export const LEARN_EXCLUSIONS = [{ id: 'photos', title: 'Photos' }, { id: 'finances', title: 'Finances' }, { id: 'messages', title: 'Private messages' }, { id: 'public_web', title: 'Public web' }];
+export const factDomain = (section, _key, category = '') => section === 'contacts' || section === 'playbooks' ? section : (String(category || '').trim().toLowerCase() || 'general');
 
 export function personalAuditCardHtml(open, excluded, focus, esc, ai = {}) {
   if (!open) return '';
@@ -109,11 +158,11 @@ export function personalAuditCardHtml(open, excluded, focus, esc, ai = {}) {
   const effList = ai.efforts?.[curP]?.[curM] || ai.efforts?.[curP]?.['*'] || ['low', 'medium', 'high'];
   const curE = effList.includes(ai.effort) ? ai.effort : (effList.at(-1) || 'high');
   const effOpts = effList
-    .map(e => `<option value="${esc(e)}"${e === curE ? ' selected' : ''}>${esc(e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1))}</option>`).join('');
+    .map(e => `<button type="button" class="rules-pill${e === curE ? ' on' : ''}" onclick="setLearnAi('effort','${esc(e)}')">${esc(e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1))}</button>`).join('');
   const aiPick = pList.length
-    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0"><select aria-label="AI provider" onchange="setLearnAi('provider',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${pList.map(p => `<option value="${esc(p.id)}"${p.id === curP ? ' selected' : ''}>${esc(p.label || p.id)}</option>`).join('')}</select>`
-      + (models.length ? `<select aria-label="Model" onchange="setLearnAi('model',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${models.map(m => `<option value="${esc(m)}"${m === curM ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>` : '')
-      + `<select aria-label="Effort" onchange="setLearnAi('effort',this.value)" style="padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${effOpts}</select></div>`
+    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0">${pList.map(p => `<button type="button" class="rules-pill${p.id === curP ? ' on' : ''}" onclick="setLearnAi('provider','${esc(p.id)}')">${esc(p.label || p.id)}</button>`).join('')}`
+      + (models.length ? models.slice(0, 4).map(m => `<button type="button" class="rules-pill${m === curM ? ' on' : ''}" onclick="setLearnAi('model','${esc(m)}')">${esc(m)}</button>`).join('') : '')
+      + `${effOpts}</div>`
     : '';
   const syncOn = ai.continuous !== false;
   return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">Start indexing</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
@@ -132,7 +181,7 @@ export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
     const filter = creds.length ? `<div class="row"><input id="cred-find" value="${esc(query || '')}" placeholder="Filter ${creds.length} saved logins…" oninput="setCredQuery(this.value)" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${matched.length > 80 ? `<small style="color:var(--faint)">Showing 80 of ${matched.length}</small>` : ''}</div>` : '';
     const list = matched.slice(0, 80).map(c => c.kind === 'card'
       ? `<div class="row"><b>${esc(c.label)}</b><span>${esc(c.brand)} •••• ${esc(c.last4)}</span></div>`
-      : `<div class="row"><b>${esc(c.site)}</b><span>${esc(c.username || '(no username)')}</span><button type="button" class="x end" onclick="delCred(this,${JSON.stringify(c.site).replace(/"/g, '&quot;')},${JSON.stringify(c.username || '').replace(/"/g, '&quot;')})" aria-label="Remove">✕</button></div>`).join('')
+      : `<div class="row"><b>${esc(c.site)}</b><span>${esc(c.username || '(no username)')}</span><details class="ov-menu end"><summary aria-label="Login actions">•••</summary><div class="ov-pop"><button type="button" class="danger" onclick="delCred(this,${JSON.stringify(c.site).replace(/"/g, '&quot;')},${JSON.stringify(c.username || '').replace(/"/g, '&quot;')})">Remove login</button></div></details></div>`).join('')
       || (!showAdd ? '<div class="row"><span style="color:var(--faint)">No matching saved logins.</span></div>' : '');
     body = filter + list;
   }
@@ -140,38 +189,115 @@ export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
 }
 
 function originFoot(o, esc) {
-  const lbl = [o?.session_title, o?.source].filter((v, i, a) => v && a.indexOf(v) === i).join(' · ');
+  const lbl = [o?.session_title, o?.source].filter((v, i, a) => v && a.indexOf(v) === i).join(' — ');
   return lbl ? `<div style="margin-top:4px;font-size:11.5px;color:var(--faint)">From: ${esc(lbl)}</div>` : '';
 }
 
 function originDrawerHtml(o, esc) {
-  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;color:var(--faint)">Origin recorded locally in Hive Memory.</div>';
+  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;color:var(--faint)">Origin recorded locally in Hive Knowledge Base.</div>';
   const bits = [o.source && `Source: ${esc(o.source)}`, o.session_title && `Session: ${esc(o.session_title)}`, o.context && `Context: ${esc(o.context)}`].filter(Boolean).map(b => `<div>${b}</div>`).join('');
   const jump = o.task_id > 0 ? `<div style="margin-top:6px"><button type="button" class="btn" onclick="event.stopPropagation();openChat(${o.task_id})">Open source session ›</button></div>` : '';
   return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits}${jump}</div>`;
 }
 
-export function isNeedsError(task) {
-  return task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why);
+export const PENDING_STATUSES = ['open', 'queued', 'idle', 'waiting_on'];
+export const STATUS_LABELS = { needs: 'Ready for you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', waiting_on: 'Up next', done: 'Done', dropped: 'Dropped' };
+export function inferredTaskProvider(t) {
+  const norm = v => { const s = String(v || '').trim().toLowerCase(); return s === 'agy' ? 'antigravity' : s === 'claude-agent' ? 'claude' : s; };
+  const explicit = norm(t?.provider); if (explicit) return explicit;
+  const name = String(t?.agent_name || '').trim().toLowerCase();
+  const hit = [['antigravity:', 'antigravity'], ['agy:', 'antigravity'], ['codex:', 'codex'], ['claude:', 'claude'], ['cursor:', 'cursor'], ['gemini:', 'gemini']].find(([p]) => name.startsWith(p));
+  return hit ? hit[1] : norm(t?.agent_kind);
+}
+export const taskDisplayEffort = t => { const e = String(t?.agent_effort || '').trim(); return e && e !== 'default' ? e : ''; };
+export const clarifyKey = t => JSON.stringify([Number(t?.id || 0), t?.clarify?.question || t?.need || '', (t?.clarify?.options || []).map(o => o?.label || '')]);
+export function activeDecisionTask(sessionTask, selectedTask, byId, answeredKeys) {
+  const t = selectedTask || sessionTask;
+  if (!t || t.status !== 'needs' || !t.workspace_decision || isNeedsError(t)) return null;
+  const ctid = Number(t.clarify?.task_id || 0);
+  if (ctid > 0 && ctid !== Number(t.id) && byId?.get(ctid)?.status !== 'needs') return null;
+  return answeredKeys?.get(Number(t.id)) === clarifyKey(t) ? null : t;
+}
+export function createOptimisticReadGuard() {
+  const reads = new Map(), unreads = new Map();
+  return {
+    markRead(item, now = Date.now()) {
+      if (!item?.id) return;
+      const id = Number(item.id), wall = Number(now) || Date.now(), ts = Math.max(Number(item.updated) || 0, wall, 1);
+      item.reviewed_at = ts; item.checked_at = Math.max(Number(item.checked_at) || 0, ts); item.unread_updates = 0;
+      unreads.delete(id); reads.set(id, { ts, at: wall });
+    },
+    markUnread(item, now = Date.now()) { if (!item?.id) return; item.reviewed_at = 0; reads.delete(Number(item.id)); unreads.set(Number(item.id), Number(now) || Date.now()); },
+    clear(id) { reads.delete(Number(id)); unreads.delete(Number(id)); },
+    reconcile(tasks, now = Date.now()) {
+      if (!reads.size && !unreads.size) return;
+      const wall = Number(now) || Date.now(), ids = new Set((tasks || []).map(t => Number(t.id)));
+      for (const [id, rec] of reads) if (!ids.has(id) || wall - rec.at > 30000) reads.delete(id);
+      for (const [id, at] of unreads) if (!ids.has(id) || wall - at > 30000) unreads.delete(id);
+      for (const t of tasks || []) {
+        const id = Number(t.id), rec = reads.get(id);
+        if (rec) {
+          if ((Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated)) || Number(t.updated) > rec.ts) reads.delete(id);
+          else { t.reviewed_at = Math.max(Number(t.reviewed_at) || 0, rec.ts); t.checked_at = Math.max(Number(t.checked_at) || 0, rec.ts); t.unread_updates = 0; }
+        } else if (unreads.has(id)) { if (!Number(t.reviewed_at)) unreads.delete(id); else t.reviewed_at = 0; }
+      }
+    },
+  };
+}
+export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
+  let out = String(html || '').replace('<i class="pill waiting_on">Open</i>', '<i class="pill waiting_on">◷ Up next</i>').replace(/>Keep(?:ing)? unread<\/button>/g, '>Mark read</button>');
+  if (!inspected || inspected.status === 'done') return out;
+  const depIds = [];
+  if (inspected.depends_on_json) { try { for (const x of JSON.parse(inspected.depends_on_json)) { const n = Number(x); if (n > 0 && !depIds.includes(n)) depIds.push(n); } } catch {} }
+  const d0 = Number(inspected.depends_on || 0); if (d0 > 0 && !depIds.includes(d0)) depIds.unshift(d0);
+  const unmet = depIds.map(id => (pTasks || []).find(x => Number(x.id) === id && x.status !== 'done')).filter(Boolean);
+  if (inspected.status === 'waiting_on' || unmet.length) {
+    const label = unmet.length ? `Up next · after ${unmet.map(x => x.title).join(', ')}` : 'Up next';
+    out = out.replace(/(<h2 class="task-ws-title">[\s\S]*?<\/h2>)/, `$1<div class="up-next-note" style="font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px"><span>◷</span><span>${esc(label)}</span></div>`);
+    if (inspected.status === 'waiting_on') out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
+  }
+  return out;
+}
+export const isNeedsError = task => task?.status === 'waiting_on' ? false : (task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why));
+
+export function isProviderError(task) {
+  if (!isNeedsError(task)) return false;
+  const combined = `${task?.why || ''} ${task?.need || ''}`.toLowerCase();
+  return !['completion check', 'missing workspace', 'stale workspace', 'anti-bloat', 'unverified edit', 'unrecovered failure', 'protected path', 'check_cmd failed', 'not a model or quota issue'].some(k => combined.includes(k));
 }
 
-export function clarifyNeedsHtml(task, summary, esc, altProviders = [], inActivity = false) {
+export function decisionHtml(task, selected, esc) {
+  const prompt = task.clarify?.question || task.need || task.why || task.title, nc = 'white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere';
+  const why = task.why && !prompt.toLowerCase().includes(task.why.slice(0,24).toLowerCase()) ? `<div>${esc(task.why)}</div>` : '';
+  const options = (task.clarify?.options || []).map((o,i) =>
+    `<button type="button" data-option="${i}" aria-pressed="${selected === i}" style="width:100%;${nc}"><b style="${nc}">${esc(o.label)}</b>${o.detail ? `<small style="${nc}">${esc(o.detail)}</small>` : ''}${o.recommended ? '<small class="rec">Recommended</small>' : ''}</button>`);
+  return `<strong>${esc(prompt)}</strong>${why}${options.length ? `<div class="decision-options" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">${options.join('')}</div>` : ''}`;
+}
+
+export function clarifyNeedsHtml(task, summary, esc, providers = [], inActivity = false) {
   const isErr = isNeedsError(task);
   if (isErr) {
     const body = `<div>${esc(summary)}</div>`;
-    if (task?.agent_role !== 'external' && Array.isArray(altProviders) && altProviders.length) {
-      const btns = altProviders.map(p => `<button type="button" class="btn${p.default ? ' primary' : ''}" onclick="switchTaskProvider(${task.id},${JSON.stringify(p.id).replace(/"/g, '&quot;')})">Switch to ${esc(p.label || p.id)} &amp; retry</button>`).join('');
+    if (task?.agent_role !== 'external' && Array.isArray(providers) && providers.length) {
+      const current = inferredTaskProvider(task);
+      if (!isProviderError(task)) {
+        return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap"><button type="button" class="btn primary" onclick="switchTaskProvider(${task.id},${JSON.stringify(current || providers[0].id).replace(/"/g, '&quot;')})">Continue</button></div>`;
+      }
+      const choices = [...providers].sort((a, b) => Number(b.id === current) - Number(a.id === current));
+      const btns = choices.map(p => {
+        const label = esc(p.label || p.id);
+        const action = p.id === current ? `Retry with ${label}` : `Switch to ${label} &amp; retry`;
+        return `<button type="button" class="btn${p.id === current ? ' primary' : ''}" onclick="switchTaskProvider(${task.id},${JSON.stringify(p.id).replace(/"/g, '&quot;')})">${action}</button>`;
+      }).join('');
       return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${btns}</div>`;
     }
     return body;
   }
-  const opts = task?.clarify?.options;
-  const brief = String(task?.need || summary || '').trim();
-  const body = `<div style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(brief)}</div>`;
-  const acts = [];
+  const opts = task?.clarify?.options, brief = String(task?.need || summary || '').trim();
+  const body = `<div style="white-space:normal;overflow-wrap:anywhere">${esc(brief)}</div>`, acts = [];
   if (inActivity && task?.has_view) acts.push(`<button type="button" class="btn primary" onclick="setPane('dashboard')">Choose in Workspace ›</button>`);
   if (Array.isArray(opts) && opts.length) {
-    for (const [i, o] of opts.slice(0, 3).entries()) {
+    for (const [i, o] of opts.entries()) {
       acts.push(`<button type="button" class="btn${o.recommended && !inActivity ? ' primary' : ''}" onclick="answerClarify(${task.id},${i})" title="${esc(o.detail || o.label)}">${esc(o.label)}</button>`);
     }
   }
@@ -200,7 +326,7 @@ export function usageHistoryHtml(events, loading, now, ago, esc) {
     const kind = (ev.kind === 'influenced' || ev.kind === 'influence') ? 'ack' : (ev.kind || 'shown');
     const cls = kind === 'ack' || kind === 'check' ? ' good' : kind === 'fail' ? ' fail' : '';
     const title = ev.session_title || (ev.task_id > 0 ? `Session #${ev.task_id}` : ev.trigger || 'Context');
-    const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join(' · ');
+    const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join('  ');
     const diff = ev.default_action || ev.changed_to ? `<div style="font-size:11.5px;color:var(--honey);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
     const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
     return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(kind)}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
@@ -212,45 +338,44 @@ export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc)
   if (!rule) return '';
   const exp = Math.max(Number(rule.exposures || 0), Number(rule.hits || 0)), acks = Number(rule.acks || 0);
   const body = usageHistoryHtml(events, loading, now, ago, esc);
-  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><small style="color:var(--faint)">R${rule.id}</small><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} · ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:13.5px;line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
+  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} / ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:13.5px;line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
 }
 
 export function influenceMsgHtml(r, esc) {
   let d = null; try { d = JSON.parse(r.text || ''); } catch {}
   const items = Array.isArray(d?.items) ? d.items : (Array.isArray(d?.influences) ? d.influences : []);
   if (!items.length) return '';
-  const ids = items.map(i => (i.kind === 'memory' ? `M${i.id}` : `R${i.id}`)).join(', ');
-  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? `M${i.id}` : `R${i.id}`}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--honey)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
-  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${esc(ids)} (${items.length})</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
+  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? 'Knowledge Base' : 'Rule'}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--honey)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
+  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${items.length} ${items.length === 1 ? 'rule/memory' : 'rules & memories'}</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
 }
 
 export function auditPlanHtml(p, esc) {
   if (!p) return '';
   const loc = p.total_loc >= 1000 ? `${(p.total_loc / 1000).toFixed(1)}k` : String(p.total_loc || 0);
   const steps = (p.steps || []).map((st, i) => `<label class="row session" style="cursor:pointer;padding:8px 10px"><input type="checkbox"${st.enabled ? ' checked' : ''} onchange="toggleAuditStep(${i})"><span><strong>${esc(st.title)}</strong><small>${esc(st.detail)}</small></span></label>`).join('');
-  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan · ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="font-size:12px;color:var(--muted);margin-bottom:10px">${p.code_files} files · ${loc} LOC · ${p.git_commits} commits · ${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'}) · ${(p.hotspots || []).length} hotspots · ${p.findings_total || 0} flags</div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan — ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--muted);margin-bottom:10px"><span>${p.code_files} files</span><span>${loc} LOC</span><span>${p.git_commits} commits</span><span>${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'})</span><span>${(p.hotspots || []).length} hotspots</span><span>${p.findings_total || 0} flags</span></div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
 }
 
 export function managerBtnHtml(health) {
   const n = health?.open_decisions?.length || 0;
-  return `<button type="button" class="btn" onclick="toggleManager()">${n ? `Manager · ${n}` : 'Manager'}</button>`;
+  return `<button type="button" class="btn" onclick="toggleManager()">${n ? `Manager (${n})` : 'Manager'}</button>`;
 }
 
 export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
   if (!open) return '';
   const rr = health?.rules || {}, mm = health?.memories || {}, decs = health?.open_decisions || [], arch = health?.archived || {}, res = health?.research_backing || [];
   const archList = [
-    ...(arch.rules || []).slice(0, 12).map(r => ({ kind: 'rule', id: r.id, title: `R${r.id}: ${r.text || ''}` })),
+    ...(arch.rules || []).slice(0, 12).map(r => ({ kind: 'rule', id: r.id, title: r.text || 'Rule' })),
     ...(arch.memories || []).slice(0, 15).map(m => ({ kind: 'memory', id: m.id, title: `${String(m.key || '').replace(/_/g, ' ')}: ${m.value || ''}` })),
     ...(arch.objects || []).slice(0, 10).map(o => ({ kind: 'object', id: o.id, title: `${o.kind || 'item'}: ${o.title || '#' + o.id}` })),
   ];
-  const stats = `${rr.active || 0} rules · ${mm.active || 0} memories · ${(rr.archived || 0) + (mm.archived || 0)} archived`;
+  const stats = `${rr.active || 0} rules, ${mm.active || 0} memories, ${(rr.archived || 0) + (mm.archived || 0)} archived`;
   const decHtml = decs.map(d => {
     const dt = d.data || {};
-    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}${dt.recommendation ? `<div style="font-size:11.5px;color:var(--honey)">Suggested: ${esc(dt.recommendation)}</div>` : ''}<div class="acts"><button type="button" class="btn primary" onclick="resolveDecision(${d.id},'keep_newer')">Keep newer</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_older')">Keep older</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_both')">Keep both</button></div></div>`;
+    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}${dt.recommendation ? `<div style="font-size:11.5px;color:var(--honey)">Suggested: ${esc(dt.recommendation)}</div>` : ''}<div class="acts"><button type="button" class="btn primary" onclick="resolveDecision(${d.id},'keep_newer')">Keep newer</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_older')">Keep older</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'keep_both')">Keep both</button><button type="button" class="btn" onclick="resolveDecision(${d.id},'dismiss')">Dismiss</button></div></div>`;
   }).join('');
   const archHtml = sec === 'archived' && archList.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
-  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(' · '))}</div>` : ''}</div>`).join('')}</div>` : '';
+  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(', '))}</div>` : ''}</div>`).join('')}</div>` : '';
   const toggles = `<div class="acts">${archList.length ? `<button type="button" class="btn" onclick="toggleManagerSec('archived')">${sec === 'archived' ? 'Hide' : 'Archived & Undo'} (${archList.length})</button>` : ''}${res.length ? `<button type="button" class="btn" onclick="toggleManagerSec('research')">${sec === 'research' ? 'Hide' : 'Research backing'} (${res.length})</button>` : ''}</div>`;
   return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
 }
@@ -264,7 +389,7 @@ export function normalizeMemoryFacts(mem) {
     out.push({ id: `f:${x.key}`, section: 'facts', category: x.category || domain, domain, key: x.key.replace(/_/g, ' '), value: x.value || '', origin: x.origin || null, ...tel(x) });
   }
   for (const x of (mem?.contacts || [])) {
-    const val = [x.relation, x.email, x.phone, x.org, x.notes].filter(Boolean).join(' · ');
+    const val = [x.relation, x.email, x.phone, x.org, x.notes].filter(Boolean).join(', ');
     out.push({ id: `c:${x.id || x.name}`, section: 'contacts', category: 'contacts', domain: 'contacts', key: x.name || '', value: val, origin: x.origin || null, ...tel(x) });
   }
   for (const x of (mem?.playbooks || [])) {
@@ -276,11 +401,11 @@ export function normalizeMemoryFacts(mem) {
 export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
   const facts = normalizeMemoryFacts(mem), q = String(query || '').trim().toLowerCase(), isCoach = ['coach', 'planner', 'life_os'].includes(tab);
   const learnCard = personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true });
-  const backBar = `<div class="rules-bar" style="margin-bottom:10px"><button type="button" class="btn" onclick="setDataTab('kb_view')">← Back to Memory</button><span class="end" style="display:flex;gap:6px"><button type="button" class="btn" onclick="toggleLearn()">Index My Life</button></span></div>${learnCard}`;
+  const backBar = `<div class="rules-bar" style="margin-bottom:10px"><button type="button" class="btn" onclick="setDataTab('kb_view')">← Back to Knowledge Base</button><span class="end" style="display:flex;gap:6px"><button type="button" class="btn" onclick="toggleLearn()">Index My Life</button></span></div>${learnCard}`;
   const topBar = tab === 'kb_view' ? learnCard : (isCoach ? '' : backBar);
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
-    const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} · ${f.exposures} shown` : `${f.exposures} shown`;
+    const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} / ${f.exposures} shown` : `${f.exposures} shown`;
     const util = (f.acks > 0 || f.exposures > 0) ? `<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="event.stopPropagation();toggleUsage('memory',${f.memId})" title="Inspect usage">${esc(lbl)} ${uOpen ? '▴' : '▾'}</button>` : '';
     return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${uOpen ? usageHistoryHtml(usageCache?.[uKey], usageLoading, now, ago, esc) : ''}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
   };
@@ -288,15 +413,15 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
     const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;
     if (o.kind === 'transcript') {
       const txt = String(o.data?.text || o.title || '').trim();
-      return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><p>${esc(txt)}</p>${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}<div class="rule-card-top"><small>${ago(now, o.updated)}</small><span class="rule-acts end"><button class="btn" data-copy="${esc(txt)}" onclick="event.stopPropagation();copyText(this,this.dataset.copy)">Copy</button><button class="x" onclick="event.stopPropagation();delObj(this,${o.id})" aria-label="Delete">✕</button></span></div></div>`;
+      return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><p>${esc(txt)}</p>${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}<div class="rule-card-top"><small>${ago(now, o.updated)}</small><details class="ov-menu end" onclick="event.stopPropagation()"><summary aria-label="Transcript actions">•••</summary><div class="ov-pop"><button type="button" data-copy="${esc(txt)}" onclick="copyText(this,this.dataset.copy);this.closest('details').open=false">Copy text</button><button type="button" class="danger" onclick="delObj(this,${o.id})">Delete transcript</button></div></details></div></div>`;
     }
     const sum = o.summary || '';
-    return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<button class="x end" onclick="event.stopPropagation();delObj(this,${o.id})" aria-label="Delete">✕</button></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}${o.has_view ? `<div class="acts"><a class="btn" href="/api/objects/${o.id}/view" target="_blank" rel="noopener" onclick="event.stopPropagation()">Open view</a></div>` : ''}</div>`;
+    return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<details class="ov-menu end" onclick="event.stopPropagation()"><summary aria-label="Item actions">•••</summary><div class="ov-pop">${o.has_view ? `<a class="ov-link" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a>` : ''}<button type="button" class="danger" onclick="delObj(this,${o.id})">Delete item</button></div></details></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}</div>`;
   };
   if (q) {
     const mf = facts.filter(f => `${f.key} ${f.value} ${f.origin?.source || ''} ${f.origin?.session_title || ''}`.toLowerCase().includes(q));
     const mo = objects.filter(o => `${o.title || ''} ${o.summary || ''} ${o.kind || ''} ${o.data?.text || ''} ${o.origin?.source || ''}`.toLowerCase().includes(q));
-    return topBar + (mf.length ? `<div class="label">Memory matches<span class="count">${mf.length}</span></div><div class="card">${mf.map(factRow).join('')}</div>` : '') + (mo.length ? `<div class="label">Captured data matches<span class="count">${mo.length}</span></div><div class="rules-grid">${mo.map(objCard).join('')}</div>` : '') + (!mf.length && !mo.length ? '<div class="empty">No matching entries in Memory.</div>' : '');
+    return topBar + (mf.length ? `<div class="label">Knowledge Base matches<span class="count">${mf.length}</span></div><div class="card">${mf.map(factRow).join('')}</div>` : '') + (mo.length ? `<div class="label">Captured data matches<span class="count">${mo.length}</span></div><div class="rules-grid">${mo.map(objCard).join('')}</div>` : '') + (!mf.length && !mo.length ? '<div class="empty">No matching entries in Knowledge Base.</div>' : '');
   }
   const labelFor = id => id === 'vault' ? 'Saved Logins' : id.replace(/[_-]/g, ' ').replace(/^\w/, c => c.toUpperCase());
   if (tab === 'all') {
@@ -306,7 +431,7 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
       const first = objects.find(o => o.kind === k.kind), prev = first ? String(first.kind === 'transcript' ? (first.data?.text || '') : (first.title || first.summary || '')).trim().slice(0, 90) : '';
       return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind === 'action_default' ? 'Action Defaults' : k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">${esc(prev)}</p>` : ''}</button>`;
     }).join('');
-    return topBar + `<div class="label">Personal Memory</div><div class="rules-grid">${domCards}</div>` + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
+    return topBar + `<div class="label">Personal Knowledge Base</div><div class="rules-grid">${domCards}</div>` + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
   if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
   if (isCoach) return `<iframe id="life-frame" class="dash ready" src="/api/life/view?tab=plan" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
@@ -318,8 +443,295 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
   const rows = facts.filter(f => f.domain === tab || f.section === tab);
   return topBar + `<div class="label">${esc(labelFor(tab))}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
 }
-export function autoAllowsHtml(list, esc) {
+export function autoAllowsHtml(list, esc, policies) {
+  const lbl = t => ({ mac_authenticate: 'Mac admin password', delete_apple: 'Delete Apple Calendar or Reminder' })[String(t || '').trim().toLowerCase()] || String(t || '').replace(/_/g, ' ');
+  if (Array.isArray(policies) && policies.length) {
+    const allowedN = policies.filter(p => p.allowed).length;
+    const sum = allowedN ? `Approval permissions (${allowedN} auto-allowed)` : 'Approval permissions';
+    return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">${esc(sum)}</summary><div class="card" style="margin-top:6px">${policies.map(p => `<div class="row" style="padding:8px 12px;align-items:center;gap:10px"><span style="flex:1;min-width:0"><b>${esc(p.label || lbl(p.action))}</b>${p.detail ? `<small style="display:block;color:var(--faint);font-size:11.5px">${esc(p.detail)}</small>` : ''}</span>${p.configurable ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px;${p.allowed ? 'border-color:var(--honey);color:var(--honey)' : ''}" onclick="setApprovalPolicy(this,${JSON.stringify(p.tool).replace(/"/g, '&quot;')},${JSON.stringify(p.action).replace(/"/g, '&quot;')},${!p.allowed})">${p.allowed ? 'Always allow' : 'Ask each time'}</button>` : `<small style="color:var(--faint);font-size:11.5px;white-space:nowrap">Always asks</small>`}</div>`).join('')}</div></details>`;
+  }
   if (!Array.isArray(list) || !list.length) return '';
-  const lbl = t => ({ mac_authenticate: 'Mac admin password', delete_apple: 'Delete Apple Calendar / Reminder' })[String(t || '').trim().toLowerCase()] || String(t || '').replace(/_/g, ' ');
-  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">Auto-approved permissions · ${list.length}</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">· ${esc(o.scope)}</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
+  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">Auto-approved permissions (${list.length})</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">(${esc(o.scope)})</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
+}
+
+export function stripPreviewHtml(html) {
+  return String(html || '')
+    .replace(/<\s*br\s*\/?\s*>/gi, '\n')
+    .replace(/<\/\s*(?:p|div|li|tr|h[1-6])\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function parseOutboundPreview(a, rawDetail) {
+  const act = String(a?.action || '').trim().toLowerCase(), explicitHtml = String(a?.preview_html || '').trim();
+  const isOut = act === 'outbound_message' || act === 'publish_action' || a?.tool === 'publish_approval' || !!explicitHtml;
+  if (!isOut && !String(rawDetail || '').startsWith('{')) return null;
+  let rec = '', subj = '', body = '', html = explicitHtml;
+  if (String(rawDetail || '').startsWith('{')) {
+    try { const o = JSON.parse(rawDetail); if (o?.format === 'outbound_preview') { rec = String(o.recipients || o.to || '').trim(); subj = String(o.subject || '').trim(); body = String(o.body || o.text || '').trim(); if (!html) html = String(o.html || '').trim(); } } catch {}
+  }
+  if (!rec && !subj && !body && isOut && rawDetail) {
+    const lines = []; let inBody = false;
+    for (const line of String(rawDetail).split(/\r?\n/)) {
+      const t = line.trim(), low = t.toLowerCase();
+      if (!inBody && (low.startsWith('to:') || low.startsWith('recipients:') || low.startsWith('audience:'))) rec = t.slice(t.indexOf(':') + 1).trim();
+      else if (!inBody && low.startsWith('subject:')) subj = t.slice(t.indexOf(':') + 1).trim();
+      else if (!inBody && low.startsWith('body:')) { inBody = true; const r = t.slice(t.indexOf(':') + 1).trim(); if (r) lines.push(r); }
+      else lines.push(line);
+    }
+    const joined = lines.join('\n').trim();
+    if (!html && /<(?:html|body|div|table|p|h[1-6]|section|article)\b/i.test(joined)) html = joined; else if (!html) body = joined;
+  }
+  return (rec || subj || body || html) ? { rec, subj, body, html, plainBody: body || stripPreviewHtml(html) } : null;
+}
+export function approvalPrimaryAction(a, hasEdits) {
+  if (a.tool === 'human_rescue') return { label: 'I finished this', note: 'Pressing tells the agent you completed this step and to continue.' };
+  const act = String(a.action || '').trim().toLowerCase(), isOut = act === 'outbound_message' || act === 'publish_action' || a.tool === 'publish_approval' || Boolean(String(a.preview_html || '').trim());
+  if (isOut) return hasEdits ? { label: 'Send edited', note: 'Sends your edited text to the agent to deliver verbatim.' } : (a.direct_exec ? { label: 'Send now', note: 'Sends/publishes this exact content immediately.' } : { label: 'Approve & send', note: 'Lets the agent send/publish this exact content.' });
+  if (a.direct_exec && !hasEdits) {
+    const map = { restart_hive: ['Restart & Install Now', 'Runs the install script immediately and relaunches Hive (no extra agent turn).'], rename_session: ['Rename now', 'Renames this session immediately (no extra agent turn).'], install_addon: ['Install now', 'Installs this add-on immediately.'], git_push: ['Push now', 'Runs this git push immediately.'] };
+    if (map[act]) return { label: map[act][0], note: map[act][1] };
+    return { label: 'Run now', note: a.direct_exec_silent ? 'Runs this exact script immediately (no extra agent turn).' : 'Runs this exact script immediately, then reports the output to the agent.' };
+  }
+  return { label: hasEdits ? 'Approve edited' : 'Approve', note: 'Tells the agent to proceed with this action.' };
+}
+export const shouldAutoMarkReadOnLeave = (task, keptUnreadSet) => !!(task && isPanelTaskUnread(task)) && !(keptUnreadSet && keptUnreadSet.has(Number(task.id)));
+
+export function renderDiffOutcomeHtml(raw, esc) {
+  const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
+  const files = [];
+  let cur = { path: 'Changes', lines: [] };
+  const push = () => { if (cur.lines.length) files.push(cur); };
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      push();
+      const parts = line.split(' b/');
+      cur = { path: parts.length > 1 ? parts[1] : line.slice(11), lines: [line] };
+      continue;
+    }
+    if (!cur.lines.length && line.startsWith('+++ b/')) cur.path = line.slice(6);
+    else if (!cur.lines.length && line.startsWith('+++ ')) cur.path = line.slice(4);
+    cur.lines.push(line);
+  }
+  push();
+  return files.map(f => {
+    const add = f.lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).length;
+    const del = f.lines.filter(l => l.startsWith('-') && !l.startsWith('---')).length;
+    const rows = f.lines.map(l => {
+      const cls = l.startsWith('+') && !l.startsWith('+++') ? 'diff-add' : (l.startsWith('-') && !l.startsWith('---') ? 'diff-del' : (l.startsWith('@@') ? 'diff-hunk' : 'diff-ctx'));
+      return `<div class="${cls}">${esc(l || ' ')}</div>`;
+    }).join('');
+    return `<details class="diff-card" open><summary><span class="diff-path">${esc(f.path)}</span><span class="diff-stat">${add ? `<b class="add">+${add}</b>` : ''}${del ? `<b class="del">-${del}</b>` : ''}</span></summary><div class="diff-body">${rows}</div></details>`;
+  }).join('');
+}
+
+export function renderRichOutcomeHtml(raw, esc) {
+  const inline = s => {
+    let out = esc(s);
+    out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\[([^\]]+)\]\((hive:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
+      `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${href.replace(/'/g, '&#39;')}')">${lbl} ›</a>`);
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
+      `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
+    return out;
+  };
+  const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inCode = false, codeLang = '', codeBuf = [], listTag = '', tbl = [];
+  const flushList = () => { if (listTag) { out.push(`</${listTag}>`); listTag = ''; } };
+  const flushTable = () => {
+    if (!tbl.length) return;
+    const rows = tbl.filter(r => !/^\|?\s*[-:| ]+\|?\s*$/.test(r));
+    if (rows.length) {
+      const cells = r => r.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const head = cells(rows[0]);
+      out.push(`<table><thead><tr>${head.map(c => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r => `<tr>${cells(r).map(c => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+    }
+    tbl = [];
+  };
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith('```')) {
+      flushList(); flushTable();
+      if (inCode) {
+        const body = codeBuf.join('\n');
+        const isDiff = codeLang === 'diff' || (body.includes('\n@@ ') && (body.includes('+++ ') || body.includes('diff --git ')));
+        out.push(isDiff ? renderDiffOutcomeHtml(body, esc) : `<pre><code>${esc(body)}</code></pre>`);
+        codeBuf = []; codeLang = ''; inCode = false;
+      } else { codeLang = t.slice(3).trim().toLowerCase(); inCode = true; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
+    flushTable();
+    const imgM = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    if (imgM) {
+      flushList();
+      const cap = imgM[1], src = imgM[2];
+      out.push(`<button type="button" class="ev-shot" onclick="openLightbox('${esc(src)}','${esc(cap || 'Evidence screenshot')}')"><img src="${esc(src)}" alt="${esc(cap || 'Evidence screenshot')}" loading="lazy">${cap ? `<span>${esc(cap)}</span>` : ''}</button>`);
+      continue;
+    }
+    const hM = t.match(/^(#{1,3})\s+(.+)$/);
+    if (hM) { flushList(); const lvl = hM[1].length; out.push(`<h${lvl}>${inline(hM[2])}</h${lvl}>`); continue; }
+    const ulM = t.match(/^[-*•]\s+(.+)$/);
+    if (ulM) { if (listTag !== 'ul') { flushList(); listTag = 'ul'; out.push('<ul>'); } out.push(`<li>${inline(ulM[1])}</li>`); continue; }
+    const olM = t.match(/^\d+\.\s+(.+)$/);
+    if (olM) { if (listTag !== 'ol') { flushList(); listTag = 'ol'; out.push('<ol>'); } out.push(`<li>${inline(olM[1])}</li>`); continue; }
+    flushList();
+    if (!t) continue;
+    if (/^---+$/.test(t)) { out.push('<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">'); continue; }
+    out.push(`<p>${inline(t)}</p>`);
+  }
+  if (inCode && codeBuf.length) out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+  flushList(); flushTable();
+  return `<div class="md-rich">${out.join('')}</div>`;
+}
+
+export function stepInfo(r) {
+  const tail = p => { const a = String(p || '').split(/[\\/]/).filter(Boolean); return a.length >= 2 ? `${a.at(-2)}/${a.at(-1)}` : a.at(-1) || ''; };
+  const lineCount = s => (typeof s === 'string' && s.length ? s.split('\n').length : 0);
+  const diffCounts = args => {
+    if (!args || typeof args !== 'object') return [0, 0];
+    if (Number(args.added) > 0 || Number(args.removed) > 0) return [Number(args.added) || 0, Number(args.removed) || 0];
+    const edits = Array.isArray(args.Edits) ? args.Edits : (Array.isArray(args.edits) ? args.edits : null);
+    if (edits) return edits.reduce(([a, rm], e) => [a + Math.max(lineCount(e?.Replacement), lineCount(e?.new_string)), rm + Math.max(lineCount(e?.Target), lineCount(e?.old_string))], [0, 0]);
+    const rm = Math.max(lineCount(args.Target), lineCount(args.old_string), lineCount(args.TargetContent));
+    const ad = Math.max(lineCount(args.Replacement), lineCount(args.new_string), lineCount(args.ReplacementContent), lineCount(args.Content), lineCount(args.content));
+    return [ad, rm];
+  };
+  const cleanArgs = (args, omit = []) => Object.keys(args || {}).sort().map(k => {
+    if (omit.includes(k) || k.startsWith('_')) return '';
+    const v = args[k];
+    const s = typeof v === 'string' ? v.trim() : JSON.stringify(v);
+    return s && s !== '{}' && s !== '[]' ? `${k}: ${s.slice(0, 4000)}` : '';
+  }).filter(Boolean).join('\n');
+  if (r.who === 'subagent') try {
+    const v = JSON.parse(r.text), nm = v.name || 'Subagent', st = v.status || '';
+    const input = String(v.prompt || '').trim(), output = String(v.summary || '').trim();
+    return { key: v.id || null, kind: 'subagent', label: `Subagent: ${nm}`, badge: st, added: 0, removed: 0, input, output, detail: [input, output].filter(Boolean).join('\n\n') };
+  } catch {}
+  if (r.who === 'files') {
+    try {
+      const v = JSON.parse(r.text);
+      if (Array.isArray(v.changes) && v.changes.length) {
+        const verb = k => ({ add: 'Created', create: 'Created', delete: 'Deleted', remove: 'Deleted', move: 'Moved' }[String(k || '').toLowerCase()] || 'Edited');
+        const add = v.changes.reduce((n, c) => n + (Number(c.added) || 0), 0);
+        const rem = v.changes.reduce((n, c) => n + (Number(c.removed) || 0), 0);
+        const paths = v.changes.map(c => c.path).filter(Boolean).join('\n');
+        return { key: v.id || null, kind: 'edit', label: v.changes.slice(0, 4).map(c => `${verb(c.kind)} ${tail(c.path)}`).join(', ') + (v.changes.length > 4 ? ` (+${v.changes.length - 4} more)` : ''), badge: '', added: add, removed: rem, input: paths, output: '', detail: paths };
+      }
+      const p = v.path || v.file_path || v.Path;
+      if (p) {
+        const [add, rem] = diffCounts(v);
+        const verb = ['add', 'create'].includes(String(v.kind || '').toLowerCase()) ? 'Created' : 'Edited';
+        const out = String(v.output || '').trim().slice(0, 12000);
+        return { key: null, kind: 'edit', label: `${verb} ${tail(p)}`, badge: '', added: add, removed: rem, input: p, output: out, detail: [p, out].filter(Boolean).join('\n') };
+      }
+    } catch {}
+    const line = String(r.text || '').trim().split('\n')[0];
+    return { key: null, kind: 'edit', label: /^[\/~]/.test(line) ? `Edited ${tail(line)}` : line.slice(0, 140), badge: '', added: 0, removed: 0, input: /^[\/~]/.test(line) ? line : '', output: '', detail: /^[\/~]/.test(line) ? line : '' };
+  }
+  if (r.who === 'command') {
+    const [first = '', ...rest] = String(r.text || '').split('\n');
+    const output = rest.join('\n').trim().slice(0, 12000);
+    return { key: null, kind: 'cmd', label: first.trim().slice(0, 180), badge: '', added: 0, removed: 0, input: first.trim(), output, detail: output };
+  }
+  if (r.who === 'tool-item') try {
+    const v = JSON.parse(r.text), name = String(v.tool || v.command || v.type || 'step'), low = name.toLowerCase();
+    const args = (v.arguments && typeof v.arguments === 'object') ? v.arguments : {};
+    const badge = v.status === 'failed' ? 'failed' : v.status === 'inProgress' ? 'running' : '';
+    const output = String(v.output || '').trim().slice(0, 12000);
+    const pick = (...ks) => ks.map(k => String(args[k] ?? '').trim()).find(Boolean) || '';
+    if (['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'write'].includes(low)) {
+      const p = pick('Path', 'path', 'file_path', 'TargetFile'), [added, removed] = diffCounts(args);
+      const verb = low.startsWith('write') ? 'Wrote' : 'Edited';
+      return { key: v.id, kind: 'edit', label: p ? `${verb} ${tail(p)}` : `${verb} file`, badge, added, removed, input: p || cleanArgs(args), output, detail: [p, output].filter(Boolean).join('\n') };
+    }
+    if (['read_file', 'view_file', 'read', 'grep_search', 'grep', 'find_by_name', 'glob', 'list_dir', 'search_web'].includes(low)) {
+      const target = pick('Path', 'path', 'file_path', 'target', 'query', 'Query', 'Pattern', 'pattern', 'SearchPath', 'DirectoryPath');
+      const sl = args.StartLine ?? args.start_line, el = args.EndLine ?? args.end_line;
+      const rng = sl && el ? ` (L${sl}–${el})` : '';
+      const label = low === 'search_web' ? `Web search: ${target.slice(0, 90)}` : low.includes('grep') ? `Searched ${target.slice(0, 90)}` : (target ? `Read ${tail(target)}${rng}` : 'Read file');
+      return { key: v.id, kind: 'read', label, badge, added: 0, removed: 0, input: target || cleanArgs(args), output, detail: [target, output].filter(Boolean).join('\n') };
+    }
+    if (['manage_worker', 'handoff', 'send_message', 'delegate', 'message_task', 'sessions'].includes(low)) {
+      const act = pick('action').toLowerCase(), tid = Number(args.task || 0), recip = pick('Recipient', 'recipient', 'title');
+      const sent = pick('message', 'Message', 'text', 'prompt', 'request', 'Prompt');
+      const targetLbl = tid > 0 ? `worker #${tid}` : (recip ? recip.slice(0, 40) : 'agent');
+      const verb = act === 'check_in' ? 'Checked in on' : (low.includes('hand') ? 'Handed off to' : (act === 'list' ? 'Listed' : 'Messaged'));
+      const label = act === 'list' ? 'Listed live sessions' : `${verb} ${targetLbl}`;
+      const input = (sent || cleanArgs(args)).slice(0, 700);
+      return { key: v.id, kind: 'agent', label, badge, added: 0, removed: 0, input, output, detail: [input, output].filter(Boolean).join('\n\n') };
+    }
+    if (['spawn_subagent', 'invoke_subagent'].includes(low)) {
+      const ttl = pick('title', 'Role', 'role', 'TypeName'), prompt = pick('prompt', 'Prompt').slice(0, 700);
+      return { key: v.id, kind: 'subagent', label: ttl ? `Launched subagent: ${ttl.slice(0, 64)}` : 'Launched subagent', badge, added: 0, removed: 0, input: prompt, output, detail: [prompt, output].filter(Boolean).join('\n\n') };
+    }
+    if (['add_tasks', 'end_tasks', 'schedule_task'].includes(low)) {
+      const batch = Array.isArray(args.tasks) ? args.tasks : [], titles = batch.map(x => x?.title).filter(Boolean);
+      const single = pick('title', 'outcome');
+      const label = low === 'add_tasks' ? (titles.length ? `Created ${titles.length} task${titles.length === 1 ? '' : 's'}` : (single ? `Created task: ${single.slice(0, 64)}` : 'Created task'))
+        : low === 'end_tasks' ? (batch.length > 1 ? `Completed ${batch.length} tasks` : (args.done === false ? 'Paused task for input' : 'Completed task'))
+        : (single ? `Scheduled: ${single.slice(0, 64)}` : 'Scheduled task');
+      const input = (titles.length ? titles.map(t => `• ${t}`).join('\n') : (single || cleanArgs(args))).slice(0, 700);
+      return { key: v.id, kind: 'task', label, badge, added: 0, removed: 0, input, output, detail: [input, output].filter(Boolean).join('\n\n') };
+    }
+    if (['run_command', 'mac_shell', 'vm_shell', 'windows_shell', 'bash'].includes(low)) {
+      const cmd = pick('command', 'CommandLine', 'toolSummary');
+      return { key: v.id, kind: 'cmd', label: cmd ? `$ ${cmd.split('\n')[0].slice(0, 110)}` : name, badge, added: 0, removed: 0, input: cmd.slice(0, 400), output, detail: output };
+    }
+    if (low.startsWith('browser_')) {
+      const u = pick('url', 'text'), verb = name.replace(/^browser_/, '').replace(/_/g, ' ');
+      const input = cleanArgs(args).slice(0, 500);
+      return { key: v.id, kind: 'browser', label: u ? `Browser ${verb}: ${u.slice(0, 64)}` : `Browser: ${verb}`, badge, added: 0, removed: 0, input, output, detail: [input, output].filter(Boolean).join('\n\n') };
+    }
+    const input = cleanArgs(args, ['html']).slice(0, 500);
+    const what = pick('text', 'title', 'summary', 'query', 'key', 'action');
+    const label = what ? `${name.replace(/_/g, ' ')}: ${what.slice(0, 72)}` : name;
+    return { key: v.id, kind: 'tool', label: label.slice(0, 120), badge, added: 0, removed: 0, input, output, detail: [input, output].filter(Boolean).join('\n\n') };
+  } catch {}
+  return { key: null, kind: 'tool', label: String(r.text || '').trim().split('\n')[0].slice(0, 140), badge: '', added: 0, removed: 0, input: '', output: '', detail: '' };
+}
+
+export function quoteMiddleEllipsis(raw, maxChars = 34) {
+  const one = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (one.length <= maxChars || maxChars < 10) return one;
+  const headLen = Math.max(4, Math.floor((maxChars - 3) / 2) + 1);
+  const tailLen = Math.max(4, maxChars - 3 - headLen);
+  return `${one.slice(0, headLen).trimEnd()} … ${one.slice(-tailLen).trimStart()}`;
+}
+
+export function extractOwnerQuote(part) {
+  const lines = String(part || '').split('\n');
+  if (!lines.length || !lines.every(l => l === '>' || l.startsWith('> '))) return null;
+  return lines.map(l => l.startsWith('> ') ? l.slice(2) : '').join('\n').trim();
+}
+
+const TRIG_MAP = { pre_tool: 'before edit', pretooluse: 'before edit', before_edit: 'before edit', on_prompt: 'on prompt', userpromptsubmit: 'on prompt', prompt: 'on prompt', before_commit: 'before commit', pre_commit: 'before commit', after_compact: 'after compact', precompact: 'after compact', session_start: 'session start', sessionstart: 'session start' };
+const parseObj = v => { if (v && typeof v === 'object' && !Array.isArray(v)) return v; try { const s = String(v || '').trim(); const p = s ? JSON.parse(s) : null; return p && typeof p === 'object' && !Array.isArray(p) ? p : null; } catch { return null; } };
+const fmtTokens = n => n <= 0 ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M tok` : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}k tok` : `${n} tok`;
+export function taskProof(t, agents) {
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const trigLabel = s => { const k = String(s || '').trim().toLowerCase(); return TRIG_MAP[k] || k.replace(/_/g, ' '); };
+  const parts = [], help = [], tools = Number(t.tool_calls || 0), errs = Number(t.tool_errors || 0);
+  const passed = Number(t.checks_passed || 0), failed = Number(t.checks_failed || 0), diff = String(t.diff_stat || '').trim();
+  if (tools > 0) { const s = plural(tools, 'tool') + (errs > 0 ? ` (${plural(errs, 'error')})` : ''); parts.push(s); help.push(s); }
+  if (passed > 0 && failed > 0) { parts.push(`${plural(passed, 'check')} passed, ${failed} failed`); help.push(`Checks: ${passed} passed, ${failed} failed`); }
+  else if (passed > 0) { const s = `${plural(passed, 'check')} passed`; parts.push(s); help.push(`Checks: ${passed} passed`); }
+  else if (failed > 0) { const s = `${plural(failed, 'check')} failed`; parts.push(s); help.push(`Checks: ${failed} failed`); }
+  if (diff) { parts.push(diff.split(' across ')[0]); help.push(`Diff: ${diff}`); }
+  const directTok = Number(t?.tokens || t?.total_tokens || t?.usage?.total || 0);
+  const aid = Number(t?.agent_id || 0), ag = aid && (agents || []).find(a => Number(a.id) === aid), u = parseObj(ag?.usage);
+  const tokens = directTok > 0 ? directTok : (u ? Object.values(u).reduce((s, x) => s + Number(x?.total || 0), 0) : 0);
+  if (tokens > 0) { parts.push(fmtTokens(tokens)); help.push(`Tokens: ${tokens.toLocaleString()}`); }
+  const ci = parseObj(t.context_inject) || {}, trig = trigLabel(ci.trigger || ''), note = String(ci.note || '').trim();
+  const rawIds = Array.isArray(ci.rule_ids) ? ci.rule_ids : (Array.isArray(ci.rules) ? ci.rules : []);
+  const ids = rawIds.map(Number).filter(n => n > 0), ciCount = Math.max(ids.length, Number(ci.count || 0));
+  if (ciCount > 0) { parts.push(`${plural(ciCount, 'rule')} applied`); help.push(`${plural(ciCount, 'active rule')} applied` + (trig ? ` (${trig})` : '')); }
+  else if (trig) { parts.push(`context injected (${trig})`); help.push(`Trigger: ${trig}`); }
+  else if (note) parts.push(note);
+  if (note) help.push(note);
+  return { line: parts.join('  '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
 }
