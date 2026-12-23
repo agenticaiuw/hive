@@ -100,6 +100,13 @@ pub fn strip_effort_suffix(model: &str) -> &str {
 }
 pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model }
 
+fn discover_agy_models(cmd: &mut Command) -> Vec<String> {
+    cmd.arg("models").env("BROWSER", "/usr/bin/false")
+        .output().ok().filter(|res| res.status.success())
+        .map(|res| parse_agy_models(&String::from_utf8_lossy(&res.stdout)))
+        .unwrap_or_default()
+}
+
 type ModelCatalog = (Instant, Vec<String>, HashMap<String, Vec<String>>);
 
 fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
@@ -112,7 +119,12 @@ fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
 pub fn parse_agy_models(stdout: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let id = line.split_whitespace().next().unwrap_or("");
+        let line = line.trim();
+        // agy can include headings and status messages before its model list.
+        let (id, label) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+        if label.starts_with(' ') && !label.starts_with("  ") && !id.contains(['-', '_', '.']) {
+            continue;
+        }
         if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
@@ -131,7 +143,7 @@ pub fn parse_codex_models(json_text: &str) -> Vec<String> {
             continue;
         }
         if let Some(slug) = m["slug"].as_str().or_else(|| m["id"].as_str()) {
-            push_unique(&mut out, slug);
+            push_unique(&mut out, slug.trim());
         }
     }
     out
@@ -216,6 +228,37 @@ pub(crate) fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str)
     cands.into_iter().find(|c| raw_models.iter().any(|m| m == c)).or_else(|| raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned())
 }
 
+// Keep a supported preference, then follow catalog order. Version numbers and
+// product names are not reliable indicators of availability or capability.
+fn automatic_model(provider: &str, models: &[String], effort: &str) -> Result<(String, String), String> {
+    let (preferred, _) = provider_default(provider).ok_or("Unknown model provider.")?;
+    if provider == "antigravity" {
+        let model = resolve_agy_model(models, preferred, effort)
+            .or_else(|| resolve_agy_model(models, strip_effort_suffix(models.first()?), effort))
+            .ok_or("No Antigravity models are available. Check Accounts or choose another provider.")?;
+        let actual = agy_effort(&model, effort);
+        return Ok((model, actual));
+    }
+    // Claude settings put the configured model first. Codex's cache can also
+    // contain other visible families ahead of Hive's preferred model.
+    let model = if provider == "codex" && models.iter().any(|m| m == preferred) {
+        preferred
+    } else {
+        models.first().map(String::as_str).unwrap_or(preferred)
+    };
+    Ok((model.into(), effort.into()))
+}
+
+fn agy_effort(model: &str, fallback: &str) -> String {
+    let suffix = &model[strip_effort_suffix(model).len()..];
+    suffix.strip_prefix('-').unwrap_or(fallback).to_owned()
+}
+
+// The picker and persisted agent metadata use a family and effort separately.
+fn model_family<'a>(eng: &Engine, model: &'a str) -> &'a str {
+    if matches!(eng, Engine::Antigravity { .. }) { strip_effort_suffix(model) } else { model }
+}
+
 pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> String {
     let low = raw.trim().to_ascii_lowercase();
     let eff = match low.as_str() { "" | "default" => fallback, "fast" => "low", "deep" => "high", x @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra") => x, _ => fallback };
@@ -227,21 +270,21 @@ pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> Strin
 }
 
 pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
-    let default = match eng {
-        Engine::Codex { .. } => PLANNER_MODEL,
-        Engine::Claude { .. } => CLAUDE_PLANNER,
-        Engine::Antigravity { .. } => AGY_PLANNER,
-    };
+    let default = Hive::default_for_engine(eng);
     let raw_eff = context["effort"].as_str().unwrap_or("default");
     let effort = normalize_effort(eng, raw_eff, default.1);
-    let raw_m = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let Some(requested) = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return automatic_model(Hive::engine_id(eng), raw_models, &effort);
+    };
     if matches!(eng, Engine::Antigravity { .. }) {
-        let base = raw_m.map(strip_effort_suffix).unwrap_or_else(|| strip_effort_suffix(default.0));
-        let resolved = resolve_agy_model(raw_models, base, &effort)
-            .unwrap_or_else(|| raw_m.unwrap_or(default.0).to_string());
+        if matches!(raw_eff, "" | "default") && !agy_needs_effort_flag(requested) {
+            return Ok((requested.into(), agy_effort(requested, &effort)));
+        }
+        let resolved = resolve_agy_model(raw_models, strip_effort_suffix(requested), &effort)
+            .unwrap_or_else(|| requested.to_string());
         return Ok((resolved, effort));
     }
-    Ok((raw_m.unwrap_or(default.0).into(), effort))
+    Ok((requested.into(), effort))
 }
 
 pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
@@ -389,6 +432,21 @@ impl Hive {
         parse_help_efforts(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
+    // Read the same profile the subprocess uses, including on Windows.
+    fn provider_dir(&self, provider: &str, variable: &str) -> PathBuf {
+        if self.is_stub() || cfg!(test) {
+            return self.state.join(provider);
+        }
+        crate::setup::engine_env(&self.state, provider).into_iter()
+            .find(|(key, _)| key == variable).map(|(_, value)| PathBuf::from(value))
+            .or_else(|| std::env::var_os(variable).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| crate::setup::home().join(format!(".{provider}")))
+    }
+
+    pub(crate) fn invalidate_model_catalog(&self, provider: &str) {
+        self.model_cache.lock().unwrap().remove(provider);
+    }
+
     fn load_provider_catalog(&self, provider: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
         if let Some((at, list, effs)) = self.model_cache.lock().unwrap().get(provider) {
             if at.elapsed() < MODEL_CACHE_TTL { return (list.clone(), effs.clone()); }
@@ -399,9 +457,7 @@ impl Hive {
                 if !self.is_stub() {
                     if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
                         if !cfg!(test) || bin.starts_with(&self.state) {
-                            if let Ok(res) = Command::new(bin).arg("models").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(&self.state, "antigravity")).output() {
-                                if res.status.success() { out = parse_agy_models(&String::from_utf8_lossy(&res.stdout)); }
-                            }
+                            out = discover_agy_models(Command::new(bin).envs(crate::setup::engine_env(&self.state, "antigravity")));
                         }
                     }
                 }
@@ -409,15 +465,10 @@ impl Hive {
                 if !cli_eff.is_empty() { effs.insert("*".into(), cli_eff); }
             }
             "codex" => {
-                let mut paths = vec![self.state.join("codex/models_cache.json")];
-                for (k, v) in crate::setup::engine_env(&self.state, "codex") { if k == "CODEX_HOME" && !v.is_empty() { paths.insert(0, PathBuf::from(v).join("models_cache.json")); } }
-                if !self.is_stub() { if let Ok(home) = std::env::var("HOME") { paths.push(PathBuf::from(home).join(".codex/models_cache.json")); } }
-                for path in paths {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        out = parse_codex_models(&text);
-                        effs = parse_codex_model_efforts(&text);
-                        if !out.is_empty() || !effs.is_empty() { break; }
-                    }
+                let cache = self.provider_dir(provider, "CODEX_HOME").join("models_cache.json");
+                if let Ok(text) = std::fs::read_to_string(cache) {
+                    out = parse_codex_models(&text);
+                    effs = parse_codex_model_efforts(&text);
                 }
                 let mut union: Vec<String> = effs.values().flatten().cloned().collect();
                 sort_efforts(&mut union);
@@ -425,12 +476,11 @@ impl Hive {
                 if !union.is_empty() { effs.insert("*".into(), union); }
             }
             "claude" => {
-                let mut paths = vec![self.state.join("claude/settings.json")];
-                if !self.is_stub() { if let Ok(home) = std::env::var("HOME") { paths.push(PathBuf::from(home).join(".claude/settings.json")); } }
-                for path in paths {
-                    if let Ok(v) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).ok_or(()) {
-                        if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) { push_unique(&mut out, m); }
-                        for m in v["availableModels"].as_array().into_iter().flatten().filter_map(Value::as_str) { push_unique(&mut out, m.trim()); }
+                let settings = self.provider_dir(provider, "CLAUDE_CONFIG_DIR").join("settings.json");
+                if let Some(v) = std::fs::read_to_string(settings).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                    if let Some(model) = v["model"].as_str() { push_unique(&mut out, model.trim()); }
+                    for model in v["availableModels"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        push_unique(&mut out, model.trim());
                     }
                 }
                 let cli_eff = self.probe_cli_help_efforts("claude");
@@ -438,14 +488,26 @@ impl Hive {
             }
             _ => {}
         }
-        let live_agy = provider == "antigravity" && !out.is_empty();
-        if !live_agy { for m in static_raw_models(provider) { push_unique(&mut out, m); } }
+        // A live catalog takes precedence over offline fixtures. Claude's
+        // portable alias follows the installed CLI's recommended Sonnet release.
+        if self.is_stub() {
+            for m in static_raw_models(provider) { push_unique(&mut out, m); }
+        } else if out.is_empty() {
+            match provider {
+                "codex" => out.push(PLANNER_MODEL.0.into()),
+                "claude" => out.push("sonnet".into()),
+                _ => {}
+            }
+        }
+        self.cache_provider_catalog(provider, out, effs)
+    }
+
+    fn cache_provider_catalog(&self, provider: &str, out: Vec<String>, mut effs: HashMap<String, Vec<String>>) -> (Vec<String>, HashMap<String, Vec<String>>) {
         if provider == "antigravity" {
             for m in &out {
                 let base = strip_effort_suffix(m);
                 if base != m { push_unique(effs.entry(base.to_string()).or_default(), m[base.len() + 1..].to_ascii_lowercase()); }
             }
-            if live_agy { for m in static_raw_models(provider) { if !out.iter().any(|x| strip_effort_suffix(x) == strip_effort_suffix(&m)) { push_unique(&mut out, m); } } }
             for v in effs.values_mut() { sort_efforts(v); }
             if !effs.contains_key("*") {
                 let mut all: Vec<String> = effs.values().flatten().cloned().collect();
@@ -458,6 +520,15 @@ impl Hive {
     }
 
     pub fn raw_provider_models(&self, provider: &str) -> Vec<String> { self.load_provider_catalog(provider).0 }
+    pub(crate) fn catalog_default(&self, provider: &str) -> Result<(String, String), String> {
+        let (_, effort) = provider_default(provider).ok_or("Unknown model provider.")?;
+        automatic_model(provider, &self.raw_provider_models(provider), effort)
+    }
+    #[cfg(test)]
+    pub(crate) fn seed_agy_models(&self, slugs: &[&str]) {
+        let models = slugs.iter().map(|s| (*s).to_owned()).collect();
+        self.cache_provider_catalog("antigravity", models, HashMap::new());
+    }
     pub fn provider_models(&self, provider: &str) -> Vec<String> { display_models(provider, &self.raw_provider_models(provider)) }
     pub fn provider_efforts(&self, provider: &str) -> HashMap<String, Vec<String>> { self.load_provider_catalog(provider).1 }
     pub fn all_provider_efforts(&self) -> HashMap<String, HashMap<String, Vec<String>>> {
@@ -516,22 +587,33 @@ impl Hive {
             _ => Engine::Codex { cmd, env },
         }
     }
-    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> (String, String) {
-        let (def_m, def_e) = Self::default_for_engine(eng);
+    pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> Result<(String, String), String> {
+        let (_, def_e) = Self::default_for_engine(eng);
         let mut effort = normalize_effort(eng, raw_effort, def_e);
         let (prov, raw) = (Self::engine_id(eng), raw_model.trim());
-        let base = if raw.is_empty() { strip_effort_suffix(def_m) } else { strip_effort_suffix(raw) };
-        let allowed = self.efforts_for(prov, if prov == "antigravity" { base } else if raw.is_empty() { def_m } else { raw });
+        let model = if raw.is_empty() {
+            let selection = automatic_model(prov, &self.raw_provider_models(prov), &effort)?;
+            if prov == "antigravity" { return Ok(selection); }
+            selection.0
+        } else {
+            raw.to_owned()
+        };
+        if prov == "antigravity" && matches!(raw_effort, "" | "default") && !agy_needs_effort_flag(&model) {
+            let actual = agy_effort(&model, &effort);
+            return Ok((model, actual));
+        }
+        let allowed = self.efforts_for(prov, &model);
         if !allowed.is_empty() && !allowed.iter().any(|x| x == &effort) {
             let want = EFFORT_ORDER.iter().position(|&k| k == effort.as_str()).unwrap_or(3);
             effort = allowed.iter().min_by_key(|a| EFFORT_ORDER.iter().position(|&k| k == a.as_str()).unwrap_or(3).abs_diff(want)).cloned().unwrap_or(effort);
         }
         if matches!(eng, Engine::Antigravity { .. }) {
-            let resolved = resolve_agy_model(&self.raw_provider_models("antigravity"), base, &effort)
-                .unwrap_or_else(|| if raw.is_empty() { def_m.into() } else { raw.into() });
-            return (resolved, effort);
+            let resolved = resolve_agy_model(&self.raw_provider_models("antigravity"), strip_effort_suffix(&model), &effort)
+                .unwrap_or(model);
+            let actual = agy_effort(&resolved, &effort);
+            return Ok((resolved, actual));
         }
-        (if raw.is_empty() { def_m.into() } else { raw.into() }, effort)
+        Ok((model, effort))
     }
     pub(crate) fn fallback_provider(&self, exclude: &str) -> Option<&'static str> {
         if self.is_stub() { return None; }

@@ -213,6 +213,19 @@ fn safe_origin_and_host(hive: &Hive, req: &Req) -> bool {
     true
 }
 
+fn with_account_defaults(hive: &Hive, mut status: Value) -> Value {
+    for account in status["accounts"].as_array_mut().into_iter().flatten() {
+        let id = s(&account["id"]);
+        let (model, effort) = hive.catalog_default(&id).unwrap_or_default();
+        let family = if id == "antigravity" { crate::hive::strip_effort_suffix(&model) } else { &model };
+        account["default_model"] = json!(family);
+        account["default_effort"] = json!(effort);
+    }
+    status["efforts"] = json!(hive.all_provider_efforts());
+    status["health"] = crate::hive::router::health_map(hive);
+    status
+}
+
 pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let ext_origin = req.headers.get("origin").filter(|o| {
         let l = o.to_ascii_lowercase();
@@ -462,6 +475,27 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
             }
             Res::json(&json!(rows))
+        }
+        ("GET", ["api", "tasks", _]) if req.q("view") == "popup" => {
+            let Some(card) = hive.db.get(
+                "select t.id, t.title, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
+                        l.who, l.text
+                 from tasks t left join agents a on a.id=t.agent_id
+                 left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','needs you','done')
+                                          order by id desc limit 1)
+                 where t.id=?",
+                args!(id(2)),
+            ) else {
+                return Res::err(404, "There is no such task.");
+            };
+            let latest = card["text"].as_str().map(|text| {
+                let visible = if card["who"] == "agent" { crate::hive::split_trailing_end_turn(text).0 } else { text };
+                visible.chars().take(240).collect::<String>()
+            });
+            Res::json(&json!({
+                "task": {"id": card["id"], "title": card["title"], "status": card["status"]},
+                "latest": latest,
+            }))
         }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
@@ -1102,15 +1136,21 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("DELETE", ["api", "objects", _]) => ok_or(ops::delete_object(hive, id(2)).map(|()| json!({"ok":true})), 404),
         ("GET", ["api", "feedback"]) => Res::json(&json!(ops::list_objects(hive, "feedback", "", req.q("status"), req.q("q"), 100))),
         ("POST", ["api", "feedback"]) => ok_or(ops::report_feedback(hive, &s(&b["category"]), &s(&b["summary"]), &s(&b["detail"]), &s(&b["component"])), 400),
-        ("GET", ["api", "accounts"]) => {
-            let mut v = crate::setup::accounts_status(&hive.state);
-            v["efforts"] = json!(hive.all_provider_efforts());
-            v["health"] = crate::hive::router::health_map(hive);
-            Res::json(&v)
+        ("GET", ["api", "accounts"]) => Res::json(&with_account_defaults(hive, crate::setup::accounts_status(&hive.state))),
+        ("POST", ["api", "accounts", action @ ("default" | "login" | "code")]) => {
+            let provider = s(&b["provider"]);
+            let updated = match *action {
+                "default" => crate::setup::set_default_account(&hive.state, &provider),
+                "login" => crate::setup::start_account_login(&hive.state, &provider),
+                _ => crate::setup::submit_account_code(&hive.state, &provider, &s(&b["code"])),
+            };
+            ok_or(updated.map(|v| {
+                if let Some(id) = crate::setup::normalize_engine(&provider) {
+                    hive.invalidate_model_catalog(id);
+                }
+                with_account_defaults(hive, v)
+            }), 400)
         }
-        ("POST", ["api", "accounts", "default"]) => ok_or(crate::setup::set_default_account(&hive.state, &s(&b["provider"])), 400),
-        ("POST", ["api", "accounts", "login"]) => ok_or(crate::setup::start_account_login(&hive.state, &s(&b["provider"])), 400),
-        ("POST", ["api", "accounts", "code"]) => ok_or(crate::setup::submit_account_code(&hive.state, &s(&b["provider"]), &s(&b["code"])), 400),
         ("GET", ["api", "credentials"]) => ok_or(crate::cred::list_safe().map(|c| json!({"credentials": c})), 500),
         ("POST", ["api", "credentials"]) => ok_or(crate::cred::add_login(&s(&b["site"]), &s(&b["username"]), &s(&b["password"])).map(|c| json!({"ok": true, "credential": c})), 400),
         ("DELETE", ["api", "credentials"]) => {

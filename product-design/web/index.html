@@ -173,8 +173,8 @@ const answeredClarify = new Map(), readGuard = createOptimisticReadGuard();
 const focusedNeedTask = () => (openPanelTaskId ? byId.get(openPanelTaskId) : null) || (chat ? task() : null);
 const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(chat ? task() : null, openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify) : null;
 const currentChoice = (t = activeDecision()) => staged && pane() === 'dashboard' && t?.workspace_decision && t.id === staged.task && staged.key === JSON.stringify([t.need, t.clarify]) ? staged : null;
-$('#workspace-reply').onclick = () => { setPane('dashboard'); $('#prompt').focus(); };
-$('#need').onclick = e => {
+if ($('#workspace-reply')) $('#workspace-reply').onclick = () => { setPane('dashboard'); $('#prompt').focus(); };
+if ($('#need')) $('#need').onclick = e => {
   const pick = e.target.closest('[data-option]'), t = activeDecision();
   if (!pick || !t?.workspace_decision) return;
   const index = Number(pick.dataset.option);
@@ -430,7 +430,7 @@ function blocks() {
   }
   return out;
 }
-function message(r) {
+function message(r, sources) {
   if (r.steps) {
     const single = r.steps.length === 1;
     const s0 = r.steps[0];
@@ -440,7 +440,8 @@ function message(r) {
     const title = single ? `${esc(s0.label)}${stat0}` : `${r.steps.length} steps`;
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
-  const t = byId.get(r.task_id || chat), src = t ? sourceLabel(t) : 'Orchestrator', ext = !['Orchestrator', 'Direct'].includes(src);
+  const id = r.task_id || chat, src = sourceLabel(byId.get(id)), ext = !['Orchestrator', 'Direct'].includes(src);
+  sources?.set(id, src);
   if (r.who === 'session input') {
     return `<details class="input-record" data-log="${Number(r.id)}"${opened.has(r.id) ? ' open' : ''}><summary>Agent instructions</summary><small>The task, rules and context Hive gave the agent.</small><pre>${esc(fullInputs.get(r.id) ?? r.text)}</pre></details>`;
   }
@@ -480,7 +481,7 @@ function message(r) {
   return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${renderRichOutcomeHtml(text, esc)}</div>`;
 }
 const fullInputs = new Map();
-$('#view').addEventListener('toggle', async ({target:el}) => {
+$('#view')?.addEventListener?.('toggle', async ({target:el}) => {
   if (!el.matches('details.input-record') || !el.isConnected) return;
   const id = Number(el.dataset.log), row = rows.find(r => r.id === id);
   if (!el.open) { opened.delete(id); return; }
@@ -494,34 +495,47 @@ $('#view').addEventListener('toggle', async ({target:el}) => {
     fullInputs.set(id, result.text);
     pre.textContent = result.text;
   } catch { pre.textContent = row.text + '\nCouldn’t load full input. Close and reopen to retry.'; }
-},true);
+}, true);
+// Within a view generation, rows only grow by appending new activity or prepending history.
+let lastActivity = null;
+function sameSpeakers(sources) {
+  for (const [id, label] of sources) {
+    if (sourceLabel(byId.get(id)) !== label) return false;
+  }
+  return true;
+}
 function renderChat(stick) {
   renderSubRail();
-  const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  let html = (older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder(false,true)">Load earlier logs</button></div>' : '') + list.map(message).join('');
-  const waiting = chat ? task()?.status === 'working' : !!state.planning;
+  const status = chat ? task()?.status : undefined;
+  const waiting = chat ? status === 'working' : !!state.planning;
   const proof = chat && task() && taskProof(task(), state.agents);
+  const key = JSON.stringify([gen, chat, rows.length, older, status, waiting, proof?.line || '']);
+  if (lastActivity?.key === key && sameSpeakers(lastActivity.sources)) return;
+  const sources = new Map();
+  const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
+  let html = (older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder(false,true)">Load earlier logs</button></div>' : '') + list.map(row => message(row, sources)).join('');
   if (proof?.line) html = `<div class="proof${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` + html;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting && !older) {
-    const st = chat ? STATUS[task()?.status] : '';
+    const st = chat ? STATUS[status] : '';
     html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:13.5px">${esc(st)}</div>` : ''}</div></div>`;
   }
+  lastActivity = { key, sources };
   if (html === viewSig) return;
   $('#view').innerHTML = viewSig = html;
   if (atEnd) {
-    el.dataset.stickBottom = '1';
+    if (el.dataset) el.dataset.stickBottom = '1';
     el.scrollTop = el.scrollHeight;
   }
 }
-$('#view').addEventListener('load', e => {
+$('#view')?.addEventListener?.('load', e => {
   if (e.target?.tagName !== 'IMG' || pane() !== 'chat') return;
   const el = $('#scroll');
-  if (el.dataset.stickBottom === '1') el.scrollTop = el.scrollHeight;
+  if (el.dataset?.stickBottom === '1') el.scrollTop = el.scrollHeight;
 }, true);
-$('#scroll').addEventListener('scroll', () => {
+$('#scroll')?.addEventListener?.('scroll', () => {
   const el = $('#scroll');
-  el.dataset.stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight < 80) ? '1' : '0';
+  if (el.dataset) el.dataset.stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight < 80) ? '1' : '0';
 }, { passive: true });
 async function loadChat(stick) {
   if (busy) return; busy = true;
@@ -545,8 +559,13 @@ async function loadChat(stick) {
       const seen = new Set(rows.map(r => r.id));
       rows.push(...got.filter(r => !seen.has(r.id)));
     }
-    if (pane() === 'dashboard') renderObjectiveDash(); else renderChat(stick);
-  } catch (e) { if (g === gen && pane() === 'chat' && !rows.length) $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; }
+    if (pane() === 'dashboard') renderObjectiveDash(); else if (pane() === 'tasks' && typeof renderSessionTasks === 'function') renderSessionTasks(); else renderChat(stick);
+  } catch (e) {
+    if (g === gen && pane() === 'chat' && !rows.length) {
+      lastActivity = null;
+      $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
   finally { busy = false; }
   if (g === gen && pane() === 'chat' && !chat) loadOlder();
 }
@@ -1137,6 +1156,7 @@ function copyLink(btn, slug) {
   (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url));
 }
 let catalog = {}, effortCatalog = {}, syncingPickers = false, openPop = '';
+let catalogDue = 0, catalogRequest = 0, loadingCatalog = false;
 const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
 function renderAiPicks() {
   const host = $('#ai-picks'); if (!host) return;
@@ -1159,16 +1179,19 @@ function pickAiOpt(id, val) {
   el.dispatchEvent(new Event('change'));
   renderAiPicks();
 }
-function populateEfforts(p, m = model.value) {
+function populateEfforts(p, m = model.value, selected) {
   const prev = effortSel.value, opts = effortCatalog[p]?.[m] || effortCatalog[p]?.['*'] || ['low', 'medium', 'high'];
   effortSel.replaceChildren(new Option('Effort',''), ...opts.map(v => new Option(v === 'xhigh' ? 'Extra high' : v, v)));
-  effortSel.value = opts.includes(prev) ? prev : '';
+  if (selected && !opts.includes(selected)) effortSel.append(new Option(selected === 'xhigh' ? 'Extra high' : selected, selected));
+  effortSel.value = selected ?? (opts.includes(prev) ? prev : '');
   renderAiPicks();
 }
-function populateModels(p) {
+function populateModels(p, selected = '', effort) {
   model.dataset.provider = p;
   model.replaceChildren(new Option('Model',''), ...(catalog[p] || []).map(m => new Option(m,m)));
-  populateEfforts(p);
+  if (selected && !catalog[p]?.includes(selected)) model.append(new Option(selected, selected));
+  model.value = selected;
+  populateEfforts(p, selected, effort);
 }
 function syncTaskPickers(t) {
   syncingPickers = true;
@@ -1176,21 +1199,23 @@ function syncTaskPickers(t) {
   if (p) { if (![...provider.options].some(o => o.value === p)) provider.append(new Option(SOURCES.find(([k]) => k === p)?.[1] || p, p)); provider.value = p; }
   if (provider.value !== model.dataset.provider) populateModels(provider.value);
   if (m && ![...model.options].some(o => o.value === m)) model.append(new Option(m, m));
-  model.value = m; populateEfforts(provider.value, m);
-  if (e && ![...effortSel.options].some(o => o.value === e)) effortSel.append(new Option(e === 'xhigh' ? 'Extra high' : e, e));
-  effortSel.value = e; syncingPickers = false; renderAiPicks();
+  model.value = m;
+  populateEfforts(provider.value, m, e === 'default' ? '' : e);
+  syncingPickers = false; renderAiPicks();
 }
-async function saveTaskConfig() {
+async function saveTaskConfig(changes = { provider: provider.value, model: model.value, effort: effortSel.value }) {
   if (syncingPickers || !chat) return;
   try {
-    const r = await api(`/api/tasks/${chat}/config`, { provider: provider.value, model: model.value, effort: effortSel.value });
+    const r = await api(`/api/tasks/${chat}/config`, changes);
     const t = task(); if (t) { t.provider = r.provider; t.agent_model = r.model; t.agent_effort = r.effort; }
     note(r.resumed ? 'Switched — resuming now' : (t?.status === 'working' ? 'Updated — applies on next turn' : 'Updated'));
     if (r.resumed) tick();
   } catch (e) { note(e.message); }
 }
 provider.onchange = () => { populateModels(provider.value); saveTaskConfig(); };
-model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); }; effortSel.onchange = saveTaskConfig;
+model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); };
+// A task in automatic mode also displays its resolved model. Changing effort must keep it automatic.
+effortSel.onchange = () => saveTaskConfig({ effort: effortSel.value });
 let quotaInfo = null;
 async function loadQuota(force = false) {
   try { quotaInfo = await api('/api/quota' + (force ? '?refresh=1' : '')); }
@@ -1198,20 +1223,37 @@ async function loadQuota(force = false) {
   viewSig = null; if (view === 'devices' || view === 'accounts') renderDevices();
 }
 async function accounts(action = '', id) {
+  if (!action && (document.hidden || $('main').inert || loadingCatalog || Date.now() < catalogDue)) return;
   const code = action === 'code' ? prompt('Paste the sign-in code or callback URL') : '';
   if (action === 'code' && !code) return;
+  const request = ++catalogRequest, initialProvider = provider.value;
+  loadingCatalog = true;
   try {
     const info = await api('/api/accounts' + (action ? '/' + action : ''), action ? {provider:id,code} : undefined);
+    const models = await api('/api/models').catch(() => null);
+    if (request !== catalogRequest) return;
+    if (models) catalog = models;
     accountList = info.accounts || []; effortCatalog = info.efforts || {};
     if (!quotaInfo) loadQuota(false);
-    const selected = action === 'default' ? info.default : provider.value || info.default;
-    provider.replaceChildren(...info.accounts.map(a => new Option(a.label,a.id,false,a.id === selected)));
-    if (chat && task()) syncTaskPickers(task());
-    else if (selected !== model.dataset.provider) populateModels(selected);
-    else populateEfforts(provider.value, model.value);
+    // Read the current selection after the requests finish. Refreshing options must never save a task.
+    const prev = provider.value;
+    const selected = action === 'default' && !chat && prev === initialProvider ? info.default : prev || info.default;
+    provider.replaceChildren(...accountList.map(a => new Option(a.label,a.id,false,a.id === selected)));
+    if (prev && prev === provider.value) populateModels(prev, model.value, effortSel.value);
+    else if (chat && task()) syncTaskPickers(task());
+    else populateModels(provider.value);
+    catalogDue = Date.now() + (models ? 300000 : 30000);
     if (view === 'devices' || view === 'accounts') { viewSig = null; renderDevices(); }
-  } catch (e) { if (view === 'devices' || view === 'accounts') action && alert(e.message); }
+  } catch (e) {
+    if (request !== catalogRequest) return;
+    catalogDue = Date.now() + 30000;
+    if (action && (view === 'devices' || view === 'accounts')) alert(e.message);
+  } finally {
+    if (request === catalogRequest) loadingCatalog = false;
+  }
 }
+addEventListener('focus', () => accounts());
+document.addEventListener('visibilitychange', () => accounts());
 const note = t => { const el = $('#note'); if (el) el.textContent = t; };
 const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; const blank = !b.value.trim() && !files.count && !currentChoice(); $('#send').disabled = blank; if ($('#queue-btn')) $('#queue-btn').disabled = blank; syncComposer(); };
 let sendQueue = Promise.resolve();
@@ -1399,6 +1441,7 @@ if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
   if ($('#queue-btn .kbd')) { $('#queue-btn .kbd').textContent = 'Alt+↵'; $('#queue-btn').title = 'Queue message for after this turn finishes (Alt+↵)'; }
 }
 async function tick() {
+  accounts();
   const wasOffline = !!offline;
   try {
     const s = await api('/api/state?view=dashboard');
@@ -1436,7 +1479,6 @@ async function start() {
   if (chat) view = 'chat';
   renderTop(); await tick(); setInterval(tick, 4000);
   if (view === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
-  api('/api/models').catch(() => ({})).then(m => { catalog = m; accounts(); });
   api('/api/voice/status').catch(() => null).then(st => { if (st) { voiceStatus = st; renderVoiceDl(); } });
   api('/api/tts/status').catch(() => null).then(st => { if (st) ttsStatus = st; });
   if (window.webkit?.messageHandlers?.hiveVoice) window.webkit.messageHandlers.hiveVoice.postMessage({ action: 'status' });

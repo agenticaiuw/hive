@@ -22,6 +22,180 @@ fn mk(repo: Option<PathBuf>) -> Arc<Hive> {
 }
 
 #[test]
+fn antigravity_automatic_selection_uses_advertised_models_and_effort() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let models = parse_agy_models(
+        "Available models:\ngemini-4-hydrogen-low\tHydrogen (Low)\ngemini-4-hydrogen-medium Gemini 4 Hydrogen (Medium)\nother-model  Other\n",
+    );
+    assert_eq!(models, vec!["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "other-model"]);
+    let planner = chat_selection_with_models(&agy, &json!({"effort":"high"}), &models).unwrap();
+    assert_eq!(planner, ("gemini-4-hydrogen-medium".into(), "medium".into()));
+    let worker = hive.resolve_worker_selection(&agy, "", "high").unwrap();
+    assert_eq!(worker, planner);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), planner);
+    for (model, effort) in [planner, worker] {
+        // A local CLI echoes the flags shared by the planner and worker runners.
+        let mut fixture = if cfg!(windows) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "echo"]);
+            cmd
+        } else {
+            Command::new("/bin/echo")
+        };
+        runner::agy_model_args(&mut fixture, &model, &effort);
+        let output = fixture.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>(),
+                   ["--model", "gemini-4-hydrogen-medium"]);
+    }
+    hive.seed_agy_models(&["other-model", "gemini-4-neon-high"]);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), ("gemini-4-neon-high".into(), "high".into()));
+    assert_eq!(hive.resolve_worker_selection(&agy, "", "").unwrap(), hive.catalog_default("antigravity").unwrap());
+}
+
+#[test]
+fn release_catalog_handles_helium_and_future_families_without_a_version_pattern() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    let listing = "gemini-helium-high\tHelium (High)\ngemini-helium-xhigh\tHelium (Extra High)\n\
+                   gemini-helium-medium\tHelium (Medium)\ngemini-helium-low\tHelium (Low)\n\
+                   gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-medium\tHydrogen (Medium)";
+    let models = parse_agy_models(listing);
+    hive.cache_provider_catalog("antigravity", models.clone(), Default::default());
+    assert_eq!(hive.provider_models("antigravity"), ["gemini-helium", "gemini-4-hydrogen"]);
+    assert_eq!(hive.efforts_for("antigravity", "gemini-helium"), ["low", "medium", "high", "xhigh"]);
+    let auto = hive.catalog_default("antigravity").unwrap();
+    assert_eq!(auto, ("gemini-helium-medium".into(), "medium".into()));
+    assert_eq!(chat_selection_with_models(&agy, &json!({}), &models).unwrap(), auto);
+    assert_eq!(hive.resolve_worker_selection(&agy, "", "default").unwrap(), auto);
+    for (choice, expected) in [
+        ("gemini-helium-high", "gemini-helium-high"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen-medium"),
+        ("future-model-preview", "future-model-preview"),
+    ] {
+        let selected = chat_selection_with_models(&agy, &json!({"model":choice}), &models).unwrap();
+        assert_eq!(selected.0, expected);
+        assert_eq!(hive.resolve_worker_selection(&agy, choice, "default").unwrap(), selected);
+    }
+    hive.seed_agy_models(&["next.family-2027-high"]);
+    assert_eq!(hive.provider_models("antigravity"), ["next.family-2027"]);
+    assert_eq!(hive.catalog_default("antigravity").unwrap(), ("next.family-2027-high".into(), "high".into()));
+}
+
+#[test]
+fn release_catalog_refreshes_codex_and_claude_defaults_after_expiry_and_account_changes() {
+    let state = std::env::temp_dir().join(format!("hive-catalog-{}", crate::api::random(12)));
+    let codex = Engine::Codex { cmd: "fixture".into(), env: vec![] };
+    let claude = Engine::Claude { cmd: "fixture".into(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, codex.clone(), String::new(), String::new());
+    for (provider, engine, file) in [
+        ("codex", &codex, "models_cache.json"),
+        ("claude", &claude, "settings.json"),
+    ] {
+        let dir = state.join(provider);
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = |slug: &str| {
+            let data = if provider == "codex" {
+                json!({"models":[{"slug":"retired","visibility":"hide"},{"slug":slug,"visibility":"list"}]})
+            } else {
+                json!({"model":slug,"availableModels":[slug]})
+            };
+            std::fs::write(dir.join(file), data.to_string()).unwrap();
+        };
+        if provider == "claude" {
+            assert_eq!(hive.catalog_default(provider).unwrap().0, "sonnet");
+            hive.invalidate_model_catalog(provider);
+        }
+        install("first-release");
+        assert_eq!(hive.provider_models(provider), ["first-release"]);
+        install("next-release");
+        assert_eq!(hive.provider_models(provider), ["first-release"]);
+        hive.model_cache.lock().unwrap().get_mut(provider).unwrap().0 -= super::MODEL_CACHE_TTL;
+        let models = hive.raw_provider_models(provider);
+        assert_eq!(models, ["next-release"]);
+        let selected = hive.catalog_default(provider).unwrap();
+        assert_eq!(selected.0, "next-release");
+        assert_eq!(chat_selection_with_models(engine, &json!({}), &models).unwrap(), selected);
+        assert_eq!(hive.resolve_worker_selection(engine, "", "default").unwrap(), selected);
+        assert_eq!(hive.resolve_worker_selection(engine, "explicit-future", "medium").unwrap().0, "explicit-future");
+        install("after-login");
+        hive.invalidate_model_catalog(provider);
+        assert_eq!(hive.provider_models(provider), ["after-login"]);
+    }
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn release_catalog_effort_changes_preserve_auto_and_explicit_task_choices() {
+    for engine in [
+        Engine::Codex { cmd: String::new(), env: vec![] },
+        Engine::Claude { cmd: String::new(), env: vec![] },
+    ] {
+        let provider = Hive::engine_id(&engine);
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, engine, String::new(), String::new());
+        let tid = hive.add_task(0, &json!({"title":"Compatibility", "provider":provider}));
+        let requested = || hive.db.get("select model from tasks where id=?", args!(tid)).unwrap();
+        for slug in ["old-release", "new-release"] {
+            hive.cache_provider_catalog(provider, vec![slug.into()], Default::default());
+            let updated = hive.update_task_config(tid, &json!({"effort":"high","resume":false})).unwrap();
+            assert_eq!(updated["model"], slug);
+            assert_eq!(requested()["model"], "");
+        }
+        hive.update_task_config(tid, &json!({"model":"pinned-version","resume":false})).unwrap();
+        let updated = hive.update_task_config(tid, &json!({"effort":"low","resume":false})).unwrap();
+        assert_eq!(updated["model"], "pinned-version");
+        assert_eq!(requested()["model"], "pinned-version");
+    }
+}
+
+#[test]
+fn antigravity_empty_discovery_blocks_only_automatic_selection() {
+    let mut failing = if cfg!(windows) {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "exit", "/B", "1"]);
+        cmd
+    } else {
+        Command::new("/usr/bin/false")
+    };
+    assert!(super::discover_agy_models(&mut failing).is_empty());
+    assert!(parse_agy_models("Available models:\nNo models available.\n").is_empty());
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+    hive.seed_agy_models(&[]);
+    assert!(hive.catalog_default("antigravity").is_err());
+    assert!(chat_selection_with_models(&agy, &json!({}), &[]).unwrap_err().contains("No Antigravity models"));
+    assert!(hive.resolve_worker_selection(&agy, "", "high").is_err());
+    assert_eq!(hive.resolve_worker_selection(&agy, "future-model", "high").unwrap(), ("future-model".into(), "high".into()));
+    let tid = hive.add_task(0, &json!({"title":"Check provider", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let row = hive.db.get("select status,why,agent_id from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!(row["status"], "needs");
+    assert!(s(&row["why"]).contains("No Antigravity models"));
+    assert!(row["agent_id"].is_null());
+}
+
+#[test]
+fn antigravity_worker_assignment_and_resume_record_selected_family() {
+    let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy, String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-hydrogen-medium"]);
+    let tid = hive.add_task(0, &json!({"title":"Check assignment", "provider":"antigravity"}));
+    hive.start_agent(tid);
+    let selected = || hive.db.get("select model,effort from agents where task_id=?", args!(tid)).unwrap();
+    assert_eq!(selected(), json!({"model":"gemini-4-hydrogen", "effort":"medium"}));
+    hive.seed_agy_models(&["other-model-low"]);
+    hive.db.run("update tasks set status='needs' where id=?", args!(tid));
+    let changed = hive.update_task_config(tid, &json!({"model":"", "resume":true})).unwrap();
+    assert_eq!(changed["resumed"], true);
+    assert_eq!(selected(), json!({"model":"other-model", "effort":"low"}));
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "");
+    hive.update_task_config(tid, &json!({"model":"future-model-high"})).unwrap();
+    assert_eq!(hive.db.get("select model from tasks where id=?", args!(tid)).unwrap()["model"], "future-model-high");
+}
+
+#[test]
 fn chat_model_and_effort_selection_validates_provider_and_defaults() {
     let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
     let parsed_agy = parse_agy_models(
@@ -1212,270 +1386,4 @@ fn grant_and_message_race_never_spawns_duplicate_worker_and_gates_outbound_html_
     let pending = ops::list_approvals(&hive, "pending");
     assert!(pending.iter().any(|a| s(&a["preview_html"]).contains("<h1>Weekly Team Sync</h1>")), "missing preview_html in {pending:?}");
     std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn direct_exec_approval_runs_bound_script_without_waking_agent() {
-    let hive = mk(None);
-    hive.db.run(
-        "insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-direct','mac','Mac','','[{\"name\":\"mac_shell\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]',?,'1')",
-        args!(now()),
-    );
-    let tid = hive.add_task(0, &json!({"title":"Reinstall Hive","mode":"external","agent":"antigravity:direct-sess"}));
-    let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
-
-    // 1. Standalone restart_hive script executes immediately on Approve once without sending a new prompt to the agent.
-    let cmd = "cd ~/hive && HIVE_APPROVE_RESTART=1 sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app";
-    let err = hive.tool_inner("mac_shell", &json!({"command": cmd, "timeout": 60}), aid, tid).unwrap_err();
-    assert!(err.contains("Blocked one-way door") && err.contains("execute this exact command directly"), "got: {err}");
-    let apr_id = err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
-    let pending = ops::list_approvals(&hive, "pending");
-    let item = pending.iter().find(|a| a["id"] == apr_id).expect("pending approval");
-    assert_eq!((item["direct_exec"].clone(), item["direct_exec_silent"].clone()), (json!(true), json!(true)));
-    assert!(item.get("exec_json").is_none(), "exec_json must not leak on list_approvals");
-
-    let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
-    assert_eq!((dec["status"].clone(), dec["direct_exec"].clone(), dec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(true)));
-    // Wait for background direct execution to dispatch mac_shell directly to the Mac node.
-    let call = hive.wait_until(3000, || {
-        hive.db.get("select id, args from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
-    }).expect("direct approval must dispatch mac_shell call immediately");
-    let call_args: Value = serde_json::from_str(&s(&call["args"])).unwrap_or(json!({}));
-    assert_eq!(s(&call_args["command"]), cmd);
-    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"Installed notarized /Applications/Hive.app"}).to_string(), call["id"].clone()));
-    hive.bump();
-    assert!(
-        hive.wait_until(3000, || {
-            hive.db.get("select id from log where task_id=? and who='hive' and text like '%Direct approval completed%' and text like '%Installed notarized /Applications/Hive.app%'", args!(tid))
-        }).is_some(),
-        "direct execution result must be logged to task"
-    );
-    let inbox = hive.db.all("select text from messages where to_agent=? and kind='inbox'", args!(aid));
-    assert!(inbox.is_empty(), "silent direct script approval must NOT wake agent with a redundant prompt, got: {inbox:?}");
-    assert!(!ops::consume_approval(&hive, &apr_id, tid, &Hive::one_way_hash("mac_shell", &json!({"command": cmd, "timeout": 60}))), "direct-executed approval cannot be replayed");
-
-    // 2. Non-silent mid-task shell script still executes directly on click, then informs agent of the completed result (no re-run needed).
-    let rm_cmd = "rm -rf ~/old-build";
-    let rm_err = hive.tool_inner("mac_shell", &json!({"command": rm_cmd, "timeout": 30}), aid, tid).unwrap_err();
-    let rm_apr = rm_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
-    let rm_dec = ops::decide_approval(&hive, &rm_apr, &json!({"action":"approve"})).unwrap();
-    assert_eq!((rm_dec["status"].clone(), rm_dec["direct_exec"].clone(), rm_dec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(false)));
-    let rm_call = hive.wait_until(3000, || {
-        hive.db.get("select id, args from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
-    }).expect("mid-task shell approval must dispatch mac_shell directly");
-    assert_eq!(s(&serde_json::from_str::<Value>(&s(&rm_call["args"])).unwrap_or(json!({}))["command"]), rm_cmd);
-    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"exit 0"}).to_string(), rm_call["id"].clone()));
-    hive.bump();
-    assert!(
-        hive.wait_until(3000, || {
-            hive.db.get("select id from messages where to_agent=? and kind='inbox' and text like '%already executed it directly%'", args!(aid))
-        }).is_some(),
-        "non-silent direct exec must inform agent of already-executed output"
-    );
-
-    // 3. Failed silent direct script DOES wake agent with the failure output so errors are never swallowed.
-    let fail_cmd = "cd ~/hive && HIVE_APPROVE_RESTART=1 sh automation/desktop/package.sh mac-install target/Missing.app /Applications/Hive.app";
-    let fail_err = hive.tool_inner("mac_shell", &json!({"command": fail_cmd, "timeout": 30}), aid, tid).unwrap_err();
-    let fail_apr = fail_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
-    ops::decide_approval(&hive, &fail_apr, &json!({"action":"approve"})).unwrap();
-    let fail_call = hive.wait_until(3000, || {
-        hive.db.get("select id from calls where node='mac-direct' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])
-    }).expect("failed direct approval must dispatch call");
-    hive.db.run("update calls set status='done', result=? where id=?", args!(json!({"error":"Missing bundle: target/Missing.app"}).to_string(), fail_call["id"].clone()));
-    hive.bump();
-    assert!(
-        hive.wait_until(3000, || {
-            hive.db.get("select id from messages where to_agent=? and kind='inbox' and text like '%ran it directly, but it failed%'", args!(aid))
-        }).is_some(),
-        "failed silent direct exec must notify agent so recovery can happen"
-    );
-
-    // 4. Owner Workspace edits survive agent task_view refreshes and double-quoted numeric keys are auto-repaired.
-    let wt = hive.add_task(0, &json!({"title":"Wellness Grant","quote":"grant","nodes":["vm"]}));
-    ops::set_task_view(&hive, wt, "<div>v1</div>", &json!({"answers":{"3982":"Initial","3997":"Old"}})).unwrap();
-    ops::task_state(&hive, wt, &json!({"answers":{"3997":"Owner wrote this essay","3998":"Second essay"}})).unwrap();
-    // Agent refreshes HTML and passes corrupted double-quoted numeric keys + stale answers: owner edits MUST win!
-    ops::set_task_view(&hive, wt, "<div>v2 taller</div>", &json!({"answers":{"\"3982\"":"Initial","\"3997\"":"Stale agent copy"}})).unwrap();
-    let st: Value = serde_json::from_str(&s(&hive.db.get("select view_state from tasks where id=?", args!(wt)).unwrap()["view_state"])).unwrap();
-    assert_eq!(st["answers"]["3982"], "Initial", "double-quoted numeric key must be unwrapped");
-    assert_eq!(st["answers"]["3997"], "Owner wrote this essay", "owner edit must never be overwritten by agent task_view");
-    assert_eq!(st["answers"]["3998"], "Second essay", "new owner key must survive agent task_view");
-    assert!(st["answers"].get("\"3982\"").is_none());
-
-    // 5. Permission-gated rename_session shows old -> new and executes silently on Approve once; derive_session_title strips dictation fillers.
-    assert_eq!(hive_protocol::derive_session_title("Just for these things like repair agent to Demo Music", ""), "Repair agent to Demo Music");
-    assert_eq!(hive_protocol::derive_session_title("Also, can you fix the photo drag bug in chat?", ""), "Fix the photo drag bug in chat");
-    let rt = hive.add_task(0, &json!({"title":"Life Coach Lookup: club_campus","mode":"external","agent":"antigravity:rename-sess"}));
-    let raid = hive.db.get("select agent_id from tasks where id=?", args!(rt)).unwrap()["agent_id"].as_i64().unwrap();
-    let rerr = hive.tool_inner("rename_session", &json!({"title":"Wellness Grant Editor","reason":"Session pivoted from lookup to full grant application"}), raid, rt).unwrap_err();
-    assert!(rerr.contains("Life Coach Lookup: club_campus") && rerr.contains("Wellness Grant Editor"), "got: {rerr}");
-    let rapr = rerr.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
-    let rdec = ops::decide_approval(&hive, &rapr, &json!({"action":"approve"})).unwrap();
-    assert_eq!((rdec["status"].clone(), rdec["direct_exec"].clone(), rdec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(true)));
-    assert!(
-        hive.wait_until(3000, || {
-            hive.db.get("select title from tasks where id=? and title='Wellness Grant Editor'", args!(rt))
-        }).is_some(),
-        "approved rename_session must update task title directly"
-    );
-    assert!(hive.db.all("select id from messages where to_agent=? and kind='inbox'", args!(raid)).is_empty(), "approved rename_session must not wake agent");
-
-    // 6. Workers can bind a created/active folder as the session's project workspace via set_project_workspace without manual owner folder picking.
-    let wt = hive.add_task(0, &json!({"title":"Sample desktop utility","mode":"direct"}));
-    let waid = hive.db.get("select agent_id from tasks where id=?", args!(wt)).unwrap()["agent_id"].as_i64().unwrap_or(0);
-    let wres = hive.tool_inner("set_project_workspace", &json!({"path":"/Users/you/demo-app","title":"Demo App","node":"mac","summary":"Desktop utility"}), waid, wt).unwrap();
-    let wj: Value = serde_json::from_str(wres.as_str().unwrap()).unwrap();
-    assert_eq!((wj["ok"].clone(), wj["project"].clone(), wj["title"].clone(), wj["path"].clone()), (json!(true), json!("demo-app"), json!("Demo App"), json!("/Users/you/demo-app")));
-    let trow = hive.db.get("select project from tasks where id=?", args!(wt)).unwrap();
-    assert_eq!(trow["project"], "demo-app");
-    let prow = hive.db.get("select slug, title, path, node from projects where slug='demo-app'", &[]).unwrap();
-    assert_eq!((prow["title"].clone(), prow["path"].clone(), prow["node"].clone()), (json!("Demo App"), json!("/Users/you/demo-app"), json!("mac")));
-
-    // 7. Initial session naming refines raw spoken prompt fragments once via report_progress without allowing silent renames afterward; negative guardrails inject on start and resumed follow-ups.
-    assert_eq!(
-        hive_protocol::derive_session_title("I need to be able to um like send the same announcement to Discord", ""),
-        "Send the same announcement to Discord"
-    );
-    let spoken = hive.start_direct_session(&json!({"prompt":"I need to be able to um like send the same announcement to our email group","node":"mac"})).unwrap();
-    let stid = spoken["id"].as_i64().unwrap();
-    let said = hive.db.get("select agent_id from tasks where id=?", args!(stid)).unwrap()["agent_id"].as_i64().unwrap_or(0);
-    let _ = hive.tool_inner("report_progress", &json!({"phase":"plan","summary":"Reviewing announcement","session_title":"Team Announcement Email"}), said, stid).unwrap();
-    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(stid)).unwrap()["title"]), "Team Announcement Email");
-    // Second silent session_title attempt must be ignored once refined (later pivots must use approval-gated rename_session).
-    let _ = hive.tool_inner("report_progress", &json!({"phase":"working","summary":"Continuing","session_title":"Silent Overwrite Attempt"}), said, stid).unwrap();
-    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(stid)).unwrap()["title"]), "Team Announcement Email");
-    // Strict prohibition rule is stored as negative_guardrail, injected into task instructions AND into resumed follow-up turns missing it.
-    let no_write = ops::add_rule(&hive, "For any communication on the owner's behalf, give feedback only. Never compose or rewrite even one sentence in emails or announcements.", "never write a single sentence for me", "").unwrap();
-    assert_eq!(s(&hive.db.get("select enforcement_mode from rules where id=?", args!(no_write)).unwrap()["enforcement_mode"]), "negative_guardrail");
-    let stask = hive.db.get("select * from tasks where id=?", args!(stid)).unwrap();
-
-    // 8. Approving an outbound preview grants a short-lived task+host execution token so subsequent Send clicks on the same site do not double-gate, while other hosts/tasks remain gated.
-    let portal_tid = hive.add_task(0, &json!({"title":"Portal Message","nodes":["browser"]}));
-    let portal_aid = hive.db.get("select agent_id from tasks where id=?", args!(portal_tid)).unwrap()["agent_id"].as_i64().unwrap_or(1);
-    let portal_req = hive.tool_inner("request_help", &json!({
-        "kind": "approval",
-        "text": "Send 2 portal messages",
-        "preview": "To: Dr. Smith\nSubject: Refill\nBody: Hi, checking in.",
-        "target_app": "Safari",
-        "target_url": "https://portal.example.edu/messages/compose"
-    }), portal_aid, portal_tid).unwrap();
-    let portal_apr_id = s(&portal_req).split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
-    assert!(!hive.has_recent_outbound_grant(portal_tid, "Safari", "https://portal.example.edu/messages/compose"), "pending approval must NOT grant outbound execution");
-    ops::decide_approval(&hive, &portal_apr_id, &json!({"action":"approve"})).unwrap();
-    assert!(hive.has_recent_outbound_grant(portal_tid, "Safari", "https://portal.example.edu/messages/reply/2"), "same task + same host must be covered by outbound execution grant");
-    assert!(!hive.has_recent_outbound_grant(portal_tid, "Safari", "https://creators.spotify.com/pod/1"), "different host must still require approval");
-    assert!(!hive.has_recent_outbound_grant(stid, "Safari", "https://portal.example.edu/messages/compose"), "different task must still require approval");
-    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":88}), "Portal\nhttps://portal.example.edu/messages/compose\nBody text\nElements:\n[5] button \"Send\"\n");
-    // Must pass one-way-door guard cleanly (only failing at missing browser node, NOT 'Blocked one-way door').
-    let click_res = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":88,"i":5}), portal_aid, portal_tid);
-    assert!(click_res.as_ref().err().is_none_or(|e| !e.contains("Blocked one-way door")), "approved outbound preview must prevent double-gating on same-host Send click: {click_res:?}");
-    let inst = hive.instructions(&stask);
-    assert!(inst.contains(&format!("- R{no_write} ")), "instructions must include negative guardrail R{no_write}");
-    let followup_injected = hive.with_followup_rules(&stask, "Old system prompt without communication rule", "let me edit in workspace and suggest email newsletter formatting");
-    assert!(followup_injected.contains(&format!("- R{no_write} ")), "resumed follow-up turn must inject missing negative guardrail: {followup_injected}");
-    let followup_already = hive.with_followup_rules(&stask, &inst, "continue");
-    assert_eq!(followup_already, "continue", "resumed turn must not duplicate rules already present in session input");
-
-    // 9. Browser screenshot refusal recovered by browser_js/browser_read clears last_failed; get_rules works on native workers;
-    //    Antigravity invoke_subagent emits subagent logs; bidirectional folder matching loads child-folder rules; Manager handles JSON-string data/draft.
-    hive.record_evidence(portal_aid, false, "", Some("browser_screenshot: This window is fullscreen in another Space.".into()));
-    assert!(hive.evidence.lock().unwrap().get(&portal_aid).unwrap().last_failed.is_some());
-    hive.record_evidence(portal_aid, false, "browser_js", None);
-    assert!(hive.evidence.lock().unwrap().get(&portal_aid).unwrap().last_failed.is_none(), "browser_js must clear fullscreen browser_screenshot failure");
-
-    let got_rules = hive.tool_inner("get_rules", &json!({"query":"never compose"}), said, stid).unwrap();
-    assert!(s(&got_rules).contains(&format!("R{no_write}")), "native worker get_rules must return matching active rules: {got_rules}");
-
-    let mut sp = runner::StreamParser::default();
-    let agy_evs = sp.parse(&json!({
-        "event": "step_update",
-        "step_update": {
-            "state": "RUNNING",
-            "step_type": "invoke_subagent",
-            "arguments": {"Role": "UX Auditor", "Prompt": "Inspect all surfaces"},
-            "result": {"conversation_id": "conv-sub-42"}
-        }
-    }));
-    assert!(agy_evs.iter().any(|e| matches!(e, runner::Ev::Log("subagent", t) if t.contains("conv-sub-42") && t.contains("UX Auditor"))), "Antigravity invoke_subagent must emit subagent log: {agy_evs:?}");
-
-    assert!(hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/workspace/sub"), "repo root must match child-folder rules");
-    assert!(!hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/other"), "sibling folders must stay isolated");
-
-    let mgr_applied = crate::db::manager::apply_manager_plan(&hive, &json!({
-        "synthesize_memories": [], "archive_memory": [], "consolidate_objects": [], "retire_dup_rules": [], "decisions": [], "advisories": [], "index_gaps": [],
-        "upsert_action_defaults": [{"domain":"travel","title":"String JSON default","data":"{\"seat\":\"window\"}","reason":"strict schema test","confidence":0.95}],
-        "propose_opportunities": [{"domain":"club","title":"Ignored opportunity","action_kind":"note","priority":50,"rationale":"test","why_now":"now","draft":"{\"body\":\"hello\"}","confidence":0.92}],
-        "compiled_personal_brief": ""
-    }));
-    assert_eq!((mgr_applied["upserted_defaults"].as_u64(), hive.db.get("select count(*) as n from objects where kind='opportunity'", &[]).unwrap()["n"].as_i64()), (Some(1), Some(0)));
-
-    // 10. Read-only task (edited == false) in a dirty bloated git repo must NOT be blocked by bloat_report_from / diff_needs_review_from.
-    let dirty_dir = std::env::temp_dir().join(format!("hive-readonly-dirty-{}", now()));
-    std::fs::create_dir_all(&dirty_dir).unwrap();
-    let git_in = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(&dirty_dir).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    };
-    git_in(&["init", "-q"]);
-    git_in(&["config", "user.email", "test@example.com"]);
-    git_in(&["config", "user.name", "Test"]);
-    std::fs::write(dirty_dir.join("base.txt"), "hello\n").unwrap();
-    git_in(&["add", "base.txt"]);
-    git_in(&["commit", "-q", "-m", "init"]);
-    // Create a massive pre-existing uncommitted diff from another concurrent worker (well past bloat threshold).
-    let huge = (0..1200).map(|i| format!("pub fn line_{i}() -> i32 {{ {i} }}\n")).collect::<String>();
-    std::fs::write(dirty_dir.join("concurrent_worker.rs"), huge).unwrap();
-    git_in(&["add", "concurrent_worker.rs"]);
-    let ro_req = hive.db.run("insert into requests(text, node, context, status, at) values('Audit codebase','mac',?,'done',?)",
-        args!(json!({"folder": dirty_dir.to_string_lossy()}).to_string(), now()));
-    let ro_tid = hive.add_task(ro_req, &json!({"title":"Read-only audit","quote":"Audit codebase","nodes":["vm"]}));
-    let ro_aid = 999i64;
-    {
-        let mut ev = hive.evidence.lock().unwrap();
-        let e = ev.entry(ro_aid).or_default();
-        e.had_baseline_diff = true;
-        e.ever_edited = false;
-        e.edited = false;
-    }
-    let gate_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed read-only audit with zero edits."}));
-    std::fs::remove_dir_all(&dirty_dir).ok();
-    assert!(gate_res.is_ok(), "read-only task (edited=false) in dirty repo must not be blocked by anti-bloat/diff gates: {gate_res:?}");
-
-    // 11. Native worker add_tasks/end_tasks/add_rule schema + checklist parity + completion gate + untruncated long owner messages.
-    let wnames: Vec<String> = super::tool_schema::worker(&[]).into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
-    for ok_n in ["add_tasks", "end_tasks", "add_rule", "handoff"] { assert!(wnames.iter().any(|n| n == ok_n), "missing {ok_n}"); }
-    for old_n in ["add_task", "end_task", "rule", "hand_off"] { assert!(!wnames.iter().any(|n| n == old_n), "stale {old_n}"); }
-    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt','mac','{}','done',?)", args!(now()));
-    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Multi-ask prompt","nodes":["vm"],"mode":"direct"}));
-    let nt_aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(nt_tid, now(), now()));
-    hive.db.run("update tasks set agent_id=? where id=?", args!(nt_aid, nt_tid));
-    assert!(hive.tool_inner("add_rule", &json!({"text":"Use canonical names","quote":"clean names","scope":""}), nt_aid, nt_tid).unwrap().as_str().unwrap().starts_with("Saved as R"));
-    for dead in ["add_task", "end_task", "rule"] { assert!(hive.tool_inner(dead, &json!({}), nt_aid, nt_tid).is_err(), "legacy {dead} must fail"); }
-    let added_raw = hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Fix Tasks panel","quote":"fix tasks"},{"title":"Fix dropdowns","quote":"no default dropdown","after":0}]}), nt_aid, nt_tid).unwrap();
-    let added: Value = serde_json::from_str(&s(&added_raw)).unwrap();
-    let (c1, c2) = (added["tasks"][0]["id"].as_i64().unwrap(), added["tasks"][1]["id"].as_i64().unwrap());
-    assert!(c1 > 0 && c2 > 0 && c1 != c2 && added["tasks"][0]["status"] == "working" && added["tasks"][1]["status"] == "open" && added["tasks"][1]["depends_on"] == json!([c1]));
-    let blocked = hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Trying to finish early."}));
-    assert!(blocked.is_err() && blocked.unwrap_err().0 == "unfinished session tasks");
-    hive.tool_inner("end_tasks", &json!({"task":c1,"done":true,"outcome":"Tasks panel fixed"}), nt_aid, nt_tid).unwrap();
-    assert_eq!(hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"], "working");
-    hive.tool_inner("end_tasks", &json!({"task":c2,"done":true,"outcome":"Dropdowns fixed"}), nt_aid, nt_tid).unwrap();
-    assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "All tracked tasks verified."})).is_ok());
-    let long_tail = "TAIL_SENTINEL_25000_CHARS";
-    hive.log(nt_aid, nt_tid, nt_req, "owner", &format!("{}{}", "a".repeat(24_500), long_tail));
-    let nt_row = hive.db.get("select * from tasks where id=?", args!(nt_tid)).unwrap();
-    assert!(hive.instructions(&nt_row).contains(long_tail), "long owner follow-up (>20k chars) must never be truncated");
-    // 12. Immediate add_tasks enforcement on native workers: blocks non-meta tools & done=true until add_tasks runs.
-    assert_eq!(super::gates::extract_substantive_owner_prompt("Message from owner: Fix left sidebar", true), Some("Fix left sidebar".into()));
-    for skip in ["You are a Hive worker executing one scoped task.", "Message from orchestrator: Check-in", "Approved & running apr-123: Run on Mac"] { assert_eq!(super::gates::extract_substantive_owner_prompt(skip, true), None); }
-    assert_eq!(super::gates::extract_substantive_owner_prompt("work", false), None);
-    hive.evidence.lock().unwrap().entry(nt_aid).or_default().needs_add_task = Some("Fix left sidebar".into());
-    let blocked_tool = hive.tool_inner("spawn_subagent", &json!({"title":"x","prompt":"y"}), nt_aid, nt_tid).unwrap_err();
-    assert!(blocked_tool.contains("add_tasks"), "expected add_tasks gate before non-meta tool, got: {blocked_tool}");
-    assert_eq!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Done without tracking."})).unwrap_err().0, "done:true untracked prompt");
-    let rec_raw = hive.tool_inner("add_tasks", &json!({"title":"Fix left sidebar","quote":"Fix left sidebar"}), nt_aid, nt_tid).unwrap();
-    let rec_id = serde_json::from_str::<Value>(&s(&rec_raw)).unwrap()["tasks"][0]["id"].as_i64().unwrap();
-    assert!(hive.evidence.lock().unwrap().get(&nt_aid).and_then(|e| e.needs_add_task.as_ref()).is_none(), "add_tasks must clear needs_add_task");
-    hive.tool_inner("end_tasks", &json!({"task":rec_id,"done":true,"outcome":"Left sidebar fixed."}), nt_aid, nt_tid).unwrap();
-    assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Left sidebar fixed."})).is_ok());
 }

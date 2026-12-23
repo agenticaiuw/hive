@@ -196,14 +196,27 @@ public sealed partial class MainWindow : Window {
     public MainWindow(bool startInBackground = false) {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
         SourceInitialized += (_, _) => DarkTitle(this);
-        Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); TrySilentIdleRelaunch(); } };
+        Closing += (_, a) => {
+            if (_quitting) return;
+            a.Cancel = true;
+            _timer.Stop();
+            Hide();
+            TrySilentIdleRelaunch();
+        };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
         BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon(); StartIdleUpdateWatcher();
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _noteTimer.Tick += (_, _) => SetStatus("");
-        _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
-        _timer.Start();
-        if (!startInBackground) Loaded += async (_, _) => { if (_page == "chat") _composer.Focus(); await RefreshAllAsync(); };
+        _timer.Tick += async (_, _) => {
+            if (!CanPoll || _pollingState || _pollingChat) return;
+            await RefreshStateAsync();
+            if (CanPoll) await RefreshChatAsync();
+        };
+        if (!startInBackground) Loaded += async (_, _) => {
+            if (_page == "chat") _composer.Focus();
+            _timer.Start();
+            await RefreshAllAsync();
+        };
     }
 
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -351,7 +364,27 @@ public sealed partial class MainWindow : Window {
         _tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowHive);
     }
 
-    private void ShowHive() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
+    private bool CanPoll => IsVisible && !_quitting;
+    private bool _refreshOnReopen;
+
+    private void ShowHive() {
+        if (_quitting) return;
+        bool wasHidden = !IsVisible;
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        if (!wasHidden) return;
+        _timer.Start();
+        _refreshOnReopen = true;
+        RefreshAfterReopen();
+    }
+
+    // If the old window's refresh is still in flight, coalesce repeated opens into one fresh read.
+    private void RefreshAfterReopen() {
+        if (!_refreshOnReopen || !CanPoll || _pollingState || _pollingChat) return;
+        _refreshOnReopen = false;
+        _ = RefreshAllAsync();
+    }
 
     private void StartDaemon() {
         var exe = new[] { Path.Combine(AppContext.BaseDirectory, "hive.exe"), Path.Combine(AppContext.BaseDirectory, "hive-windows.exe") }.FirstOrDefault(File.Exists);
@@ -508,9 +541,10 @@ public sealed partial class MainWindow : Window {
     }
 
     private async Task RefreshStateAsync() {
-        if (_pollingState) return; _pollingState = true;
+        if (!CanPoll || _pollingState) return; _pollingState = true;
         try {
             var state = await ApiAsync("GET", "/api/state?view=dashboard");
+            if (!CanPoll || _refreshOnReopen) return;
             _stateMisses = state is JsonObject ? 0 : _stateMisses + 1;   // offline only after two misses in a row, so one slow poll never flashes the banner
             _online = _stateMisses < 2; _serverError = _online ? "" : _lastFailure;
             if (state is JsonObject obj) {
@@ -554,13 +588,16 @@ public sealed partial class MainWindow : Window {
             if (_page == "accounts") await RefreshProvidersAsync();
             if (_page == "devices" && !_voiceLoaded) await LoadVoiceStatusAsync();
             if (_page == "rules" && await ApiAsync("GET", "/api/rules") is JsonArray rs) { _rules.Clear(); _rules.AddRange(ParseRules(rs)); }
+            if (!CanPoll || _refreshOnReopen) return;
             if (_page is "rules" or "knowledge" && await ApiAsync("GET", "/api/knowledge/health") is JsonObject hlth) _kbHealth = hlth;
+            if (!CanPoll || _refreshOnReopen) return;
             if (_page == "knowledge") {
                 if (_objectKinds.FirstOrDefault(k => k.Kind == "transcript") is { Count: > 0 } tc && _objects.Count(o => o.Kind == "transcript") < tc.Count
                     && await ApiAsync("GET", "/api/objects?kind=transcript&limit=60") is JsonObject tr && tr["objects"] is JsonArray trs) {
                     var seenIds = _objects.Select(o => o.Id).ToHashSet();
                     foreach (var t in trs) { var item = ParseObjItem(t); if (seenIds.Add(item.Id)) _objects.Add(item); }
                 }
+                if (!CanPoll || _refreshOnReopen) return;
                 if (await ApiAsync("GET", "/api/memory") is JsonObject mem) {
                     _facts.Clear();
                     foreach (var (sec, name) in new[] { ("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks") })
@@ -573,7 +610,7 @@ public sealed partial class MainWindow : Window {
                             _facts.Add(new(name, key, value, ParseOrigin(r?["origin"]), Str(r, "category"), (int)Num(r, "exposures"), (int)Num(r, "acks"), (int)Num(r, "id")));
                         }
                 }
-                await LoadCredentialsAsync();
+                if (CanPoll && !_refreshOnReopen) await LoadCredentialsAsync();
             }
             var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}|{_lifePlannerJson}";
             if (boardSig != _boardSig) {
@@ -588,7 +625,7 @@ public sealed partial class MainWindow : Window {
             });
             // An approval being answered on Agents keeps its typing; the page redraws once focus leaves.
             if (pageSig != _pageSig && !((_page is "agents" or "knowledge") && _pageStack.IsKeyboardFocusWithin && Keyboard.FocusedElement is TextBox or PasswordBox)) { _pageSig = pageSig; if (_page is "agents" or "rules" or "knowledge" or "devices" or "apps") RenderPage(); }
-        } finally { _pollingState = false; }
+        } finally { _pollingState = false; RefreshAfterReopen(); }
     }
 
     private static (string Label, string Detail) StepDetail(JsonNode? v, string fallback) {
@@ -668,7 +705,7 @@ public sealed partial class MainWindow : Window {
     }
 
     private async Task RefreshChatAsync() {
-        if (_page != "chat") return;
+        if (!CanPoll || _page != "chat") return;
         if (_selectedChat is < 0) {
             if (_localThreads.FirstOrDefault(x => x.Id == _selectedChat) is { } lt) {
                 var localSig = $"{lt.Id}|{lt.Log.Count}|{(lt.Log.Count > 0 ? lt.Log[^1].Text.Length : 0)}|{lt.Running}";
@@ -705,7 +742,7 @@ public sealed partial class MainWindow : Window {
                 var sig = $"{target}|{_hasOlder}|{_loadingOlder}|{next.Count}|{lastId}|{(next.Count > 0 ? next[^1].Text.Length : 0)}";
                 if (sig != _lastChatSig) { _lastChatSig = sig; _log = next; if (!OnBoard) RenderChat(); }
             }
-        } finally { _pollingChat = false; }
+        } finally { _pollingChat = false; RefreshAfterReopen(); }
     }
 
     private async Task LoadOlderAsync() {
@@ -1454,23 +1491,4 @@ public sealed partial class MainWindow : Window {
         b.Click += async (_, _) => await tap(); AutomationProperties.SetName(b, sure ? "Delete" : name);
         return b;
     }
-
-    // Text fields carry no frame of their own; the frame is drawn once around them, so focus never adds a second outline.
-    private static TextBox Edit(double size, bool multi = false) => new() {
-        Background = Brushes.Transparent, Foreground = Fg, CaretBrush = Fg, SelectionBrush = Honey, BorderThickness = new(0), Padding = new(0), FontSize = size, AcceptsReturn = multi,
-        TextWrapping = multi ? TextWrapping.Wrap : TextWrapping.NoWrap, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = multi ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden, FocusVisualStyle = null
-    };
-    private static Grid Hinted(TextBox box, TextBlock hint, bool center) {
-        hint.IsHitTestVisible = false; hint.Margin = new(2, 0, 0, 0); AutomationProperties.SetName(box, hint.Text);
-        hint.VerticalAlignment = box.VerticalAlignment = center ? VerticalAlignment.Center : VerticalAlignment.Top;
-        void sync() => hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        box.TextChanged += (_, _) => sync(); sync();
-        var g = new Grid(); g.Children.Add(hint); g.Children.Add(box); return g;
-    }
-    private static Border Field(TextBox box, string hint, double height = 36, string? glyph = null) {
-        UIElement inside = Hinted(box, Lbl(hint, Faint, box.FontSize), true);
-        if (glyph != null) { var g = Glyph(glyph, Faint, 14); g.Margin = new(0, 0, 7, 0); inside = DockPair(g, Dock.Left, inside); }
-        return new Border { Background = Bg, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(10), Padding = new(11, 0, 11, 0), Height = height, Child = inside };
-    }
-    private static TextBox ReadBox(Brush fg, double h) => new() { IsReadOnly = true, Background = Brushes.Transparent, Foreground = fg, BorderThickness = new(0), FontFamily = Mono, FontSize = 12, Height = h, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, TextWrapping = TextWrapping.Wrap };
 }

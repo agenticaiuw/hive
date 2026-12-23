@@ -119,7 +119,7 @@ public sealed partial class MainWindow {
         var search = nav("Ctrl+K", IcoSearch, SearchAsync); search.ToolTip = "Search (Ctrl+K)"; AutomationProperties.SetName(search, "Search");
         if (task != null) {
             if (task.Status is "working" or "open") { var pb = Pill("Pause", () => PauseTaskAsync(task.Id)); pb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(pb); }
-            else if (task.Status is "idle" or "queued") { var rb = Pill("Resume", () => ResumeTaskAsync(task.Id), true); rb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(rb); }
+            else if (task.Status is "idle" or "queued") { var rb = Pill("Resume", () => ResumeTaskAsync(task.Id), primary: true); rb.Margin = new(0, 0, 6, 0); _headTools.Children.Add(rb); }
             var panes = Row(2, 2, 2, 2);
             AddChildren(panes, Plain("Workspace", () => { RenderWorkspace(); return Task.CompletedTask; }, () => _dashboard, radius: 14),
                 Plain("Logs", ShowActivity, () => !_dashboard, radius: 14));
@@ -877,4 +877,23 @@ public sealed partial class MainWindow {
             Application.Current.Shutdown();
         } catch { _quitting = false; _updateTimer.Start(); }
     }
+
+    // Text fields carry no frame of their own; the frame is drawn once around them, so focus never adds a second outline.
+    private static TextBox Edit(double size, bool multi = false) => new() {
+        Background = Brushes.Transparent, Foreground = Fg, CaretBrush = Fg, SelectionBrush = Honey, BorderThickness = new(0), Padding = new(0), FontSize = size, AcceptsReturn = multi,
+        TextWrapping = multi ? TextWrapping.Wrap : TextWrapping.NoWrap, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = multi ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden, FocusVisualStyle = null
+    };
+    private static Grid Hinted(TextBox box, TextBlock hint, bool center) {
+        hint.IsHitTestVisible = false; hint.Margin = new(2, 0, 0, 0); AutomationProperties.SetName(box, hint.Text);
+        hint.VerticalAlignment = box.VerticalAlignment = center ? VerticalAlignment.Center : VerticalAlignment.Top;
+        void sync() => hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        box.TextChanged += (_, _) => sync(); sync();
+        var g = new Grid(); g.Children.Add(hint); g.Children.Add(box); return g;
+    }
+    private static Border Field(TextBox box, string hint, double height = 36, string? glyph = null) {
+        UIElement inside = Hinted(box, Lbl(hint, Faint, box.FontSize), true);
+        if (glyph != null) { var g = Glyph(glyph, Faint, 14); g.Margin = new(0, 0, 7, 0); inside = DockPair(g, Dock.Left, inside); }
+        return new Border { Background = Bg, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(10), Padding = new(11, 0, 11, 0), Height = height, Child = inside };
+    }
+    private static TextBox ReadBox(Brush fg, double h) => new() { IsReadOnly = true, Background = Brushes.Transparent, Foreground = fg, BorderThickness = new(0), FontFamily = Mono, FontSize = 12, Height = h, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, TextWrapping = TextWrapping.Wrap };
 }

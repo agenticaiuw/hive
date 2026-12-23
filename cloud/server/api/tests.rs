@@ -29,6 +29,63 @@ fn session_history_keeps_completed_tasks_beyond_120() {
 }
 
 #[test]
+fn antigravity_picker_and_account_defaults_use_the_same_catalog() {
+    let (hive, state) = test_hive("antigravity-defaults", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let status = json!({"accounts":[{"id":"antigravity", "default_model":"gemini-4-neon", "default_effort":"medium"}]});
+    for (models, picker, model, effort) in [
+        (vec!["gemini-helium-medium", "gemini-4-hydrogen-low"], json!(["gemini-helium", "gemini-4-hydrogen"]), "gemini-helium", "medium"),
+        (vec!["gemini-4-hydrogen-low"], json!(["gemini-4-hydrogen"]), "gemini-4-hydrogen", "low"),
+        (vec![], json!([]), "", ""),
+    ] {
+        hive.seed_agy_models(&models);
+        let res = handle(&hive, req("GET", "/api/models", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(res.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&res.body).unwrap()["antigravity"], picker);
+        let account = &with_account_defaults(&hive, status.clone())["accounts"][0];
+        assert_eq!(account["default_model"], model);
+        assert_eq!(account["default_effort"], effort);
+    }
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn popup_task_view_returns_only_the_latest_visible_excerpt() {
+    let (hive, state) = test_hive("popup-task-view", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    hive.db.run("insert into tasks(id,title,status,agent_id) values(1,'Fixture','working',1), (2,'Other','open',null)", &[]);
+    hive.db.run("insert into agents(id,task_id,status) values(1,1,'idle')", &[]);
+    let get = |path: &str, query: &[(&str, &str)]| {
+        handle(&hive, req("GET", path, query, &[("authorization", &auth)], &[], "127.0.0.1"))
+    };
+    let popup = [("view", "popup")];
+    let card = || serde_json::from_slice::<Value>(&get("/api/tasks/1", &popup).body).unwrap();
+    assert_eq!(card(), json!({"task":{"id":1,"title":"Fixture","status":"idle"},"latest":null}));
+    assert_eq!(get("/api/tasks/9", &popup).status, 404);
+
+    hive.log(1, 1, 0, "agent", "Visible reply\n{\"done\":true,\"outcome\":\"private metadata\"}");
+    hive.log(1, 1, 0, "tool-item", "Internal tool trace");
+    hive.log(2, 2, 0, "done", "Another worker's outcome");
+    assert_eq!(card()["latest"], "Visible reply");
+    let detail: Value = serde_json::from_slice(&get("/api/tasks/1", &[]).body).unwrap();
+    assert_eq!(detail["log"][0]["text"], card()["latest"]);
+    assert_eq!(detail["log"][1]["text"], "Internal tool trace");
+    for key in ["usage", "receipt", "subagents", "has_older"] {
+        assert!(detail.get(key).is_some());
+    }
+
+    let excerpt = "🐝".repeat(240);
+    hive.log(1, 1, 0, "needs you", &format!("{excerpt} beyond the preview"));
+    assert_eq!(card()["latest"], excerpt);
+    hive.log(1, 1, 0, "done", "Finished");
+    for _ in 0..125 {
+        hive.log(1, 1, 0, "tool-item", "Internal trace after reply");
+    }
+    assert_eq!(card()["latest"], "Finished");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
 fn requested_worker_inputs_remain_available_alongside_task_context() {
     let (hive, state) = test_hive("requested-worker-inputs", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
@@ -159,6 +216,7 @@ fn only_the_owners_own_devices_and_this_computer_sign_in() {
 #[test]
 fn unified_control_plane_routes_projects_inspect_grant_and_tools() {
     let (hive, state) = test_hive("ops-api", true);
+    hive.seed_agy_models(&["gemini-4-neon-medium"]);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let call = |m: &str, p: &str, q: &[(&str, &str)], b: Value| {
         let bytes = if b.is_null() { vec![] } else { b.to_string().into_bytes() };
@@ -750,6 +808,7 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
 #[test]
 fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end() {
     let (hive, state) = test_hive("tricorder-audit", true);
+    hive.seed_agy_models(&["gemini-4-neon-medium"]);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let repo = state.join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -885,7 +944,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(crate::hive::Hive::backoff_retry_secs(1), 300);
     assert_eq!(crate::hive::Hive::backoff_retry_secs(3), 1800);
     let agy_eng = crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] };
-    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "medium");
+    let (res_m, res_e) = hive.resolve_worker_selection(&agy_eng, "gemini-4-neon-medium", "medium").unwrap();
     assert_eq!((res_m.as_str(), res_e.as_str(), crate::hive::agy_needs_effort_flag(&res_m), crate::hive::agy_needs_effort_flag("claude-opus-5-5")), ("gemini-4-neon-medium", "medium", false, true));
     let qtid = hive.add_task(0, &json!({"title":"Quota queued","provider":"codex","model":"gpt-6.3-astra"}));
     let qaid = hive.db.run("insert into agents(kind,name,role,model,effort,status,thread,task_id,at,updated) values('codex','Q','worker','gpt-6.3-astra','medium','idle','old-thread-1',?,?,?)", args!(qtid, 1, 1));
@@ -902,7 +961,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let raw_agy = vec!["gemini-4-neon-medium".into(), "gemini-4-neon-high".into(), "gemini-4-neon-xhigh".into()];
     assert_eq!(crate::hive::resolve_agy_model(&raw_agy, "gemini-4-neon", "max"), Some("gemini-4-neon-xhigh".into()));
     assert_eq!(hive.efforts_for("antigravity", "gemini-4-neon"), vec!["medium"]);
-    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max"), ("gemini-4-neon-medium".into(), "medium".into()));
+    assert_eq!(hive.resolve_worker_selection(&agy_eng, "gemini-4-neon", "max").unwrap(), ("gemini-4-neon-medium".into(), "medium".into()));
     hive.db.run("update tasks set status='needs', why='bad effort', need='retry', effort='high' where id=?", args!(qtid));
     let (ef_st, ef_v) = call("POST", &format!("/api/tasks/{qtid}/config"), &[], json!({"effort":"medium"}));
     assert_eq!((ef_st, ef_v["resumed"].as_bool(), ef_v["effort"].as_str()), (200, Some(true), Some("medium")));

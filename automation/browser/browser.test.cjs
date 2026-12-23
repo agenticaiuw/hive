@@ -691,3 +691,41 @@ test('auto-close cleanup closes task tabs via closeAllAgentTabs without closing 
   assert.deepEqual([h.winCreated.length, h.winRemoved.length], [0, 0]);
   assert.ok(h.tabs.has(200));
 });
+
+test('popup task cards support compact and older server responses', async () => {
+  const workSource = code('popup.js').match(/async function work\(c\)[\s\S]*?\n}/)[0];
+  const elements = {
+    work: { replaceChildren(...rows) { this.rows = rows; } },
+    workBox: {},
+  };
+  const calls = [];
+  const cards = new Map([
+    [1, { task: { id: 1, title: 'Compact', status: 'working' }, latest: 'a'.repeat(239) + '🐝!' }],
+    [2, { task: { id: 2, title: 'Legacy' }, log: [
+      { who: 'agent', text: 'old' }, { who: 'done', text: 'latest visible' },
+      { who: 'tool-item', text: 'not visible' },
+    ] }],
+    [3, { task: null, log: [] }],
+    [5, { task: { id: 5, title: 'Empty' }, latest: null }],
+  ]);
+  const work = vm.runInNewContext(workSource + '\nwork', {
+    $: (id) => elements[id],
+    chrome: { storage: { local: { get: async () => ({ last: [1, 2, 3, 4, 5] }) } } },
+    api: async (_, path) => {
+      calls.push(path);
+      const id = Number(path.match(/\/api\/tasks\/([^/]+)\?view=popup$/)?.[1]);
+      if (!cards.has(id)) throw new Error('Missing task');
+      return cards.get(id);
+    },
+    document: { createElement: (tag) => ({ tag, children: [], append(child) { this.children.push(child); } }) },
+  });
+  await work({});
+  assert.deepEqual(calls, ['/api/state?view=popup&ids=1%2C2%2C3%2C4%2C5', ...[1, 2, 3, 4, 5].map((id) => `/api/tasks/${id}?view=popup`)]);
+  const [compact, legacy, empty] = elements.work.rows;
+  assert.equal(elements.work.rows.length, 3);
+  assert.equal(compact.children[0].className, 'spin');
+  assert.equal(compact.children[1].children[1].textContent, 'a'.repeat(239) + '🐝');
+  assert.equal(legacy.children[1].children[1].textContent, 'latest visible');
+  assert.equal(empty.children[1].children.length, 1);
+  assert.equal(elements.workBox.hidden, false);
+});

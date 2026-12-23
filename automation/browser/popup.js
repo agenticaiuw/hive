@@ -418,10 +418,12 @@ async function work(c) {
       items.push(t);
     }
   } else {
-    const legacy = (await Promise.all((Array.isArray(last) ? last : []).map((id) => api(c, `/api/tasks/${id}`).catch(() => null)))).filter(Boolean);
-    items = legacy.map(({ task, log = [] }) => {
-      const lastLine = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text || '';
-      return { ...task, last_log: lastLine };
+    const legacy = (await Promise.all((Array.isArray(last) ? last : []).map((id) => api(c, `/api/tasks/${id}?view=popup`).catch(() => null)))).filter((card) => card?.task);
+    items = legacy.map(({ task, latest, log = [] }) => {
+      const excerpt = latest === undefined
+        ? log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text
+        : latest;
+      return { ...task, last_log: excerpt || '' };
     });
   }
   const activeN = items.filter((t) => t.status === 'working' || t.status === 'open' || t.status === 'needs').length;
@@ -435,7 +437,7 @@ async function work(c) {
     const detail = task.status === 'needs' ? (task.need || task.why || task.last_log)
       : task.status === 'working' || task.status === 'open' ? (task.progress || task.last_log)
       : (task.outcome || task.last_log);
-    if (detail) body.append(Object.assign(document.createElement('small'), { textContent: String(detail).slice(0, 180) }));
+    if (detail) body.append(Object.assign(document.createElement('small'), { textContent: [...String(detail)].slice(0, 240).join('') }));
     row.onclick = () => openDashboard(c, task.id).catch(e => { $('reply').textContent = e.message; });
     row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
     if (task.status === 'working' || task.status === 'open') row.append(Object.assign(document.createElement('i'), { className: 'spin', title: 'Working' }));
