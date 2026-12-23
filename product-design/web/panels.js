@@ -315,12 +315,22 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
 }
 
 export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
-  const aps = state.approvals || [], needs = [], active = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
+  const aps = state.approvals || [], needs = [], active = [], readyToReview = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
+  const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on') && !isScheduled(t, now);
+  const sessionReviewed = t => !t ? true : (t.status === 'done' ? Boolean(isReviewed(t)) : (Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated || 0)));
   for (const ts of sessions) {
     const t = ts[0];
     if (isBgSvc(t) && t.status !== 'needs') continue;
-    ({ needs, working: active, done }[t.status] || (waiting(t) ? (isScheduled(t, now) ? scheduled : paused) : [])).push(ts);
+    if (t.status === 'needs') needs.push(ts);
+    else if (t.status === 'working') active.push(ts);
+    else if (t.status === 'done') (sessionReviewed(t) ? done : readyToReview).push(ts);
+    else if (waiting(t)) {
+      if (isScheduled(t, now)) scheduled.push(ts);
+      else if (reviewablePending(t) && !sessionReviewed(t)) readyToReview.push(ts);
+      else paused.push(ts);
+    }
   }
+  const clean = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').replace(/\s+/g, ' ').trim();
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
   const projLead = t => {
     const p = String(t?.project || '').trim();
@@ -328,24 +338,31 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     return `<span style="display:inline-flex;align-items:center;gap:4px;font-weight:650;color:var(--link);flex:none;white-space:nowrap">📁 ${esc(p)}<span style="color:var(--faint);font-weight:400">/</span></span>`;
   };
   const agent = ([t]) => {
-    const title = sessionTitle(t) || t.title || '', isN = t.status === 'needs', clean = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').replace(/\s+/g, ' ').trim();
+    const title = sessionTitle(t) || t.title || '', isN = t.status === 'needs';
     const nSub = clean(t.clarify?.question || t.need || t.why || ''), subSt = isN ? ' style="white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden"' : '';
     const context = isN ? (nSub.toLowerCase() === title.trim().toLowerCase() ? '' : nSub) : [t.progress, t.title].map(clean).find(x => x && !x.startsWith(title));
     return `<button class="agent ${t.status}" onclick="openChat(${t.id})"><span>${isN ? '<i class="priority"></i>' : '<i class="spin"></i>'}${projLead(t)}<b>${esc(title)}</b>${originPill(t)}${when(recent(t))}</span>${context && context !== title ? `<small${subSt}>${esc(context)}</small>` : ''}</button>`;
   };
   const digestRow = ([t], sched = false) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}${sched ? `<i class="pill working">${esc(fmtSchedule(t, now))}</i>` : ''}${when(recent(t))}</span>${!sched && t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}<small style="color:var(--faint)">${esc(metaLine(t))}</small></button>`
-    + `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop">${waiting(t) ? `<button type="button" onclick="resumeTask(${t.id});this.closest('details').open=false">${sched ? 'Run now' : 'Resume'}</button><button type="button" onclick="closeSession(this,${t.id})">Mark done</button>` : `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>`}</div></details></div>`;
+    + `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop">${waiting(t) ? `${!sched && reviewablePending(t) && sessionReviewed(t) ? `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>` : ''}<button type="button" onclick="resumeTask(${t.id});this.closest('details').open=false">${sched ? 'Run now' : 'Resume'}</button><button type="button" onclick="closeSession(this,${t.id})">Mark done</button>` : `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>`}</div></details></div>`;
   const nNeeds = aps.length + needs.length;
-  const readyDone = done.filter(([t]) => !isReviewed(t));
-  const pinnedSessions = sessions.filter(ts => ts.some(x => x.pinned) && !isBgSvc(ts[0]) && ts[0].status !== 'needs' && ts[0].status !== 'working' && !(ts[0].status === 'done' && !isReviewed(ts[0])));
+  const readyIds = new Set(readyToReview.map(([t]) => t.id));
+  const schedIds = new Set(scheduled.map(([t]) => t.id));
+  const pinnedSessions = sessions.filter(ts => ts.some(x => x.pinned) && !isBgSvc(ts[0]) && ts[0].status !== 'needs' && ts[0].status !== 'working' && !readyIds.has(ts[0].id) && !schedIds.has(ts[0].id));
   const pinnedIds = new Set(pinnedSessions.map(([t]) => t.id));
-  const archDone = done.filter(([t]) => isReviewed(t) && !pinnedIds.has(t.id));
-  const summaryParts = [scheduled.length && `${scheduled.length} scheduled`, paused.length && `${paused.length} paused`, archDone.length && `${archDone.length} finished`].filter(Boolean);
+  const archPaused = paused.filter(([t]) => !pinnedIds.has(t.id));
+  const archDone = done.filter(([t]) => !pinnedIds.has(t.id));
+  const summaryParts = [scheduled.length && `${scheduled.length} scheduled`, archPaused.length && `${archPaused.length} paused`, archDone.length && `${archDone.length} finished`].filter(Boolean);
   const digest = !summaryParts.length ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open"><span style="display:inline-flex;gap:12px">${summaryParts.map(x => `<span>${x}</span>`).join('')}</span><span class="end" style="display:inline-flex;align-items:center;gap:5px">Digest <i style="display:inline-flex"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></i></span></summary>`
     + (scheduled.length ? `<div class="label">Scheduled</div><div class="card">${scheduled.map(ts => digestRow(ts, true)).join('')}</div>` : '')
-    + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(ts => digestRow(ts, false)).join('')}</div>` : '')
+    + (archPaused.length ? `<div class="label">Paused</div><div class="card">${archPaused.map(ts => digestRow(ts, false)).join('')}</div>` : '')
     + (archDone.length ? `<div class="label">Finished</div><div class="card">${archDone.map(ts => digestRow(ts, false)).join('')}</div>` : '') + '</details>';
-  const revRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}${when(recent(t))}</span>${t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}${t.outcome.length > 140 ? '…' : ''}</small>` : ''}</button><small style="color:var(--faint)">›</small></div>`;
+  const revRow = ([t]) => {
+    const title = sessionTitle(t) || t.title || '';
+    const sub = [t.outcome, t.progress, t.last_log, t.title].map(clean).find(x => x && x !== title && !x.startsWith(title)) || '';
+    const upNext = t.status === 'waiting_on' ? '<i class="badge">Up next</i>' : '';
+    return `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(title)}</strong>${upNext}${originPill(t)}${when(recent(t))}</span>${sub ? `<small>${esc(sub.slice(0, 140))}${sub.length > 140 ? '…' : ''}</small>` : ''}</button><small style="color:var(--faint);white-space:nowrap;flex:none">${t.status === 'done' ? 'Review ›' : 'Open ›'}</small></div>`;
+  };
   const pinRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head"><i style="color:var(--honey);font-style:normal;flex:none;font-size:9px">●</i>${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}${when(recent(t))}</span></button><small style="color:var(--faint)">›</small></div>`;
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last ${ago(now, a.last_run_at)}` : 'Active', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? plural(a.open_gaps, 'open gap') : '', a.summary || ''].filter(Boolean).join(' — ');
@@ -368,10 +385,10 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     + (nNeeds ? `<div class="label">Ready for you</div>${approvals(aps, true)}${needs.map(agent).join('')}` : '')
     + planCard
     + (active.length ? `<div class="label">Active Now</div>${active.map(agent).join('')}` : '')
-    + (readyDone.length ? `<div class="label">Ready to Review</div><div class="card">${readyDone.map(revRow).join('')}</div>` : '')
+    + (readyToReview.length ? `<div class="label">Ready to Review</div><div class="card">${readyToReview.map(revRow).join('')}</div>` : '')
     + (pinnedSessions.length ? `<div class="label">Pinned Agents</div><div class="card">${pinnedSessions.map(pinRow).join('')}</div>` : '')
     + (ao ? `<div class="label">Always-On Agents</div><div class="card">${ao}</div>` : '')
-    + (nNeeds || active.length || readyDone.length || pinnedSessions.length || ao || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + digest;
+    + (nNeeds || active.length || readyToReview.length || pinnedSessions.length || ao || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + digest;
 }
 
 export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter = 'all', pt, stepInfo, now = Date.now(), ago, esc }) {

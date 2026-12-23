@@ -616,7 +616,39 @@ struct ChatTests {
         precondition(TaskDashboard.revealFallbackMs(for: 0) == 400 && TaskDashboard.revealFallbackMs(for: 42) == 300, "Cold Life Coach reveal fallback must be 400ms (not 1200ms)")
         TaskDashboard.evictCachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA)
         precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == nil && TaskDashboard.cachedHTML(for: lifeSchedPath, id: 0, serverBase: srvA) == nil)
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, and Life Coach instant-load cache)")
+        // Home grouping: unscheduled idle/open/waiting_on sessions stay visible in Ready to Review until reviewed, never duplicated across Pinned/Paused, while scheduled stays in Digest -> Scheduled.
+        let extIdle = TaskItem(id: 2101, title: "Verify turn", status: "idle", project: "demo", need: "", updated: 6000, sessionTitle: "External Session", progress: "Finished turn and verified tests", mode: "external", agentRole: "external", agentName: "antigravity:conv-idle", reviewedAt: 0)
+        let extOpen = TaskItem(id: 2102, title: "Open task", status: "open", project: "demo", need: "", updated: 5900, sessionTitle: "Open Session", progress: "Awaiting follow-up", reviewedAt: 0)
+        let extWait = TaskItem(id: 2103, title: "Queued step", status: "waiting_on", project: "demo", need: "", updated: 5800, sessionTitle: "Up Next Session", progress: "Waiting on prerequisite", reviewedAt: 0)
+        let schedTask = TaskItem(id: 2104, title: "Nightly check", status: "queued", project: "demo", need: "", updated: 5700, progress: "[scheduled] Runs at 9:00 AM", reviewedAt: 0)
+        let schedIdle = TaskItem(id: 2105, title: "Daily digest", status: "idle", project: "demo", need: "", updated: 5600, progress: "[scheduled] Daily digest", reviewedAt: 0)
+        let pinnedIdle = TaskItem(id: 2106, title: "Pinned helper", status: "idle", project: "demo", need: "", updated: 5500, reviewedAt: 0, pinned: true)
+        let doneUnrev = TaskItem(id: 2107, title: "Done build", status: "done", project: "demo", need: "", updated: 5400, outcome: "Build passed", reviewedAt: 0)
+        let doneRev = TaskItem(id: 2108, title: "Old build", status: "done", project: "demo", need: "", updated: 5300, outcome: "Archived", reviewedAt: 5300)
+        let homeStore = IdeStore(defaults: defaults, startPolling: false)
+        homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev]
+        let g1 = AgentsPage.homeGroups(homeStore.sessions)
+        precondition(g1.readyToReview.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107], "Unreviewed idle/open/waiting_on and done sessions must surface in Ready to Review: \(g1.readyToReview.map(\.focus.id))")
+        precondition(g1.paused.isEmpty, "Unreviewed idle/open/waiting_on sessions must not be buried or duplicated in Paused")
+        precondition(g1.pinned.isEmpty, "Unreviewed pinned idle session must not duplicate across Ready to Review and Pinned Agents")
+        precondition(g1.scheduled.map(\.focus.id) == [2104, 2105], "Scheduled sessions must remain in Digest -> Scheduled")
+        precondition(g1.archivedDone.map(\.focus.id) == [2108])
+        let rowContent = AgentsPage.homeRowContent(for: extIdle)
+        precondition(rowContent.heading == "External Session" && rowContent.detail == "Finished turn and verified tests", "Idle row must show sessionTitle and latest progress summary")
+        // Simply opening an idle session must NOT mark it reviewed or hide it from Home.
+        homeStore.open(task: extIdle.id)
+        precondition(AgentsPage.homeGroups(homeStore.sessions).readyToReview.contains { $0.focus.id == 2101 }, "Clicking into an idle session must keep it visible in Ready to Review")
+        // Marking reviewed moves unpinned idle to Paused and pinned idle to Pinned Agents without duplication; newer activity surfaces it again.
+        homeStore.tasks[0].reviewedAt = 6000
+        homeStore.tasks[5].reviewedAt = 5500
+        let g2 = AgentsPage.homeGroups(homeStore.sessions)
+        precondition(!g2.readyToReview.contains { $0.focus.id == 2101 } && !g2.readyToReview.contains { $0.focus.id == 2106 })
+        precondition(g2.paused.map(\.focus.id) == [2101], "Reviewed unpinned idle session must move cleanly to Digest -> Paused")
+        precondition(g2.pinned.map(\.focus.id) == [2106], "Reviewed pinned idle session must appear only in Pinned Agents")
+        homeStore.tasks[0].updated = 7000
+        let g3 = AgentsPage.homeGroups(homeStore.sessions)
+        precondition(g3.readyToReview.contains { $0.focus.id == 2101 } && g3.paused.isEmpty, "New turn activity (updated > reviewedAt) must resurface idle session in Ready to Review")
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, and Home Ready-to-Review grouping)")
     }
 }
 SWIFT

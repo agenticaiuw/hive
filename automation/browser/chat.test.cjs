@@ -451,4 +451,30 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   assert.ok(wOnly.includes('Waiting on') && !wOnly.includes('[blocked]') && (wOnly.match(/Choose one of the four starting options/g) || []).length === 1 && !wOnly.includes('In progress — updates will appear here.'), 'taskOutcomeWorkspaceHtml must strip [blocked] and never duplicate need below Waiting on');
   const wClar = taskOutcomeWorkspaceHtml({ inspected: { id: 703, title: 'Setup', status: 'needs', workspace_decision: true, updated: 1000, why: 'Waiting for owner direction', need: 'How would you like to start?', progress: '[blocked] How would you like to start?', clarify: { question: 'How would you like to start?', options: [{ label: 'Path A' }] } }, det: { why: 'Waiting for owner direction', need: 'How would you like to start?', outcome: 'Preliminary scan found 12 relevant files.', updated: 1000 }, hasCanvas: false, kept: false, now: 1200, ago: () => 'now', stepInfo: () => ({ label: '' }), esc });
   assert.ok(!wClar.includes('[blocked]') && !wClar.includes('>Context<') && !wClar.includes('>Waiting on<') && wClar.includes('Preliminary scan found 12 relevant files.'), 'active clarify card must suppress verbatim duplicate Context/Waiting on while keeping distinct draft outcomes');
+  // Home Ready to Review surfaces unreviewed non-scheduled idle/open/waiting_on sessions (zero duplication in Paused/Pinned) and moves reviewed idle to Digest -> Paused.
+  const { isReviewed: realIsReviewed } = await import('../../product-design/web/chat.js');
+  const { isScheduled: realIsScheduled, fmtSchedule: realFmtSchedule } = await import('../../product-design/web/panels.js');
+  const waitingPending = t => PENDING_STATUSES.includes(t.status);
+  const mkHome = (sessions, digestOpen = true) => homePageHtml({
+    state: { approvals: [], always_on_agents: [], life_planner: { mode: 'off' }, now: 9000 },
+    sessions, auditPlan: null, digestOpen, planHidAt: 0, isBgSvc: () => false, waiting: waitingPending,
+    isScheduled: (t, n) => realIsScheduled(t, PENDING_STATUSES, n), fmtSchedule: realFmtSchedule, isReviewed: realIsReviewed,
+    sessionTitle: t => t.session_title || t.title, originPill: () => '', recent: t => t.updated, metaLine: () => 'Antigravity',
+    approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc,
+  });
+  const extIdle = { id: 801, status: 'idle', title: 'Verify turn', session_title: 'External Antigravity Session', project: 'hive', progress: 'Finished turn and verified build', updated: 5000, reviewed_at: 0, agent_role: 'external', agent_name: 'antigravity:conv-1' };
+  const extWait = { id: 802, status: 'waiting_on', title: 'Queued step', session_title: 'Up Next Session', project: 'hive', progress: 'Waiting on build', updated: 4900, reviewed_at: 0 };
+  const schedItem = { id: 803, status: 'queued', title: 'Nightly audit', session_title: 'Nightly Audit', progress: '[scheduled] Runs at 9:00 AM', updated: 4800, reviewed_at: 0 };
+  const pinnedIdle = { id: 804, status: 'idle', title: 'Pinned agent', session_title: 'Pinned Helper', progress: 'Ready for next task', updated: 4700, reviewed_at: 0, pinned: true };
+  const hUnrev = mkHome([[extIdle], [extWait], [schedItem], [pinnedIdle]]);
+  const [beforeDigest, afterDigest = ''] = hUnrev.split('<details class="digest"');
+  assert.ok(beforeDigest.includes('<div class="label">Ready to Review</div>') && beforeDigest.includes('External Antigravity Session') && beforeDigest.includes('Finished turn and verified build') && beforeDigest.includes('Open ›') && beforeDigest.includes('Up Next Session') && beforeDigest.includes('Up next') && beforeDigest.includes('Pinned Helper'), 'unreviewed idle/waiting_on sessions must render visibly in Ready to Review');
+  assert.ok(!beforeDigest.includes('Pinned Agents'), 'unreviewed pinned idle session must not duplicate into Pinned Agents');
+  assert.ok(afterDigest.includes('1 scheduled') && afterDigest.includes('Nightly Audit') && !afterDigest.includes('Paused') && !afterDigest.includes('External Antigravity Session') && !afterDigest.includes('Pinned Helper'), 'unreviewed idle sessions must not appear in Digest -> Paused while scheduled stays in Digest -> Scheduled');
+  const hRev = mkHome([[{ ...extIdle, reviewed_at: 5000 }], [schedItem], [{ ...pinnedIdle, reviewed_at: 4700 }]]);
+  const [revBefore, revAfter = ''] = hRev.split('<details class="digest"');
+  assert.ok(!revBefore.includes('Ready to Review') && revBefore.includes('Pinned Agents') && revBefore.includes('Pinned Helper'), 'reviewed pinned idle session moves cleanly to Pinned Agents');
+  assert.ok(revAfter.includes('1 paused') && revAfter.includes('External Antigravity Session') && revAfter.includes('Return to review') && !revAfter.includes('Pinned Helper'), 'reviewed unpinned idle session moves cleanly to Digest -> Paused without duplicating pinned sessions');
+  const hUpdatedAgain = mkHome([[{ ...extIdle, reviewed_at: 5000, updated: 6000 }]]);
+  assert.ok(hUpdatedAgain.includes('Ready to Review') && hUpdatedAgain.includes('External Antigravity Session') && !hUpdatedAgain.includes('1 paused'), 'newer activity after review must resurface idle session into Ready to Review');
 });

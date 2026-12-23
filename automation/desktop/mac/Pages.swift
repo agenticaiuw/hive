@@ -151,10 +151,31 @@ struct AgentsPage: View {
     @State private var hidReceiptAt: Int64 = 0
     @ObservedObject private var wake = MacWakeWordListener.shared
     @AppStorage("hive.mac.wakeword.prompted") private var wakePromptDismissed = false
-    private func isScheduled(_ t: TaskItem) -> Bool {
+    static func isScheduled(_ t: TaskItem) -> Bool {
         guard IdeStore.pending.contains(t.status) else { return false }
         return t.progress.localizedCaseInsensitiveContains("[scheduled]")
             || (t.status == "queued" && (t.progress.localizedCaseInsensitiveContains("queued on always-on") || t.progress.localizedCaseInsensitiveContains("auto-retry") || t.need.localizedCaseInsensitiveContains("auto-resum")))
+    }
+    static func isSessionReviewed(_ t: TaskItem) -> Bool { t.reviewedAt > 0 && t.reviewedAt >= t.updated }
+    static func isReviewablePending(_ t: TaskItem) -> Bool {
+        (t.status == "idle" || t.status == "open" || t.status == "waiting_on") && !isScheduled(t)
+    }
+    static func homeGroups(_ sessions: [BoardSession]) -> (needs: [BoardSession], working: [BoardSession], readyToReview: [BoardSession], pinned: [BoardSession], scheduled: [BoardSession], paused: [BoardSession], archivedDone: [BoardSession]) {
+        var needs: [BoardSession] = [], working: [BoardSession] = [], ready: [BoardSession] = [], pinned: [BoardSession] = [], sched: [BoardSession] = [], paused: [BoardSession] = [], done: [BoardSession] = []
+        for sess in sessions {
+            let t = sess.focus
+            if t.status == "needs" { needs.append(sess); continue }
+            if t.isBackgroundService { continue }
+            if t.status == "working" { working.append(sess) }
+            else if t.status == "done" {
+                if !isSessionReviewed(t) { ready.append(sess) } else if sess.pinned { pinned.append(sess) } else { done.append(sess) }
+            } else if IdeStore.pending.contains(t.status) {
+                if isScheduled(t) { sched.append(sess) }
+                else if isReviewablePending(t) && !isSessionReviewed(t) { ready.append(sess) }
+                else if sess.pinned { pinned.append(sess) } else { paused.append(sess) }
+            } else if sess.pinned { pinned.append(sess) }
+        }
+        return (needs, working, ready, pinned, sched, paused, done)
     }
     private func scheduleLabel(_ t: TaskItem) -> String {
         let p = t.progress.replacingOccurrences(of: #"^\[(?:scheduled|queued)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -170,18 +191,9 @@ struct AgentsPage: View {
         return p.isEmpty ? "Scheduled" : p
     }
     var body: some View {
-        let sessions = s.sessions
-        let userSessions = sessions.filter { !$0.focus.isBackgroundService }
-        let needs = sessions.filter { $0.focus.status == "needs" }, working = userSessions.filter { $0.focus.status == "working" }
-        let allDone = userSessions.filter { $0.focus.status == "done" }
-        let readyToReview = allDone.filter { !s.isDoneReviewed($0.focus) }
-        let pinnedAgents = userSessions.filter {
-            $0.pinned && $0.focus.status != "needs" && $0.focus.status != "working"
-                && !($0.focus.status == "done" && !s.isDoneReviewed($0.focus))
-        }
-        let archivedDone = allDone.filter { s.isDoneReviewed($0.focus) && !$0.pinned }
-        let waitingAll = userSessions.filter { IdeStore.pending.contains($0.focus.status) }
-        let scheduled = waitingAll.filter { isScheduled($0.focus) }, paused = waitingAll.filter { !isScheduled($0.focus) }
+        let g = Self.homeGroups(s.sessions)
+        let needs = g.needs, working = g.working, readyToReview = g.readyToReview, pinnedAgents = g.pinned
+        let scheduled = g.scheduled, paused = g.paused, archivedDone = g.archivedDone
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HomeComposer(s: s)
@@ -373,6 +385,7 @@ struct AgentsPage: View {
 
     private func digestRow(_ t: TaskItem, kind: String) -> some View {
         let sched = kind == "scheduled", paused = kind == "paused", upNext = t.status == "waiting_on"
+        let canRestore = kind == "done" || (paused && Self.isReviewablePending(t) && Self.isSessionReviewed(t))
         let unmetDeps = upNext ? t.dependsOn.compactMap { did in s.tasks.first(where: { $0.id == did && $0.status != "done" })?.title } : []
         let upNextPreview = unmetDeps.isEmpty ? t.progress : "Up next · after \(unmetDeps.joined(separator: ", "))"
         let preview = sched ? scheduleLabel(t) : (upNext ? upNextPreview : ([t.outcome, paused ? t.need : "", paused ? t.progress : ""].first { !$0.isEmpty } ?? ""))
@@ -392,7 +405,7 @@ struct AgentsPage: View {
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             OverflowMenuButton(help: "Session actions") { close in
-                if kind == "done" { DarkPopoverRow(title: "Return to review", icon: "arrow.uturn.backward") { close(); s.restoreReview(t) } }
+                if canRestore { DarkPopoverRow(title: "Return to review", icon: "arrow.uturn.backward") { close(); s.restoreReview(t) } }
                 if sched || paused {
                     DarkPopoverRow(title: sched ? "Run now" : "Resume", icon: "play") { close(); s.resumeTask(t.id) }
                     DarkPopoverRow(title: "Mark done", icon: "checkmark.circle") { close(); s.settleTask(t.id) }
@@ -406,7 +419,7 @@ struct AgentsPage: View {
                 }
             }
         }.padding(.horizontal, 10).contextMenu {
-            if kind == "done" { Button("Return to review") { s.restoreReview(t) } }
+            if canRestore { Button("Return to review") { s.restoreReview(t) } }
             if sched || paused { Button(sched ? "Run now" : "Resume") { s.resumeTask(t.id) }; Button("Mark done") { s.settleTask(t.id) } }
             Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
             Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
@@ -456,7 +469,7 @@ struct AgentsPage: View {
             let sub = [t.question, t.need, t.why].map(clean).first { !$0.isEmpty } ?? ""
             return (heading, sub.caseInsensitiveCompare(heading) == .orderedSame ? "" : sub)
         }
-        let detail = [t.status == "working" ? t.progress : t.outcome, t.title, t.progress].map(clean)
+        let detail = [t.status == "working" ? t.progress : t.outcome, t.progress, t.lastLog, t.title].map(clean)
             .first { !$0.isEmpty && $0 != heading && !$0.hasPrefix(heading) } ?? ""
         return (heading, detail)
     }
@@ -488,12 +501,13 @@ struct AgentsPage: View {
                     }
                 }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, 14).padding(.trailing, review ? 0 : 14).padding(.vertical, 12).contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).help(review ? "Review in Workspace" : "Open Workspace")
+            }.buttonStyle(HandPlain()).help(review && t.status == "done" ? "Review in Workspace" : "Open Workspace")
             if review {
-                Button("Review ›") { s.open(task: t.id) }.buttonStyle(Pill()).padding(.trailing, 12)
+                Button(t.status == "done" ? "Review ›" : "Open ›") { s.open(task: t.id) }.buttonStyle(Pill()).padding(.trailing, 12)
             }
         }.background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line).allowsHitTesting(false))
         .contextMenu {
+            if review { Button("Mark reviewed", systemImage: "checkmark") { s.setTaskReviewed(t, reviewed: true) } }
             Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
             Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
             Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
