@@ -4,10 +4,14 @@ import SwiftUI
 @MainActor
 final class IdeStore: ObservableObject {
     static let shared = IdeStore()
-    nonisolated static let pending: Set<String> = ["open", "queued", "idle"]
-    nonisolated static let active: Set<String> = ["working", "open", "queued", "idle"]
-    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result", "monitor", "context"]
+    nonisolated static let pending: Set<String> = ["open", "queued", "idle", "waiting_on"]
+    nonisolated static let active: Set<String> = ["working", "open", "queued", "idle", "waiting_on"]
+    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"]
     @Published var searching = false
+    @Published var macUpdateAvailable = false; @Published var macUpdateStaged = false; @Published var macUpdateNeedsRestart = false; @Published var macUpdateInstalling = false
+    @Published var macUpdateDetail = ""; var applyingUpdateRestart = false
+    @Published var draftSavedAt: Int64 = 0
+    var powerObserversInstalled = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var loadedTask: TaskItem? = nil
@@ -21,30 +25,73 @@ final class IdeStore: ObservableObject {
     @Published var credentials: [SavedCredential] = []
     @Published var macPasswordSaved = false
     @Published var objects: [ObjectItem] = []
-    @Published var notes: [ObjectItem] = []     // Notes (objects of kind "note", cached locally for offline use)
-    @Published var nudges: [ObjectItem] = []    // 1-tap actionable follow-ups from Reflect
-    @Published var subagents: [SubagentItem] = []
+    @Published var reconnecting = false
+    @Published private var remoteSubagents: [SubagentItem] = []
+    func children(of parent: TaskItem) -> [TaskItem] {
+        let ids = Set(tasks.lazy.filter { $0.groupKey == parent.groupKey }.map(\.id))
+        return tasks.filter { $0.status != "dropped" && ids.contains($0.parentTaskId) }
+    }
+    var subagents: [SubagentItem] {
+        guard let task else { return remoteSubagents }
+        // Local transcripts skip the server chat response. The board still has the child tasks.
+        let known = Set(remoteSubagents.map(\.taskId))
+        return remoteSubagents + children(of: task).filter { !known.contains($0.id) }.map {
+            SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
+                          "status":$0.status, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel])
+        }
+    }
     @Published var inspectedSubagent: SubagentItem? = nil
     @Published var subagentLog: [ChatEntry] = []
     @Published var loadingSubagent = false
-    @Published var reflecting = false
-    @Published var reflectNote = ""
-    @Published var reflectUndo: [String: Any]? = nil
-    @Published var busyNudgeIds: Set<Int> = []
-    @Published var reviewedDone: [Int: Int64] = [:]
+    @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
+    @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
+    private var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
+    @Published var loadingTaskOutcomes: Set<Int> = []
+    @Published var coachTab: SessionTab = .workspace
+    @Published var coachComposerFocusToken = 0
+    @Published var coachPendingQuote: (id: Int, text: String)? = nil
+    @Published var taskOutcomeErrors: Set<Int> = []
+    @Published var pendingRetire: (id: Int, title: String)? = nil
+    @Published var pendingRename: TaskItem? = nil
+    @Published var renameDraft = ""
+    @Published var replyTargets: [ReplyTargetChip] = []
+    @Published var queuedMessages: [QueuedMessageItem] = []
+    @Published var ttsSpeaking: Bool = false
+    @Published var ttsLabel: String = ""
+    @Published var ttsStatus = TtsStatusInfo()
+    @Published var ttsInstallingLocal = false
+    @Published var ttsInstallingServer = false
+    @Published var pendingTtsDownload: PendingTtsDownload? = nil
+    var ttsAllowSystemVoiceSession = false
+    var ttsSessionSeq: Int = 0
+    var ttsWorkTask: Task<Void, Never>? = nil
+    var ttsLocalProc: Process? = nil
+    @Published var viewingOrchestrator = false
     @Published var lifeViewRev: Int64 = 0
     @Published var showIndexLife = false
     @Published var catchupTaskId: Int? = nil
     @Published var catchupRev: Int64 = 0
     var uiDrafts: [String: String] = [:]
+    var uiDraftTimestamps: [String: Int64] = [:]
+    var dirtyDraftKeys: Set<String> = []
+    var pendingViewState: [String: [String: Any]] = [:]
+    var pendingViewStateSeq: [String: Int] = [:]
+    private var flushingViewState = Set<String>()
+    @Published var draftFiles: [String: [URL]] = [:]
     var draftSaveTasks: [String: Task<Void, Never>] = [:]
     var suppressingDraftSave = false
-    var lifeViewTab = "goals"
-    var kbViewTab = "overview"
+    private var stateEtag = ""
+    private var lastNowPublish: Date = .distantPast
+    var lifeViewTab = "goals", coachSection = "coach"
+    func openCoach(_ section: String = "coach") {
+        lifeViewTab = "plan"; coachSection = section; coachTab = .workspace; lifeViewRev += 1; show(.coach); loadActiveDraft()
+    }
+    var kbViewTab = "people"
+    @Published var settingsOverlay: SettingsOverlay? = nil
+    @Published var showAlwaysOnInspector = false
+    @Published var expandSavedLogins = false
+    @Published var settingsTab = "general"
     @Published var idea = ""
-    @Published var selectedNoteId: Int? = nil
-    var noteSaveTask: Task<Void, Never>? = nil
-    var suppressNoteAutosave = false
     var lastCalendarSync: Date = .distantPast
     @Published var calendarConnected = false
     @Published var apps: [AppItem] = []
@@ -52,7 +99,9 @@ final class IdeStore: ObservableObject {
     @Published var harnesses: [HarnessItem] = []
     @Published var deferredApprovals: Set<String> = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
+    @Published var coachPrompt: CoachNextPrompt? { didSet { if coachPrompt != oldValue { CoachNextHUD.shared.update(coachPrompt) } } }
     @Published var autoAllows: [ObjectItem] = []
+    @Published var approvalPolicies: [ApprovalPolicyItem] = []
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
     var attachedPath = ""
@@ -61,7 +110,7 @@ final class IdeStore: ObservableObject {
     var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
     nonisolated static func isVmConnected(nodeServer: String, statusServer: String, serverOnline: Bool, nodes: [NodeItem], now: Int64) -> Bool {
         guard serverOnline else { return false }
-        if nodeServer.hasPrefix("iroh://") || statusServer == "http://127.0.0.1:8791" { return true }
+        if nodeServer.hasPrefix("https://") || statusServer.hasPrefix("https://") { return true }
         return nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 }
     }
     var vmConnected: Bool {
@@ -80,6 +129,9 @@ final class IdeStore: ObservableObject {
         .init(id: "claude", label: "Claude Code", detail: "Checking…"),
         .init(id: "antigravity", label: "Antigravity", detail: "Checking…"),
     ]
+    @Published var quotas: [String: ProviderQuota] = [:]
+    @Published var loadingQuotas = false
+    @Published var activeAppSlug: String? = nil
     @Published var authCodes: [String: String] = [:]
     @Published var input = "" {
         didSet {
@@ -88,23 +140,168 @@ final class IdeStore: ObservableObject {
         }
     }
     var activeDraftKey: String {
+        if page == .coach { return "coach:main" }
         if let id = selectedChat { return "chat:\(id)" }
         if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
         return "chat:new"
     }
     func draft(for key: String) -> String { uiDrafts[key] ?? "" }
+    func files(for key: String) -> [URL] { draftFiles[key] ?? [] }
+    private func persistDraftFiles() {
+        let encoded = draftFiles.mapValues { $0.map(\.path) }.filter { !$0.value.isEmpty }
+        defaults.set(encoded, forKey: "hive.ui_draft_files")
+    }
+    func setDraftFiles(_ urls: [URL], forKey key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        if urls.isEmpty { draftFiles.removeValue(forKey: k) } else { draftFiles[k] = urls }
+        persistDraftFiles()
+    }
+    func addDraftFile(_ url: URL, forKey key: String? = nil) {
+        let k = key ?? activeDraftKey; var list = draftFiles[k] ?? []
+        if !list.contains(url) { list.append(url); setDraftFiles(list, forKey: k) }
+    }
+    func removeDraftFile(_ url: URL, forKey key: String? = nil) {
+        let k = key ?? activeDraftKey; guard var list = draftFiles[k] else { return }
+        list.removeAll { $0 == url }; setDraftFiles(list, forKey: k)
+    }
+    func restoreFailedFiles(_ batch: [URL], forKey key: String) {
+        guard !batch.isEmpty else { return }
+        var cur = draftFiles[key] ?? []; cur.insert(contentsOf: batch.filter { !cur.contains($0) }, at: 0); setDraftFiles(cur, forKey: key)
+    }
+    func filesBinding(for key: String) -> Binding<[URL]> {
+        Binding(get: { self.draftFiles[key] ?? [] }, set: { self.setDraftFiles($0, forKey: key) })
+    }
+    var appVersionLabel: String {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+        let b = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        if !v.isEmpty && !b.isEmpty && v != b { return "v\(v) (\(b))" }
+        return !v.isEmpty ? "v\(v)" : (!b.isEmpty ? "build \(b)" : "local")
+    }
+    func loadActiveDraft() {
+        suppressingDraftSave = true
+        input = draft(for: activeDraftKey)
+        suppressingDraftSave = false
+    }
+    func clearDraftNow(_ key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        draftSaveTasks[k]?.cancel()
+        draftSaveTasks.removeValue(forKey: k)
+        uiDrafts.removeValue(forKey: k)
+        uiDraftTimestamps[k] = ts
+        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
+        dirtyDraftKeys.insert(k)
+        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        guard syncSelection else { return }
+        Task {
+            if await api("POST", "/api/drafts", body: ["key": k, "text": "", "client_ts": ts], idempotent: true) != nil {
+                if (uiDraftTimestamps[k] ?? 0) <= ts {
+                    dirtyDraftKeys.remove(k)
+                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+                }
+            }
+        }
+    }
+    func restoreFailedDraft(_ raw: String, forKey key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if activeDraftKey == k {
+            input = Composer.mergeRestoredDraft(raw, current: input)
+        } else {
+            saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
+        }
+    }
     func saveDraft(_ key: String, _ text: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { uiDrafts.removeValue(forKey: k) } else { uiDrafts[k] = text }
+        let trimmedEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if trimmedEmpty {
+            clearDraftNow(k)
+            return
+        }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        uiDrafts[k] = text
+        uiDraftTimestamps[k] = ts
+        draftSavedAt = ts
         defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
         guard syncSelection else { return }
+        // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
+        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart)
+        guard !hasLocalInline else { return }
+        dirtyDraftKeys.insert(k)
+        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
         draftSaveTasks[k]?.cancel()
         draftSaveTasks[k] = Task {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            _ = await api("POST", "/api/drafts", body: ["key": k, "text": text])
+            if await api("POST", "/api/drafts", body: ["key": k, "text": text, "client_ts": ts], idempotent: true) != nil {
+                if (uiDraftTimestamps[k] ?? 0) <= ts {
+                    dirtyDraftKeys.remove(k)
+                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+                }
+            }
         }
+    }
+    static func deepMergeJSON(_ base: [String: Any], with patch: [String: Any]) -> [String: Any] {
+        var out = base
+        for (k, v) in patch {
+            if let pd = v as? [String: Any], let bd = out[k] as? [String: Any] {
+                out[k] = deepMergeJSON(bd, with: pd)
+            } else {
+                out[k] = v
+            }
+        }
+        return out
+    }
+    private func persistPendingViewState() {
+        var raw: [String: String] = [:]
+        for (k, obj) in pendingViewState {
+            if let s = safeJSONString(obj) { raw[k] = s }
+        }
+        defaults.set(raw, forKey: "hive.pending_view_state")
+    }
+    func queuePendingViewState(taskId: Int, patch: [String: Any]) {
+        guard taskId > 0, !patch.isEmpty else { return }
+        let k = "\(taskId)"
+        pendingViewState[k] = Self.deepMergeJSON(pendingViewState[k] ?? [:], with: patch)
+        pendingViewStateSeq[k, default: 0] += 1
+        persistPendingViewState()
+    }
+    func flushPendingViewState(taskId: Int? = nil) async {
+        let keys: [String] = taskId.map { ["\($0)"] } ?? Array(pendingViewState.keys)
+        for k in keys {
+            guard let tid = Int(k), tid > 0, let payload = pendingViewState[k], !payload.isEmpty else { continue }
+            guard !flushingViewState.contains(k) else { continue }
+            let seq = pendingViewStateSeq[k] ?? 0
+            flushingViewState.insert(k)
+            let ok = await api("POST", "/api/tasks/\(tid)/state", body: payload, idempotent: true) != nil
+            flushingViewState.remove(k)
+            if ok {
+                if (pendingViewStateSeq[k] ?? 0) == seq {
+                    pendingViewState.removeValue(forKey: k)
+                    persistPendingViewState()
+                } else {
+                    await flushPendingViewState(taskId: tid)
+                }
+            }
+        }
+    }
+    func flushDirtyDrafts() async {
+        guard syncSelection, !dirtyDraftKeys.isEmpty else { return }
+        for k in Array(dirtyDraftKeys) {
+            let txt = uiDrafts[k] ?? ""
+            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart)
+            if hasLocalInline { dirtyDraftKeys.remove(k); continue }
+            let ts = uiDraftTimestamps[k] ?? Int64(Date().timeIntervalSince1970 * 1000)
+            if await api("POST", "/api/drafts", body: ["key": k, "text": txt, "client_ts": ts], idempotent: true) != nil {
+                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k) }
+            }
+        }
+        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
     }
     @Published var lifePlanner = LifePlannerState()
     var voiceSettings = VoiceSettings()
@@ -155,6 +352,7 @@ final class IdeStore: ObservableObject {
     @Published var focusLogId = 0
     @Published var ownerSendRevision = 0
     var logCache: [Int: [[String: Any]]] = [:]
+    var logHasOlderCache: [Int: Bool] = [:]
     var logCacheOrder: [Int] = []
     @Published var connectingHarnesses = false
     @Published var connectResult = ""         // what the last Connect did, shown beside the button on Devices and Accounts
@@ -182,6 +380,7 @@ final class IdeStore: ObservableObject {
     @Published var tccScreen = true
     @Published var tccFda = false
     @Published var developerMode = false
+    @Published var autonomyMode = "standard"
     @Published var startingLocal = false
 
     @Published var searchResult = ""
@@ -239,8 +438,7 @@ final class IdeStore: ObservableObject {
         savedModels[provider] = model
         defaults.set(selection, forKey: "chat.selection")
         selectionRevision += 1
-        guard syncSelection, let data = try? JSONSerialization.data(withJSONObject: selection),
-              let value = String(data: data, encoding: .utf8) else { return }
+        guard syncSelection, let value = safeJSONString(selection) else { return }
         let previous = selectionSave
         selectionSave = Task {
             await previous?.value
@@ -256,14 +454,50 @@ final class IdeStore: ObservableObject {
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
+        uiDraftTimestamps = (defaults.dictionary(forKey: "hive.ui_drafts_ts") as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
+        lastOpenedTaskBySession = (defaults.dictionary(forKey: "hive.last_opened_task") as? [String: NSNumber])?.mapValues(\.intValue) ?? [:]
+        dirtyDraftKeys = Set((defaults.array(forKey: "hive.dirty_draft_keys") as? [String]) ?? [])
+        if let rawPending = defaults.dictionary(forKey: "hive.pending_view_state") as? [String: String] {
+            for (k, jsonStr) in rawPending {
+                if let d = jsonStr.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], !obj.isEmpty {
+                    pendingViewState[k] = obj
+                }
+            }
+        }
+        if let rawFiles = defaults.dictionary(forKey: "hive.ui_draft_files") as? [String: [String]] {
+            var restored: [String: [URL]] = [:]
+            for (k, paths) in rawFiles {
+                let live = paths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+                if !live.isEmpty { restored[k] = live }
+            }
+            draftFiles = restored
+        }
         suppressingDraftSave = true; input = uiDrafts[activeDraftKey] ?? ""; suppressingDraftSave = false
         guard startPolling else { return }
+        refreshMacUpdateAvailability()
+        installPowerObservers()
         Task {
-            if let remote = await api("GET", "/api/drafts") as? [String: String] {
-                for (k, v) in remote where (uiDrafts[k] ?? "").isEmpty && !v.isEmpty { uiDrafts[k] = v }
+            if let resp = await api("GET", "/api/drafts?with_ts=1") as? [String: Any],
+               let remote = resp["drafts"] as? [String: String] {
+                let rTs = (resp["ts"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
+                let rCleared = (resp["cleared"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
+                for (k, clearedAt) in rCleared where clearedAt > (uiDraftTimestamps[k] ?? 0) {
+                    uiDrafts.removeValue(forKey: k)
+                    uiDraftTimestamps[k] = clearedAt
+                    if activeDraftKey == k && !input.isEmpty { loadActiveDraft() }
+                }
+                for (k, v) in remote where (uiDrafts[k] ?? "").isEmpty && !v.isEmpty {
+                    let localTs = uiDraftTimestamps[k] ?? 0
+                    let remoteTs = rTs[k] ?? 0
+                    if localTs == 0 || remoteTs > localTs {
+                        uiDrafts[k] = v
+                        if remoteTs > 0 { uiDraftTimestamps[k] = remoteTs }
+                    }
+                }
                 defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+                defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
                 if input.isEmpty, let restored = uiDrafts[activeDraftKey], !restored.isEmpty {
-                    suppressingDraftSave = true; input = restored; suppressingDraftSave = false
+                    loadActiveDraft()
                 }
             }
         }
@@ -316,6 +550,24 @@ final class IdeStore: ObservableObject {
     // One of Hive's small JSON files in ~/.config/hive (node, status, …), cached by mtime/size; empty when missing.
     nonisolated static func config(_ name: String) -> [String: Any] {
         let path = NSHomeDirectory() + "/.config/hive/\(name).json"
+        return cachedFile(name, path) { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+    nonisolated static func parseTitles(_ data: Data) -> [String: String] {
+        var names: [String: String] = [:]
+        for line in data.split(separator: 10) {
+            guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let id = row["id"] as? String, let name = (row["thread_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { continue }
+            names[id.lowercased()] = name // Renames are appended to the index.
+        }
+        return names
+    }
+    nonisolated static func codexTitles() -> [String: String] {
+        let home = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+        let path = (home.isEmpty ? NSHomeDirectory() + "/.codex" : home) + "/session_index.jsonl"
+        return cachedFile("codex-titles", path, parseTitles) as? [String: String] ?? [:]
+    }
+    private nonisolated static func cachedFile(_ name: String, _ path: String, _ parse: (Data) -> [String: Any]?) -> [String: Any] {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date,
               let size = (attrs[.size] as? NSNumber)?.intValue else {
@@ -326,16 +578,17 @@ final class IdeStore: ObservableObject {
         if let hit = configCache[name], hit.mtime == mtime, hit.size == size { configLock.unlock(); return hit.json }
         configLock.unlock()
         guard let d = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+              let j = parse(d) else { return [:] }
         configLock.lock(); configCache[name] = (mtime, size, j); configLock.unlock()
         return j
     }
 
-    // Where this Mac reaches Hive (the local server, or this node's P2P door) and the token that opens it.
     var node: (base: String, token: String)? {
         let j = Self.config("node")
-        guard let srv = j["server"] as? String, let tok = j["token"] as? String else { return nil }
-        return (srv.hasPrefix("http://127.0.0.1:8790") ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok)
+        guard let raw = j["server"] as? String, !raw.isEmpty, let tok = j["token"] as? String else { return nil }
+        let srv = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard srv.hasPrefix("https://") || srv.hasPrefix("http://") else { return nil }
+        return (srv, tok)
     }
 
     func request(_ method: String, _ path: String, timeout: TimeInterval) -> URLRequest? {
@@ -345,17 +598,39 @@ final class IdeStore: ObservableObject {
         return req
     }
 
-    func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Data? {
+    private static let apiSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15, idempotent: Bool = false) async -> Data? {
         guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return nil }
-        if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
-        let data: Data, resp: URLResponse
-        do { (data, resp) = try await URLSession.shared.data(for: req) } catch {
-            let code = (error as NSError).code
-            if method == "GET" && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost].contains(code) {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                do { (data, resp) = try await URLSession.shared.data(for: req) } catch { lastFailure = error.localizedDescription; return nil }
-            } else { lastFailure = error.localizedDescription; return nil }
+        if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = safeJSONData(body) }
+        var data: Data?, resp: URLResponse?
+        let delays: [UInt64] = timeout <= 10 ? [350_000_000] : [350_000_000, 1_000_000_000]
+        for attempt in 0...delays.count {
+            do {
+                let pair = try await Self.apiSession.data(for: req)
+                data = pair.0; resp = pair.1
+                break
+            } catch {
+                let code = (error as NSError).code
+                let canRetry = attempt < delays.count && (
+                    code == NSURLErrorCannotConnectToHost
+                    || ((method == "GET" || idempotent) && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost].contains(code))
+                )
+                if canRetry {
+                    try? await Task.sleep(nanoseconds: delays[attempt])
+                    continue
+                }
+                lastFailure = error.localizedDescription
+                return nil
+            }
         }
+        guard let data, let resp else { return nil }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 200 { return data }
         let obj = try? JSONSerialization.jsonObject(with: data)
@@ -365,11 +640,53 @@ final class IdeStore: ObservableObject {
         return nil
     }
 
-    func api(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15) async -> Any? {
-        guard let data = await apiData(method, path, body: body, timeout: timeout) else { return nil }
+    func apiConditional(_ path: String, etag: String?, timeout: TimeInterval = 15) async -> (status: Int, etag: String?, data: Data?) {
+        guard var req = request("GET", path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return (0, nil, nil) }
+        if let etag, !etag.isEmpty { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let delays: [UInt64] = [350_000_000, 900_000_000]
+        for attempt in 0...delays.count {
+            do {
+                let (data, resp) = try await Self.apiSession.data(for: req)
+                let http = resp as? HTTPURLResponse
+                let code = http?.statusCode ?? 0
+                let nextTag = http?.value(forHTTPHeaderField: "ETag")
+                if code == 304 { return (304, nextTag ?? etag, nil) }
+                if code == 200 { return (200, nextTag, data) }
+                let obj = try? JSONSerialization.jsonObject(with: data)
+                let err = (obj as? [String: Any])?["error"] as? String ?? ""
+                lastFailure = err.isEmpty ? "Hive Server answered \(code)." : err
+                return (code, nil, nil)
+            } catch {
+                let code = (error as NSError).code
+                if attempt < delays.count && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost].contains(code) {
+                    try? await Task.sleep(nanoseconds: delays[attempt])
+                    continue
+                }
+                lastFailure = error.localizedDescription
+                return (0, nil, nil)
+            }
+        }
+        return (0, nil, nil)
+    }
+
+    func api(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15, idempotent: Bool = false) async -> Any? {
+        guard let data = await apiData(method, path, body: body, timeout: timeout, idempotent: idempotent) else { return nil }
         return try? JSONSerialization.jsonObject(with: data)
     }
 
+    func sessionTag(for t: TaskItem) -> SessionTag? {
+        let project = t.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPath = localSessions[t.id]?.folder ?? projects.first { !project.isEmpty && $0.slug == project }?.path ?? ""
+        let path = Self.resolveLocalPath(rawPath, slug: project)
+        let folder = (path as NSString).lastPathComponent
+        if !folder.isEmpty && folder != "/" {
+            return SessionTag(name: folder, isFolder: true, detail: Self.displayFolderPath(path, slug: project))
+        }
+        if !project.isEmpty {
+            return SessionTag(name: project, isFolder: t.agentRole == "external" || t.mode == "external", detail: project)
+        }
+        return t.topic.map { SessionTag(name: $0, isFolder: false, detail: $0) }
+    }
     func refreshAll() { refreshProviders(); refreshState(); refreshChat() }
 
     func applyAccounts(_ v: Any?) {
@@ -397,6 +714,20 @@ final class IdeStore: ObservableObject {
            let pick = providers.first(where: { $0.isDefault && $0.signedIn }) ?? providers.first(where: \.signedIn) { provider = pick.id }
     }
 
+    func refreshQuotas(force: Bool = false) {
+        guard !loadingQuotas else { return }
+        loadingQuotas = true
+        Task {
+            defer { loadingQuotas = false }
+            if let r = await api("GET", force ? "/api/quota?refresh=1" : "/api/quota", timeout: 12) as? [String: Any],
+               let map = r["providers"] as? [String: [String: Any]] {
+                var parsed: [String: ProviderQuota] = [:]
+                for (k, v) in map { parsed[k] = ProviderQuota(v) }
+                quotas = parsed
+            }
+        }
+    }
+
     func refreshProviders() {
         guard !pollingProviders else { return }
         pollingProviders = true
@@ -405,6 +736,7 @@ final class IdeStore: ObservableObject {
             applyAccounts(await api("GET", "/api/accounts"))
             if let catalog = await api("GET", "/api/models") as? [String: [String]] { models = catalog }
         }
+        refreshQuotas()
     }
 
     func refreshState() {
@@ -412,8 +744,23 @@ final class IdeStore: ObservableObject {
         pollingState = true
         Task {
             defer { pollingState = false }
-            let state = await api("GET", "/api/state?view=dashboard") as? [String: Any]
-            noteConnection(state != nil)
+            let cond = await apiConditional("/api/state?view=dashboard", etag: stateEtag.isEmpty ? nil : stateEtag)
+            let ok = cond.status == 200 || cond.status == 304
+            noteConnection(ok)
+            if ok && !taskOutcomeErrors.isEmpty {
+                let retryIds = Array(taskOutcomeErrors)
+                for tid in retryIds where !loadingTaskOutcomes.contains(tid) {
+                    fetchTaskOutcome(tid, force: true)
+                }
+            }
+            if let tag = cond.etag, !tag.isEmpty { stateEtag = tag }
+            if cond.status == 304 {
+                if Date().timeIntervalSince(lastNowPublish) >= 30 {
+                    now = Int64(Date().timeIntervalSince1970 * 1000)
+                    lastNowPublish = Date()
+                }
+            }
+            let state: [String: Any]? = (cond.status == 200 ? cond.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil)
             let applyRules: ([[String: Any]]) -> Void = { [self] rs in
                 let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map(RuleItem.parse)
                 if next != rules { rules = next }
@@ -435,7 +782,7 @@ final class IdeStore: ObservableObject {
                 }
                 if let ts = v["tasks"] as? [[String: Any]] {
                     let prevTok = Dictionary(tasks.map { ($0.id, $0.tokens) }, uniquingKeysWith: max)
-                    let next = ts.map { r in
+                    var next = ts.map { r in
                         func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
                         let ci = (r["context_inject"] as? [String: Any])
                             ?? ((r["context_inject"] as? String).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
@@ -447,6 +794,12 @@ final class IdeStore: ObservableObject {
                             ?? ((r["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue
                             ?? usageMap[aid] ?? 0
                         let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
+                        var depIds: [Int] = []
+                        if let rawDep = r["depends_on_json"] as? String, let dData = rawDep.data(using: .utf8),
+                           let arr = try? JSONSerialization.jsonObject(with: dData) as? [Any] {
+                            for el in arr { if let n = (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) } }
+                        }
+                        if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !depIds.contains(d0) { depIds.insert(d0, at: 0) }
                         return TaskItem(
                             id: tid, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
@@ -455,11 +808,16 @@ final class IdeStore: ObservableObject {
                             why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
                             progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
                             lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",
-                            hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false, viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
+                            sourceNode: r["source_node"] as? String ?? "", origin: r["origin"] as? String ?? "",
+                            hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
+                            workspaceDecision: r["workspace_decision"] as? Bool ?? false,
+                            question: (r["clarify"] as? [String: Any])?["question"] as? String ?? "",
+                            viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                             parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
+                            handoffFrom: r["handoff_from"] as? String ?? "",
                             agentId: aid, agentRole: r["agent_role"] as? String ?? "",
                             agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                            provider: (r["provider"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (r["agent_kind"] as? String ?? ""),
+                            provider: (r["provider"] as? String) ?? "",
                             agentModel: (r["agent_model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.model ?? ""),
                             agentEffort: (r["agent_effort"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.effort ?? ""),
                             toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
@@ -469,25 +827,38 @@ final class IdeStore: ObservableObject {
                             contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
                             clarifyOptions: ((r["clarify"] as? [String: Any])?["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in
                                 let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
-                            },
+                            }, clarifyTaskId: ((r["clarify"] as? [String: Any])?["task_id"] as? NSNumber)?.intValue ?? 0,
                             needsIsError: r["needs_is_error"] as? Bool,
                             isSystemService: (r["is_system_service"] as? Bool) ?? false,
                             reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
                             checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
                             checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,
-                            unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0
+                            unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0,
+                            pinned: ((r["pinned"] as? NSNumber)?.intValue ?? 0) != 0 || (r["pinned"] as? Bool) == true,
+                            outcomeComplete: (r["outcome_complete"] as? Bool) == true,
+                            hasOutcomeHtml: ((r["has_outcome_html"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_html"] as? Bool) == true,
+                            hasOutcomeDiff: ((r["has_outcome_diff"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_diff"] as? Bool) == true,
+                            dependsOn: depIds,
+                            followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
+                            threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0
                         )
                     }
-                    if next != tasks { tasks = next }
+                    if next.contains(where: { $0.codexThreadID != nil }) {
+                        let names = Self.codexTitles()
+                        for i in next.indices { next[i].applyChatName(from: names) }
+                    }
+                    applyOptimisticReadState(to: &next); if next != tasks { tasks = next }
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let rows = v["approvals"] as? [[String: Any]] {
                     let text = { (r: [String: Any], k: String) -> String in r[k] as? String ?? "" }
+                    let flag = { (r: [String: Any], k: String) -> Bool in (r[k] as? Bool) ?? ((r[k] as? NSNumber)?.intValue == 1) }
                     let next = rows.map { r in
                         let canAlways = (r["can_always_allow"] as? Bool) ?? (r["can_always_allow"] as? NSNumber).map { $0.intValue != 0 }
                         return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
                                             summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
-                                            taskTitle: text(r, "task_title"), detail: r["detail"] as? String, canAlwaysAllow: canAlways)
+                                            taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"), canAlwaysAllow: canAlways,
+                                            directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"))
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
                 }
@@ -495,28 +866,27 @@ final class IdeStore: ObservableObject {
                     let next = rows.map(ObjectItem.init)
                     if next != autoAllows { autoAllows = next }
                 }
+                if let rows = v["approval_policies"] as? [[String: Any]] {
+                    let next = rows.map(ApprovalPolicyItem.init)
+                    if next != approvalPolicies { approvalPolicies = next }
+                }
+                if let am = v["autonomy_mode"] as? String, !am.isEmpty, am != autonomyMode {
+                    autonomyMode = am
+                }
                 if let rows = v["objects"] as? [[String: Any]] {
                     let next = rows.map(ObjectItem.init)
                     if next != objects { objects = next }
                 }
-                if let rows = v["notes"] as? [[String: Any]] {
-                    let next = mergeServerNotes(rows.map(ObjectItem.init))
-                    if next != notes { notes = next }
-                    saveNotesCache()
-                    if hasPendingOfflineNotes() { Task { await flushOfflineNotes() } }
-                }
-                if let rows = v["nudges"] as? [[String: Any]] {
-                    let next = rows.map(ObjectItem.init).filter { !busyNudgeIds.contains($0.id) }
-                    if next != nudges { nudges = next }
-                }
                 if let lp = v["life_planner"] as? [String: Any] {
                     let next = LifePlannerState(lp)
                     if next != lifePlanner {
-                        let refreshPlan = lifeViewTab == "plan" && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running)
+                        let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running)
                         lifePlanner = next
                         if refreshPlan { lifeViewRev += 1 }
                     }
                 }
+                let nextPrompt = CoachNextPrompt(v["coach_prompt"] as? [String: Any])
+                if nextPrompt != coachPrompt { coachPrompt = nextPrompt }
                 if let rows = v["apps"] as? [[String: Any]] {
                     let next = rows.map(AppItem.init)
                     if next != apps { apps = next }
@@ -536,7 +906,11 @@ final class IdeStore: ObservableObject {
                 if nextPlanning != planning { planning = nextPlanning }
                 let nextPlanningFolders = Set((v["planning_folders"] as? [String]) ?? [])
                 if nextPlanningFolders != planningFolders { planningFolders = nextPlanningFolders }
-                now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+                let nextNow = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+                if abs(nextNow - now) >= 30_000 || now == 0 {
+                    now = nextNow
+                    lastNowPublish = Date()
+                }
             }
             if (page == .rules || searching), (state?["rules"] as? [[String: Any]]) == nil, let rs = await api("GET", "/api/rules") as? [[String: Any]] { applyRules(rs) }
             if page == .knowledge || searching, let m = await api("GET", "/api/memory") as? [String: Any] {
@@ -547,7 +921,7 @@ final class IdeStore: ObservableObject {
                         if sec == "profile", let k = r["key"] as? String, k == "chat.selection" || k.hasPrefix("ledger:") { continue }
                         let text = { (k: String) -> String? in (r[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
                         let key: String = text("key")?.replacingOccurrences(of: "_", with: " ") ?? text("name") ?? text("title") ?? text("host") ?? ""
-                        let value: String = text("value") ?? text("steps") ?? ["relation", "email", "phone", "org", "notes"].compactMap(text).joined(separator: " · ")
+                        let value: String = text("value") ?? text("steps") ?? ["relation", "email", "phone", "org", "notes"].compactMap(text).joined(separator: ", ")
                         let grp: String = sec == "contacts" ? (text("org") ?? text("relation") ?? "Other") : (sec == "playbooks" ? (text("host") ?? "") : "")
                         next.append(Fact(id: next.count, memId: (r["id"] as? NSNumber)?.intValue ?? 0, section: title, key: key, value: value, group: grp, origin: DataOrigin(r["origin"] as? [String: Any]),
                                          category: text("category") ?? "", exposures: (r["exposures"] as? NSNumber)?.intValue ?? 0, acks: (r["acks"] as? NSNumber)?.intValue ?? 0))
@@ -576,7 +950,13 @@ final class IdeStore: ObservableObject {
     private func noteConnection(_ ok: Bool) {
         let st = Self.config("status")
         stateFailures = ok ? 0 : stateFailures + 1
-        if (stateFailures < 3) != serverOnline { serverOnline = stateFailures < 3 }
+        if (stateFailures < 4) != serverOnline { serverOnline = stateFailures < 4 }
+        if ok && (!pendingViewState.isEmpty || !dirtyDraftKeys.isEmpty) {
+            Task {
+                await flushPendingViewState()
+                await flushDirtyDrafts()
+            }
+        }
         let address = (st["server"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Self.config("node")["server"] as? String ?? ""
         if address != serverAddress { serverAddress = address }
         let daemonError = (st["online"] as? Bool) == false ? st["error"] as? String ?? "" : ""
@@ -597,29 +977,118 @@ final class IdeStore: ObservableObject {
     func applyLog(target: Int?, folder: String) {
         var next = Self.entries(rawRows, inTask: target != nil)
         let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
-        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text)) }
+        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000))) }
         if next != log { log = next }
         let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
         if newest != latestRowId { latestRowId = newest }
     }
 
-    func cacheLog(_ tid: Int, _ rows: [[String: Any]]) {
+    // Keep the underlying transcript intact for pagination and deep links.
+    var workspaceReplies: [ChatEntry] {
+        guard !inFolder, let t = task, t.showsRepliesInWorkspace else { return [] }
+        return log.reversed().filter { $0.who == "agent" && ($0.originTask == 0 || $0.originTask == t.id) }
+    }
+    // Keep full two-way replies and context intact in Logs (deduplicate only exact done echoes of an agent reply).
+    var executionLog: [ChatEntry] {
+        let replies = workspaceReplies
+        guard !replies.isEmpty else { return log }
+        let texts = Set(replies.map(\.text))
+        return log.filter { !($0.who == "done" && texts.contains($0.text)) }
+    }
+
+    // Keep every unread reply since the owner's last message visible in chronological order so follow-ups never bury unread text.
+    /// Keep unread replies and any replies already open on screen visible in reading order so new turns never hide what you're reading.
+    static func splitWorkspaceReplies(log: [ChatEntry], replies: [ChatEntry], checkedLogId: Int = 0, pinnedIds: Set<Int> = []) -> (visible: [ChatEntry], earlier: [ChatEntry]) {
+        guard !replies.isEmpty else { return ([], []) }
+        let lastOwnerId = log.last(where: { $0.who.hasPrefix("owner") })?.id ?? 0
+        var visibleIds = pinnedIds
+        if checkedLogId > 0 {
+            for r in replies where r.id > checkedLogId { visibleIds.insert(r.id) }
+        }
+        if lastOwnerId > 0 {
+            for r in replies where r.id > lastOwnerId { visibleIds.insert(r.id) }
+        }
+        if visibleIds.isEmpty, let latest = replies.first {
+            visibleIds.insert(latest.id)
+        }
+        let visible = replies.filter { visibleIds.contains($0.id) }.sorted { $0.id < $1.id }
+        let earlier = replies.filter { !visibleIds.contains($0.id) }
+        return (visible, earlier)
+    }
+
+    static func isPanelTaskUnread(_ t: TaskItem) -> Bool {
+        (t.status == "done" || t.status == "needs") && !(t.reviewedAt > 0 && t.reviewedAt >= t.updated)
+    }
+
+    /// Email-style click-out auto-read: unread done/blocked tasks mark read when leaving unless Keep unread is active.
+    static func shouldAutoMarkReadOnLeave(_ t: TaskItem, keptUnread: Set<Int>) -> Bool {
+        isPanelTaskUnread(t) && !keptUnread.contains(t.id)
+    }
+
+    func recordOptimisticUnread(_ taskId: Int, nowMs: Int64? = nil) {
+        guard taskId > 0 else { return }
+        optimisticReadAt.removeValue(forKey: taskId); optimisticUnreadAt[taskId] = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        if let idx = tasks.firstIndex(where: { $0.id == taskId }) { tasks[idx].reviewedAt = 0 }
+    }
+    func markPanelTaskReadImmediately(_ taskId: Int, persist: Bool = true, nowMs: Int64? = nil) {
+        guard taskId > 0, let idx = tasks.firstIndex(where: { $0.id == taskId }), Self.isPanelTaskUnread(tasks[idx]) else { return }
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), ts = max(tasks[idx].updated, max(now, max(wall, 1)))
+        tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0
+        optimisticUnreadAt.removeValue(forKey: taskId); optimisticReadAt[taskId] = (ts, wall)
+        guard persist, syncSelection else { return }
+        Task { if (await api("POST", "/api/tasks/\(taskId)/review", body: ["reviewed": true], timeout: 10, idempotent: true) as? [String: Any])?["ok"] as? Bool != true { optimisticReadAt.removeValue(forKey: taskId); refreshState() } }
+    }
+    func applyOptimisticReadState(to next: inout [TaskItem], nowMs: Int64? = nil) {
+        guard !optimisticReadAt.isEmpty || !optimisticUnreadAt.isEmpty else { return }
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), ids = Set(next.map(\.id))
+        optimisticReadAt = optimisticReadAt.filter { ids.contains($0.key) && (wall - $0.value.at) < 30_000 }
+        optimisticUnreadAt = optimisticUnreadAt.filter { ids.contains($0.key) && (wall - $0.value) < 30_000 }
+        for i in next.indices {
+            let tid = next[i].id
+            if let rec = optimisticReadAt[tid] {
+                if (next[i].reviewedAt > 0 && next[i].reviewedAt >= next[i].updated) || next[i].updated > rec.ts { optimisticReadAt.removeValue(forKey: tid) }
+                else { next[i].reviewedAt = max(next[i].reviewedAt, rec.ts); next[i].checkedAt = max(next[i].checkedAt, rec.ts); next[i].unreadUpdates = 0 }
+            } else if optimisticUnreadAt[tid] != nil {
+                if next[i].reviewedAt == 0 { optimisticUnreadAt.removeValue(forKey: tid) } else { next[i].reviewedAt = 0 }
+            }
+        }
+    }
+    func rememberOpenedTask(_ taskId: Int, forSession key: String) {
+        guard !key.isEmpty, taskId > 0 else { return }
+        activeOutcomeTaskId = taskId; markPanelTaskReadImmediately(taskId)
+        if lastOpenedTaskBySession[key] != taskId { lastOpenedTaskBySession[key] = taskId; defaults.set(lastOpenedTaskBySession, forKey: "hive.last_opened_task") }
+    }
+
+    /// Email-inbox chronological ordering: most recently updated tasks stay at the top regardless of read/unread state,
+    /// so marking a task read never jumps it to the bottom while you read.
+    static func sortPanelTasks(_ tasks: [TaskItem]) -> [TaskItem] {
+        return tasks.sorted { a, b in
+            if a.updated != b.updated { return a.updated > b.updated }
+            return a.id > b.id
+        }
+    }
+
+    func cacheLog(_ tid: Int, _ rows: [[String: Any]], hasOlder older: Bool) {
         guard tid > 0, !rows.isEmpty else { return }
-        logCache[tid] = rows.count > 200 ? Array(rows.suffix(200)) : rows
+        let trimmed = rows.count > 200
+        logCache[tid] = trimmed ? Array(rows.suffix(200)) : rows
+        logHasOlderCache[tid] = older || trimmed
         logCacheOrder.removeAll { $0 == tid }
         logCacheOrder.append(tid)
         while logCacheOrder.count > 16 {
             let old = logCacheOrder.removeFirst()
             logCache.removeValue(forKey: old)
+            logHasOlderCache.removeValue(forKey: old)
         }
     }
 
     func resetRemoteChat(keepCached tid: Int? = nil) {
-        if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows) }
-        rawLocalActive = false; rawLocalOffset = 0; subagents = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
-        hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false; loadedTask = nil
+        if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows, hasOlder: hasOlder) }
+        rawLocalActive = false; rawLocalOffset = 0; remoteSubagents = []; queuedMessages = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
+        hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false; loadedTask = nil; activeOutcomeTaskId = nil
         if let tid, focusLogId == 0, let cached = logCache[tid], !cached.isEmpty {
             rawRows = cached; rawTarget = tid; rawActive = true
+            hasOlder = logHasOlderCache[tid] ?? (cached.count >= 100)
         } else {
             rawRows = []; rawActive = false; rawTarget = nil
         }
@@ -670,21 +1139,25 @@ final class IdeStore: ObservableObject {
                 got = resp["log"] as? [[String: Any]]
                 serverHasOlder = resp["has_older"] as? Bool
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
-                if selectedChat == tid && subs != subagents { subagents = subs }
+                if selectedChat == tid && subs != remoteSubagents { remoteSubagents = subs }
+                let qms = (resp["queued_messages"] as? [[String: Any]] ?? []).map(QueuedMessageItem.init)
+                if selectedChat == tid && qms != queuedMessages { queuedMessages = qms }
                 if selectedChat == tid, let r = resp["task"] as? [String: Any], !tasks.contains(where: { $0.id == tid }) {
-                    loadedTask = TaskItem(
+                    var item = TaskItem(
                         id: tid, title: r["title"] as? String ?? "", status: r["status"] as? String ?? "",
                         project: r["project"] as? String ?? "", need: r["need"] as? String ?? "",
                         updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
                         sessionTitle: r["session_title"] as? String ?? "", why: r["why"] as? String ?? "",
                         quote: r["quote"] as? String ?? "", outcome: r["outcome"] as? String ?? "",
                         progress: r["progress"] as? String ?? "", mode: r["mode"] as? String ?? "",
-                        hasView: (r["has_view"] as? NSNumber)?.boolValue ?? false,
+                        hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
                         parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
-                        agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0,
-                        agentRole: r["agent_role"] as? String ?? "", agentKind: r["agent_kind"] as? String ?? "",
-                        agentName: r["agent_name"] as? String ?? ""
+                        handoffFrom: r["handoff_from"] as? String ?? "",
+                        agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "", agentKind: r["agent_kind"] as? String ?? "",
+                        agentName: r["agent_name"] as? String ?? "", provider: r["provider"] as? String ?? "", agentModel: r["agent_model"] as? String ?? "", agentEffort: r["agent_effort"] as? String ?? ""
                     )
+                    if item.codexThreadID != nil { item.applyChatName(from: Self.codexTitles()) }
+                    if selectedChat == tid { loadedTask = item }
                 }
                 if selectedChat == tid && inspectedSubagent != nil { refreshInspectedSubagent() }
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
@@ -694,7 +1167,7 @@ final class IdeStore: ObservableObject {
             } else if target == nil {
                 got = after > 0
                     ? await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
-                    : await api("GET", "/api/orchestrator?page=recent\(folderQuery)") as? [[String: Any]]
+                    : await api("GET", "/api/orchestrator?page=recent&tail=80\(folderQuery)") as? [[String: Any]]
             }
             guard selectedChat == target && chatFolder == folder && !direct else { return }
             if let rows = got {
@@ -702,12 +1175,12 @@ final class IdeStore: ObservableObject {
                 if usedLocal { rawLocalActive = true; rawLocalOffset = nextOffset }
                 if !rawActive || rawTarget != target || after == 0 || resetLocal || wantAround > 0 {
                     rawRows = rows; rawTarget = target; rawActive = true
-                    hasOlder = serverHasOlder ?? (target == nil && rows.count >= 25)
+                    hasOlder = serverHasOlder ?? (target == nil && rows.count >= 80)
                 } else if !rows.isEmpty {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
                 }
-                if let tid = target, wantAround == 0 { cacheLog(tid, rawRows) }
+                if let tid = target, wantAround == 0 { cacheLog(tid, rawRows, hasOlder: hasOlder) }
                 pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
                 applyLog(target: target, folder: folder)
             } else if rawRows.isEmpty {
@@ -724,24 +1197,34 @@ final class IdeStore: ObservableObject {
         Task {
             defer { loadingOlder = false }
             if let tid = target {
-                if let resp = await api("GET", "/api/tasks/\(tid)?session=1&before=\(oldest)&tail=120", timeout: 30) as? [String: Any],
+                if let resp = await api("GET", "/api/tasks/\(tid)?session=1&before=\(oldest)&tail=200", timeout: 30) as? [String: Any],
                    let rows = resp["log"] as? [[String: Any]], selectedChat == tid {
                     hasOlder = (resp["has_older"] as? Bool) ?? false
+                    logHasOlderCache[tid] = hasOlder
                     if !rows.isEmpty {
                         let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                         let fresh = rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }
                         rawRows.insert(contentsOf: fresh, at: 0)
                         applyLog(target: tid, folder: folder)
+                    } else {
+                        hasOlder = false
+                        logHasOlderCache[tid] = false
                     }
                 }
-            } else if let rows = await api("GET", "/api/orchestrator?page=recent&before=\(oldest)\(folderQuery)") as? [[String: Any]],
+            } else if let rows = await api("GET", "/api/orchestrator?page=recent&tail=80&before=\(oldest)\(folderQuery)") as? [[String: Any]],
                selectedChat == nil && chatFolder == folder {
-                hasOlder = rows.count >= 25
+                hasOlder = rows.count >= 80
                 if !rows.isEmpty {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     let fresh = rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }
-                    rawRows.insert(contentsOf: fresh, at: 0)
-                    applyLog(target: nil, folder: folder)
+                    if fresh.isEmpty {
+                        hasOlder = false
+                    } else {
+                        rawRows.insert(contentsOf: fresh, at: 0)
+                        applyLog(target: nil, folder: folder)
+                    }
+                } else {
+                    hasOlder = false
                 }
             }
         }
@@ -761,11 +1244,35 @@ final class IdeStore: ObservableObject {
         }
         return s
     }
-    func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || max(t.reviewedAt, reviewedDone[t.id] ?? 0) >= t.updated }
-    func markReviewed(_ t: TaskItem) {
-        let target = max(max(t.reviewedAt, reviewedDone[t.id] ?? 0), max(t.updated, 1))
-        reviewedDone[t.id] = target
-        Task { _ = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": true]); refreshState() }
+    func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || (t.reviewedAt > 0 && t.reviewedAt >= t.updated) }
+    func restoreReview(_ t: TaskItem) {
+        Task {
+            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": false]) as? [String: Any]
+            if r?["ok"] as? Bool != true { flash("Couldn’t restore review") }
+            refreshState()
+        }
+    }
+    func setPinned(_ t: TaskItem, pinned: Bool) {
+        for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) {
+            tasks[i].pinned = pinned
+        }
+        if loadedTask?.id == t.id { loadedTask?.pinned = pinned }
+        Task {
+            let r = await api("POST", "/api/tasks/\(t.id)/pin", body: ["pinned": pinned]) as? [String: Any]
+            if r?["ok"] as? Bool != true { flash("Couldn’t update pin") }
+            else { flash(pinned ? "Pinned to Home" : "Unpinned from Home") }
+            refreshState()
+        }
+    }
+    func stageThoughtToCoach(_ t: TaskItem) {
+        let raw = t.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = raw.isEmpty ? t.displayTitle : raw
+        Task {
+            let r = await api("POST", "/api/life/action", body: ["kind": "stage_thought", "task_id": t.id, "title": t.displayTitle, "text": text]) as? [String: Any]
+            if r?["ok"] as? Bool == true { flash("Sent to Life Coach for scheduling") }
+            else { flash((r?["error"] as? String) ?? "Couldn’t send to Life Coach") }
+            refreshState()
+        }
     }
 
     nonisolated static func summary(_ text: String) -> String {
@@ -814,15 +1321,12 @@ final class IdeStore: ObservableObject {
                 return s.isEmpty ? nil : "\(k)=\(s.prefix(40))"
             }
             if !pairs.isEmpty { argSummary = "(\(pairs.prefix(3).joined(separator: ", ")))" }
-            if let d = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
-               let j = String(data: d, encoding: .utf8), j != "{}" {
-                parts.append("Args: \(String(j.prefix(400)))")
-            }
+            if let j = safeJSONString(args, options: [.sortedKeys]), j != "{}" { parts.append("Args: \(String(j.prefix(400)))") }
         }
         let status = v["status"] as? String ?? ""
         let outText = (v["output"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !outText.isEmpty { parts.append("Output:\n\(String(outText.prefix(800)))") }
-        let suffix = status == "failed" ? " · failed" : status == "inProgress" ? " · running" : ""
+        let suffix = status == "failed" ? " (failed)" : status == "inProgress" ? " (running)" : ""
         let rawLabel = "\(name)\(argSummary)"
         let label = String(rawLabel.split(separator: "\n").first ?? "").prefix(130) + suffix
         return (String(label), parts.joined(separator: "\n"))
@@ -842,8 +1346,16 @@ final class IdeStore: ObservableObject {
             // Older summaries may also contain the entire task brief as their title.
             if inTask && who == "worker" && text.range(of: "^Task #\\d+ \\([\\s\\S]*\\) (?:needs owner|done):", options: .regularExpression) != nil { continue }
             let rowId = (row["id"] as? Int) ?? (out.count + 1)
+            if who == "image" {
+                let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+                if let url = v["url"] as? String, !url.isEmpty {
+                    out.append(ChatEntry(id: rowId, who: "image", text: url, originTask: row["task_id"] as? Int ?? 0))
+                    continue
+                }
+            }
             guard ["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) else {
-                var e = ChatEntry(id: rowId, who: who, text: text)
+                var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0)
+                if e.inputLabel != nil { e.text = raw }
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "
                     if e.text.hasPrefix(lead) { e.text = String(e.text.dropFirst(lead.count)) }
@@ -852,64 +1364,21 @@ final class IdeStore: ObservableObject {
                 }
                 out.append(e); continue
             }
-            if who == "files" {
-                let (label, detail) = formatFilesStep(text)
-                if !label.isEmpty { out.append(ChatEntry(id: rowId, who: "tool", text: label, detail: detail)) }
-                continue
-            }
-            if who == "subagent" {
-                let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
-                let name = (v["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent"
-                let st = v["status"] as? String ?? ""
-                let det = [v["prompt"] as? String, v["summary"] as? String].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: "\n\n")
-                out.append(ChatEntry(id: rowId, who: "tool", text: st.isEmpty ? "Subagent · \(name)" : "Subagent · \(name) · \(st)", detail: det))
-                continue
-            }
-            if who == "command" {
-                let first = String(text.split(separator: "\n").first ?? "").prefix(120)
-                let rest = text.contains("\n") ? String(text.dropFirst(first.count)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                out.append(ChatEntry(id: rowId, who: "tool", text: String(first), detail: String(rest.prefix(800))))
-                continue
-            }
-            let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
-            let (label, detail) = v.isEmpty ? (String(text.split(separator: "\n").first ?? "").prefix(120) + "", "") : stepDetail(v)
-            if label.hasPrefix("{") && summary(label).isEmpty { continue }
-            if who == "tool-item", let key = v["id"].map({ "\($0)" }) {
-                if let at = calls[key] { out[at].text = label; out[at].detail = detail; continue }
+            guard let parsed = ChatEntry.fromStepRow(id: rowId, who: who, text: text) else { continue }
+            var step = parsed.entry
+            if step.text.hasPrefix("{") && summary(step.text).isEmpty { continue }
+            if let key = parsed.key {
+                if let at = calls[key] {
+                    let prevId = out[at].id
+                    step = ChatEntry(id: prevId, who: step.who, text: step.text, task: step.task, tag: step.tag, detail: step.detail, stepKind: step.stepKind, stepBadge: step.stepBadge, stepInput: step.stepInput, stepOutput: step.stepOutput, stepAdded: step.stepAdded, stepRemoved: step.stepRemoved, originTask: step.originTask, truncated: step.truncated, at: step.at)
+                    out[at] = step
+                    continue
+                }
                 calls[key] = out.count
             }
-            out.append(ChatEntry(id: rowId, who: "tool", text: label, detail: detail))
+            out.append(step)
         }
         return out
-    }
-
-    nonisolated static func formatFilesStep(_ text: String) -> (String, String) {
-        let tail: (String) -> String = { p in
-            let segs = p.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
-            return segs.count >= 2 ? "\(segs[segs.count - 2])/\(segs[segs.count - 1])" : (segs.last ?? p)
-        }
-        if text.hasPrefix("{"), let v = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
-            if let changes = v["changes"] as? [[String: Any]], !changes.isEmpty {
-                let labels = changes.prefix(6).compactMap { ch -> String? in
-                    guard let p = ch["path"] as? String, !p.isEmpty else { return nil }
-                    let verb = switch (ch["kind"] as? String ?? "").lowercased() {
-                    case "add", "create", "created": "Created"
-                    case "delete", "remove", "deleted": "Deleted"
-                    case "move", "rename", "renamed": "Moved"
-                    default: "Updated"
-                    }
-                    return "\(verb) \(tail(p))"
-                }
-                let paths = changes.compactMap { $0["path"] as? String }.filter { !$0.isEmpty }
-                let more = changes.count > 6 ? " (+\(changes.count - 6) more)" : ""
-                return (labels.isEmpty ? "" : labels.joined(separator: ", ") + more, paths.joined(separator: "\n"))
-            }
-            if let p = (v["path"] ?? v["file_path"]) as? String, !p.isEmpty { return ("Updated \(tail(p))", p) }
-            return ("", "")
-        }
-        let first = String(text.split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if first.hasPrefix("/") || first.hasPrefix("~") { return ("Updated \(tail(first))", first) }
-        return (String(first.prefix(130)), "")
     }
 
     nonisolated static var hiveBin: String { ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "/Applications/Hive.app/Contents/MacOS") + "/hive" }
