@@ -2,14 +2,14 @@
 /* Hive Design Kit: served ahead of every task view and mini-app, so a page looks like Hive before it adds a rule of its own.
    Element rules sit in :where() (no specificity): anything the page says wins. Dark only, Inter, honey for the one main action. */
 @font-face { font-family:Inter; src:local("Inter"), url(/inter.woff2) format("woff2"); font-weight:100 900; font-display:swap; }
-:root { color-scheme:dark; --bg:#11100e; --surface:#191714; --surface-2:#221f1b; --line:#2b2722; --line-strong:#3f3932; --fg:#f4efe4; --muted:#aaa193; --faint:#7c7468;
-  --honey:#ebb852; --honey-surface:rgb(235 184 82 / .13); --ink:#1d1404; --good:#86c79b; --alert:#ec8a70; --radius:14px;
+:root { color-scheme:dark; --bg:#0e0f12; --surface:#15171c; --surface-2:#1d2027; --line:#23262f; --line-strong:#353a47; --fg:#f3f4f6; --muted:#9ca3af; --faint:#6b7280;
+  --honey:#5b9bf8; --honey-surface:rgb(91 155 248 / .15); --ink:#07101e; --good:#8fc79a; --alert:#f08a6c; --radius:14px;
   --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
 * { box-sizing:border-box; scrollbar-width:none; } ::-webkit-scrollbar { display:none; } [hidden] { display:none !important; }
 :where(body) { margin:0; padding:20px; background:var(--bg); color:var(--fg); font:14.5px/1.55 var(--sans); -webkit-font-smoothing:antialiased; overflow-wrap:break-word; }
 :where(h1,h2,h3) { margin:0 0 6px; font-weight:620; letter-spacing:-.012em; line-height:1.25; text-wrap:balance; } :where(h1) { font-size:21px; } :where(h2) { font-size:16.5px; } :where(h3) { font-size:14.5px; }
 :where(p) { margin:0 0 12px; color:var(--muted); text-wrap:pretty; } :where(small,figcaption,caption) { color:var(--muted); font-size:12.5px; text-wrap:balance; }
-:where(a) { color:var(--honey); text-decoration:underline 1px rgb(235 184 82 / .35); text-underline-offset:3px; }
+:where(a) { color:var(--honey); text-decoration:underline 1px rgb(91 155 248 / .35); text-underline-offset:3px; }
 :where(code,kbd,pre,.hive-mono) { font:12.5px/1.5 var(--mono); font-variant-numeric:tabular-nums; } :where(pre) { margin:0 0 12px; padding:12px; overflow:auto; background:var(--surface); border:1px solid var(--line); border-radius:10px; }
 :where(hr) { height:1px; margin:16px 0; border:0; background:var(--line); } :where(img,video,canvas) { max-width:100%; border-radius:10px; } :where(video) { background:#000; }
 :where(table) { width:100%; border-collapse:collapse; font-size:13.5px; } :where(th,td) { padding:9px 10px; text-align:left; border-bottom:1px solid var(--line); }
@@ -19,7 +19,7 @@
 :where(.hive-pill) { border-radius:999px; }
 :where(a[href],summary,label:has(input)) { cursor:pointer; }
 :where(button,select,.hive-pill):hover { color:var(--fg); background:var(--surface-2); } :where(button):disabled { opacity:.45; cursor:default; }
-:where(button.primary) { border-color:transparent; background:var(--honey); color:var(--ink); font-weight:650; } :where(button.primary):hover { background:#f2c76c; color:var(--ink); }
+:where(button.primary) { border-color:transparent; background:var(--honey); color:var(--ink); font-weight:650; } :where(button.primary):hover { background:#76adff; color:var(--ink); }
 :where(button[aria-pressed="true"], .hive-pill[aria-pressed="true"]) { border-color:var(--honey); background:var(--honey-surface); color:var(--honey); }
 :where(input:not([type]),input[type=text],input[type=search],input[type=number],textarea) { min-height:34px; padding:6px 12px; border-radius:10px; border:1px solid var(--line-strong); background:var(--surface); }
 :where(input,textarea,select):focus-visible { outline:0; border-color:var(--honey); } :where(button,a,[tabindex]):focus-visible { outline:2px solid var(--honey); outline-offset:2px; }
@@ -267,6 +267,29 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     ta.onkeydown = ev => { if (ev.key === 'Escape') { ev.preventDefault(); ptHidePop(); } else if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); submit(); } };
     ptRoot.append(pop); ta.focus();
   };
+  const ptLabel = el => {
+    const t = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim();
+    if (t) return t.length > 26 ? t.slice(0, 25) + '…' : t;
+    return el.id ? '#' + el.id : el.tagName.toLowerCase();
+  };
+  const ptPick = el => {
+    const r = el.getBoundingClientRect(), sel = ptSel(el);
+    const info = {
+      selector: sel,
+      tag: el.tagName.toLowerCase(),
+      label: ptLabel(el),
+      text: (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().slice(0, 200),
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+      frameHref: location.href,
+    };
+    if (parent !== window && !native) {
+      setPoint(false);
+      send('pointPick', info);
+      showToast(`Added ${info.label} to composer`);
+      return;
+    }
+    ptOpenPop(el);
+  };
   const setPoint = on => {
     const next = typeof on === 'boolean' ? on : !ptOn;
     if (native) { ptOn = next; send('pointToggle', { on: typeof on === 'boolean' ? on : null }); return ptOn; }
@@ -281,17 +304,17 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
       if (!el || el.id === 'hive-pt-host') return;
       ptMount(); const r = el.getBoundingClientRect();
       Object.assign(ptBox.style, { display: 'block', left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
-      ptTag.textContent = ptSel(el); Object.assign(ptTag.style, { display: 'block', left: Math.max(6, Math.min(innerWidth - 266, r.left)) + 'px', top: Math.max(6, r.top - 24) + 'px' });
+      ptTag.textContent = ptLabel(el) + ' — ' + ptSel(el); Object.assign(ptTag.style, { display: 'block', left: Math.max(6, Math.min(innerWidth - 266, r.left)) + 'px', top: Math.max(6, r.top - 24) + 'px' });
     }, true);
     addEventListener('click', e => {
       const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
       if (!el || el.id === 'hive-pt-host' || (!ptOn && !e.altKey)) return;
-      e.preventDefault(); e.stopImmediatePropagation(); ptOpenPop(el);
+      e.preventDefault(); e.stopImmediatePropagation(); ptPick(el);
     }, true);
     addEventListener('keydown', e => { if (e.key === 'Escape' && (ptPop || ptOn)) { e.preventDefault(); ptPop ? ptHidePop() : setPoint(false); } }, true);
     addEventListener('message', e => { if (e.data?.type === 'hive:point') setPoint(e.data.on); });
     if (about.task) {
-      const addFab = () => { if (ptBtn) return; ptMount(); ptBtn = document.createElement('button'); ptBtn.type = 'button'; ptBtn.className = 'fab'; ptBtn.textContent = '⌖'; ptBtn.title = 'Point to Edit (⌥Click)'; ptBtn.onclick = () => setPoint(); ptRoot.append(ptBtn); };
+      const addFab = () => { if (ptBtn) return; ptMount(); ptBtn = document.createElement('button'); ptBtn.type = 'button'; ptBtn.className = 'fab'; ptBtn.textContent = '⌖'; ptBtn.title = 'Select element (⌥Click)'; ptBtn.onclick = () => setPoint(); ptRoot.append(ptBtn); };
       document.readyState === 'loading' ? addEventListener('DOMContentLoaded', addFab, { once: true }) : addFab();
     }
   }
@@ -302,7 +325,7 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
       const p = payload || {};
       const run = () => {
         const state = { ...unsaved, ...p.state }; unsaved = null; clearTimeout(timer);
-        if (!about.home && !p.silent && !p.direct) showToast(p.kind === 'point' ? 'Sent edit to agent' : `Sent · ${actLabel(p)}`);
+        if (!about.home && !p.silent && !p.direct) showToast(p.kind === 'point' ? 'Sent edit to agent' : `Sent: ${actLabel(p)}`);
         res(send('action', Object.keys(state).length ? { ...p, state } : p));
       };
       if (isRisky(p)) { confirmAct(p, run, () => res({ cancelled: true })); } else { run(); }
@@ -312,6 +335,13 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     saveDraft,
     clearDraft: key => { saveDraft(key, ''); flushDrafts(); },
     openNative: target => send('openNative', { kind: 'open_native', target }),
+    applySetting: (key, value, extra = null) => {
+      const payload = { key: String(key || ''), value, ...(extra ? { extra } : {}) };
+      if (native) { send('applySetting', payload); showToast('Updated setting'); return Promise.resolve({ ok: true, key: payload.key, value }); }
+      if (framed) { send('applySetting', payload); showToast('Updated setting'); return Promise.resolve({ ok: true, key: payload.key, value }); }
+      return fetch('/api/settings/apply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(r => r.json()).then(j => { if (j?.summary) showToast(j.summary); return j; });
+    },
     point: setPoint,
     toast: showToast,
     context: {

@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: Hive.Desktop
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Hive
+PublisherUrl: https://github.com/agenticaiuw/hive
+PublisherSupportUrl: https://github.com/agenticaiuw/hive/issues
+PackageName: Hive
+PackageUrl: https://github.com/agenticaiuw/hive
+License: MIT
+ShortDescription: Open-source personal agents across your computer, phone, and browser.
+Description: Hive runs local-first personal agents across your computer, phone, and browser, connecting devices over direct HTTPS/WSS via Cloudflare Edge or your local network with zero VPN apps.
+Moniker: hive
+Tags:
+  - ai
+  - agents
+  - automation
+  - desktop
+  - local-first
+InstallerType: zip
+NestedInstallerType: portable
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Windows.zip
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    NestedInstallerFiles:
+      - RelativeFilePath: HiveIDE.exe
+        PortableCommandAlias: hive-ide
+      - RelativeFilePath: hive.exe
+        PortableCommandAlias: hive
+ManifestType: singleton
+ManifestVersion: 1.6.0

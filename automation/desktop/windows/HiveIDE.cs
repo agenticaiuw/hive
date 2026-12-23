@@ -35,7 +35,7 @@ public static class Program {
 
 sealed record ProviderInfo(string Id, string Label, bool Installed, bool SignedIn, bool IsDefault, string Detail,
     string LoginUrl = "", string LoginCode = "", string LoginError = "", bool NeedsCode = false, bool Pending = false);
-sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", string Detail = "");
+sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", string Detail = "", int Origin = 0, long LogId = 0, bool Truncated = false);
 sealed record ProjectItem(string Slug, string Title, string Path);
 sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommended);
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
@@ -44,36 +44,27 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false, long ReviewedAt = 0, int UnreadUpdates = 0) {
     public bool IsDoneReviewed => Status != "done" || ReviewedAt >= Updated;
     public bool IsBackgroundService => IsSystemService || Title.StartsWith("Index My Life (Incremental", StringComparison.OrdinalIgnoreCase);
-    public bool EffectiveNeedsIsError => NeedsIsError ?? (Status == "queued" && Why.Length > 0);
+    public bool EffectiveNeedsIsError => NeedsIsError ?? false;
     public string DisplayTitle => SessionTitle.Length > 0 ? SessionTitle : Title;
     public string NeedsSummary => Why.Length > 0 && Need.Length > 0 && !Need.Contains(Why[..Math.Min(24, Why.Length)], StringComparison.OrdinalIgnoreCase) ? $"{Why} — {Need}" : Why.Length > 0 ? Why : Need;
     public string SessionKey => External && AgentName.Length > 0 ? "x:" + AgentName : AgentId > 0 ? "a" + AgentId : "t" + Id;
     private static readonly string[][] Harnesses = [["antigravity", "Antigravity"], ["claude", "Claude Code"], ["codex", "Codex"], ["cursor", "Cursor"], ["gemini", "Gemini CLI"]];
     private string Harness => Harnesses.FirstOrDefault(h => AgentName.StartsWith(h[0], StringComparison.OrdinalIgnoreCase))?[1] ?? "";
-    // An outside coding tool's session (claude:…, codex-mcp:…) is labelled by that tool, never "Orchestrator".
     public bool External => AgentRole == "external" || Mode == "external" || (AgentRole != "worker" && AgentName.Contains(':') && Harness.Length > 0);
     public string Source => External ? (Harness.Length > 0 ? Harness : "External") : Mode == "direct" ? "Direct" : "Orchestrator";
     public string Badge => External ? Source : "Hive";
     private static string TriggerLabel(string raw) => raw.Trim().ToLowerInvariant() switch {
-        "pre_tool" or "pretooluse" or "before_edit" => "before edit",
-        "on_prompt" or "userpromptsubmit" or "prompt" => "on prompt",
-        "before_commit" or "pre_commit" => "before commit",
-        "after_compact" or "precompact" => "after compact",
-        "session_start" or "sessionstart" => "session start",
+        "pre_tool" or "pretooluse" or "before_edit" => "before edit", "on_prompt" or "userpromptsubmit" or "prompt" => "on prompt",
+        "before_commit" or "pre_commit" => "before commit", "after_compact" or "precompact" => "after compact", "session_start" or "sessionstart" => "session start",
         var s => s.Replace('_', ' ')
     };
     public (string Line, string Help, bool Warn) ProofStrip {
         get {
             var parts = new List<string>(); var help = new List<string>();
-            if (ToolCalls > 0) {
-                var s = $"{ToolCalls} tool{(ToolCalls == 1 ? "" : "s")}" + (ToolErrors > 0 ? $" ({ToolErrors} error{(ToolErrors == 1 ? "" : "s")})" : "");
-                parts.Add(s); help.Add(s);
-            }
-            if (ChecksPassed > 0 || ChecksFailed > 0) {
-                if (ChecksPassed > 0 && ChecksFailed > 0) { parts.Add($"{ChecksPassed} check{(ChecksPassed == 1 ? "" : "s")} passed · {ChecksFailed} failed"); help.Add($"Checks: {ChecksPassed} passed, {ChecksFailed} failed"); }
-                else if (ChecksPassed > 0) { var s = $"{ChecksPassed} check{(ChecksPassed == 1 ? "" : "s")} passed"; parts.Add(s); help.Add($"Checks: {ChecksPassed} passed"); }
-                else { var s = $"{ChecksFailed} check{(ChecksFailed == 1 ? "" : "s")} failed"; parts.Add(s); help.Add($"Checks: {ChecksFailed} failed"); }
-            }
+            if (ToolCalls > 0) { var s = $"{ToolCalls} tool{(ToolCalls == 1 ? "" : "s")}" + (ToolErrors > 0 ? $" ({ToolErrors} error{(ToolErrors == 1 ? "" : "s")})" : ""); parts.Add(s); help.Add(s); }
+            if (ChecksPassed > 0 && ChecksFailed > 0) { parts.Add($"{ChecksPassed} check{(ChecksPassed == 1 ? "" : "s")} passed, {ChecksFailed} failed"); help.Add($"Checks: {ChecksPassed} passed, {ChecksFailed} failed"); }
+            else if (ChecksPassed > 0) { var s = $"{ChecksPassed} check{(ChecksPassed == 1 ? "" : "s")} passed"; parts.Add(s); help.Add($"Checks: {ChecksPassed} passed"); }
+            else if (ChecksFailed > 0) { var s = $"{ChecksFailed} check{(ChecksFailed == 1 ? "" : "s")} failed"; parts.Add(s); help.Add($"Checks: {ChecksFailed} failed"); }
             if (DiffStat.Length > 0) { parts.Add(DiffStat.Split(" across ")[0]); help.Add($"Diff: {DiffStat}"); }
             var trig = TriggerLabel(ContextTrigger);
             if (ContextRuleCount > 0) {
@@ -84,21 +75,13 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
             else if (ContextNote.Length > 0) parts.Add(ContextNote);
             if (ContextNote.Length > 0) help.Add(ContextNote);
             if (Tokens > 0) {
-                var tok = Tokens >= 1_000_000 ? (Tokens / 1_000_000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "M tok"
-                    : Tokens >= 1000 ? (Tokens / 1000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "k tok"
-                    : $"{Tokens} tok";
+                var tok = Tokens >= 1_000_000 ? (Tokens / 1_000_000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "M tok" : Tokens >= 1000 ? (Tokens / 1000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "k tok" : $"{Tokens} tok";
                 parts.Add(tok); help.Add($"Tokens: {Tokens:N0}");
             }
-            return (string.Join(" · ", parts), string.Join("\n", help), ChecksFailed > 0 || ToolErrors > 0);
+            return (string.Join("  ", parts), string.Join("\n", help), ChecksFailed > 0 || ToolErrors > 0);
         }
     }
-    private string ContextRulesPreview {
-        get {
-            if (ContextRules.Length == 0) return "";
-            var list = ContextRules.Split(", ", StringSplitOptions.RemoveEmptyEntries);
-            return list.Length <= 3 ? ContextRules : string.Join(", ", list.Take(3)) + $", +{list.Length - 3}";
-        }
-    }
+    private string ContextRulesPreview => ContextRules.Length == 0 ? "" : ContextRules.Split(", ", StringSplitOptions.RemoveEmptyEntries) is var list && list.Length <= 3 ? ContextRules : string.Join(", ", list.Take(3)) + $", +{list.Length - 3}";
 }
 sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null) {
     public bool Rescue => Tool == "human_rescue";
@@ -107,60 +90,47 @@ sealed record ApprovalItem(string Id, int Task, string Tool, string Action, stri
 sealed record DataOrigin(int TaskId, string SessionTitle, string Source, string Context, long RecordedAt) {
     public static readonly DataOrigin Empty = new(0, "", "", "", 0);
     public bool IsEmpty => TaskId <= 0 && SessionTitle.Length == 0 && Source.Length == 0 && Context.Length == 0;
-    public string Label => SessionTitle.Length > 0 && Source.Length > 0 && SessionTitle != Source ? $"{SessionTitle} · {Source}" : SessionTitle.Length > 0 ? SessionTitle : Source;
+    public string Label => SessionTitle.Length > 0 && Source.Length > 0 && SessionTitle != Source ? $"{SessionTitle} ({Source})" : SessionTitle.Length > 0 ? SessionTitle : Source;
 }
 sealed record ObjectItem(int Id, string Kind, string Scope, string Status, string Title, string Summary, bool HasView, string Text = "", long Updated = 0, string Why = "", string Action = "", string ActionLabel = "", string ActionSummary = "", DataOrigin? Origin = null);
 sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false, string Activity = "");
 sealed record ObjectKindCount(string Kind, int Count);
-sealed record RuleCodeRef(string Path, int Line, string Kind) {
-    public string Label => Kind == "tag" && Line > 0 ? $"{Path}:{Line}" : Path;
-}
-sealed class AuditStep(string id, string title, string detail, bool enabled = true) {
-    public string Id { get; } = id; public string Title { get; } = title; public string Detail { get; } = detail; public bool Enabled { get; set; } = enabled;
-}
+sealed record RuleCodeRef(string Path, int Line, string Kind) { public string Label => Kind == "tag" && Line > 0 ? $"{Path}:{Line}" : Path; }
+sealed class AuditStep(string id, string title, string detail, bool enabled = true) { public string Id { get; } = id; public string Title { get; } = title; public string Detail { get; } = detail; public bool Enabled { get; set; } = enabled; }
 sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int totalLoc, int testFiles, int gitCommits, int findingsTotal, bool hasPropertyTests, List<(string Dir, int Files, int Loc)> dirs, List<(string Path, int Loc)> hotspots, List<AuditStep> steps) {
-    public string Folder { get; } = folder; public string Name { get; } = name;
-    public int CodeFiles { get; } = codeFiles; public int TotalLoc { get; } = totalLoc; public int TestFiles { get; } = testFiles;
+    public string Folder { get; } = folder; public string Name { get; } = name; public int CodeFiles { get; } = codeFiles; public int TotalLoc { get; } = totalLoc; public int TestFiles { get; } = testFiles;
     public int GitCommits { get; } = gitCommits; public int FindingsTotal { get; } = findingsTotal; public bool HasPropertyTests { get; } = hasPropertyTests;
     public List<(string Dir, int Files, int Loc)> Dirs { get; } = dirs; public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
 }
-sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null, int Acks = 0, int Exposures = 0, string EnforcementMode = "active_guidance", bool UnusedNoise = false) {
-    public bool IsExtension => !string.IsNullOrWhiteSpace(Code);
-}
+sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null, int Acks = 0, int Exposures = 0, string EnforcementMode = "active_guidance", bool UnusedNoise = false) { public bool IsExtension => !string.IsNullOrWhiteSpace(Code); }
 sealed record NodeItem(string Name, string Kind, long Seen);
 sealed record AlwaysOnItem(string Id, string Name, string Status, long LastRunAt, int PendingEvents, int IntervalHours);
 sealed record Fact(string Section, string Key, string Value, DataOrigin? Origin = null, string Category = "", int Exposures = 0, int Acks = 0, int MemId = 0);
 sealed record AppItem(string Slug, string Title, string Description);
 sealed record HarnessItem(string Name, bool Installed, bool Mcp, bool Hooks);
 sealed class LocalThread {
-    public int Id { get; init; }
-    public string Provider { get; init; } = "";
-    public string Cwd { get; init; } = "";
-    public string Title { get; set; } = "";
-    public string? SessionId { get; set; }
-    public bool Running { get; set; }
-    public List<ChatEntry> Log { get; } = [];
+    public int Id { get; init; } public string Provider { get; init; } = ""; public string Cwd { get; init; } = ""; public string Title { get; set; } = "";
+    public string? SessionId { get; set; } public bool Running { get; set; } public List<ChatEntry> Log { get; } = [];
 }
 
 public sealed partial class MainWindow : Window {
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
-    // Hive's look, shared by every surface: warm ink, cream text, honey for the one main action, Inter throughout. Dark only.
-    private static readonly SolidColorBrush Bg = Hex("#14110F"), Side = Hex("#181512"), Card = Hex("#1C1916"), HoverBg = Hex("#25211D"),
-        Sel = Hex("#2F2A25"), Line = Hex("#2D2924"), Strong = Hex("#48413A"), Fg = Hex("#F6F1E6"), Muted = Hex("#B5ADA2"), Faint = Hex("#8A8277"),
-        Honey = Hex("#F0B43A"), HoneyHi = Hex("#F6C358"), HoneyInk = Hex("#1D1404"), HoneyBg = Hex("#2B2212"), Link = Hex("#E8C58C"),
+    // Hive's look, shared by every surface: obsidian dark, crisp cool text, blue accent, Inter throughout. Dark only.
+    private static readonly SolidColorBrush Bg = Hex("#0E0F12"), Side = Hex("#111318"), Card = Hex("#15171C"), HoverBg = Hex("#1D2027"),
+        Sel = Hex("#242934"), Line = Hex("#23262F"), Strong = Hex("#353A47"), Fg = Hex("#F3F4F6"), Muted = Hex("#9CA3AF"), Faint = Hex("#6B7280"),
+        Honey = Hex("#5B9BF8"), HoneyHi = Hex("#78AEFA"), HoneyInk = Hex("#07101E"), HoneyBg = Hex("#14223B"), Link = Hex("#8AB8FF"),
         Alert = Hex("#F08A6C"), AlertBg = Hex("#2A1814"), AlertLine = Hex("#553026"), Good = Hex("#8FC79A"), GoodBg = Hex("#17251B");
     private static readonly FontFamily Sans = LoadSans(), Mono = new("Cascadia Code, Consolas, Courier New");
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(660) };
     private static readonly HashSet<string> Pending = ["open", "queued", "idle"];
-    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "tool result", "monitor", "context"];
+    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"];
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
     private const string ExtensionUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip";
 
     // Icons are drawn, not typed, so they look the same on every PC.
     private const string IcoSearch = "M2.5,7 A4.5,4.5 0 1 1 11.5,7 A4.5,4.5 0 1 1 2.5,7 Z M10.4,10.4 L13.5,13.5",
-        IcoRules = "M5.5,4 H13.5 M5.5,8 H13.5 M5.5,12 H13.5 M2.3,4 H2.7 M2.3,8 H2.7 M2.3,12 H2.7",
         IcoBook = "M8,3.6 C6.6,2.7 4.7,2.4 2.5,2.6 V12.2 C4.7,12 6.6,12.3 8,13.2 C9.4,12.3 11.3,12 13.5,12.2 V2.6 C11.3,2.4 9.4,2.7 8,3.6 Z M8,3.6 V13.2",
         IcoDevices = "M3,3 H9.2 A1.4,1.4 0 0 1 10.6,4.4 V8.6 A1.4,1.4 0 0 1 9.2,10 H3 A1.4,1.4 0 0 1 1.6,8.6 V4.4 A1.4,1.4 0 0 1 3,3 Z M1,12.6 H9.4 M12.4,6 H13.8 A1,1 0 0 1 14.8,7 V12 A1,1 0 0 1 13.8,13 H12.4 A1,1 0 0 1 11.4,12 V7 A1,1 0 0 1 12.4,6 Z",
         IcoPerson = "M1.5,8 A6.5,6.5 0 1 1 14.5,8 A6.5,6.5 0 1 1 1.5,8 Z M6.1,6.6 A1.9,1.9 0 1 1 9.9,6.6 A1.9,1.9 0 1 1 6.1,6.6 Z M4.4,12.4 C5.1,10.9 6.4,10.3 8,10.3 C9.6,10.3 10.9,10.9 11.6,12.4",
@@ -168,7 +138,6 @@ public sealed partial class MainWindow : Window {
         IcoPlus = "M8,3.5 V12.5 M3.5,8 H12.5", IcoUp = "M8,13 V3 M3.5,7.5 L8,3 L12.5,7.5", IcoClose = "M4,4 L12,12 M12,4 L4,12",
         IcoOptions = "M2,5 H9 M12,5 H14 M2,11 H4 M7,11 H14 M9,5 A1.5,1.5 0 1 1 12,5 A1.5,1.5 0 1 1 9,5 Z M4,11 A1.5,1.5 0 1 1 7,11 A1.5,1.5 0 1 1 4,11 Z",
         IcoRight = "M6,3.5 L10.5,8 L6,12.5", IcoDown = "M3.5,6 L8,10.5 L12.5,6", IcoCheck = "M3,8.5 L6.5,12 L13,4.5",
-        IcoBoard = "M2.3,4.3 L3.6,5.6 L5.9,3.3 M2.3,10.3 L3.6,11.6 L5.9,9.3 M8.5,4.5 H13.7 M8.5,10.5 H13.7",
         IcoCamera = "M2.2,5.2 H5 L6.2,3.4 H9.8 L11,5.2 H13.8 A1.2,1.2 0 0 1 15,6.4 V12.4 A1.2,1.2 0 0 1 13.8,13.6 H2.2 A1.2,1.2 0 0 1 1,12.4 V6.4 A1.2,1.2 0 0 1 2.2,5.2 Z M8,7 A2.2,2.2 0 1 1 8,11.4 A2.2,2.2 0 1 1 8,7 Z";
 
     private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0));
@@ -240,7 +209,7 @@ public sealed partial class MainWindow : Window {
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string ActiveCwd => _projects.FirstOrDefault(x => x.Slug == _selectedProject && !string.IsNullOrWhiteSpace(x.Path) && Directory.Exists(x.Path))?.Path ?? (Directory.Exists(Path.Combine(HomeDir, "hive")) ? Path.Combine(HomeDir, "hive") : HomeDir);
     private bool InFolder => _page == "chat" && (_runTarget == "local" || _selectedChat is < 0);
-    private bool VmConnected => _online && (LoadNodeConf()?.BaseUrl == "http://127.0.0.1:8791" || _nodes.Any(n => n.Kind == "vm" && _now - n.Seen < 90_000));
+    private bool VmConnected => _online && (IsRemoteNode || _nodes.Any(n => n.Kind == "vm" && _now - n.Seen < 90_000));
     private bool Waiting => _selectedChat is { } id
         ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Running ?? false : _tasks.FirstOrDefault(x => x.Id == id)?.Status == "working")
         : !_direct && _runTarget == "all" && _planning;
@@ -412,9 +381,10 @@ public sealed partial class MainWindow : Window {
             var (mtime, len) = (info.LastWriteTimeUtc, info.Length);
             lock (NodeConfLock) if (_nodeConfCache is { } c && c.Mtime == mtime && c.Len == len) return c.Conf;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            var srv = doc.RootElement.GetProperty("server").GetString() ?? "";
+            var srv = (doc.RootElement.GetProperty("server").GetString() ?? "").Trim().TrimEnd('/');
             var tok = doc.RootElement.GetProperty("token").GetString() ?? "";
-            (string BaseUrl, string Token)? conf = string.IsNullOrEmpty(srv) || string.IsNullOrEmpty(tok) ? null : (srv.StartsWith("http://127.0.0.1:8790", StringComparison.OrdinalIgnoreCase) ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok);
+            var isHttp = srv.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || srv.StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+            (string BaseUrl, string Token)? conf = !isHttp || string.IsNullOrEmpty(tok) ? null : (srv, tok);
             lock (NodeConfLock) _nodeConfCache = (mtime, len, conf);
             return conf;
         } catch { return null; }
@@ -653,7 +623,7 @@ public sealed partial class MainWindow : Window {
     private static List<ChatEntry> Entries(IEnumerable<JsonNode?> rows, bool inTask) {
         var list = new List<ChatEntry>(); var calls = new Dictionary<string, int>();
         foreach (var r in rows) {
-            var who = Str(r, "who"); var text = Regex.Replace(Str(r, "text"), "<!--[\\s\\S]*?-->", "").Trim();
+            var who = Str(r, "who"); var text = who == "session input" ? Str(r, "text") : Regex.Replace(Str(r, "text"), "<!--[\\s\\S]*?-->", "").Trim();
             if (HiddenWho.Contains(who) || text.Length == 0) continue;
             if (who is ("agent" or "progress" or "needs you" or "done") && text.StartsWith('{') && Summary(text).Length == 0) continue;
             if (who == "subagent") {
@@ -674,7 +644,7 @@ public sealed partial class MainWindow : Window {
                     if (text.StartsWith("done: ", StringComparison.Ordinal)) { text = text[6..]; who = "done"; }
                     tag = title.Length == 0 ? $"Task #{tid}" : title;
                 }
-                list.Add(new(who, text, tid, tag)); continue;
+                list.Add(new(who, text, tid, tag, Origin: (int)Num(r, "task_id"), LogId: Num(r, "id"), Truncated: Flag(r, "truncated"))); continue;
             }
             if (who == "command") {
                 var nl = text.IndexOf('\n');
@@ -816,30 +786,30 @@ public sealed partial class MainWindow : Window {
 
     private static string? HiveExe => new[] { Path.Combine(AppContext.BaseDirectory, "hive.exe"), Path.Combine(AppContext.BaseDirectory, "hive-windows.exe"), FindCli("hive") }.FirstOrDefault(x => x != null && File.Exists(x));
 
-    // Start Hive Server on this PC; `hive local-start` writes the node config every call re-reads. The server it leaves running
-    // can hold the helper's output pipes open, so this waits for the helper to exit and never for the end of its output.
+    private bool IsRemoteNode => LoadNodeConf()?.BaseUrl is { Length: > 0 } u && !u.StartsWith("http://127.0.0.1:8790", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("http://localhost:8790", StringComparison.OrdinalIgnoreCase);
+    private bool HasSavedVmBackup => !IsRemoteNode && File.Exists(Path.Combine(HomeDir, ".config", "hive", "node-vm-backup.json"));
+    private async Task ReconnectVmAsync() {
+        if (_startingLocal || HiveExe is not { } bin) return;
+        _startingLocal = true; RenderBanners(); SetStatus("Reconnecting to Cloud VM…");
+        var (ok, outp) = await Task.Run(() => RunSync(bin, ["reconnect-vm"], HomeDir)); lock (NodeConfLock) _nodeConfCache = null;
+        _startingLocal = false; RenderBanners(); SetStatus(ok ? "Reconnected to Cloud VM." : outp.Replace("\r", "").Replace('\n', ' ').Trim()); await RefreshAllAsync();
+    }
     private async Task RunLocallyAsync() {
-        if (_startingLocal) return;
-        if (HiveExe is not { } bin) { SetStatus("Hive's helper is missing. Reinstall Hive."); return; }
-        _startingLocal = true; RenderBanners(); SetStatus("Starting Hive on this PC…");
-        var said = "";
+        if (_startingLocal || HiveExe is not { } bin) { if (HiveExe == null) SetStatus("Hive's helper is missing. Install Hive again."); return; }
+        _startingLocal = true; RenderBanners(); SetStatus("Starting Hive on this PC…"); var said = "";
         try {
             using var p = Process.Start(MakeCliStartInfo(bin, ["local-start"], HomeDir)) ?? throw new IOException("Couldn't start Hive's helper.");
-            p.StandardInput.Close();
-            var output = Task.WhenAll(p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+            p.StandardInput.Close(); var output = Task.WhenAll(p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
             using (var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5))) await p.WaitForExitAsync(cts.Token);
             await Task.WhenAny(output, Task.Delay(1000));
             if (p.ExitCode != 0) said = (output.IsCompletedSuccessfully ? string.Concat(output.Result).Trim() : "") is { Length: > 0 } err ? err : "Couldn't start Hive on this PC.";
         } catch (Exception e) { said = e is OperationCanceledException ? "Starting Hive on this PC took too long." : e.Message; }
-        said = said.Replace("\r", "").Replace('\n', ' ');
-        _startingLocal = false; RenderBanners(); SetStatus(said.Length > 110 ? said[..110] : said);
-        await RefreshAllAsync();
+        lock (NodeConfLock) _nodeConfCache = null; said = said.Replace("\r", "").Replace('\n', ' '); _startingLocal = false; RenderBanners(); SetStatus(said.Length > 110 ? said[..110] : said); await RefreshAllAsync();
     }
-
     private async Task RetryAsync() { SetStatus("Checking…"); await RefreshAllAsync(); SetStatus(_online ? "" : "Still offline."); }
 
     private async Task ConnectAllHarnessesAsync() {
-        if (HiveExe is not { } bin) { SetStatus("Hive's helper is missing. Reinstall Hive."); return; }
+        if (HiveExe is not { } bin) { SetStatus("Hive's helper is missing. Install Hive again."); return; }
         SetStatus("Connecting…");
         var (_, outp) = await Task.Run(() => RunSync(bin, ["connect", "all"], HomeDir));
         var b = outp.Replace("\r", "").Replace("\n", " · ").Trim(); SetStatus(b.Length > 110 ? b[..110] : b);
@@ -1085,7 +1055,7 @@ public sealed partial class MainWindow : Window {
             void add(string title, Func<Task> open) => hits.Children.Add(Plain(Lbl(title, Fg, 13), () => { popup.IsOpen = false; return open(); }));
             foreach (var l in _localThreads.Where(l => match(l.Title))) add(l.Title, () => OpenLocal(l));
             foreach (var t in BoardTasks.Where(t => match(t.Title) || match("#" + t.Id)).OrderByDescending(t => t.Updated)) add($"#{t.Id}  {t.Title}", () => OpenTaskAsync(t.Id));
-            if (match("Rules")) add("Rules", () => ShowPageAsync("rules"));
+            if (match("Rules")) add("Rules (in Knowledge Base)", () => ShowPageAsync("knowledge"));
             if (match("Knowledge Base") || match("Data")) add("Knowledge Base", () => ShowPageAsync("knowledge"));
             if (hits.Children.Count == 0) hits.Children.Add(Lbl("No matches", Muted, 13, m: new(10)));
             scroll.ScrollToTop();
@@ -1124,6 +1094,11 @@ public sealed partial class MainWindow : Window {
             AddChildren(acts, start, Pill("Close", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }));
             box.Children.Add(acts); _chatStack.Children.Add(CardBox(box)); return;
         }
+        var managed = !InFolder && _selectedChat is > 0 && _tasks.Any(t => t.Id == _selectedChat && t.AgentRole != "external" && t.Mode != "external");
+        bool IsReply(ChatEntry e) => managed && e.Who == "agent" && (e.Origin == 0 || e.Origin == _selectedChat);
+        var replies = _log.Where(IsReply).Reverse().ToList();
+        var replyTexts = replies.Select(e => e.Text).ToHashSet();
+        bool InLogs(ChatEntry e) => !IsReply(e) && !(e.Who == "done" && replyTexts.Contains(e.Text));
         if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) == null) {
             _chatStack.Children.Add(Lbl("Starting agent…", Muted, 14, m: new(14, 24, 14, 14))); return;
         }
@@ -1136,7 +1111,7 @@ public sealed partial class MainWindow : Window {
             hero.Children.Add(meta);
             var latest = new[] { obj.Status == "needs" ? obj.NeedsSummary : "", obj.Outcome, obj.Progress, obj.LastLog }.FirstOrDefault(x => x.Length > 0);
             hero.Children.Add(new TextBlock { Text = obj.Quote.Length > 0 ? obj.Quote : obj.Title, FontSize = 14.5, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 22, MaxHeight = 110 });
-            if (latest != null) hero.Children.Add(new TextBlock { Text = latest, FontSize = 13.5, Foreground = Honey, TextWrapping = TextWrapping.Wrap, MaxHeight = 80, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 8, 0, 0) });
+            if (latest != null && !replyTexts.Contains(latest)) hero.Children.Add(new TextBlock { Text = latest, FontSize = 13.5, Foreground = Honey, TextWrapping = TextWrapping.Wrap, MaxHeight = 80, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new(0, 8, 0, 0) });
             if (obj.HasView) {
                 var openHtml = Pill("Open live HTML dashboard", () => { OpenAuthed($"/api/tasks/{obj.Id}/view"); return Task.CompletedTask; }, true);
                 openHtml.Margin = new(0, 8, 0, 0); hero.Children.Add(openHtml);
@@ -1147,6 +1122,14 @@ public sealed partial class MainWindow : Window {
                 AddChildren(hero, h, pl);
             }
             _chatStack.Children.Add(CardBox(hero));
+            if (replies.Count > 0) {
+                _chatStack.Children.Add(Prose(replies[0].Text, 12));
+                if (replies.Count > 1) {
+                    var earlier = new StackPanel();
+                    foreach (var reply in replies.Skip(1)) earlier.Children.Add(Prose(reply.Text, 10));
+                    _chatStack.Children.Add(new Expander { Header = "Earlier replies", Content = earlier, Margin = new(0, 0, 0, 12) });
+                }
+            }
             var sessTasks = BoardTasks.Where(t => t.SessionKey == obj.SessionKey).ToList();
             if (sessTasks.Count > 0) {
                 var rows = new StackPanel { Margin = new(4) };
@@ -1165,15 +1148,16 @@ public sealed partial class MainWindow : Window {
                 }
                 AddChildren(_chatStack, Section("Session tasks", sessTasks.Count), CardBox(rows));
             }
-            var updates = _log.AsEnumerable().Reverse().Where(e => e.Who is "progress" or "agent" or "needs you" or "done")
+            var updates = _log.Where(InLogs).Reverse().Where(e => e.Who is "progress" or "agent" or "needs you" or "done")
                 .Select(e => Summary(e.Text)).Where(x => x.Length > 0 && x != latest && x != obj.Quote).Distinct().Take(5);
-            _chatStack.Children.Add(DockPair(Plain(Lbl("View full activity", Muted, 12.5), ShowActivity), Dock.Right, Section("Recent updates")));
+            _chatStack.Children.Add(DockPair(Plain(Lbl("View logs", Muted, 12.5), ShowActivity), Dock.Right, Section("Recent updates")));
             var list = new StackPanel();
             foreach (var text in updates) list.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 60, Margin = new(16, 8, 16, 8) });
             if (list.Children.Count > 0) _chatStack.Children.Add(CardBox(list));
             return;
         }
         for (int i = 0; i < _log.Count; i++) {
+            if (!InLogs(_log[i])) continue;
             if (_log[i].Who != "tool") { _chatStack.Children.Add(Message(_log[i])); continue; }
             int start = i; while (i + 1 < _log.Count && _log[i + 1].Who == "tool") i++;
             _chatStack.Children.Add(Steps(start, _log.GetRange(start, i - start + 1)));
@@ -1196,9 +1180,26 @@ public sealed partial class MainWindow : Window {
     private FrameworkElement Message(ChatEntry e) {
         if (e.Who == "subagent")
             return new TextBlock { Text = e.Text, FontFamily = Mono, FontSize = 12, Foreground = Muted, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 12) };
-        if (e.Who is "session input" or "model input") {
+        if (e.Who == "session input") {
             var input = ReadBox(Muted, double.NaN); input.Text = e.Text;
-            return new Expander { Header = e.Who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input", Content = input, Margin = new(0, 0, 0, 16), Cursor = Cursors.Hand };
+            input.MaxHeight = 300;
+            input.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            var label = "Agent instructions";
+            var panel = new Expander { Header = label, Content = input, Margin = new(0, 0, 0, 16), Cursor = Cursors.Hand };
+            bool loading = false, loaded = false;
+            if (e.Truncated && e.Origin > 0 && e.LogId > 0) panel.Expanded += async (_, _) => {
+                if (loading || loaded) return;
+                loading = true;
+                panel.Header = label + " · Loading…";
+                try {
+                    var result = await ApiAsync("GET", $"/api/tasks/{e.Origin}/inputs/{e.LogId}");
+                    if (Str(result, "text") is { Length: > 0 } text) { input.Text = text; loaded = true; }
+                } finally {
+                    loading = false;
+                    panel.Header = loaded ? label : label + " · Reopen to retry";
+                }
+            };
+            return panel;
         }
         if (_selectedChat == null && e.Task > 0 && e.Text.StartsWith("New task #"))
             return Pill($"Open worker #{e.Task} · {e.Tag}", () => OpenTaskAsync(e.Task));
@@ -1208,7 +1209,7 @@ public sealed partial class MainWindow : Window {
         s.Children.Add(Lbl(Speaker(e), Muted, 12));
         if (e.Task > 0) { var open = Plain(Lbl(e.Tag, e.Who == "done" ? Good : Muted, 13, true), () => OpenTaskAsync(e.Task), pad: new(0, 0, 0, 5)); open.HorizontalAlignment = HorizontalAlignment.Left; open.Background = Brushes.Transparent; s.Children.Add(open); }
         else if (e.Who == "done") s.Children.Add(Lbl("Done", Good, 13, true, new(0, 0, 0, 5)));
-        else if (e.Who == "needs you") s.Children.Add(Lbl("Needs your input", Honey, 13, true, new(0, 0, 0, 5)));
+        else if (e.Who == "needs you") s.Children.Add(Lbl("Waiting on your input", Honey, 13, true, new(0, 0, 0, 5)));
         foreach (var (code, text) in Blocks(e.Text)) {
             if (!code) { s.Children.Add(Prose(text, 6)); continue; }
             var view = new TextBox { Text = text, IsReadOnly = true, BorderThickness = new(0), Background = Brushes.Transparent, Foreground = Muted, FontFamily = Mono, FontSize = 12.5, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
