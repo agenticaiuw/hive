@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-prompt Oracle Cloud Free-Tier ARM capacity-retry launcher (run in Oracle Cloud Shell >_ or with oci CLI).
-# Usage: curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '<hive://...#code>'
+# Usage: curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '<https://...#code>'
 set -euo pipefail
 
 PAIR="${1:-${HIVE_PAIRING_LINK:-}}"
@@ -66,7 +66,7 @@ while :; do
     ARGS=(compute instance launch --compartment-id "$COMP" --availability-domain "$AD" --display-name hive-vm --shape "$SHAPE" --image-id "$IMAGE" --subnet-id "$SUBNET" --assign-public-ip true --boot-volume-size-in-gbs "$DISK_GB" --user-data-file "$UD_FILE" --query 'data.id' --raw-output)
     [[ "$SHAPE" == *.Flex ]] && ARGS+=(--shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}")
     if OUT=$(oci "${ARGS[@]}" 2>&1); then
-      printf '\nLaunched hive-vm (%s) in %s!\nHive is installing and will auto-pair to your Hive -> Devices tab over P2P in ~60s.\n' "$OUT" "$AD"
+      printf '\nLaunched hive-vm (%s) in %s!\nHive is installing and will pair to your Hive -> Settings tab via HTTPS in ~60s.\n' "$OUT" "$AD"
       exit 0
     fi
     if grep -qiE 'Out of host capacity|InternalError|TooManyRequests|LimitExceeded' <<<"$OUT"; then

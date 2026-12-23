@@ -2,7 +2,7 @@ schemaVersion: 1.1.0
 version: "20261213"
 locale: "en"
 title: "Hive 24/7 Cloud VM (Always Free)"
-description: "Provisions an Always-Free Ubuntu VM on Oracle Cloud that installs Hive and pairs peer-to-peer over Iroh with zero SSH or firewall setup."
+description: "Provisions an Always-Free Ubuntu VM on Oracle Cloud that installs Hive and pairs via HTTPS/Cloudflare Edge with zero SSH or firewall setup."
 variableGroups:
   - title: "Quick setup"
     visible: true
@@ -17,7 +17,7 @@ variables:
   hive_pairing_link:
     type: string
     title: "Hive pairing link"
-    description: "Paste the hive://... link copied from Hive -> Devices (leave blank for a standalone Hive Server)."
+    description: "Paste the https://...#code pairing link copied from Hive -> Settings (leave blank for a standalone Hive Server)."
     required: false
   vm_shape:
     type: enum

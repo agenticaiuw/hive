@@ -1,0 +1,10 @@
+Hive connects your Android phone directly to your self-hosted Hive Server so personal agents can help you complete digital tasks across your devices.
+
+Key features:
+- Direct encrypted HTTPS/WSS connection via Cloudflare Edge or your local network with zero port forwarding or third-party VPN apps.
+- Live Hive workspace and task dashboard right on your phone.
+- Optional on-device Accessibility Service phone control that you can enable or disable at any time in Android Settings.
+- Local-first and open-source: pair in one tap with an https:// link from your own Hive Server.
+
+Accessibility Service disclosure:
+Hive uses Android's AccessibilityService API only when you explicitly turn on "Hive phone control" in Android Settings. When enabled, it lets your authorized personal agents inspect on-screen UI structure, capture screenshots on demand, and perform tap, swipe, text input, and app-launch actions you request. Password fields are redacted automatically and never sent in accessibility snapshots. You can turn off phone control at any time in Android Accessibility Settings.

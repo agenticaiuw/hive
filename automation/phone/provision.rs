@@ -129,7 +129,7 @@ fn run() -> Result<(), String> {
         }
         for old in asc.list(&format!("bundleIds/{bid}/profiles?limit=200"))? {
             if old["attributes"]["name"].as_str().is_some_and(|n| n.starts_with("Hive CI ")) {
-                asc.must("DELETE", &format!("profiles/{}", old["id"].as_str().unwrap_or("")), None)?;
+                if let Err(e) = asc.must("DELETE", &format!("profiles/{}", old["id"].as_str().unwrap_or("")), None) { eprintln!("warn: skipped deleting stale ASC profile: {e}"); }
             }
         }
         let made = asc.must("POST", "profiles", Some(json!({"data":{"type":"profiles","attributes":{"name":format!("Hive CI {id} {now}"),"profileType":"IOS_APP_DEVELOPMENT"},"relationships":{"bundleId":{"data":bundle},"certificates":{"data":[{"type":"certificates","id":cert["id"]}]},"devices":{"data":devices.iter().map(|d| json!({"type":"devices","id":d["id"]})).collect::<Vec<_>>()}}}})))?;

@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hive-oauth-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TOKEN_VAULT",
+        "class_name": "TokenVaultDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TokenVaultDO"]
+    }
+  ],
+  "vars": {
+    "CODEX_CLIENT_ID": "app_EMoamEEZ73f0CkXaXp7hrann",
+    "CODEX_AUTH_BASE": "https://auth.openai.com",
+    "CODEX_API_BASE": "https://chatgpt.com/backend-api/codex",
+    "CLAUDE_TOKEN_URL": "https://console.anthropic.com/v1/oauth/token",
+    "CLAUDE_API_BASE": "https://api.anthropic.com/v1"
+  }
+}

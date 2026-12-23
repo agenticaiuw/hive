@@ -1,0 +1,495 @@
+//! Pure-Rust deterministic rule verifiers (zero external regex crates).
+//! Enforces dark-mode WCAG luminance, yellow-accent ban, raw `<select>` / middle-dot UI checks,
+//! git worktree guard, N-layer prose check, plain-English rule auto-compilation, and root `rules.json`.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierViolation {
+    pub rule_id: String,
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+}
+
+/// Deterministically detects `git [-C ...] worktree (add|move|repair)` across chained shell commands.
+pub fn is_worktree_cmd(cmd: &str) -> Option<&'static str> {
+    for seg in cmd.split([';', '\n', '|', '&']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        let mut i = 0usize;
+        while i < toks.len() {
+            let t = toks[i].trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+            let is_git = t == "git" || t.ends_with("/git");
+            if is_git {
+                let mut j = i + 1;
+                while j < toks.len() {
+                    let a = toks[j];
+                    if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        j += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    if a == "worktree" {
+                        if let Some(sub) = toks.get(j + 1).copied() {
+                            if matches!(sub, "add" | "move" | "repair") {
+                                return Some("git worktree creation/modification is banned; work directly in the existing checkout");
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let h = hex.trim().strip_prefix('#')?;
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match h.len() {
+        3 => {
+            let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&h[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&h[2..3], 16).ok()? * 17;
+            Some((r, g, b))
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
+}
+
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]` for `#rgb` / `#rrggbb`.
+pub fn hex_relative_luminance(hex: &str) -> Option<f64> {
+    let (r, g, b) = parse_hex_rgb(hex)?;
+    let lin = |c: u8| {
+        let v = c as f64 / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    Some(0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b))
+}
+
+/// True when a hex color falls in the banned warm-yellow accent band (HSL hue 36..=68, S>=0.35, L>=0.25).
+pub fn hex_is_banned_yellow(hex: &str) -> bool {
+    let Some((ri, gi, bi)) = parse_hex_rgb(hex) else { return false };
+    let (r, g, b) = (ri as f64 / 255.0, gi as f64 / 255.0, bi as f64 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-6 { return false; }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } * 60.0;
+    if h < 0.0 { h += 360.0; }
+    (36.0..=68.0).contains(&h) && s >= 0.35 && l >= 0.25
+}
+
+fn scan_hex_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let len = i - start - 1;
+            if matches!(len, 3 | 6 | 8) {
+                out.push(&s[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Deterministic dark-mode, yellow-accent, native-`<select>`, and middle-dot UI verifier for HTML surfaces.
+pub fn check_html_surface(html: &str) -> Vec<String> {
+    if html.trim().is_empty() {
+        return vec![];
+    }
+    let mut errs = Vec::new();
+    let low = html.to_ascii_lowercase();
+    if low.contains("prefers-color-scheme: light") || low.contains("prefers-color-scheme:light") {
+        errs.push("Light-mode media query (`prefers-color-scheme: light`) is banned; Hive is obsidian dark-mode only.".into());
+    }
+    if low.contains("<select") && !low.contains("@rule-exempt:hive.no-native-dropdowns") {
+        errs.push("Raw `<select>` dropdown detected; use a custom dark-mode popover dropdown instead.".into());
+    }
+    let allow_yellow = html.contains("@rule-exempt:hive.no-yellow-accents");
+    // Inspect style blocks & inline style attributes for bright light backgrounds or banned yellow hex accents.
+    let (mut i, bytes, len) = (0usize, html.as_bytes(), html.len());
+    let (mut in_style, mut in_script, mut in_code, mut yellow_hit, mut light_bg_hit, mut middot_hit) =
+        (false, false, false, Option::<String>::None, Option::<String>::None, false);
+    let check_css_chunk = |chunk: &str, yellow_hit: &mut Option<String>, light_bg_hit: &mut Option<String>| {
+        if !allow_yellow && yellow_hit.is_none() {
+            for hx in scan_hex_tokens(chunk) {
+                if hex_is_banned_yellow(hx) {
+                    *yellow_hit = Some(hx.to_string());
+                    break;
+                }
+            }
+        }
+        if light_bg_hit.is_none() {
+            let clow = chunk.to_ascii_lowercase();
+            for prop in ["background:", "background-color:"] {
+                let mut pos = 0;
+                while let Some(idx) = clow[pos..].find(prop) {
+                    let after = &chunk[pos + idx + prop.len()..];
+                    let val = after.split([';', '}']).next().unwrap_or("");
+                    for hx in scan_hex_tokens(val) {
+                        if hex_relative_luminance(hx).is_some_and(|lum| lum > 0.35) {
+                            *light_bg_hit = Some(hx.to_string());
+                            break;
+                        }
+                    }
+                    if light_bg_hit.is_some() { break; }
+                    pos += idx + prop.len();
+                }
+            }
+        }
+    };
+    while i < len {
+        if bytes[i] == b'<' {
+            if let Some(end) = html[i + 1..].find('>') {
+                let raw_tag = &html[i + 1..i + 1 + end];
+                let tlow = raw_tag.trim().to_ascii_lowercase();
+                let (closing, rest) = tlow.strip_prefix('/').map_or((false, tlow.as_str()), |r| (true, r.trim_start()));
+                let name = &rest[..rest.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').unwrap_or(rest.len())];
+                if !closing && !in_script && !in_style {
+                    if let Some(sp) = tlow.find("style=") {
+                        check_css_chunk(&raw_tag[sp..], &mut yellow_hit, &mut light_bg_hit);
+                    }
+                }
+                match name {
+                    "style" => in_style = !closing,
+                    "script" => in_script = !closing,
+                    "code" | "pre" => in_code = !closing,
+                    _ => {}
+                }
+                i += end + 2;
+                continue;
+            }
+        }
+        let next = html[i..].find('<').map(|p| i + p).unwrap_or(len);
+        let chunk = &html[i..next];
+        if in_style {
+            check_css_chunk(chunk, &mut yellow_hit, &mut light_bg_hit);
+        } else if !in_script && !in_code && !middot_hit && chunk.contains(" · ") {
+            middot_hit = true;
+        }
+        i = next;
+    }
+    if let Some(hx) = light_bg_hit {
+        errs.push(format!("Light background color `{hx}` violates obsidian dark-mode surface luminance."));
+    }
+    if let Some(hx) = yellow_hit {
+        errs.push(format!("Banned yellow accent `{hx}` detected; use obsidian dark + crisp blue `#5B9BF8`."));
+    }
+    if middot_hit && !html.contains("@rule-exempt:hive.no-middle-dot-ui") {
+        errs.push("Middle-dot (` · `) UI separator detected in visible text; separate distinct labels with spacing or grouping.".into());
+    }
+    errs
+}
+
+/// Blocks arbitrary "N-layer / N-tier / N-pillar" framing outside fenced/inline code blocks.
+pub fn check_n_layer_framing(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    for raw_line in text.lines() {
+        let mut line = raw_line;
+        if let Some(pos) = raw_line.find("```") {
+            let before = &raw_line[..pos];
+            let was_in = in_fence;
+            if raw_line.matches("```").count() % 2 == 1 {
+                in_fence = !in_fence;
+            }
+            if was_in || before.trim().is_empty() {
+                continue;
+            }
+            line = before;
+        } else if in_fence {
+            continue;
+        }
+        // Strip inline backtick code spans so regex examples or filenames aren't flagged.
+        let mut clean = String::with_capacity(line.len());
+        let mut in_tick = false;
+        for ch in line.chars() {
+            if ch == '`' { in_tick = !in_tick; clean.push(' '); }
+            else if !in_tick { clean.push(ch); }
+        }
+        let low = clean.to_ascii_lowercase();
+        let bytes = low.as_bytes();
+        for noun in ["layer", "tier", "pillar"] {
+            let mut pos = 0;
+            while let Some(idx) = low[pos..].find(noun) {
+                let abs = pos + idx;
+                let after_ok = bytes.get(abs + noun.len()).is_none_or(|b| !b.is_ascii_alphanumeric() || *b == b's');
+                if after_ok && abs >= 2 {
+                    let prev = &low[..abs];
+                    let ptrim = prev.trim_end_matches(['-', ' ']);
+                    let sep_len = prev.len() - ptrim.len();
+                    if sep_len <= 1 {
+                        let digit_hit = ptrim.chars().last().is_some_and(|c| ('2'..='9').contains(&c))
+                            && ptrim[..ptrim.len().saturating_sub(1)].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric());
+                        let word_hit = ["two", "three", "four", "five", "six", "seven"]
+                            .iter()
+                            .any(|w| ptrim.ends_with(w) && ptrim[..ptrim.len() - w.len()].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric()));
+                        if digit_hit || word_hit {
+                            return Some("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies; describe concrete mechanisms and data flows directly.".into());
+                        }
+                    }
+                }
+                pos = abs + noun.len();
+            }
+        }
+    }
+    None
+}
+
+/// Auto-compiles plain-English owner rules into deterministic built-in verifier metadata when saved.
+pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
+    let low = text.to_ascii_lowercase();
+    if low.contains("git worktree") || (low.contains("worktree") && low.contains("never")) {
+        return Some(("cmd_guard", json!({"deny": "git worktree"})));
+    }
+    if (low.contains("dark mode") && low.contains("light")) || low.contains("dark-mode only") {
+        return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055})));
+    }
+    if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) {
+        return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25})));
+    }
+    if low.contains("middle-dot") || low.contains("middle dot") {
+        return Some(("no_middle_dot", json!({"separator": "·"})));
+    }
+    if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) {
+        return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]})));
+    }
+    if low.contains("n-layer") || (low.contains("3-layer") && low.contains("4-layer")) {
+        return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]})));
+    }
+    if low.contains("screenshot") && (low.contains("390") || low.contains("visual proof")) {
+        return Some(("require_ui_screenshot", json!({"viewports": [[390, 844], [768, 1024], [1440, 900]]})));
+    }
+    None
+}
+
+/// Loads repo-level `rules.json` (falling back to `.hive-rules.json` wrapped as `{"rules": [...]}`).
+pub fn load_rules_json(repo_dir: &Path) -> Option<Value> {
+    let primary = repo_dir.join("rules.json");
+    if let Ok(raw) = std::fs::read_to_string(&primary) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if v["rules"].is_array() {
+                return Some(v);
+            }
+        }
+    }
+    let legacy = repo_dir.join(".hive-rules.json");
+    if let Ok(raw) = std::fs::read_to_string(&legacy) {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+            return Some(json!({"version": 1, "rules": arr}));
+        }
+    }
+    None
+}
+
+fn git_added_lines(repo_dir: &Path, base_ref: &str) -> Vec<(String, usize, String)> {
+    let dir = repo_dir.to_string_lossy();
+    let out = Command::new("git")
+        .args(["-C", &dir, "diff", "--unified=0", base_ref, "--"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let (mut file, mut line_no, mut rows) = (String::new(), 0usize, Vec::new());
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix("+++ b/") {
+            file = p.to_string();
+        } else if let Some(rest) = l.strip_prefix("@@ ") {
+            if let Some(plus) = rest.split_whitespace().find(|t| t.starts_with('+')) {
+                let num = plus.trim_start_matches('+').split(',').next().unwrap_or("0");
+                line_no = num.parse().unwrap_or(0);
+            }
+        } else if let Some(added) = l.strip_prefix('+') {
+            if !l.starts_with("+++") && !file.is_empty() {
+                rows.push((file.clone(), line_no, added.to_string()));
+                line_no += 1;
+            }
+        }
+    }
+    rows
+}
+
+/// Evaluates declarative rules in `<repo>/rules.json` (`path_guard`, `diff_ban`, `file_budget`) against the git diff.
+pub fn check_repo_rules_json(repo_dir: &Path, base_ref: &str) -> Vec<VerifierViolation> {
+    let Some(doc) = load_rules_json(repo_dir) else { return vec![] };
+    let Some(rules) = doc["rules"].as_array() else { return vec![] };
+    let dir_s = repo_dir.to_string_lossy();
+    let changed = super::diff_files_from(&dir_s, base_ref);
+    if changed.is_empty() {
+        return vec![];
+    }
+    let added = git_added_lines(repo_dir, base_ref);
+    let mut violations = Vec::new();
+    for rule in rules {
+        if rule["severity"].as_str().unwrap_or("block") != "block" {
+            continue;
+        }
+        let evs: Vec<&str> = rule["when"]["events"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !evs.is_empty() && !evs.iter().any(|e| matches!(*e, "stop" | "pre_commit" | "ci")) {
+            continue;
+        }
+        let id = rule["id"].as_str().unwrap_or("repo.rule").to_string();
+        let summary = rule["summary"].as_str().unwrap_or("").to_string();
+        let exempt_ok = rule["exempt_tag"].as_bool().unwrap_or(false);
+        let diff_glob = rule["when"]["diff_glob"].as_str().unwrap_or("*");
+        let check = &rule["check"];
+        match check["kind"].as_str().unwrap_or("") {
+            "path_guard" => {
+                for g in check["deny_write_globs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    for f in &changed {
+                        if super::glob_matches(g, f) || g.strip_prefix("**/").is_some_and(|s| super::glob_matches(s, f)) {
+                            violations.push(VerifierViolation { rule_id: id.clone(), file: f.clone(), line: 0, message: summary.clone() });
+                        }
+                    }
+                }
+            }
+            "diff_ban" => {
+                let lits: Vec<&str> = check["added_literals"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let ban_yellow = check["ban_yellow_hex"].as_bool().unwrap_or(false);
+                for (f, ln, txt) in &added {
+                    if !super::glob_matches(diff_glob, f) && !diff_glob.strip_prefix("**/").is_some_and(|s| super::glob_matches(s, f)) {
+                        continue;
+                    }
+                    if exempt_ok && txt.contains(&format!("@rule-exempt:{id}")) {
+                        continue;
+                    }
+                    let low = txt.to_ascii_lowercase();
+                    if let Some(hit) = lits.iter().find(|lit| low.contains(&lit.to_ascii_lowercase())) {
+                        violations.push(VerifierViolation { rule_id: id.clone(), file: f.clone(), line: *ln, message: format!("{summary} (matched `{hit}`)") });
+                    } else if ban_yellow {
+                        if let Some(hx) = scan_hex_tokens(txt).into_iter().find(|h| hex_is_banned_yellow(h)) {
+                            violations.push(VerifierViolation { rule_id: id.clone(), file: f.clone(), line: *ln, message: format!("{summary} (banned yellow `{hx}`)") });
+                        }
+                    }
+                }
+            }
+            "file_budget" => {
+                let max_loc = check["max_file_loc"].as_u64().unwrap_or(1500) as usize;
+                let sups: Vec<&str> = check["ban_suppressions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                for f in &changed {
+                    if !super::glob_matches(diff_glob, f) && !diff_glob.strip_prefix("**/").is_some_and(|s| super::glob_matches(s, f)) {
+                        continue;
+                    }
+                    if let Ok(raw) = std::fs::read_to_string(repo_dir.join(f)) {
+                        let loc = raw.lines().count();
+                        if loc > max_loc && !raw.contains(&format!("@rule-exempt:{id}")) {
+                            violations.push(VerifierViolation { rule_id: id.clone(), file: f.clone(), line: loc, message: format!("{summary} ({loc} LOC > {max_loc})") });
+                        }
+                    }
+                }
+                for (f, ln, txt) in &added {
+                    if !super::glob_matches(diff_glob, f) && !diff_glob.strip_prefix("**/").is_some_and(|s| super::glob_matches(s, f)) {
+                        continue;
+                    }
+                    if exempt_ok && txt.contains(&format!("@rule-exempt:{id}")) { continue; }
+                    if let Some(sup) = sups.iter().find(|s| txt.contains(**s)) {
+                        violations.push(VerifierViolation { rule_id: id.clone(), file: f.clone(), line: *ln, message: format!("{summary} (lint suppression `{sup}`)") });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    violations
+}
+
+/// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
+pub fn run_cli_verify(repo_dir: &Path, base_ref: &str) -> Result<String, String> {
+    let dir_s = repo_dir.to_string_lossy();
+    let mut lines = Vec::new();
+    for v in check_repo_rules_json(repo_dir, base_ref) {
+        let loc = if v.line > 0 { format!("{}:{}", v.file, v.line) } else { v.file };
+        lines.push(format!("[{}] {} — {}", v.rule_id, loc, v.message));
+    }
+    if let Some(bloat) = super::bloat_report_from(&dir_s, base_ref, &[]) {
+        lines.push(format!("[anti-bloat] {bloat}"));
+    }
+    if lines.is_empty() {
+        Ok(format!("hive verify passed ({})", repo_dir.display()))
+    } else {
+        Err(format!("hive verify failed ({} issue(s)):\n- {}", lines.len(), lines.join("\n- ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_cmd_guard_blocks_add_and_allows_status() {
+        assert!(is_worktree_cmd("git worktree add ../wt main").is_some());
+        assert!(is_worktree_cmd("cd /repo && git -C /repo worktree move a b").is_some());
+        assert!(is_worktree_cmd("git worktree list").is_none());
+        assert!(is_worktree_cmd("git status").is_none());
+    }
+
+    #[test]
+    fn color_luminance_and_yellow_ban_work_accurately() {
+        assert!(hex_relative_luminance("#0e0f12").unwrap() < 0.01);
+        assert!(hex_relative_luminance("#ffffff").unwrap() > 0.99);
+        assert!(hex_is_banned_yellow("#e6b450"));
+        assert!(hex_is_banned_yellow("#f5c542"));
+        assert!(hex_is_banned_yellow("#eab308"));
+        assert!(!hex_is_banned_yellow("#5b9bf8"));
+        assert!(!hex_is_banned_yellow("#0e0f12"));
+        assert!(!hex_is_banned_yellow("#e6e8ec"));
+    }
+
+    #[test]
+    fn html_surface_verifier_catches_light_yellow_select_and_middot() {
+        let ok = r#"<style>body{background:#0e0f12;color:#e6e8ec}a{color:#5b9bf8}</style><div><span>Done</span> <span>2 tasks</span></div>"#;
+        assert!(check_html_surface(ok).is_empty());
+        let bad = r#"<style>@media (prefers-color-scheme: light){} body{background:#ffffff;color:#f5c542}</style><select><option>A</option></select><p>Tasks · Active</p>"#;
+        let errs = check_html_surface(bad);
+        assert_eq!(errs.len(), 5, "got {errs:?}");
+    }
+
+    #[test]
+    fn n_layer_framing_catches_prose_and_ignores_code() {
+        assert!(check_n_layer_framing("We propose a 3-layer architecture for this.").is_some());
+        assert!(check_n_layer_framing("A four-tier design handles caching.").is_some());
+        assert!(check_n_layer_framing("Direct concrete mechanisms: SQLite -> API -> UI.").is_none());
+        assert!(check_n_layer_framing("Example regex in code: `3-layer` or ```\n4-tier\n```").is_none());
+    }
+
+    #[test]
+    fn auto_compiler_compiles_common_rules() {
+        assert_eq!(compile_verifier_for_rule("Never use git worktrees").unwrap().0, "cmd_guard");
+        assert_eq!(compile_verifier_for_rule("Maintain dark-mode only UI, no light mode").unwrap().0, "css_dark_mode");
+        assert_eq!(compile_verifier_for_rule("No yellow accents anywhere").unwrap().0, "no_yellow_accent");
+        assert_eq!(compile_verifier_for_rule("Never concatenate labels with middle-dot separators").unwrap().0, "no_middle_dot");
+        assert_eq!(compile_verifier_for_rule("Never use default OS dropdowns or <select>").unwrap().0, "no_native_dropdown");
+    }
+}

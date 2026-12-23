@@ -16,7 +16,7 @@
         </intent>
     </queries>
 
-    <!-- Local loopback HTTP (127.0.0.1) to the in-app Iroh P2P proxy, which encrypts traffic end-to-end over QUIC TLS. -->
+    <!-- Allows direct LAN/localhost HTTP development servers in addition to direct HTTPS. -->
     <application
         android:label="Hive"
         android:icon="@mipmap/ic_launcher"

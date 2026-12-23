@@ -107,7 +107,13 @@ fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
         .into_iter()
         .find(|(bin, _, _)| Path::new(bin).is_file());
         if let Some((bin, ch, rh)) = found {
-            let mut cmd = Command::new(bin);
+            let mut cmd = if cfg!(unix) && Path::new("/usr/bin/nice").is_file() {
+                let mut n = Command::new("/usr/bin/nice");
+                n.args(["-n", "10", bin]);
+                n
+            } else {
+                Command::new(bin)
+            };
             if Path::new(ch).exists() {
                 cmd.env("CARGO_HOME", ch);
             }
@@ -122,6 +128,10 @@ fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
             Command::new("cargo")
         }
     };
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    if cpus <= 4 && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        c.env("CARGO_BUILD_JOBS", cpus.saturating_sub(1).max(1).to_string());
+    }
     match c.args(args).env("CARGO_TARGET_DIR", "target").current_dir(repo).output() {
         Ok(o) => (
             o.status.success(),
@@ -466,16 +476,9 @@ pub mod setup {
         }
         ui.show(json!({ "step": "starting" }));
         install(state)?;
-        let mut failing = 0;
-        for _ in 0..120 {
-            let v = crate::p2p::status(state);
-            if v["address"].is_string() {
+        for _ in 0..60 {
+            if ureq::get(&format!("{}/health", dashboard().trim_end_matches('/'))).timeout(Duration::from_secs(1)).call().is_ok() {
                 return Ok(dashboard());
-            }
-            match crate::p2p::why(state) {
-                Some(e) if failing > 20 => return Err(e),
-                Some(_) => failing += 1,
-                None => failing = 0,
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -768,7 +771,7 @@ pub mod setup {
             move || {
                 let done = if ready(&state) { Ok(dashboard()) } else { run(&state, &*ui, install) };
                 ui.show(match done {
-                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::p2p::pair_ticket(&state, false).ok().and_then(|v| v["ticket"].as_str().map(String::from)).or_else(|| crate::p2p::address(&state)), "app": joinable() }),
+                    Ok(link) => json!({ "step": "done", "dashboard": link, "os": std::env::consts::OS, "devices": crate::pairing::pair_ticket(link.trim_end_matches('/'), &state, false).ok().and_then(|v| v["ticket"].as_str().map(String::from)), "app": joinable() }),
                     Err(e) => json!({ "step": "error", "message": e }),
                 });
             }
@@ -849,7 +852,6 @@ pub mod setup {
         engine_bin(state, &e).exists()
             && (if e == "claude" { claude_signed_in(state) } else { codex_signed_in(state) })
             && state.join("engine").exists()
-            && crate::p2p::address(state).is_some()
     }
 
     pub fn dashboard() -> String {

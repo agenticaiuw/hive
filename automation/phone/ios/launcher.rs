@@ -211,21 +211,29 @@ mod pair {
     use idevice::remote_pairing::{PairableHost, PairableHostInfo, RpPairingFile, RpPairingSocket};
     use std::{
         hash::{BuildHasher, RandomState},
-        net::{IpAddr, Ipv4Addr},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
         time::Duration,
     };
     use tokio::net::TcpListener;
 
     pub async fn pair_on_device() -> Result<(Vec<u8>, String), Failure> {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|_| Failure::Unreachable)?;
-        let port = listener.local_addr().map_err(|_| Failure::Unreachable)?.port();
+        let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|_| Failure::Unreachable)?;
+        let port = v4.local_addr().map_err(|_| Failure::Unreachable)?.port();
+        // Bind IPv6 on the same port when available so iOS 27 remoted can connect over IPv6 or IPv4.
+        let v6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await.ok();
         let id = RpPairingFile::generate(&format!("Hive-{:016x}", RandomState::new().hash_one(port)));
         let mut host = PairableHostInfo::generate("Hive", "Mac17,7");
         host.allows_pinless_pairing = true;
         let txt = txt(&host.mdns_txt_records(&id.identifier)).ok_or(Failure::Discovery)?;
         let _ad = bonjour::Advert::new(&id.identifier, port, &txt).ok_or(Failure::Discovery)?;
         loop {
-            let (stream, peer) = listener.accept().await.map_err(|_| Failure::Unreachable)?;
+            let (stream, peer) = match &v6 {
+                Some(l6) => tokio::select! {
+                    r = v4.accept() => r.map_err(|_| Failure::Unreachable)?,
+                    r = l6.accept() => r.map_err(|_| Failure::Unreachable)?,
+                },
+                None => v4.accept().await.map_err(|_| Failure::Unreachable)?,
+            };
             if !stream.local_addr().is_ok_and(|l| same_device(peer.ip(), l.ip())) {
                 continue;
             }
@@ -244,7 +252,8 @@ mod pair {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
             v4 => v4,
         };
-        plain(peer) == plain(local)
+        let (p, l) = (plain(peer), plain(local));
+        p == l || p.is_loopback() || l.is_loopback()
     }
 
     fn txt(entries: &[(String, String)]) -> Option<Vec<u8>> {
@@ -335,6 +344,8 @@ mod pair {
                 same_device(ip("192.168.1.20"), ip("192.168.1.20"))
                     && same_device(ip("::ffff:192.168.1.20"), ip("192.168.1.20"))
                     && same_device(ip("fe80::1"), ip("fe80::1"))
+                    && same_device(ip("127.0.0.1"), ip("192.168.1.20"))
+                    && same_device(ip("::1"), ip("fe80::1"))
             );
             assert!(
                 !same_device(ip("192.168.1.21"), ip("192.168.1.20"))

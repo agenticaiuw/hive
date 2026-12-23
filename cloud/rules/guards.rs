@@ -1,0 +1,578 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+
+pub fn is_protected_path(path: &str) -> bool {
+    let norm = crate::normalize_rel_path(path);
+    let base = norm.rsplit('/').next().unwrap_or("");
+    base.eq_ignore_ascii_case("SPECS.md") || base.eq_ignore_ascii_case("AGENTS.md")
+}
+
+pub fn git_push_target(cmd: &str) -> Option<(bool, String)> {
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
+    for seg in joined.split(&[';', '\n', '&', '|'][..]) {
+        let raw_toks: Vec<&str> = seg.split_whitespace().map(|t| t.trim_matches(&['"', '\''][..])).filter(|t| !t.is_empty()).collect();
+        let mut i = 0;
+        while i < raw_toks.len() {
+            let t = raw_toks[i].to_ascii_lowercase();
+            if t == "sudo" || t == "env" || t.contains('=') { i += 1; continue; }
+            break;
+        }
+        let Some(first) = raw_toks.get(i).map(|t| t.to_ascii_lowercase()) else { continue };
+        if first != "git" && !first.ends_with("/git") { continue; }
+        let mut j = i + 1;
+        while j < raw_toks.len() {
+            let t = raw_toks[j].to_ascii_lowercase();
+            if matches!(t.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; continue; }
+            if t.starts_with('-') { j += 1; continue; }
+            break;
+        }
+        if !raw_toks.get(j).is_some_and(|t| t.eq_ignore_ascii_case("push")) { continue; }
+        let rest = &raw_toks[j + 1..];
+        if rest.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "-n" | "--dry-run")) { continue; }
+        let force = rest.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "--force" || l.starts_with("--force-") || (l.starts_with('-') && !l.starts_with("--") && l.contains('f'))
+        });
+        let target = rest.iter().filter(|t| !t.starts_with('-')).take(2).copied().collect::<Vec<_>>().join(" ");
+        return Some((force, target));
+    }
+    None
+}
+
+fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut segs: Vec<Vec<String>> = Vec::new();
+    let mut heredoc_end: Option<String> = None;
+    for raw_line in joined.lines() {
+        if let Some(delim) = heredoc_end.as_ref() {
+            if raw_line.trim() == delim.as_str() {
+                heredoc_end = None;
+            }
+            continue;
+        }
+        let mut cur_seg: Vec<String> = Vec::new();
+        let mut tok = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = raw_line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                if c == '\\' && q == '"' {
+                    if let Some(n) = chars.next() { tok.push(n); }
+                } else if c == q {
+                    quote = None;
+                } else {
+                    tok.push(c);
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' => { quote = Some(c); }
+                '\\' => { if let Some(n) = chars.next() { tok.push(n); } }
+                '#' if tok.is_empty() => break,
+                ';' | '&' | '|' => {
+                    if !tok.is_empty() { cur_seg.push(std::mem::take(&mut tok)); }
+                    if matches!(c, '&' | '|') && chars.peek() == Some(&c) { chars.next(); }
+                    if !cur_seg.is_empty() { segs.push(std::mem::take(&mut cur_seg)); }
+                }
+                '<' if chars.peek() == Some(&'<') => {
+                    chars.next();
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        if !tok.is_empty() { cur_seg.push(std::mem::take(&mut tok)); }
+                        continue;
+                    }
+                    if !tok.is_empty() { cur_seg.push(std::mem::take(&mut tok)); }
+                    if chars.peek() == Some(&'-') { chars.next(); }
+                    while chars.peek().is_some_and(|x| x.is_whitespace()) { chars.next(); }
+                    let mut delim = String::new();
+                    while let Some(&x) = chars.peek() {
+                        if x.is_whitespace() || matches!(x, ';' | '&' | '|' | ')') { break; }
+                        chars.next();
+                        if !matches!(x, '\'' | '"' | '\\') { delim.push(x); }
+                    }
+                    if !delim.is_empty() { heredoc_end = Some(delim); }
+                }
+                x if x.is_whitespace() => {
+                    if !tok.is_empty() { cur_seg.push(std::mem::take(&mut tok)); }
+                }
+                _ => tok.push(c),
+            }
+        }
+        if !tok.is_empty() { cur_seg.push(tok); }
+        if !cur_seg.is_empty() { segs.push(cur_seg); }
+    }
+    segs
+}
+
+fn has_parent_traversal(path: &str) -> bool {
+    path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
+}
+
+fn has_concrete_subpath(rest: &str) -> bool {
+    let trimmed = rest.trim_matches('/');
+    !trimmed.is_empty() && !trimmed.chars().all(|c| matches!(c, '*' | '?' | '/'))
+}
+
+fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
+    if let Some(rest) = tok.strip_prefix("${") {
+        let end = rest.find('}')?;
+        let name = &rest[..end];
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let after = &rest[end + 1..];
+            if after.is_empty() || after.starts_with('/') {
+                return Some((name.to_string(), after));
+            }
+        }
+        return None;
+    }
+    let rest = tok.strip_prefix('$')?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    if end == 0 { return None; }
+    let name = &rest[..end];
+    let after = &rest[end..];
+    if after.is_empty() || after.starts_with('/') {
+        Some((name.to_string(), after))
+    } else {
+        None
+    }
+}
+
+fn is_safe_temp_target(raw: &str, temp_vars: &HashSet<String>) -> bool {
+    let t = raw.trim().trim_matches(&['"', '\''][..]);
+    if t.is_empty() || has_parent_traversal(t) || t.contains("$(") || t.contains('`') {
+        return false;
+    }
+    if let Some((var, after)) = parse_var_prefix(t) {
+        if after.contains('$') { return false; }
+        if var.eq_ignore_ascii_case("TMPDIR") {
+            return has_concrete_subpath(after);
+        }
+        return temp_vars.contains(&var);
+    }
+    if t.contains('$') {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    for root in ["/tmp/", "/private/tmp/", "/var/tmp/"] {
+        if let Some(rest) = low.strip_prefix(root) {
+            return has_concrete_subpath(rest);
+        }
+    }
+    if let Some(rest) = low.strip_prefix("/var/folders/") {
+        if let Some(pos) = rest.find("/t/") {
+            return has_concrete_subpath(&rest[pos + 3..]);
+        }
+    }
+    if let Some(pos) = low.find("/.gemini/antigravity/brain/") {
+        let after = &low[pos..];
+        if let Some(spos) = after.find("/scratch/") {
+            return has_concrete_subpath(&after[spos + 9..]);
+        }
+    }
+    if low.ends_with("/target")
+        || low.ends_with("/node_modules")
+        || low.ends_with("/.next")
+        || low.ends_with("/dist")
+        || low.contains("/library/caches/")
+        || (low.contains("smoke") && low.ends_with(".app"))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_env_assign(tok: &str) -> Option<(&str, &str)> {
+    let (k, v) = tok.split_once('=')?;
+    if !k.is_empty()
+        && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some((k, v))
+    } else {
+        None
+    }
+}
+
+fn is_mktemp_value(val: &str) -> bool {
+    let low = val.trim().trim_matches(&['"', '\''][..]).to_ascii_lowercase();
+    low.starts_with("$(mktemp") || low.starts_with("`mktemp") || low.starts_with("$(/usr/bin/mktemp")
+}
+
+pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
+    let mut temp_vars: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for seg in shell_segments(cmd) {
+        let mut idx = 0usize;
+        while idx < seg.len() {
+            if seg[idx] == "export" || seg[idx] == "local" {
+                idx += 1;
+                continue;
+            }
+            if let Some((k, v)) = parse_env_assign(&seg[idx]) {
+                if is_mktemp_value(v) || is_safe_temp_target(v, &temp_vars) {
+                    temp_vars.insert(k.to_string());
+                } else {
+                    temp_vars.remove(k);
+                }
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        while idx < seg.len()
+            && matches!(seg[idx].to_ascii_lowercase().as_str(), "sudo" | "env" | "command" | "nohup" | "nice" | "time")
+        {
+            idx += 1;
+            while idx < seg.len() && (seg[idx].starts_with('-') || parse_env_assign(&seg[idx]).is_some()) {
+                idx += 1;
+            }
+        }
+        let Some(head) = seg.get(idx) else { continue };
+        let head_low = head.to_ascii_lowercase();
+        if head_low != "rm" && !head_low.ends_with("/rm") {
+            continue;
+        }
+        let (mut has_r, mut has_f, mut after_dd) = (false, false, false);
+        let mut targets: Vec<&str> = Vec::new();
+        for tok in &seg[idx + 1..] {
+            if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with(">") || tok.starts_with("<") {
+                continue;
+            }
+            let low = tok.to_ascii_lowercase();
+            if !after_dd && low == "--" { after_dd = true; continue; }
+            if !after_dd && low.starts_with('-') {
+                if low == "--recursive" { has_r = true; }
+                else if low == "--force" { has_f = true; }
+                else if !low.starts_with("--") {
+                    if low.contains('r') { has_r = true; }
+                    if low.contains('f') { has_f = true; }
+                }
+                continue;
+            }
+            targets.push(tok.as_str());
+        }
+        if !(has_r && has_f) {
+            continue;
+        }
+        for tok in targets {
+            if is_safe_temp_target(tok, &temp_vars) {
+                continue;
+            }
+            let low = tok.to_ascii_lowercase();
+            let dangerous = low == "/"
+                || low.starts_with('/')
+                || low == "~"
+                || low.starts_with("~/")
+                || has_parent_traversal(&low)
+                || low == "$home"
+                || low.starts_with("$home/")
+                || low == "${home}"
+                || low.starts_with("${home}/")
+                || low.starts_with('$');
+            if dangerous {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn is_hive_restart_shell(cmd: &str) -> Option<&'static str> {
+    for seg in shell_segments(cmd) {
+        let mut approve_restart = false;
+        let mut idx = 0usize;
+        while idx < seg.len() {
+            if let Some((k, v)) = parse_env_assign(&seg[idx]) {
+                if k == "HIVE_APPROVE_RESTART" && v == "1" {
+                    approve_restart = true;
+                }
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        while idx < seg.len() && matches!(seg[idx].to_ascii_lowercase().as_str(), "sudo" | "env" | "command" | "nohup") {
+            idx += 1;
+        }
+        let Some(head) = seg.get(idx) else { continue };
+        let head_low = head.to_ascii_lowercase();
+        let rest: Vec<String> = seg[idx + 1..].iter().map(|t| t.to_ascii_lowercase()).collect();
+        if matches!(head_low.as_str(), "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh")
+            || head_low.ends_with("/package.sh")
+            || head_low == "package.sh"
+        {
+            let is_pkg = head_low.ends_with("package.sh") || rest.iter().any(|t| t.ends_with("package.sh"));
+            let is_mac_install = rest.iter().any(|t| t == "mac-install");
+            let if_closed = rest.iter().any(|t| t == "--if-closed");
+            if is_pkg && is_mac_install && (!if_closed || approve_restart) {
+                return Some("Restart and reinstall Hive.app on your Mac (approve only when ready for Hive to relaunch)");
+            }
+        }
+        if head_low == "open" || head_low == "/usr/bin/open" {
+            let targets_hive = rest.iter().any(|t| t.contains("hive.app"));
+            if targets_hive && rest.iter().any(|t| t == "--replace") {
+                return Some("Restart and replace running Hive.app on your Mac");
+            }
+        }
+        if matches!(head_low.as_str(), "killall" | "pkill" | "/usr/bin/killall" | "/usr/bin/pkill")
+            && rest.iter().any(|t| t.contains("hiveide") || t == "hive" || t.contains("hive.app"))
+        {
+            return Some("Quit or restart Hive.app on your Mac");
+        }
+        if (head_low == "osascript" || head_low == "/usr/bin/osascript")
+            && rest.iter().any(|t| t.contains("quit") && t.contains("hive"))
+        {
+            return Some("Quit Hive.app on your Mac");
+        }
+    }
+    None
+}
+
+pub fn classify_ui_publish_action(label: &str, role: &str, context: &str) -> Option<String> {
+    let clean = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let low = clean.to_ascii_lowercase();
+    if low.is_empty() || low.len() > 80 {
+        return None;
+    }
+    let role_low = role.trim().to_ascii_lowercase();
+    if matches!(role_low.as_str(), "tab" | "menuitemradio" | "checkbox" | "radio" | "switch" | "combobox" | "option" | "treeitem") {
+        return None;
+    }
+    const IGNORE_EXACT: &[&str] = &[
+        "published", "draft", "drafts", "save", "save draft", "save as draft", "saved",
+        "sent", "posts", "messages", "inbox", "next", "back", "continue", "cancel",
+        "close", "done", "ok", "preview", "edit", "settings", "search", "filter",
+        "download", "upload", "reload", "refresh", "send feedback", "publish settings",
+        "publish date", "publish options", "post settings",
+    ];
+    if IGNORE_EXACT.contains(&low.as_str())
+        || low.starts_with("save draft")
+        || low.starts_with("save as draft")
+        || low.contains("send feedback")
+        || low.contains("resend code")
+        || low.contains("send code")
+        || low.contains("send verification")
+    {
+        return None;
+    }
+    let is_link = matches!(role_low.as_str(), "a" | "link");
+    let matched_action: Option<&str> = if matches!(
+        low.as_str(),
+        "publish" | "publish now" | "publish all" | "publish episode" | "publish post" | "publish article"
+            | "publish video" | "publish changes" | "publish site" | "publish release"
+            | "publish & notify" | "schedule & publish" | "go live"
+    ) || (!is_link && low.starts_with("publish ") && !low.contains("setting") && !low.contains("date") && !low.contains("filter")) {
+        Some("Publish")
+    } else if !is_link && (matches!(
+        low.as_str(),
+        "post" | "post now" | "post all" | "post reply" | "post comment" | "post update" | "tweet" | "repost"
+            | "send announcement" | "send" | "send now" | "send all" | "send to all" | "send to everyone"
+            | "send to members" | "send email" | "send message" | "send newsletter" | "send broadcast"
+            | "send campaign" | "send blast" | "send reply" | "send invite" | "reply all" | "broadcast"
+            | "notify all" | "notify everyone" | "notify members" | "confirm & send" | "confirm and send"
+            | "send & notify" | "send message to all" | "email everyone" | "email all" | "email members"
+            | "email club" | "email subscribers" | "announce" | "announce event" | "announce to all"
+            | "announce to everyone"
+    ) || ((low.starts_with("send ") || low.starts_with("post ") || low.starts_with("email ") || low.starts_with("announce "))
+        && !low.contains("setting") && !low.contains("option") && !low.contains("history")
+        && !low.contains("draft") && !low.contains("preview") && !low.contains("filter")
+        && !low.contains("test") && !low.contains("template") && !low.contains("address")
+        && !low.contains("preference") && !low.contains("inbox"))) {
+        Some("Send or post")
+    } else if matches!(
+        low.as_str(),
+        "place order" | "pay now" | "complete purchase" | "confirm purchase" | "confirm & pay" | "buy now"
+    ) {
+        Some("Complete purchase")
+    } else if matches!(
+        low.as_str(),
+        "delete permanently" | "delete account" | "delete episode" | "delete channel"
+            | "delete repository" | "remove permanently" | "unpublish"
+    ) {
+        Some("Delete or unpublish")
+    } else {
+        None
+    };
+    let verb = matched_action?;
+    let where_str = extract_ui_context_site(context);
+    if where_str.is_empty() {
+        Some(format!("{verb}: click \"{clean}\""))
+    } else {
+        Some(format!("{verb} on {where_str}: click \"{clean}\""))
+    }
+}
+
+fn extract_ui_context_site(context: &str) -> String {
+    let c = context.trim();
+    if let Some(after) = c.strip_prefix("https://").or_else(|| c.strip_prefix("http://")) {
+        return after.split('/').next().unwrap_or("").trim_start_matches("www.").to_string();
+    }
+    crate::short(c, 48)
+}
+
+pub fn classify_browser_js_publish(code: &str, context: &str) -> Option<String> {
+    let low = code.to_ascii_lowercase();
+    let outbound_endpoint = [
+        "publishepisode", "/publish", "publish_episode", "/announce", "?/announce", "/announcement",
+        "/send-announcement", "/newsletter", "/broadcast", "/mail/send", "/emails", "?/send",
+        "?/notify", "?/email", "?/publish", "?/broadcast", "?/blast",
+        "sendmessage", "createtweet", "posttweet", "sendemail", "submitorder",
+        "resend.com", "sendgrid.com", "mailgun.net", "postmarkapp.com",
+        "discord.com/api/webhooks", "slack.com/api/chat.postmessage",
+    ].iter().any(|k| low.contains(k));
+    let has_mutation_verb = [
+        "'post'", "\"post\"", "`post`", "'put'", "\"put\"", "`put`", "'delete'", "\"delete\"", "`delete`",
+        "axios.post", "sendbeacon(", ".submit(", ".requestsubmit(",
+    ].iter().any(|k| low.contains(k));
+    let has_mutation_fetch = (low.contains("fetch(") || low.contains("fetch (") || low.contains("xmlhttprequest")
+        || low.contains("axios.post") || low.contains("sendbeacon(") || low.contains(".submit(") || low.contains(".requestsubmit("))
+        && has_mutation_verb
+        && outbound_endpoint;
+    let has_publish_click = low.contains(".click()")
+        && [
+            "'publish'", "\"publish\"", "'publish now'", "\"publish now\"", "'post all'", "\"post all\"",
+            "'send'", "\"send\"", "'send now'", "\"send now\"", "'send email'", "\"send email\"",
+            "'send announcement'", "\"send announcement\"", "'send newsletter'", "\"send newsletter\"",
+            "'send to all'", "\"send to all\"", "'broadcast'", "\"broadcast\"", "'notify all'", "\"notify all\"",
+            "'announce'", "\"announce\"", "'confirm & send'", "\"confirm & send\"",
+            "'email everyone'", "\"email everyone\"", "'email all'", "\"email all\"",
+        ]
+            .iter()
+            .any(|k| low.contains(k));
+    if has_mutation_fetch || has_publish_click {
+        let site = extract_ui_context_site(context);
+        return Some(if site.is_empty() {
+            "Publish or send via page script".into()
+        } else {
+            format!("Publish or send on {site} via page script")
+        });
+    }
+    None
+}
+
+pub fn has_sql_drop(cmd: &str) -> (bool, bool) {
+    let mut table = false;
+    let mut db = false;
+    for seg in shell_segments(cmd) {
+        let Some(head) = seg.first().map(|s| s.to_ascii_lowercase()) else { continue };
+        if matches!(head.as_str(), "rg" | "grep" | "egrep" | "fgrep" | "echo" | "printf") {
+            continue;
+        }
+        let line = seg.join(" ").to_ascii_lowercase();
+        if line.contains("drop table") { table = true; }
+        if line.contains("drop database") { db = true; }
+    }
+    (table, db)
+}
+
+pub fn is_destructive_shell(cmd: &str) -> Option<&'static str> {
+    if !destructive_rm_targets(cmd).is_empty() {
+        return Some("destructive rm -rf");
+    }
+    if git_push_target(cmd).is_some_and(|(force, _)| force) { return Some("force git push"); }
+    let (dt, dd) = has_sql_drop(cmd);
+    if dt || dd { return Some("destructive SQL drop"); }
+    None
+}
+
+fn has_word(hay: &str, word: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let mut off = 0;
+    while let Some(i) = hay[off..].find(word) {
+        let s = off + i;
+        let e = s + word.len();
+        let left_ok = s == 0 || !bytes[s - 1].is_ascii_alphanumeric();
+        let right_ok = e == bytes.len() || !bytes[e].is_ascii_alphanumeric();
+        if left_ok && right_ok { return true; }
+        off = s + 1;
+    }
+    false
+}
+
+// @hive-rule:R4
+pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
+    let norm = joined.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    for key in ["anthropic_api_key=", "openai_api_key=", "gemini_api_key=", "xai_api_key="] {
+        if let Some(i) = norm.find(key) {
+            let rest = norm[i + key.len()..].trim_start_matches(['"', '\'']);
+            if !rest.is_empty() && !rest.starts_with([' ', ';', '"', '\'']) {
+                return Some("paid LLM API key invocation (use CLI subscription login instead, or ask owner explicitly)");
+            }
+        }
+    }
+    let is_http_call = ["curl ", "wget ", "http ", "fetch(", "fetch (", "urllib", "requests."].iter().any(|k| norm.contains(k));
+    if is_http_call && ["api.anthropic.com/v1", "api.openai.com/v1", "generativelanguage.googleapis.com", "api.x.ai/v1"].iter().any(|h| norm.contains(h)) {
+        return Some("direct paid LLM HTTP API call (use CLI subscription login instead, or ask owner explicitly)");
+    }
+    if ["oci compute instance launch", "aws ec2 run-instances", "gcloud compute instances create"].iter().any(|k| norm.contains(k)) {
+        return Some("paid cloud VM creation (requires explicit owner approval)");
+    }
+    if let Some(why) = is_hive_restart_shell(cmd) {
+        return Some(why);
+    }
+    if norm.contains("/applications/hive.app")
+        && ["cp ", "mv ", "ditto ", "rsync "].iter().any(|k| norm.contains(k))
+        && !norm.contains("package.sh mac-install")
+    {
+        return Some("raw overwrite of /Applications/Hive.app (use `sh automation/desktop/package.sh mac-install` so notarization & Safari extension stay intact)");
+    }
+    let osa_send = norm.contains("osascript")
+        && (norm.contains("messages") || norm.contains("mail"))
+        && (has_word(&norm, "send") || norm.contains("make new outgoing message"));
+    let api_send = is_http_call
+        && [
+            "smtp://",
+            "smtps://",
+            "api.resend.com/emails",
+            "api.sendgrid.com/v3/mail/send",
+            "api.mailgun.net/",
+            "api.postmarkapp.com/email",
+            "gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            "slack.com/api/chat.postmessage",
+            "discord.com/api/webhooks/",
+            "?/announce",
+            "/send-announcement",
+            "/api/announce",
+            "/api/broadcast",
+            "/api/announcements",
+            "/send-announcement",
+            "?/announce",
+            "/announce",
+            "/newsletter/send",
+        ]
+        .iter()
+        .any(|h| norm.contains(h));
+    if osa_send || api_send || has_word(&norm, "sendmail") || has_word(&norm, "msmtp") || has_word(&norm, "mailx") {
+        return Some("outbound email/message send (requires explicit owner approval; never send any email or message as the owner without approval)");
+    }
+    None
+}
+
+pub fn is_verify_command(cmd: &str) -> bool {
+    cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {
+        let s = seg.trim().to_ascii_lowercase();
+        let mut parts = s.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        if s.is_empty() || s.starts_with('#')
+            || matches!(head, "echo" | "printf" | "true" | "cd" | "pwd" | "ls" | "cat" | "head" | "tail" | "wc"
+                | "grep" | "rg" | "find" | "stat" | "file" | "which" | "env"
+                | "report_progress" | "memory" | "objects" | "rule" | "end_turn" | "inspect" | "history")
+            || s.starts_with("git status") || s.starts_with("git diff") || s.starts_with("git log") {
+            return false;
+        }
+        parts.next().is_some() || matches!(head, "browser_verify" | "browser_read" | "browser_screenshot" | "mac_screenshot" | "pytest" | "jest" | "vitest")
+    })
+}
+
+pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), String> {
+    if !cwd.is_dir() { return Ok(()); }
+    let mut c = if cfg!(windows) { let mut p = Command::new("cmd"); p.args(["/C", cmd]); p } else { let mut p = Command::new("sh"); p.args(["-c", cmd]); p };
+    c.current_dir(cwd);
+    let (ok, out, err) = crate::run_timed_cmd(c, timeout_secs).map_err(|e| format!("check_cmd {e}"))?;
+    if ok { return Ok(()); }
+    let msg = if !err.trim().is_empty() { err } else { out };
+    Err(msg.trim().chars().take(400).collect())
+}
+

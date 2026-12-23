@@ -1,0 +1,568 @@
+//! Owner approval gates, always-allow policies, and structured clarification trajectories.
+use crate::{db::now, hive::Hive};
+use super::ops::{delete_object, list_objects, put_object, save_object, update_object};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub const ASK_FIRST: &[&str] = &[
+    "payment_card", "destructive_shell", "install_addon",
+    "outbound_message", "publish_action", "one_way_door",
+];
+
+pub fn autonomy_mode(hive: &Hive) -> String {
+    let raw = hive
+        .db
+        .get("select json_extract(data_json,'$.mode') as m from objects where kind='hive_config' and scope='autonomy_mode' and status!='deleted' order by id desc limit 1", &[])
+        .map(|r| s(&r["m"]))
+        .unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high".into(),
+        "autopilot" => "autopilot".into(),
+        _ => "standard".into(),
+    }
+}
+
+pub fn set_autonomy_mode(hive: &Hive, raw: &str) -> Result<Value, String> {
+    let mode = match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" | "default" | "safe" => "standard",
+        "high" | "high_autonomy" => "high",
+        "autopilot" | "full" | "full_autopilot" => "autopilot",
+        _ => return Err("Use autonomy mode: standard, high, or autopilot.".into()),
+    };
+    let ex = hive
+        .db
+        .get("select id from objects where kind='hive_config' and scope='autonomy_mode' and status!='deleted' order by id desc limit 1", &[])
+        .and_then(|r| r["id"].as_i64());
+    let pay = json!({
+        "kind": "hive_config", "scope": "autonomy_mode", "status": "open",
+        "title": "Agent Autonomy Mode", "data": {"mode": mode}
+    });
+    match ex {
+        Some(id) => update_object(hive, id, &pay)?,
+        None => put_object(hive, &pay)?,
+    };
+    hive.bump();
+    Ok(json!({
+        "ok": true,
+        "autonomy_mode": mode,
+        "approval_policies": approval_policies(hive),
+    }))
+}
+
+fn mode_auto_allows(mode: &str, action: &str) -> bool {
+    match mode {
+        "high" => matches!(action, "mac_authenticate" | "delete_apple" | "rename_session" | "git_push" | "mac_take_over"),
+        "autopilot" => matches!(action, "mac_authenticate" | "delete_apple" | "rename_session" | "git_push" | "mac_take_over" | "restart_hive"),
+        _ => false,
+    }
+}
+
+pub fn approval_policies(hive: &Hive) -> Vec<Value> {
+    let mode = autonomy_mode(hive);
+    let allows = list_objects(hive, "approval_allow", "", "open", "", 40);
+    let find_allow = |tool: &str, action: &str| -> Option<i64> {
+        allows.iter().find(|o| {
+            s(&o["scope"]).eq_ignore_ascii_case(tool) && s(&o["title"]).eq_ignore_ascii_case(action)
+        }).and_then(|o| o["id"].as_i64())
+    };
+    let eff = |tool: &str, action: &str| find_allow(tool, action).is_some() || mode_auto_allows(&mode, action);
+    let mut out = vec![
+        json!({
+            "tool": "mac_input", "action": "mac_authenticate", "label": "Mac admin password prompts",
+            "detail": "Auto-fill your saved Mac password when installers or System Settings ask.",
+            "effect_class": "system_config",
+            "configurable": true, "allowed": eff("mac_input", "mac_authenticate"),
+            "allow_id": find_allow("mac_input", "mac_authenticate").unwrap_or(0)
+        }),
+        json!({
+            "tool": "mac_apple", "action": "delete_apple", "label": "Delete Apple Calendar or Reminders",
+            "detail": "Allow agents to delete synced events or reminders without asking each time.",
+            "effect_class": "system_config",
+            "configurable": true, "allowed": eff("mac_apple", "delete_apple"),
+            "allow_id": find_allow("mac_apple", "delete_apple").unwrap_or(0)
+        }),
+        json!({
+            "tool": "rename_session", "action": "rename_session", "label": "Rename sessions automatically",
+            "detail": "Allow agents to rename a session when its topic pivots (reversible anytime).",
+            "effect_class": "reversible_local",
+            "configurable": true, "allowed": eff("rename_session", "rename_session"),
+            "allow_id": find_allow("rename_session", "rename_session").unwrap_or(0)
+        }),
+        json!({
+            "tool": "mac_shell", "action": "git_push", "label": "Non-force git push",
+            "detail": "Allow regular git push without asking (force-push still always asks).",
+            "effect_class": "system_config",
+            "configurable": true, "allowed": eff("mac_shell", "git_push"),
+            "allow_id": find_allow("mac_shell", "git_push").unwrap_or(0)
+        }),
+        json!({
+            "tool": "mac_shell", "action": "restart_hive", "label": "Restart & reinstall Hive.app",
+            "detail": "Silently relaunch Hive.app after building updates (Standard asks while open).",
+            "effect_class": "system_config",
+            "configurable": true, "allowed": eff("mac_shell", "restart_hive"),
+            "allow_id": find_allow("mac_shell", "restart_hive").unwrap_or(0)
+        }),
+        json!({
+            "tool": "browser_click", "action": "publish_action", "label": "Publish, post, or send externally",
+            "detail": "Always asks before publishing posts, media, announcements, or outbound messages.",
+            "effect_class": "external_outbound",
+            "configurable": false, "allowed": false, "allow_id": 0
+        }),
+        json!({
+            "tool": "mac_shell", "action": "destructive_shell", "label": "Permanent deletes & force-push",
+            "detail": "Temp/build files and Trash moves run freely; real user rm -rf, SQL DROP, and force-push always ask.",
+            "effect_class": "irreversible_destructive",
+            "configurable": false, "allowed": false, "allow_id": 0
+        }),
+        json!({
+            "tool": "type_password", "action": "payment_card", "label": "Payment cards & add-on installs",
+            "detail": "Always asks before entering card details or installing external code.",
+            "effect_class": "external_outbound",
+            "configurable": false, "allowed": false, "allow_id": 0
+        }),
+    ];
+    for o in &allows {
+        let (tl, act) = (s(&o["scope"]), s(&o["title"]));
+        if !out.iter().any(|p| s(&p["tool"]).eq_ignore_ascii_case(&tl) && s(&p["action"]).eq_ignore_ascii_case(&act)) {
+            out.push(json!({
+                "tool": tl, "action": act, "label": act.replace('_', " "),
+                "detail": format!("Auto-approved for {tl}."),
+                "configurable": true, "allowed": true, "allow_id": o["id"]
+            }));
+        }
+    }
+    out
+}
+
+pub fn set_approval_policy(hive: &Hive, tool: &str, action: &str, allow: bool) -> Result<Value, String> {
+    let (tool, action) = (tool.trim(), action.trim());
+    if tool.is_empty() || action.is_empty() {
+        return Err("Provide tool and action.".into());
+    }
+    if allow && ASK_FIRST.contains(&action) {
+        return Err("Irreversible safeguards always ask before running.".into());
+    }
+    let existing = hive.db.all(
+        "select id from objects where kind='approval_allow' and status='open' and lower(scope)=lower(?) and lower(title)=lower(?)",
+        args!(tool, action),
+    );
+    if allow {
+        if existing.is_empty() {
+            let _ = save_object(hive, None, &json!({
+                "kind": "approval_allow", "scope": tool, "status": "open",
+                "title": action, "data": {"tool": tool, "action": action, "source": "rules_policy"}
+            }), true, None)?;
+        }
+    } else {
+        for r in existing {
+            if let Some(id) = r["id"].as_i64() {
+                let _ = delete_object(hive, id);
+            }
+        }
+    }
+    hive.bump();
+    Ok(json!({
+        "ok": true,
+        "approval_policies": approval_policies(hive),
+        "auto_allows": list_objects(hive, "approval_allow", "", "open", "", 40)
+    }))
+}
+
+pub fn is_always_allowed(hive: &Hive, tool: &str, action: &str) -> bool {
+    if ASK_FIRST.contains(&action) { return false; }
+    let mode = autonomy_mode(hive);
+    if mode_auto_allows(&mode, action) { return true; }
+    hive.db.get(
+        "select 1 from objects where kind='approval_allow' and status='open' and lower(scope)=lower(?) and lower(title)=lower(?) limit 1",
+        args!(tool, action),
+    ).is_some()
+}
+
+pub fn expire_takeover_approvals(hive: &Hive, agent: i64) {
+    let ts = now();
+    if agent > 0 {
+        hive.db.run("update approvals set status='expired', decided_at=? where status='pending' and agent_id=? and (action='take_over' or tool='mac_take_over')", args!(ts, agent));
+    } else {
+        hive.db.run("update approvals set status='expired', decided_at=?1 where status='pending' and (action='take_over' or tool='mac_take_over') and (at < ?1 - 90000 or (task_id > 0 and exists (select 1 from tasks t where t.id=approvals.task_id and t.status not in ('working','open'))))", args!(ts));
+    }
+}
+
+pub fn auto_resolve_satisfied_approvals(hive: &Hive) {
+    let ts = now();
+    let pending = hive.db.all(
+        "select id, at, task_id, agent_id, tool, action, summary, detail from approvals where status='pending'",
+        &[],
+    );
+    let mut changed = false;
+    for row in pending {
+        let (id, at, tid, aid, action, summary) = (
+            s(&row["id"]),
+            row["at"].as_i64().unwrap_or(0),
+            row["task_id"].as_i64().unwrap_or(0),
+            row["agent_id"].as_i64().unwrap_or(0),
+            s(&row["action"]),
+            s(&row["summary"]),
+        );
+        let reason: Option<String> = if action == "install_addon" {
+            let slug = summary.split('\'').nth(1).unwrap_or("").trim();
+            (!slug.is_empty() && hive.db.get("select 1 from apps where lower(slug)=lower(?)", args!(slug)).is_some())
+                .then(|| format!("Add-on '{slug}' is already installed"))
+        } else if action == "rename_session" && tid > 0 {
+            let want = summary.split('"').nth(1).unwrap_or("").trim();
+            (!want.is_empty() && hive.db.get("select title from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["title"]).eq_ignore_ascii_case(want)))
+                .then(|| format!("Session already renamed to \"{want}\""))
+        } else if action == "restart_hive" {
+            // If a Mac node reports a newer launch timestamp in node meta after this approval was created, the install/restart already happened.
+            hive.db.all("select meta from nodes where kind='mac'", &[]).into_iter().find_map(|n| {
+                let m: Value = serde_json::from_str(&s(&n["meta"])).ok()?;
+                let launched = m["launched_at"].as_i64().or_else(|| m["started_at"].as_i64()).unwrap_or(0);
+                (launched > at + 1500).then(|| "Hive.app relaunched with updated build".to_string())
+            })
+        } else {
+            None
+        };
+        if let Some(why) = reason {
+            let resolved = hive.db.get(
+                "update approvals set status='resolved_by_owner', decided_at=? where id=? and status='pending' returning id",
+                args!(ts, id.clone()),
+            ).is_some();
+            if resolved {
+                changed = true;
+                if tid > 0 {
+                    hive.log(0, tid, 0, "owner", &format!("Auto-resolved approval {id} ({action}): {why}"));
+                }
+                if aid > 0 || tid > 0 {
+                    hive.log(aid, tid, 0, "monitor", &format!("Approval {id} ({action}) auto-resolved: {why}"));
+                }
+            }
+        }
+    }
+    if changed { hive.bump(); }
+}
+
+/// Generalized owner-completed event resolver: when the owner directly completes a gated action in the UI
+/// (e.g. clicking Install Update, installing an add-on, granting permissions, signing into a provider),
+/// auto-resolve matching pending approvals across all devices and notify waiting agents immediately.
+pub fn resolve_matching_approvals(hive: &Arc<Hive>, event_kind: &str, detail: &str, target: &str) -> Result<Value, String> {
+    let ev = event_kind.trim().to_ascii_lowercase();
+    if ev.is_empty() { return Err("Give an `event` name to resolve matching approvals.".into()); }
+    let tgt = target.trim().to_ascii_lowercase();
+    let det = detail.trim();
+    let ts = now();
+    let pending = hive.db.all(
+        "select id, task_id, agent_id, tool, action, summary, detail, target_app, target_url from approvals where status='pending'",
+        &[],
+    );
+    let mut resolved_ids = Vec::new();
+    for row in pending {
+        let (id, tid, aid) = (s(&row["id"]), row["task_id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
+        let (tool, action, summary, rdet, tapp, turl) = (
+            s(&row["tool"]).to_ascii_lowercase(),
+            s(&row["action"]).to_ascii_lowercase(),
+            s(&row["summary"]),
+            s(&row["detail"]),
+            s(&row["target_app"]),
+            s(&row["target_url"]),
+        );
+        let blob = format!("{summary} {rdet} {tapp} {turl}").to_ascii_lowercase();
+        let kind_match = action == ev
+            || tool == ev
+            || (ev == "restart_hive" && (action == "restart_hive" || (tool == "mac_shell" && (blob.contains("hive.app") || blob.contains("mac-install") || blob.contains("reinstall")))))
+            || (ev == "mac_permissions" && (action == "rescue" || tool == "human_rescue") && (blob.contains("accessibility") || blob.contains("screen recording") || blob.contains("full disk") || blob.contains("permission")));
+        if !kind_match { continue; }
+        if !tgt.is_empty() && !blob.contains(&tgt) { continue; }
+        let updated = hive.db.get(
+            "update approvals set status='resolved_by_owner', decided_at=? where id=? and status='pending' returning id",
+            args!(ts, id.clone()),
+        ).is_some();
+        if !updated { continue; }
+        resolved_ids.push(id.clone());
+        let msg = if det.is_empty() { format!("Owner completed {ev} directly") } else { det.to_string() };
+        if tid > 0 {
+            hive.log(0, tid, 0, "owner", &format!("Completed directly ({id}): {msg}"));
+        }
+        if tid > 0 || aid > 0 {
+            let note = format!("Owner COMPLETED {ev} directly ({msg}) — pending approval {id} ({summary}) is now resolved; proceed or close any task waiting on it.");
+            hive.notify_agent_event(aid, tid, "approval", &note);
+        }
+    }
+    if !resolved_ids.is_empty() { hive.bump(); }
+    Ok(json!({"ok": true, "event": ev, "resolved_count": resolved_ids.len(), "resolved_ids": resolved_ids}))
+}
+
+pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
+    expire_takeover_approvals(hive, 0);
+    auto_resolve_satisfied_approvals(hive);
+    hive.db.all(
+        "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id
+         where ?1 in ('','all') or a.status=?1 order by a.status='pending' desc, a.at desc limit 50",
+        args!(status.trim()),
+    ).into_iter().map(|mut r| {
+        r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
+        let exec_raw = s(&r["exec_json"]);
+        let exec = serde_json::from_str::<Value>(&exec_raw).ok();
+        let direct = exec.as_ref().is_some_and(|e| {
+            let t = s(&e["tool"]);
+            e["args"].is_object() && Hive::is_direct_exec_tool(&t)
+        });
+        r["direct_exec"] = json!(direct);
+        r["direct_exec_silent"] = json!(direct && exec.as_ref().is_some_and(|e| e["silent"] == true));
+        if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
+        r
+    }).collect()
+}
+
+pub fn create_approval(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str)) -> Value {
+    create_approval_full(hive, ids, what, info, target, "", "")
+}
+
+pub fn create_approval_with_html(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str) -> Value {
+    create_approval_full(hive, ids, what, info, target, preview_html, "")
+}
+
+pub fn create_approval_full(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str) -> Value {
+    let ((task_id, agent_id), (tool, action), (summary, detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
+    let html = short(preview_html.trim(), 48_000);
+    let exec_s = exec_json.trim();
+    if let Some(mut ex) = hive.db.get(
+        "select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1",
+        args!(task_id, tool, payload_hash),
+    ) {
+        let need_detail = s(&ex["detail"]).is_empty() && !detail.is_empty();
+        let need_html = s(&ex["preview_html"]).is_empty() && !html.is_empty();
+        let need_exec = s(&ex["exec_json"]).is_empty() && !exec_s.is_empty();
+        if need_detail || need_html || need_exec {
+            if need_detail { ex["detail"] = json!(detail); ex["summary"] = json!(summary); }
+            if need_html { ex["preview_html"] = json!(html.clone()); }
+            if need_exec { ex["exec_json"] = json!(exec_s); }
+            hive.db.run(
+                "update approvals set detail=?, summary=?, preview_html=?, exec_json=? where id=?",
+                args!(s(&ex["detail"]), s(&ex["summary"]), s(&ex["preview_html"]), s(&ex["exec_json"]), ex["id"]),
+            );
+            hive.bump();
+        }
+        return ex;
+    }
+    let id = format!("apr-{}", crate::api::random(8));
+    hive.db.run(
+        "insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,status) values(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
+        args!(id.clone(), now(), task_id, agent_id, tool, action, summary, detail, html, exec_s, payload_hash, target_app.trim(), target_url.trim()),
+    );
+    hive.log(agent_id, task_id, 0, "needs you", &format!("Approval {id}: {}", short(summary, 220)));
+    hive.bump();
+    hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(json!({}))
+}
+
+pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value, String> {
+    let id = id.trim();
+    let ex = hive.db.get("select * from approvals where id=?", args!(id)).ok_or("No such approval request.")?;
+    if s(&ex["status"]) != "pending" {
+        return Ok(ex);
+    }
+    let comment = match body.get("comment") {
+        Some(v) => v.as_str().ok_or("Expected a text comment.")?.trim(),
+        None => "",
+    };
+    let act_val = body.get("action").or_else(|| body.get("decision"));
+    let ignored = matches!(act_val.and_then(Value::as_str), Some("ignore" | "dismiss"));
+    let approved = match act_val {
+        Some(v) if v == "approve" => Some(true),
+        Some(v) if v == "deny" || v == "ignore" || v == "dismiss" => Some(false),
+        Some(v) if v == "comment" && !comment.is_empty() => None,
+        None if body["approved"].is_boolean() => body["approved"].as_bool(),
+        None if !comment.is_empty() && body.get("approved").is_none() => None,
+        _ => return Err("Approve, ignore, or send a non-empty comment.".into()),
+    };
+    let tid = ex["task_id"].as_i64().unwrap_or(0);
+    if !comment.is_empty() && approved.is_none() {
+        hive.db.run("update approvals set status='commented', decided_at=? where id=?", args!(now(), id));
+        if tid > 0 { hive.message_task(tid, 0, comment, "owner")?; }
+        else { hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}")); }
+        hive.bump();
+        let updated = hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(ex);
+        return Ok(updated);
+    }
+    let Some(approved) = approved else { return Ok(ex) };
+    let edited_subject = body.get("edited_subject").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let edited_body = body.get("edited_body").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let has_edits = approved && (!edited_subject.is_empty() || !edited_body.is_empty());
+    let direct_spec = if approved && !has_edits {
+        serde_json::from_str::<Value>(&s(&ex["exec_json"])).ok().and_then(|e| {
+            let t = s(&e["tool"]);
+            let a = e["args"].clone();
+            let valid = a.is_object()
+                && Hive::is_direct_exec_tool(&t)
+                && Hive::one_way_hash(&t, &a) == s(&ex["payload_hash"]);
+            valid.then_some((t, a, e["silent"] == true))
+        })
+    } else {
+        None
+    };
+    let st = if !approved { "denied" } else if direct_spec.is_some() { "used" } else { "approved" };
+    let mut row = hive.db.get("update approvals set status=?, decided_at=? where id=? and status='pending' returning *", args!(st, now(), id))
+        .ok_or("Approval is no longer pending.")?;
+    let action_k = s(&ex["action"]);
+    let always = approved && body["always_allow"].as_bool().unwrap_or(false) && !ASK_FIRST.contains(&action_k.as_str());
+    if always {
+        let _ = save_object(hive, None, &json!({
+            "kind": "approval_allow", "scope": s(&ex["tool"]), "status": "open",
+            "title": action_k, "data": {"tool": s(&ex["tool"]), "action": action_k, "from_approval": id}
+        }), true, None);
+    }
+    row["always_allow_saved"] = json!(always);
+    row["can_always_allow"] = json!(!ASK_FIRST.contains(&action_k.as_str()));
+    let aid = ex["agent_id"].as_i64().unwrap_or(0);
+    if let Some((exec_tool, exec_args, silent_flag)) = direct_spec {
+        let task_settled = tid > 0 && hive.db.get("select status from tasks where id=?", args!(tid))
+            .is_some_and(|r| matches!(s(&r["status"]).as_str(), "done" | "idle"));
+        let effective_silent = silent_flag || task_settled;
+        row["direct_exec"] = json!(true);
+        row["direct_exec_silent"] = json!(effective_silent);
+        if tid > 0 {
+            hive.log(0, tid, 0, "owner", &format!("Approved & running {id}: {}", s(&ex["summary"])));
+        }
+        let run_now = !hive.is_stub() || matches!(exec_tool.as_str(), "ui" | "rename_session") || hive.db.get("select 1 from nodes limit 1", &[]).is_some();
+        if run_now {
+            let h = Arc::clone(hive);
+            let (id_s, sum_s, com_s) = (id.to_string(), s(&ex["summary"]), comment.to_string());
+            std::thread::spawn(move || {
+                h.exec_direct_approval(&id_s, tid, aid, &exec_tool, &exec_args, &sum_s, effective_silent, &com_s);
+            });
+        }
+        if let Some(m) = row.as_object_mut() { m.remove("exec_json"); }
+        hive.bump();
+        return Ok(row);
+    }
+    row["direct_exec"] = json!(false);
+    let verb = if approved { if has_edits { "Approved with edits" } else { "Approved" } } else if ignored { "Ignored" } else { "Denied" };
+    if tid > 0 {
+        hive.log(0, tid, 0, "owner", &format!("{verb} approval {id}: {}", s(&ex["summary"])));
+    }
+    if tid > 0 || aid > 0 {
+        let extra = if comment.is_empty() { String::new() } else { format!(" Note: {comment}") };
+        let mut edit_block = String::new();
+        if has_edits {
+            edit_block.push_str("\n\nOwner inline edits — send THIS EXACT revised content verbatim:");
+            if !edited_subject.is_empty() { edit_block.push_str(&format!("\nSubject: {edited_subject}")); }
+            if !edited_body.is_empty() { edit_block.push_str(&format!("\n\n{edited_body}")); }
+        }
+        let cap = if approved { "APPROVED" } else if ignored { "IGNORED" } else { "DENIED" };
+        let note = format!("Owner {cap} approval {id} ({}): {}{}{}{}", s(&ex["tool"]), s(&ex["summary"]), extra, if approved { " — proceed now." } else { " — do not run this action." }, edit_block);
+        hive.notify_agent_event(aid, tid, "approval", &note);
+    }
+    if let Some(m) = row.as_object_mut() { m.remove("exec_json"); }
+    hive.bump();
+    Ok(row)
+}
+
+pub fn consume_approval(hive: &Hive, id: &str, task: i64, payload_hash: &str) -> bool {
+    if id.trim().is_empty() { return false; }
+    let used = hive.db.get(
+        "update approvals set status='used', decided_at=? where id=? and task_id=? and status='approved' and payload_hash=? returning id",
+        args!(now(), id.trim(), task, payload_hash),
+    ).is_some();
+    if used { hive.bump(); }
+    used
+}
+
+pub fn is_needs_error_row(row: &Value) -> bool {
+    if s(&row["status"]) == "waiting_on" { return false; }
+    row["needs_is_error"].as_i64().unwrap_or(0) != 0
+        || row["needs_is_error"] == true
+        || (s(&row["status"]) == "queued" && !s(&row["why"]).trim().is_empty())
+}
+
+fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
+    raw.as_array().into_iter().flatten().filter_map(|o| {
+        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) { return Some(json!({"label": short(txt, 120), "detail": "", "recommended": false})); }
+        let lbl = s(&o["label"]);
+        (!lbl.trim().is_empty()).then(|| json!({"label": short(lbl.trim(), 120), "detail": short(s(&o["detail"]).trim(), 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
+    }).take(5).collect()
+}
+
+fn open_clarify_row(hive: &Hive, task_id: i64) -> Option<Value> {
+    let scope = format!("task:{task_id}");
+    if let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) { return Some(row); }
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+    if aid <= 0 { return None; }
+    hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and status='open' and scope in (select 'task:' || id from tasks where agent_id=? and status='needs') order by id desc limit 1", args!(aid))
+}
+
+pub fn resolve_open_clarifications(hive: &Hive, task_id: i64, agent_id: i64, reason: &str) {
+    let ts = now();
+    let why = short(reason.trim(), 120);
+    if task_id > 0 {
+        let scope = format!("task:{task_id}");
+        hive.db.run(
+            "update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and scope=? and status='open'",
+            args!(why.clone(), ts, ts, scope),
+        );
+    }
+    if agent_id > 0 {
+        hive.db.run(
+            "update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and status='open' and scope in (select 'task:' || id from tasks where agent_id=? and status!='needs')",
+            args!(why, ts, ts, agent_id),
+        );
+    }
+}
+
+pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
+    if task_id <= 0 { return Value::Null; }
+    if let Some(row) = open_clarify_row(hive, task_id) {
+        let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
+        if d["options"].as_array().is_some_and(|a| !a.is_empty()) {
+            return json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]});
+        }
+    }
+    Value::Null
+}
+
+pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, options: &Value) {
+    let opts = parse_clarify_options(options, need);
+    if task_id <= 0 || opts.is_empty() { return; }
+    let (ts, scope) = (now(), format!("task:{task_id}"));
+    hive.db.run("update objects set status='superseded', updated=? where kind='clarification_trajectory' and scope=? and status='open'", args!(ts, &scope));
+    let data = json!({"task_id": task_id, "why": short(why.trim(), 300), "question": short(need.trim(), 300), "options": opts});
+    let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "open", "title": short(need.trim(), 160), "data": data}));
+}
+
+pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result<Value, String> {
+    if task_id <= 0 { return Err("Give a valid task id.".into()); }
+    let task = hive.db.get("select id, agent_id, title, why, need, coalesce(view_html,'') as view_html from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
+    let (aid, scope, prior_view) = (task["agent_id"].as_i64().unwrap_or(0), format!("task:{task_id}"), s(&task["view_html"]));
+    let open = open_clarify_row(hive, task_id);
+    let open_data = open.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or(json!({}));
+    let idx = b["option_index"].as_u64().map(|n| n as usize);
+    let opt = idx.and_then(|i| open_data["options"].as_array().and_then(|a| a.get(i))).cloned().unwrap_or(Value::Null);
+    let choice = { let c = s(&b["choice"]); if !c.trim().is_empty() { c } else { s(&opt["label"]) } };
+    if choice.trim().is_empty() { return Err("Give a clarification choice or reply.".into()); }
+    let detail = { let d = s(&b["detail"]); if !d.trim().is_empty() { d } else { s(&opt["detail"]) } };
+    let question = { let q = s(&open_data["question"]); if !q.is_empty() { q } else { s(&task["need"]) } };
+    let pk = { let k = s(&b["preference_key"]); if !k.trim().is_empty() { k } else { s(&opt["preference_key"]) } };
+    let pv = { let v = s(&b["preference_value"]); if !v.trim().is_empty() { v } else { s(&opt["preference_value"]) } };
+    let mut saved_pref = false;
+    if (!pk.trim().is_empty() && !pv.trim().is_empty()) || b["save_preference"] == true {
+        let key = if pk.trim().is_empty() { format!("pref_task_{task_id}") } else { pk.trim().to_string() };
+        let val = if pv.trim().is_empty() { choice.trim().to_string() } else { pv.trim().to_string() };
+        saved_pref = crate::memory::save_profile_with_origin(&hive.db, &key, &val, &json!({"category": "operating_style", "task_id": task_id, "source": "Clarification decision", "context": short(&question, 220)})).is_ok();
+    }
+    let resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
+    if let Some(oid) = open.and_then(|r| r["id"].as_i64()) { let _ = update_object(hive, oid, &json!({"status": "resolved", "data": resolved})); }
+    else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
+    let note = s(&b["note"]);
+    let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
+    if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
+    hive.message_task(task_id, 0, &reply, "owner")?;
+    if aid > 0 {
+        hive.db.run("update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and status='needs'", args!(now(), aid));
+        resolve_open_clarifications(hive, task_id, aid, "answered");
+    }
+    if crate::db::view_guard::is_clarify_only_view(&prior_view) {
+        let _ = crate::db::ops::set_task_view_checked(hive, task_id, "", &Value::Null, false);
+    } else {
+        hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task_id));
+    }
+    hive.bump();
+    Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))
+}

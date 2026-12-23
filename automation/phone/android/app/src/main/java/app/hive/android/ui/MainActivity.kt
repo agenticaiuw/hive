@@ -28,23 +28,24 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import app.hive.android.BuildConfig
 import app.hive.android.Control
 import app.hive.android.Net
 import app.hive.android.Node
-import app.hive.android.P2p
 import app.hive.android.Phone
 import app.hive.android.Store
 import app.hive.android.Update
 
 /**
  * One app, as on iOS: 3-step setup (paste Hive pairing link, turn on phone control, allow background), then the
- * dashboard (served over embedded Iroh P2P), with a top strip showing live phone-control status.
+ * dashboard (over direct HTTPS/HTTP), with a top strip showing live phone-control status.
  */
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var setup: View
     private lateinit var dashboard: WebView
     private lateinit var strip: TextView
+    private lateinit var stripAction: TextView
     private lateinit var server: EditText
     private lateinit var steps: TextView
     private lateinit var status: TextView
@@ -52,14 +53,14 @@ class MainActivity : Activity() {
     private var latest: String? = null
     @Volatile private var activeBase: String = ""
 
-    // Hive's dark-only Ink/Honey design tokens.
-    private val bg = Color.parseColor("#14110F")
-    private val surface = Color.parseColor("#1C1916")
-    private val line = Color.parseColor("#48413A")
-    private val fg = Color.parseColor("#F6F1E6")
-    private val dim = Color.parseColor("#B5ADA2")
-    private val honey = Color.parseColor("#F0B43A")
-    private val ink = Color.parseColor("#1D1404")
+    // Hive's dark-only obsidian + crisp blue design tokens.
+    private val bg = Color.parseColor("#0E0F12")
+    private val surface = Color.parseColor("#15171C")
+    private val line = Color.parseColor("#353A47")
+    private val fg = Color.parseColor("#F3F4F6")
+    private val dim = Color.parseColor("#9CA3AF")
+    private val honey = Color.parseColor("#5B9BF8")
+    private val ink = Color.parseColor("#07101E")
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -70,7 +71,19 @@ class MainActivity : Activity() {
         window.navigationBarColor = bg
 
         strip = TextView(this).apply {
-            setPadding(dp(16), dp(8), dp(16), dp(8)); setTextColor(dim); textSize = 13f; setBackgroundColor(bg)
+            setTextColor(dim); textSize = 13f
+        }
+        stripAction = TextView(this).apply {
+            text = "Setup"; setTextColor(honey); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), 0, 0, 0)
+        }
+        val stripRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setBackgroundColor(bg)
+            addView(strip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(stripAction, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             setOnClickListener { show(false) }
         }
         dashboard = WebView(this).apply {
@@ -88,7 +101,7 @@ class MainActivity : Activity() {
         }
         val dash = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(strip, MATCH_PARENT, WRAP_CONTENT)
+            addView(stripRow, MATCH_PARENT, WRAP_CONTENT)
             addView(dashboard, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         setup = ScrollView(this).apply { setBackgroundColor(bg); addView(form()) }
@@ -107,20 +120,22 @@ class MainActivity : Activity() {
 
         val ready = Store.load(this) != null && Control.on != null
         show(ready)
-        Thread { latest = Update.available() }.start()
+        if (BuildConfig.SELF_UPDATE) {
+            Thread { latest = Update.available() }.start()
+        }
     }
 
     private fun form() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(24), dp(40), dp(24), dp(40))
         addView(text("Hive", 30f, fg, bold = true))
-        addView(text("Your Hive's agents can use this phone the way you do, and you can ask Hive anything from here — peer-to-peer, with no extra accounts or VPN apps.", 15f, dim), gap(4))
+        addView(text("Your Hive's agents can use this phone the way you do, and you can ask Hive anything from here — over direct HTTPS with no VPN apps.", 15f, dim), gap(4))
         steps = text("", 15f, fg).also { addView(it, gap(24)) }
 
         addView(text("1  Connect", 17f, fg, bold = true), gap(24))
-        addView(text("Open Devices on your Hive Server, copy its pairing link (hive://…), and paste it here.", 14f, dim), gap(4))
+        addView(text("Open Settings on your Hive Server, copy its pairing link (https://…#code), and paste it here.", 14f, dim), gap(4))
         server = EditText(this@MainActivity).apply {
-            hint = "hive://…"
+            hint = "https://…#code"
             setText(Store.server(this@MainActivity)); setTextColor(fg); setHintTextColor(dim); setSingleLine()
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -146,19 +161,19 @@ class MainActivity : Activity() {
     private fun connect() {
         val raw = server.text.toString().trim()
         if (raw.isEmpty()) {
-            Node.status("Paste the hive:// pairing link from Hive → Devices.")
+            Node.status("Paste the https:// pairing link from Hive → Settings.")
             refresh()
             return
         }
-        Node.status("Connecting peer-to-peer…")
+        Node.status("Connecting…")
         refresh()
         Thread {
-            val r = runCatching { Net.pair(this, raw, Phone.name()) }
+            val r = runCatching { Net.pair(raw, Phone.name()) }
             ui.post {
                 r.onSuccess { (canonical, token) ->
                     Store.save(this, canonical, token)
                     server.setText(canonical)
-                    Node.status("Connected to ${P2p.shortLabel(canonical)}")
+                    Node.status("Connected to ${Net.shortLabel(canonical)}")
                     dashboard.loadUrl("about:blank")
                     refresh()
                 }
@@ -187,24 +202,20 @@ class MainActivity : Activity() {
         Thread { runCatching { Update.install(this) }.onFailure { Node.status("The update didn't download: ${it.message}") } }.start()
     }
 
-    /** The dashboard, or setup. Resolves `iroh://` to the in-app loopback proxy and signs in with the phone's token. */
+    /** The dashboard, or setup. Connects directly to the configured HTTPS/HTTP server and signs in with the phone's token. */
     private fun show(dash: Boolean) {
         val conf = Store.load(this)
         if (dash && conf != null) {
             setup.visibility = View.GONE
-            Thread {
-                val base = runCatching { P2p.resolve(this, conf.server) }.getOrNull() ?: return@Thread
-                activeBase = base
-                ui.post {
-                    CookieManager.getInstance().apply {
-                        setCookie(base, "hive=${conf.token}; Path=/")
-                        flush()
-                    }
-                    if (dashboard.url.let { it == null || it == "about:blank" || !it.startsWith(base) }) {
-                        dashboard.loadUrl("$base/#key=${Uri.encode(conf.token)}")
-                    }
-                }
-            }.start()
+            val base = conf.server.trimEnd('/')
+            activeBase = base
+            CookieManager.getInstance().apply {
+                setCookie(base, "hive=${conf.token}; Path=/")
+                flush()
+            }
+            if (dashboard.url.let { it == null || it == "about:blank" || !it.startsWith(base) }) {
+                dashboard.loadUrl("$base/#key=${Uri.encode(conf.token)}")
+            }
         } else {
             setup.visibility = View.VISIBLE
             prefillClipboardTicket()
@@ -216,7 +227,7 @@ class MainActivity : Activity() {
         if (server.text.toString().isNotBlank() && Store.load(this) != null) return
         val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: return
-        if (P2p.parseTicket(clip)?.code?.isNotEmpty() == true) server.setText(clip)
+        if (Net.parseLink(clip)?.second?.isNotEmpty() == true) server.setText(clip)
     }
 
     private fun refresh() {
@@ -225,11 +236,9 @@ class MainActivity : Activity() {
         val tick = { ok: Boolean -> if (ok) "✓" else "○" }
         steps.text = "${tick(paired)}  Connected to your Hive\n${tick(control)}  Phone control on\n${tick(ignoringBattery())}  Runs in the background"
         status.text = Node.status
-        strip.text = when {
-            !control -> "Phone control is off · tap to set up"
-            else -> Node.status + " · tap for setup"
-        }
-        update.visibility = if (latest != null) View.VISIBLE else View.GONE
+        strip.text = if (!control) "Phone control is off" else Node.status
+        stripAction.text = if (!control) "Set up" else "Setup"
+        update.visibility = if (BuildConfig.SELF_UPDATE && latest != null) View.VISIBLE else View.GONE
     }
 
     private val tick = object : Runnable { override fun run() { refresh(); ui.postDelayed(this, 1500) } }

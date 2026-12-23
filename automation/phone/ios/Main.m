@@ -104,7 +104,7 @@ static uint16_t pairingPort(void) {
         if (res != 3 && res != 5 && res != 6 && res != 8 && res != 9) break;
         if (a < 2) [NSThread sleepForTimeInterval:a + 1];
     }
-    dispatch_async(dispatch_get_main_queue(), ^{ if (res) prog(@"Couldn't prepare phone control. Reopen Hive."); done(res == 0); });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (res) prog([NSString stringWithFormat:@"Couldn't prepare phone control (code %d). Reopen Hive.", res]); done(res == 0); });
 }
 @end
 #endif
@@ -156,13 +156,16 @@ static uint16_t pairingPort(void) {
     }
     if (self.pairing) return;
     self.pairing = YES;
-    HiveLink.shared.control = @"Open Settings → Privacy & Security → Developer Mode, tap Hive and enter passcode (code 000000 if asked).";
+    [HiveLink.shared setPairingKeepAlive:YES];
+    HiveLink.shared.control = @"Keep Developer Mode ON, then open Settings → Privacy & Security → Developer Mode and tap Hive (code 000000 if asked), or plug into your Mac once with Hive open.";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char dev[128] = {0};
-        NSString *udid = hive_pair_on_device(idURL.path.fileSystemRepresentation, dev, sizeof dev) ? nil : [NSString stringWithUTF8String:dev];
+        int rc = hive_pair_on_device(idURL.path.fileSystemRepresentation, dev, sizeof dev);
+        NSString *udid = rc ? nil : [NSString stringWithUTF8String:dev];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [HiveLink.shared setPairingKeepAlive:NO];
             if (udid) { self.pairing = NO; [HiveLink.shared saveDeveloperIdentity:udid]; [self start]; return; }
-            HiveLink.shared.control = @"Pairing paused; retrying shortly (allow Local Network in Settings → Apps → Hive).";
+            HiveLink.shared.control = [NSString stringWithFormat:@"On-device pairing paused (code %d) — allow Local Network in Settings → Apps → Hive, or plug into your Mac once with Hive open.", rc];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self.pairing = NO; });
         });
     });

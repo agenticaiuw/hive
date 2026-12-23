@@ -1,0 +1,4 @@
+Initial store release:
+- Direct HTTPS/WSS pairing via Cloudflare Edge or local network and live Hive dashboard.
+- Optional Accessibility Service phone control with automatic password-field redaction.
+- Store-compliant build without self-updating package install permissions.

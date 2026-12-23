@@ -97,16 +97,17 @@ class ToolsTest {
         assertFalse(Update.newer("abcdef1", "abcdef123456"))
         assertFalse(Update.newer("abcdef123456", "dev"))
         assertFalse(Update.newer("", "123456abcdef"))
+        assertTrue(Update.shouldCheck(true, "abcdef123456", "123456abcdef"))
+        assertFalse(Update.shouldCheck(false, "abcdef123456", "123456abcdef"))
     }
 
-    @Test fun parses_iroh_pairing_tickets_and_labels() {
-        val id = "a".repeat(64)
-        assertEquals(P2p.Ticket(id, "secret123456"), P2p.parseTicket("hive://$id#secret123456"))
-        assertEquals(P2p.Ticket(id, "abc"), P2p.parseTicket("hive://$id?code=abc"))
-        assertEquals(P2p.Ticket(id, ""), P2p.parseTicket("iroh://${id.uppercase()}"))
-        assertEquals(P2p.Ticket(id, ""), P2p.parseTicket(id))
-        assertEquals(null, P2p.parseTicket("http://127.0.0.1:8790"))
-        assertEquals(null, P2p.parseTicket("hive://short#code"))
-        assertEquals("iroh:aaaaaaaa…", P2p.shortLabel("iroh://$id"))
+    @Test fun parses_https_pairing_links_and_labels() {
+        val edge = "https://hive-edge.example.workers.dev"
+        assertEquals(edge to "secret123456", Net.parseLink("$edge#secret123456"))
+        assertEquals(edge to "abc", Net.parseLink("$edge?code=abc"))
+        assertEquals("http://127.0.0.1:8790" to "", Net.parseLink("http://127.0.0.1:8790"))
+        assertEquals(null, Net.parseLink("hive://short#code"))
+        assertEquals(null, Net.parseLink("ftp://hive.example.com"))
+        assertEquals("hive-edge.example.workers.dev", Net.shortLabel(edge))
     }
 }

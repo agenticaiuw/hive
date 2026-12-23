@@ -17,16 +17,20 @@ object Update {
     private fun get(name: String): HttpURLConnection =
         (URL("$RELEASES/$name").openConnection() as HttpURLConnection).apply { connectTimeout = 15_000; readTimeout = 60_000 }
 
-    /** The newest build's version, when it isn't this one; null when this is current, unknown, or a local build. */
+    /** The newest build's version, when it isn't this one; null when disabled (store builds), current, unknown, or local. */
     fun available(): String? {
+        if (!BuildConfig.SELF_UPDATE) return null
         val mine = BuildConfig.HIVE_VERSION
         val latest = runCatching { get("android-version").inputStream.bufferedReader().use { it.readText().trim() } }.getOrNull()
-        return latest?.takeIf { newer(it, mine) }
+        return latest?.takeIf { shouldCheck(BuildConfig.SELF_UPDATE, it, mine) }
     }
 
     /** Versions are commit hashes, maybe abbreviated differently: the same when either starts with the other. */
     fun newer(latest: String, mine: String): Boolean =
         mine != "dev" && latest.length >= 7 && !latest.startsWith(mine) && !mine.startsWith(latest)
+
+    fun shouldCheck(selfUpdate: Boolean, latest: String, mine: String): Boolean =
+        selfUpdate && newer(latest, mine)
 
     /** Download the newest build and give it to Android's installer, which asks the owner to confirm. */
     fun install(c: Context) {

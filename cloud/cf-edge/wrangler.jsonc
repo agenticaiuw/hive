@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hive-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HIVE_HUB",
+        "class_name": "HiveEdgeHubDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HiveEdgeHubDO"]
+    }
+  ],
+  "vars": {
+    "HIVE_EDGE_MODE": "single-path",
+    "PUBLIC_APP_CSP": "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data:; form-action 'none'"
+  }
+}

@@ -46,7 +46,7 @@ final class HivePhone: XCTestCase {
         wait(for: [exp], timeout: 4)
         func call(_ m: String, _ p: String, _ b: [String: Any]? = nil, _ want: Int = 200) -> [String: Any] {
             var out: (Int, String)?
-            let body = b.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let body = b.flatMap { JSONSerialization.isValidJSONObject($0) ? (try? JSONSerialization.data(withJSONObject: $0)) : nil }.map { String(decoding: $0, as: UTF8.self) } ?? ""
             Runner.shared.handle(m, p, body) { out = ($0, $1) }
             XCTAssertEqual(out?.0, want, "\(m) \(p): \(out.map { String($0.1.prefix(300)) } ?? "no answer")")
             return (out.flatMap { try? JSONSerialization.jsonObject(with: Data($0.1.utf8)) } as? [String: Any]) ?? [:]
@@ -56,16 +56,15 @@ final class HivePhone: XCTestCase {
         func front() -> String? { (call("GET", "/wda/activeAppInfo")["value"] as? [String: Any])?["bundleId"] as? String }
         func note(_ s: String) { let a = XCTAttachment(string: Probe.log(s, "smoke")); a.name = s; a.lifetime = .keepAlways; add(a) }
         Dashboard.show(); Dashboard.preview(); spin(2); note("started by xcodebuild")
-        let eid = String(repeating: "a", count: 64), tok = String(repeating: "t", count: 40)
-        XCTAssertEqual(Pairing.parseTicket("hive://\(eid)#secret123456"), Ticket(endpointId: eid, code: "secret123456"))
-        XCTAssertEqual(Pairing.parseTicket("hive://\(eid)?code=abc"), Ticket(endpointId: eid, code: "abc"))
-        XCTAssertEqual(Pairing.parseTicket("iroh://\(eid.uppercased())"), Ticket(endpointId: eid, code: ""))
-        XCTAssertNil(Pairing.parseTicket("http://127.0.0.1:8790"))
+        let edge = "https://hive-edge.example.workers.dev", tok = String(repeating: "t", count: 40)
+        XCTAssertEqual(Pairing.parseTicket("\(edge)#secret123456"), Ticket(url: edge, code: "secret123456"))
+        XCTAssertEqual(Pairing.parseTicket("\(edge)?code=abc"), Ticket(url: edge, code: "abc"))
+        XCTAssertEqual(Pairing.parseTicket("http://127.0.0.1:8790#localcode"), Ticket(url: "http://127.0.0.1:8790", code: "localcode"))
         XCTAssertNil(Pairing.parseTicket("hive://short#code"))
-        let p = Pairing.checked(["endpoint_id": eid, "token": tok])
-        XCTAssertEqual(p?.endpointId, eid)
-        XCTAssertEqual(p?.label, "iroh:aaaaaaaa…")
-        XCTAssertNotNil(Pairing.checked(["url": "iroh://\(eid)", "token": tok]))
+        XCTAssertNil(Pairing.parseTicket("ftp://hive.example.com"))
+        let p = Pairing.checked(["url": edge, "token": tok])
+        XCTAssertEqual(p?.url, edge)
+        XCTAssertEqual(p?.label, "hive-edge.example.workers.dev")
         XCTAssertNil(Pairing.checked(["url": "ws://hive.example.com/phone/device", "token": tok]))
         let sid = call("GET", "/status")["sessionId"] as? String ?? ""
         XCTAssertFalse(sid.isEmpty)
@@ -120,7 +119,7 @@ final class Runner {
             let (m, p, b, r) = queue.removeFirst(); failure = nil; inCall = true
             var (st, val) = answer(m, p, b); inCall = false
             if let f = failure, st < 400 { (st, val) = Runner.fail(500, "unknown error", f) }
-            r(st, String(decoding: (try? JSONSerialization.data(withJSONObject: ["value": val, "sessionId": session])) ?? Data(), as: UTF8.self))
+            let p: [String: Any] = ["value": val, "sessionId": session]; r(st, String(decoding: (JSONSerialization.isValidJSONObject(p) ? (try? JSONSerialization.data(withJSONObject: p)) : nil) ?? Data(), as: UTF8.self))
         }
         busy = false
     }
@@ -295,7 +294,7 @@ enum Probe {
     }
     @discardableResult static func log(_ step: String, _ run: String) -> String {
         count += 1; var s = state(); s["step"] = step; s["n"] = count
-        let line = (try? JSONSerialization.data(withJSONObject: s, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? step
+        let line = (JSONSerialization.isValidJSONObject(s) ? (try? JSONSerialization.data(withJSONObject: s, options: [.sortedKeys])) : nil).map { String(decoding: $0, as: UTF8.self) } ?? step
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0], f = docs.appendingPathComponent("probe-\(run).log")
         if let h = try? FileHandle(forWritingTo: f) { h.seekToEndOfFile(); h.write(Data((line + "\n").utf8)); try? h.close() } else { try? Data((line + "\n").utf8).write(to: f) }
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: docs.appendingPathComponent(String(format: "probe-%@-%02d.png", run, count)))

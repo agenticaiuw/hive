@@ -100,4 +100,4 @@ resource "oci_core_instance" "vm" {
 
 output "public_ip" { value = oci_core_instance.vm.public_ip }
 output "availability_domain" { value = local.ad }
-output "next_step" { value = local.pair != "" ? "Hive is installing and auto-pairing over P2P (~60s). Check Hive -> Devices." : "Standalone Hive Server is booting (~60s)." }
+output "next_step" { value = local.pair != "" ? "Hive is installing and pairing via HTTPS (~60s). Check Hive -> Settings." : "Standalone Hive Server is booting (~60s)." }

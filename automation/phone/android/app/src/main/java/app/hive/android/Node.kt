@@ -11,7 +11,7 @@ import java.util.concurrent.Executors
 /** Where every device gets each new build: GitHub builds one for every push to main (cloud/lib.rs RELEASES). */
 const val RELEASES = "https://github.com/agenticaiuw/hive/releases/download/latest"
 
-/** Where this phone's Hive is (`iroh://<endpoint_id>` or direct URL) and its bearer token from `POST /api/pair`. */
+/** Where this phone's Hive is (direct HTTPS/HTTP URL) and its bearer token from `POST /api/pair`. */
 data class Conf(val server: String, val token: String, val id: String)
 
 object Store {
@@ -75,28 +75,25 @@ object Net {
         }
     }
 
-    /** Pair this phone using a `hive://<id>#<code>` P2P ticket (or direct HTTP/HTTPS URL), returning `(canonicalServer, token)`. */
-    fun pair(ctx: Context, rawTicket: String, name: String): Pair<String, String> {
-        val raw = rawTicket.trim()
-        val ticket = P2p.parseTicket(raw)
-        val (canonical, base, code) = if (ticket != null) {
-            if (ticket.code.isEmpty()) {
-                throw IllegalArgumentException("Include the pairing code from Hive → Devices (hive://<id>#<code>).")
-            }
-            val proxy = P2p.ensureProxy(ctx, ticket.endpointId)
-            Triple("iroh://${ticket.endpointId}", proxy, ticket.code)
-        } else if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
-            val base = raw.substringBefore('#').trimEnd('/')
-            val code = if (raw.contains('#')) raw.substringAfter('#').removePrefix("code=").trim() else ""
-            Triple(base, base, code)
-        } else {
-            throw IllegalArgumentException("Paste the hive:// pairing link from Hive → Devices.")
-        }
-        val payload = JSONObject().put("code", code).put("kind", "android").put("name", name)
-        val (status, v) = call(base, null, "POST", "/api/pair", payload, 25)
-        if (status == 200 && v.optString("token").isNotEmpty()) return canonical to v.getString("token")
-        if (status == 403) throw IllegalStateException(v.optString("error").ifEmpty { "Invalid or expired pairing code. Get a fresh link from Hive → Devices." })
-        throw IllegalStateException(v.optString("error").ifEmpty { "Your Hive Server answered $status." })
+    /** Parse an `https://` or `http://` pairing link (`https://host#<code>` or `?code=<code>`). */
+    fun parseLink(raw: String): Pair<String, String>? {
+        val s = raw.trim()
+        if (!s.startsWith("https://", true) && !s.startsWith("http://", true)) return null
+        val before = s.substringBefore('#'); val base = before.substringBefore('?').trimEnd('/')
+        if (runCatching { URL(base).host }.getOrNull().isNullOrEmpty()) return null
+        val frag = if ('#' in s) s.substringAfter('#').removePrefix("code=").trim() else ""
+        val q = if (frag.isEmpty() && '?' in before) before.substringAfter('?').split('&').firstOrNull { it.startsWith("code=") }?.removePrefix("code=")?.trim() ?: "" else ""
+        return base to frag.ifEmpty { q }
+    }
+
+    fun shortLabel(server: String): String = runCatching { URL(server).host }.getOrNull()?.ifEmpty { null } ?: server
+
+    /** Pair this phone using an `https://` or `http://` pairing link, returning `(server, token)`. */
+    fun pair(rawLink: String, name: String): Pair<String, String> {
+        val (base, code) = parseLink(rawLink) ?: throw IllegalArgumentException("Paste an https:// pairing link from Hive → Settings.")
+        val (status, v) = call(base, null, "POST", "/api/pair", JSONObject().put("code", code).put("kind", "android").put("name", name), 25)
+        if (status == 200 && v.optString("token").isNotEmpty()) return base to v.getString("token")
+        throw IllegalStateException(v.optString("error").ifEmpty { if (status == 403) "Invalid or expired pairing code." else "Your Hive Server answered $status." })
     }
 }
 
@@ -135,11 +132,11 @@ class Node(private val ctx: Context, private val handle: (String, JSONObject) ->
             val c = Store.load(ctx)
             if (c == null) { status("Not connected to a Hive yet."); nap(5_000); continue }
             try {
-                val base = P2p.resolve(ctx, c.server)
+                val base = c.server
                 if (System.currentTimeMillis() - lastHello > 60_000) {
                     val (st, v) = Net.call(base, c.token, "POST", "/api/node/hello", hello(c), 25) { activeConn = it }
                     when (st) {
-                        200 -> { lastHello = System.currentTimeMillis(); status("Connected to ${P2p.shortLabel(c.server)}") }
+                        200 -> { lastHello = System.currentTimeMillis(); status("Connected to ${Net.shortLabel(c.server)}") }
                         410 -> { follow(c, v.optString("moved_to")); continue }
                         401, 403 -> { status("Your Hive no longer knows this phone's key. Connect again in Hive."); Store.forget(ctx); continue }
                         else -> { status("Hive Server: ${v.optString("error").ifEmpty { "error $st" }}"); nap(10_000); continue }
@@ -154,7 +151,7 @@ class Node(private val ctx: Context, private val handle: (String, JSONObject) ->
                 }
             } catch (e: Exception) {
                 if (!running) break
-                status("Can't reach ${P2p.shortLabel(c.server)}. Reconnecting peer-to-peer…")
+                status("Can't reach ${Net.shortLabel(c.server)}. Reconnecting…")
                 lastHello = 0
                 nap(10_000)
             }
@@ -174,11 +171,11 @@ class Node(private val ctx: Context, private val handle: (String, JSONObject) ->
         }
     }
 
-    /** The owner moved their Hive Server (README "Move your Hive Server"): follow the new P2P or HTTP address. */
+    /** The owner moved their Hive Server: follow the new HTTPS/HTTP address. */
     private fun follow(c: Conf, movedTo: String) {
-        val next = movedTo.trim().trimEnd('/').takeIf { P2p.isP2p(it) || it.startsWith("http") } ?: return
+        val next = movedTo.trim().trimEnd('/').takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) } ?: return
         Store.save(ctx, next, c.token)
-        status("Your Hive Server moved; connecting to ${P2p.shortLabel(next)}")
+        status("Your Hive Server moved; connecting to ${Net.shortLabel(next)}")
     }
 
     private fun nap(ms: Long) = runCatching { Thread.sleep(ms) }

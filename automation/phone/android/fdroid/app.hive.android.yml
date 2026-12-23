@@ -1,0 +1,30 @@
+# F-Droid metadata recipe (copy into fdroiddata/metadata/app.hive.android.yml)
+Categories:
+  - System
+  - Internet
+License: MIT
+AuthorName: Hive Contributors
+SourceCode: https://github.com/agenticaiuw/hive
+IssueTracker: https://github.com/agenticaiuw/hive/issues
+Changelog: https://github.com/agenticaiuw/hive/releases
+
+AutoName: Hive
+
+RepoType: git
+Repo: https://github.com/agenticaiuw/hive.git
+
+Builds:
+  - versionName: 1.0.1
+    versionCode: 1
+    commit: main
+    subdir: automation/phone/android/app
+    gradle:
+      - store
+    prebuild: echo "org.gradle.daemon=false" >> ../gradle.properties
+    build: ../gradlew assembleStoreRelease -PhiveBuild=$$VERCODE$$ -PhiveVersionName=$$VERSION$$ -PhiveUnsigned=true
+    output: build/outputs/apk/store/release/app-store-release-unsigned.apk
+
+AutoUpdateMode: None
+UpdateCheckMode: Tags
+CurrentVersion: 1.0.1
+CurrentVersionCode: 1
