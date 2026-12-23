@@ -1,0 +1,29 @@
+{
+  "format": "hive-addon-v1",
+  "permissions": [],
+  "sha256": "b7771660cbac13dc90b8e032b5f87037913f2f5c9ee6f772f8c071c7b7facd52",
+  "demo_state": {},
+  "app": {
+    "slug": "kokoro-tts",
+    "title": "Read Aloud (Kokoro TTS)",
+    "description": "Open-source local ONNX text-to-speech core add-on that reads the subject and latest unread outcome of each task thread.",
+    "kind": "interface",
+    "category": "audio",
+    "tags": [
+      "tts",
+      "read-aloud",
+      "kokoro-82m",
+      "sherpa-onnx",
+      "audio"
+    ],
+    "oss_engines": [
+      "sherpa-onnx",
+      "kokoro-82m"
+    ],
+    "author": "Hive",
+    "tweakable": true,
+    "builtin": true,
+    "html": "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Read Aloud - Kokoro TTS</title>\n<style>\n:root{color-scheme:dark;--bg:#0e0f12;--card:#15171c;--line:#23262f;--fg:#f3f4f6;--muted:#9ca3af;--accent:#5b9bf8;--on:#07101e;--good:#8fc79a}\n*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.55 Inter,-apple-system,sans-serif}\n.wrap{max-width:720px;margin:0 auto;display:grid;gap:14px}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}\nh1{margin:0 0 4px;font-size:19px}p{margin:0;color:var(--muted);font-size:13px}\n.row{display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap}\nbutton{height:34px;padding:0 14px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13px/1 Inter,sans-serif;font-weight:600;cursor:pointer}\nbutton.primary{background:var(--accent);color:var(--on);border-color:var(--accent)}\n.badge{padding:3px 10px;border-radius:999px;font-size:12px;background:#1d2027;color:var(--muted)}.badge.ok{background:#17251b;color:var(--good)}\n.item{padding:10px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px}.item:first-child{border-top:0}\n</style>\n<div class=\"wrap\">\n  <div class=\"card\">\n    <h1>Read Aloud (Kokoro TTS)</h1>\n    <p>Reads only the subject and latest unread outcome per email-style task thread, skipping already-read earlier messages.</p>\n    <div class=\"row\">\n      <span id=\"badge\" class=\"badge\">Checking…</span>\n      <button id=\"install\" class=\"primary\">Install Kokoro TTS (~310 MB)</button>\n      <button id=\"play-all\">Play Unread Queue</button>\n      <button id=\"stop\" hidden>Stop</button>\n    </div>\n    <div id=\"msg\" style=\"margin-top:8px;font-size:12.5px;color:var(--muted)\"></div>\n  </div>\n  <div class=\"card\">\n    <div style=\"font-size:13px;font-weight:600;margin-bottom:8px\">Unread Thread Queue</div>\n    <div id=\"list\" style=\"font-size:13px;color:var(--muted)\">Loading…</div>\n  </div>\n</div>\n<script>\nlet queue=[], curAudio=null, playing=false;\nconst $=s=>document.querySelector(s);\nasync function load(){\n  const [st, q] = await Promise.all([fetch('/api/tts/status').then(r=>r.json()).catch(()=>({})), fetch('/api/tts/unread').then(r=>r.json()).catch(()=>({items:[]}))]);\n  $('#badge').textContent = st.vm_installed ? 'Kokoro Ready' : 'Browser Fallback (Install Kokoro for Neural Voice)';\n  $('#badge').className = 'badge' + (st.vm_installed ? ' ok' : '');\n  $('#install').textContent = st.vm_installed ? 'Reinstall Kokoro TTS' : 'Install Kokoro TTS (~310 MB)';\n  queue = q.items || [];\n  $('#list').innerHTML = queue.length ? queue.map((it,i)=>`<div class=\"item\"><div style=\"flex:1;min-width:0\"><strong>${it.subject.replace(/</g,'&lt;')}</strong><div style=\"font-size:12px;color:var(--muted)\">${it.preview.replace(/</g,'&lt;')}</div></div><button onclick=\"playOne(${i})\">Listen</button></div>`).join('') : 'All caught up — no unread task outcomes.';\n}\nfunction stopPlay(){ playing=false; if(curAudio){curAudio.pause();curAudio=null;} window.speechSynthesis?.cancel(); $('#stop').hidden=true; }\nasync function speakText(txt){\n  try{\n    const res = await fetch('/api/tts/speak',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:txt})});\n    if(res.ok && res.headers.get('content-type')?.includes('audio/')){\n      const url = URL.createObjectURL(await res.blob());\n      await new Promise((resolve)=>{ curAudio=new Audio(url); curAudio.onended=()=>{URL.revokeObjectURL(url);resolve();}; curAudio.onerror=()=>resolve(); curAudio.play().catch(()=>resolve()); });\n      return;\n    }\n  }catch{}\n  await new Promise((resolve)=>{ const u=new SpeechSynthesisUtterance(txt); u.rate=1.05; u.onend=resolve; u.onerror=resolve; window.speechSynthesis.speak(u); });\n}\nwindow.playOne = async (i) => { stopPlay(); const it=queue[i]; if(!it) return; playing=true; $('#stop').hidden=false; $('#msg').textContent='Reading: '+it.subject; await speakText(it.speech_text); $('#msg').textContent=''; $('#stop').hidden=true; };\n$('#play-all').onclick = async () => { stopPlay(); if(!queue.length) return; playing=true; $('#stop').hidden=false; for(const it of queue){ if(!playing) break; $('#msg').textContent='Reading: '+it.subject; await speakText(it.speech_text); } $('#msg').textContent=''; $('#stop').hidden=true; };\n$('#stop').onclick = stopPlay;\n$('#install').onclick = async (e) => { e.target.disabled=true; $('#msg').textContent='Downloading Kokoro-82M ONNX…'; try{ const r=await fetch('/api/tts/install',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(x=>x.json()); $('#msg').textContent=r.message||r.error||'Done'; await load(); } finally { e.target.disabled=false; } };\nload();\n</script>"
+  },
+  "rules": []
+}

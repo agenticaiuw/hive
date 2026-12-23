@@ -1,0 +1,28 @@
+{
+  "format": "hive-addon-v1",
+  "permissions": [],
+  "sha256": "d5ebf49bdf05ae7fadcab66f3011f8b91610c3421af2233a9e2502960ac2eeff",
+  "demo_state": {},
+  "app": {
+    "slug": "life-coach",
+    "title": "Life Coach",
+    "description": "Explicit-commitment schedule, Apple Calendar & Reminders sync, and daily check-ins. Zero personal data bundled.",
+    "kind": "interface",
+    "category": "productivity",
+    "tags": [
+      "life-coach",
+      "planner",
+      "calendar",
+      "reminders"
+    ],
+    "oss_engines": [
+      "apple-calendar",
+      "reminders"
+    ],
+    "author": "Hive",
+    "tweakable": true,
+    "builtin": true,
+    "html": "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Life Coach</title>\n<style>html,body{margin:0;height:100%;background:#0e0f12;color:#f3f4f6;font:14px/1.5 Inter,-apple-system,sans-serif;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0;background:#0e0f12}</style>\n<iframe src=\"/api/life/view?tab=plan\" title=\"Life Coach\"></iframe>"
+  },
+  "rules": []
+}

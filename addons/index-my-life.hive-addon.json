@@ -1,0 +1,26 @@
+{
+  "format": "hive-addon-v1",
+  "permissions": [],
+  "sha256": "2a2ac095586cba00276fc9f4ac2e143f0cb8b5944d9931de32881687cebd2fe2",
+  "demo_state": {},
+  "app": {
+    "slug": "index-my-life",
+    "title": "Index My Life",
+    "description": "Opt-in local indexing of your messages, notes, calendar, and codebases into your private Knowledge Base.",
+    "kind": "interface",
+    "category": "knowledge",
+    "tags": [
+      "knowledge-base",
+      "indexing",
+      "sqlite-fts5"
+    ],
+    "oss_engines": [
+      "sqlite-fts5"
+    ],
+    "author": "Hive",
+    "tweakable": true,
+    "builtin": true,
+    "html": "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Index My Life</title>\n<style>\n:root{color-scheme:dark;--bg:#0e0f12;--card:#15171c;--line:#23262f;--fg:#f3f4f6;--muted:#9ca3af;--accent:#5b9bf8;--on:#07101e;--good:#8fc79a}\n*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.55 Inter,-apple-system,sans-serif}\n.wrap{max-width:760px;margin:0 auto;display:grid;gap:14px}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}\nh1{margin:0 0 4px;font-size:19px}p{margin:0;color:var(--muted);font-size:13px}label{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}\n.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-top:12px}\ninput[type=text]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13.5px Inter,sans-serif;margin-top:8px}\n.row{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}\nbutton{height:34px;padding:0 14px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13px/1 Inter,sans-serif;font-weight:600;cursor:pointer}\nbutton.primary{background:var(--accent);color:var(--on);border-color:var(--accent)}\n.status{font-size:12.5px;color:var(--good)}\n</style>\n<div class=\"wrap\">\n  <div class=\"card\">\n    <h1>Index My Life</h1>\n    <p>Build your local Knowledge Base from your own devices with explicit opt-out controls. Zero personal data is bundled in this app.</p>\n    <div class=\"grid\" id=\"srcs\">\n      <label><input type=\"checkbox\" value=\"messages\" checked> Messages</label>\n      <label><input type=\"checkbox\" value=\"mail\" checked> Mail</label>\n      <label><input type=\"checkbox\" value=\"calendar\" checked> Calendar &amp; Reminders</label>\n      <label><input type=\"checkbox\" value=\"notes\" checked> Notes &amp; Docs</label>\n      <label><input type=\"checkbox\" value=\"browser\" checked> Browser History</label>\n      <label><input type=\"checkbox\" value=\"code\" checked> Local Codebases</label>\n    </div>\n    <input id=\"focus\" type=\"text\" placeholder=\"Optional focus (e.g. upcoming trips, courses, active projects)…\">\n    <div class=\"row\">\n      <button class=\"primary\" id=\"go\">Start indexing</button>\n      <label style=\"margin-left:auto\"><input type=\"checkbox\" id=\"cont\" checked> Keep updating daily</label>\n    </div>\n    <div class=\"row\"><span class=\"status\" id=\"st\"></span></div>\n  </div>\n</div>\n<script>\nconst st = document.getElementById('st');\ndocument.getElementById('go').onclick = async () => {\n  const boxes = [...document.querySelectorAll('#srcs input')];\n  const exclude = boxes.filter(b => !b.checked).map(b => b.value);\n  const focus = document.getElementById('focus').value.trim();\n  const continuous = document.getElementById('cont').checked;\n  st.textContent = 'Starting Index My Life session…';\n  try {\n    const r = await fetch('/api/sessions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ title:'Index My Life', node:'mac', personal_audit:{ exclude, mode:'full', focus, continuous } }) });\n    const d = await r.json();\n    st.textContent = d.id ? `Started session #${d.id}` : (d.error || 'Started');\n  } catch (e) { st.textContent = 'Failed: ' + e.message; }\n};\n</script>"
+  },
+  "rules": []
+}
