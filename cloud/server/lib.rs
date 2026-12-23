@@ -1,8 +1,10 @@
-//! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Iroh P2P transport.
+//! Hive server library: orchestration, SQLite state, HTTP/MCP API, and Cloudflare Edge transport.
 pub mod api;
 pub mod cred;
 pub mod db;
+pub mod edge;
 pub mod hive;
+pub mod mdm;
 mod vm;
 pub use api::random;
 pub use hive::tools_schema as tools;
@@ -79,12 +81,10 @@ pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()
     );
     let h = hive.clone();
     let handler: Arc<dyn Fn(http::Req) -> http::Res + Send + Sync> = Arc::new(move |req| api::handle(&h, req));
-    p2p::start(c.state.clone(), handler.clone());
+    edge::start_tunnel(hive.clone(), handler.clone());
     let addr = c.addr;
     std::thread::spawn(move || http::serve(&addr, handler).expect("listen"));
-    if c.state.join("phone-token").exists() {
-        hive.start_phone();
-    }
+    if c.state.join("phone-token").exists() { hive.start_phone(); }
     Ok(std::thread::spawn(move || hive.run()))
 }
 
@@ -294,95 +294,20 @@ pub mod http {
             });
         }
     }
-
-    fn read_preamble(stream: &mut impl Read) -> Option<String> {
-        let mut out = Vec::with_capacity(128);
-        let mut byte = [0u8; 1];
-        while out.len() < 256 {
-            if stream.read_exact(&mut byte).is_err() {
-                return None;
-            }
-            if byte[0] == b'\n' {
-                return String::from_utf8(out).ok();
-            }
-            out.push(byte[0]);
-        }
-        None
-    }
-
-    pub fn serve_bridge(
-        listener: TcpListener,
-        secret: String,
-        handler: Arc<dyn Fn(Req) -> Res + Send + Sync>,
-    ) {
-        let secret = Arc::new(secret);
-        for stream in listener.incoming().flatten() {
-            let (handler, secret) = (handler.clone(), secret.clone());
-            stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                let Some(line) = read_preamble(&mut stream) else { return };
-                let mut parts = line.split_whitespace();
-                let (Some("IROH"), Some(got_secret), Some(remote_id), None) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    return;
-                };
-                if got_secret != secret.as_str() {
-                    return;
-                }
-                let peer = format!("iroh:{remote_id}");
-                serve_conn(stream, peer, handler);
-            });
-        }
-    }
 }
 
-pub mod p2p {
+pub mod pairing {
     use serde_json::{json, Value};
-    use std::net::TcpListener;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::path::Path;
 
     const TICKET_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
-    static SERVER: OnceLock<Mutex<Option<hive_protocol::p2p::ServerHandle>>> = OnceLock::new();
-
-    pub fn status(state: &Path) -> Value {
-        std::fs::read(state.join("p2p.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(json!({}))
-    }
-
-    pub fn endpoint_id(state: &Path) -> Option<String> {
-        status(state)["id"].as_str().map(String::from)
-    }
-
-    pub fn address(state: &Path) -> Option<String> {
-        status(state)["address"].as_str().map(String::from)
-    }
-
-    pub fn why(state: &Path) -> Option<String> {
-        status(state)["error"].as_str().map(|e| format!("Hive P2P couldn't start: {e}"))
-    }
-
-    fn note(state: &Path, v: &Value) {
-        let _ = hive_protocol::write_private_atomic(&state.join("p2p.json"), v.to_string().as_bytes());
-    }
-
-    pub fn direct_hints() -> (Vec<String>, Vec<String>) {
-        SERVER
-            .get()
-            .and_then(|m| m.lock().ok())
-            .and_then(|g| g.as_ref().map(|h| h.direct_hints()))
-            .unwrap_or_default()
-    }
-
-    /// Returns an active owner-issued pairing ticket (`hive://<endpoint_id>#<code>`), creating or rotating if needed.
-    pub fn pair_ticket(state: &Path, rotate: bool) -> Result<Value, String> {
-        let id = endpoint_id(state)
-            .ok_or_else(|| "Hive P2P endpoint isn't ready yet; try again in a moment.".to_string())?;
+    /// Returns an active owner-issued HTTPS/HTTP pairing link (`<base_url>#<code>`), creating or rotating if needed.
+    pub fn pair_ticket(base_url: &str, state: &Path, rotate: bool) -> Result<Value, String> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err("Hive Server URL isn't configured yet.".into());
+        }
         let path = state.join("pair-code.json");
         let now = crate::db::now();
         let existing = if rotate {
@@ -399,16 +324,11 @@ pub mod p2p {
             v
         });
         let code = entry["code"].as_str().unwrap_or_default();
-        let (direct_addrs, direct_tls) = direct_hints();
-        let primary = if !direct_tls.is_empty() { &direct_tls } else { &direct_addrs };
         Ok(json!({
-            "ticket": hive_protocol::p2p::format_ticket(&id, code),
-            "direct_ticket": hive_protocol::p2p::format_ticket_with_direct(&id, code, primary),
-            "id": id,
+            "ticket": format!("{base}#{code}"),
+            "url": base,
             "code": code,
             "expires": entry["expires"],
-            "direct_addrs": direct_addrs,
-            "direct_tls": direct_tls,
         }))
     }
 
@@ -432,43 +352,5 @@ pub mod p2p {
             diff |= a ^ b;
         }
         diff == 0
-    }
-
-    pub fn start(state: PathBuf, handler: Arc<dyn Fn(crate::http::Req) -> crate::http::Res + Send + Sync>) {
-        std::thread::spawn(move || {
-            let listener = match TcpListener::bind("127.0.0.1:0") {
-                Ok(l) => l,
-                Err(e) => {
-                    note(&state, &json!({ "error": e.to_string() }));
-                    return;
-                }
-            };
-            let bridge_addr = match listener.local_addr() {
-                Ok(a) => a,
-                Err(e) => {
-                    note(&state, &json!({ "error": e.to_string() }));
-                    return;
-                }
-            };
-            let secret = crate::api::random(24);
-            let s = secret.clone();
-            std::thread::spawn(move || crate::http::serve_bridge(listener, s, handler));
-            match hive_protocol::p2p::start_server(state.join("p2p.key"), bridge_addr, secret) {
-                Ok(handle) => {
-                    let id = handle.endpoint_id.clone();
-                    let (direct_addrs, direct_tls) = handle.direct_hints();
-                    note(&state, &json!({
-                        "id": id,
-                        "address": format!("iroh://{id}"),
-                        "tls_port": handle.tls_port,
-                        "direct_addrs": direct_addrs,
-                        "direct_tls": direct_tls,
-                    }));
-                    *SERVER.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handle);
-                    let _ = pair_ticket(&state, false);
-                }
-                Err(e) => note(&state, &json!({ "error": e })),
-            }
-        });
     }
 }

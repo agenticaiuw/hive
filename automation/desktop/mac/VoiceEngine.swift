@@ -1,7 +1,10 @@
 import AppKit
 import ApplicationServices
+import AudioToolbox
 import AVFoundation
+import CoreAudio
 import Foundation
+import Speech
 import SwiftUI
 // MARK: - Parakeet dictation
 extension IdeStore {
@@ -41,7 +44,7 @@ private final class WarmParakeetWorker: @unchecked Sendable {
     private var ready = false
 
     private static let serveScript = """
-    import array, json, os, sys, wave, sherpa_onnx
+    import array, gc, json, os, sys, wave, sherpa_onnx
     d = sys.argv[1]
     r = sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx",
@@ -50,14 +53,14 @@ private final class WarmParakeetWorker: @unchecked Sendable {
     )
     def join_chunks(parts):
         out = []
+        punc = ".,!?;:'" + chr(34)
         for p in parts:
             words = p.split()
             if not words:
                 continue
             if out:
                 best = 0
-                for k in range(min(4, len(out), len(words)), 0, -1):
-                    punc = ".,!?;:'" + chr(34)
+                for k in range(min(8, len(out), len(words)), 0, -1):
                     a = [w.strip(punc).lower() for w in out[-k:]]
                     b = [w.strip(punc).lower() for w in words[:k]]
                     if a == b:
@@ -66,6 +69,60 @@ private final class WarmParakeetWorker: @unchecked Sendable {
                 words = words[best:]
             out.extend(words)
         return " ".join(out)
+    def find_split(samples, sr, start, target, lo, hi):
+        win = max(1, int(sr * 0.25))
+        best_i, best_e = target, None
+        step = max(1, int(sr * 0.1))
+        for i in range(max(start + lo, start), min(start + hi, len(samples) - win), step):
+            seg = samples[i:i + win]
+            e = sum(x * x for x in seg)
+            if best_e is None or e < best_e:
+                best_e, best_i = e, i + win // 2
+        return best_i
+    def normalize_quiet(samples):
+        if not samples:
+            return samples
+        peak = max((abs(x) for x in samples), default=0.0)
+        if 0.0005 < peak < 0.18:
+            gain = min(18.0, 0.55 / peak)
+            return [max(-1.0, min(1.0, x * gain)) for x in samples]
+        return samples
+    def decode_full(sr, samples):
+        samples = normalize_quiet(samples)
+        pad_lead = [0.0] * int(sr * 0.2)
+        pad_trail = [0.0] * int(sr * 0.8)
+        # Parakeet TDT handles up to ~3 min in a single continuous pass with full utterance context.
+        if len(samples) <= int(sr * 180.0):
+            s = r.create_stream()
+            s.accept_waveform(sr, pad_lead + samples + pad_trail)
+            r.decode_stream(s)
+            out = s.result.text.strip()
+            del s
+            if len(samples) > int(sr * 45.0):
+                gc.collect()
+            return out
+        parts, i = [], 0
+        overlap = int(sr * 3.0)
+        while i < len(samples):
+            if len(samples) - i <= int(sr * 165.0):
+                seg = samples[i:]
+                nxt = len(samples)
+            else:
+                cut = find_split(samples, sr, i, i + int(sr * 140.0), int(sr * 115.0), int(sr * 155.0))
+                seg = samples[i:cut]
+                nxt = max(i + int(sr * 60.0), cut - overlap)
+            s = r.create_stream()
+            s.accept_waveform(sr, pad_lead + seg + pad_trail)
+            r.decode_stream(s)
+            t = s.result.text.strip()
+            del s
+            if t:
+                parts.append(t)
+            if nxt >= len(samples):
+                break
+            i = nxt
+        gc.collect()
+        return join_chunks(parts)
     def load_samples(wav):
         try:
             with wave.open(wav, "rb") as w:
@@ -93,37 +150,14 @@ private final class WarmParakeetWorker: @unchecked Sendable {
             if not samples:
                 print(json.dumps({"text": ""}), flush=True)
                 continue
-            win = int(sr * 25.0)
-            step = int(sr * 24.6)
-            if len(samples) <= int(sr * 28.0):
-                s = r.create_stream()
-                s.accept_waveform(sr, samples)
-                r.decode_stream(s)
-                text = s.result.text.strip()
-            else:
-                parts = []
-                i = 0
-                while i < len(samples):
-                    seg = samples[i:i + win]
-                    if parts and len(seg) < int(sr * 0.2):
-                        break
-                    s = r.create_stream()
-                    s.accept_waveform(sr, seg)
-                    r.decode_stream(s)
-                    t = s.result.text.strip()
-                    if t:
-                        parts.append(t)
-                    if i + win >= len(samples):
-                        break
-                    i += step
-                text = join_chunks(parts)
-            print(json.dumps({"text": text}), flush=True)
+            print(json.dumps({"text": decode_full(sr, samples)}), flush=True)
         except Exception as e:
             print(json.dumps({"error": str(e)}), flush=True)
     """
 
     func warmup() { queue.async { [weak self] in self?.ensureReadyLocked() } }
     func shutdown() { queue.async { [weak self] in self?.resetLocked() } }
+    func restart() { queue.async { [weak self] in self?.resetLocked(); self?.ensureReadyLocked() } }
 
     func transcribe(_ wavPath: String) async -> String? {
         if let first = await transcribeOnce(wavPath) { return first }
@@ -230,7 +264,7 @@ final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
     enum Target: String { case quickBar, composer, idea, superwhisper }
     enum Phase: Equatable {
-        case starting, listening(Date), transcribing, installing, micDenied
+        case starting, listening(Date), transcribing, installing, micDenied, relaunchNeeded
         case notice(String), done(String), manual(String), retry(URL, Target)
         var hidesClose: Bool { switch self { case .done, .starting, .transcribing: true; default: false } }
     }
@@ -238,6 +272,7 @@ final class VoiceEngine: ObservableObject {
     @Published private(set) var phase: Phase = .starting { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
     @Published private(set) var lastTranscript: String = "" { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
     @Published private(set) var escArmedUntil: Date? = nil
+    @Published private(set) var micLevel: Float = 0
     private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
     private let recordingsDir = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings")
     private let dictatingLockURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/dictating")
@@ -245,8 +280,8 @@ final class VoiceEngine: ObservableObject {
     private let activeMarkerURL = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive/recordings/active.path")
     private let warm = WarmParakeetWorker()
     private var settings = VoiceSettings(), route: VoiceSettings.Route = .local
-    private var recorder: AVAudioRecorder?, activeWavURL: URL?, work: Task<Void, Never>?, process: Process?, pill: VoicePillPanel?
-    private var escClearTask: Task<Void, Never>?, installing = false, autoSubmitQuickBar = false
+    private var recorder: AVAudioRecorder?, activeWavURL: URL?, work: Task<Void, Never>?, meterTask: Task<Void, Never>?, process: Process?, pill: VoicePillPanel?
+    private var escClearTask: Task<Void, Never>?, installing = false, autoSubmitQuickBar = false, composerDraftKey: String? = nil
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
     var isActive: Bool { target != nil }
     var isListening: Bool { if case .listening = phase { return true }; return false }
@@ -297,9 +332,36 @@ final class VoiceEngine: ObservableObject {
         guard let files = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: nil) else { return }
         let wavs = files.filter { $0.lastPathComponent.hasPrefix("rec-") && $0.pathExtension == "wav" }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for old in wavs.dropFirst(10) where !keeping.contains(old.path) {
+        for old in wavs.dropFirst(25) where !keeping.contains(old.path) {
             try? fm.removeItem(at: old)
         }
+    }
+
+    /// Detect if this running Hive.app bundle was replaced/unlinked on disk (which makes macOS `tccd` fail
+    /// `proc_pidpath_audittoken` with ENOENT and causes CoreAudio to silently deliver all-zero mic audio).
+    nonisolated static func isExecutableStaleOnDisk() -> Bool {
+        var buf = [CChar](repeating: 0, count: 4096)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let len = buf.withUnsafeMutableBytes { ptr -> Int32 in
+            guard let base = ptr.baseAddress else { return 0 }
+            return hiveProcPidPath(pid, base, UInt32(4095))
+        }
+        guard len > 0 else { return true }
+        let livePath = String(cString: buf)
+        if !FileManager.default.fileExists(atPath: livePath) { return true }
+        if livePath.contains(".Hive.app.staging") || livePath.contains("/.Trash/") { return true }
+        return false
+    }
+
+    func relaunchInstalledApp() {
+        IdeStore.shared.flushAllDraftsSynchronously(); cancel()
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "nohup /bin/sh -c 'sleep 0.4; /usr/bin/open \"/Applications/Hive.app\"' </dev/null >/dev/null 2>&1 &"]
+        try? p.run(); AppDelegate.quitCompletely()
+    }
+
+    func recoverPendingOnLaunch() {
+        recoverPendingRecordingIfAny()
     }
 
     func warmup() {
@@ -331,13 +393,14 @@ final class VoiceEngine: ObservableObject {
             if self.target == nil {
                 self.target = .superwhisper
                 if self.pill == nil { self.pill = VoicePillPanel() }
-                self.pill?.show(for: .done(ok ? "Recovered dictation · Copied" : "Recovered dictation · Saved"))
-                self.finish(ok ? "Recovered dictation · Copied" : "Recovered dictation · Saved")
+                self.pill?.show(for: .done(ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)"))
+                self.finish(ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)")
             }
         }
     }
 
     func shutdown() {
+        MacWakeWordListener.shared.stop()
         escClearTask?.cancel(); escArmedUntil = nil
         if case .listening = phase, let wav = recorder?.url ?? activeWavURL {
             recorder?.stop(); recorder = nil
@@ -353,6 +416,7 @@ final class VoiceEngine: ObservableObject {
         if target != nil, phase == .starting || phase == .transcribing || phase == .installing { return }
         cancel()
         target = destination
+        composerDraftKey = (destination == .composer) ? IdeStore.shared.activeDraftKey : nil
         if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
         work = Task { await start() }
     }
@@ -362,34 +426,53 @@ final class VoiceEngine: ObservableObject {
     }
     private func stopListeningAndTranscribe(_ destination: Target) {
         guard case .listening = phase else { return }
-        let wav = recorder?.url ?? activeWavURL
+        meterTask?.cancel(); meterTask = nil; micLevel = 0
+        let rec = recorder
+        let wav = rec?.url ?? activeWavURL
         escClearTask?.cancel(); escArmedUntil = nil
-        recorder?.stop(); recorder = nil; phase = .transcribing
+        recorder = nil; phase = .transcribing
         work = Task {
-            for _ in 0..<6 {
-                if let p = wav?.path, ((try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? 0) > 44 { break }
+            // Keep capturing for 500ms after stop trigger so CoreAudio's input buffer & final syllables are never clipped.
+            try? await Task.sleep(for: .milliseconds(500))
+            rec?.stop()
+            guard !Task.isCancelled else { return }
+            for _ in 0..<8 {
+                if let p = wav?.path, ((try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? 0) > 4100 { break }
                 try? await Task.sleep(for: .milliseconds(45))
             }
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(80))
             await transcribe(destination, wav: wav)
         }
     }
     func retry(_ wav: URL, destination: Target) {
-        work?.cancel(); target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing
+        work?.cancel(); meterTask?.cancel(); meterTask = nil; target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing
         if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .transcribing) }
         work = Task { await transcribe(destination, wav: wav) }
     }
     func cancel() {
         escClearTask?.cancel(); escClearTask = nil; escArmedUntil = nil; autoSubmitQuickBar = false
+        meterTask?.cancel(); meterTask = nil; micLevel = 0
         work?.cancel(); work = nil
         if let process, process.isRunning { process.terminate() }
         process = nil; recorder?.stop(); recorder = nil; activeWavURL = nil
         try? FileManager.default.removeItem(at: activeMarkerURL)
-        setDictatingLock(false); target = nil; phase = .starting; pill?.hide()
+        setDictatingLock(false); target = nil; composerDraftKey = nil; phase = .starting; pill?.hide()
+        MacWakeWordListener.shared.resumeAfterDictation()
     }
 
     private func start() async {
         guard !Task.isCancelled else { return }
+        if Self.isExecutableStaleOnDisk() {
+            phase = .relaunchNeeded
+            return
+        }
+        let wakeWasActive = MacWakeWordListener.shared.active
+        MacWakeWordListener.shared.pauseForDictation()
+        if wakeWasActive {
+            // Give CoreAudio a moment to finish releasing CADefaultDeviceAggregate before opening BuiltInMicrophoneDevice.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+        }
         let store = IdeStore.shared
         // Fast path: start recording immediately using cached settings when local Parakeet is installed
         // instead of stalling up to 3 seconds waiting on a network /api/voice/status probe.
@@ -427,40 +510,160 @@ final class VoiceEngine: ObservableObject {
             phase = .notice("Couldn’t start mic")
             return
         }
+        mic.isMeteringEnabled = true
         recorder = mic
         activeWavURL = wav
         try? wav.path.write(to: activeMarkerURL, atomically: true, encoding: .utf8)
         setDictatingLock(true)
         pruneOldRecordings(keeping: [wav.path])
         phase = .listening(Date())
+        startLiveMicWatchdog(mic: mic, wav: wav)
+    }
+
+    /// Live 200ms metering + 1.8s dead-mic watchdog: catches CoreAudio TCC silent-zero streams immediately
+    /// instead of letting the user speak for minutes into a muted/revoked audio device.
+    private func startLiveMicWatchdog(mic: AVAudioRecorder, wav: URL) {
+        meterTask?.cancel()
+        meterTask = Task { [weak self] in
+            var maxPeakDB: Float = -160
+            var ticks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self, self.recorder === mic else { return }
+                mic.updateMeters()
+                let db = mic.peakPower(forChannel: 0)
+                if db > maxPeakDB { maxPeakDB = db }
+                self.micLevel = max(0, min(1, (db + 60) / 55))
+                ticks += 1
+                // Real hardware mics always produce thermal/room noise well above -115 dBFS; exact -120/-160 dBFS
+                // after 1.8s means CoreAudio is feeding digital zeros (revoked TCC, unlinked app bundle, or dead virtual mic).
+                if ticks == 9 && maxPeakDB <= -115 {
+                    let stats = Self.wavAudioStats(wavURL: wav)
+                    if stats.peak == 0 {
+                        mic.stop()
+                        self.recorder = nil; self.micLevel = 0
+                        try? FileManager.default.removeItem(at: self.activeMarkerURL)
+                        self.setDictatingLock(false)
+                        if Self.isExecutableStaleOnDisk() {
+                            self.phase = .relaunchNeeded
+                        } else {
+                            self.phase = .notice("Mic delivered silence — check Input / Mic Settings")
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    /// Locate the actual RIFF `data` payload offset (AVAudioRecorder writes a 4,008-byte `FLLR` chunk before `data`,
+    /// so PCM starts around byte 4,096 rather than 44).
+    nonisolated static func wavDataOffset(_ data: Data) -> Int {
+        guard data.count >= 12,
+              data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46 else { return min(44, data.count) }
+        var i = 12
+        while i + 8 <= data.count {
+            let b0 = data[i], b1 = data[i + 1], b2 = data[i + 2], b3 = data[i + 3]
+            let csz = Int(UInt32(data[i + 4]) | (UInt32(data[i + 5]) << 8) | (UInt32(data[i + 6]) << 16) | (UInt32(data[i + 7]) << 24))
+            if b0 == 0x64 && b1 == 0x61 && b2 == 0x74 && b3 == 0x61 { // "data"
+                return i + 8
+            }
+            if csz < 0 { break }
+            i += 8 + csz + (csz & 1)
+        }
+        return min(44, data.count)
+    }
+
+    nonisolated static func wavAudioStats(wavURL: URL) -> (sampleCount: Int, peak: Int32, activeSamples: Int) {
+        guard let data = try? Data(contentsOf: wavURL), data.count > 44 else { return (0, 0, 0) }
+        let start = wavDataOffset(data)
+        let sampleCount = max(0, (data.count - start) / 2)
+        guard sampleCount > 0 else { return (0, 0, 0) }
+        var peak: Int32 = 0
+        var activeSamples = 0
+        data.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress!.advanced(by: start).assumingMemoryBound(to: Int16.self)
+            for i in 0..<sampleCount {
+                let v = abs(Int32(Int16(littleEndian: ptr[i])))
+                if v > peak { peak = v }
+                if v >= 160 { activeSamples += 1 } // ~ -46 dBFS inclusive speech floor
+            }
+        }
+        return (sampleCount, peak, activeSamples)
+    }
+
+    /// Fast local PCM check: reject only accidental <0.6s silent taps or exact all-zero digital silence;
+    /// NEVER discard real speech (even soft speech) before Parakeet's auto-gain normalizer runs.
+    nonisolated static func hasSpeechEnergy(wavURL: URL) -> Bool {
+        let st = wavAudioStats(wavURL: wavURL)
+        guard st.sampleCount >= 800, st.peak > 0 else { return false }
+        if st.sampleCount >= 12_800 { return st.peak >= 40 } // >=0.8s with any real acoustic signal -> always transcribe
+        return st.peak >= 260 && st.activeSamples >= 320
+    }
+
+    /// On-device Apple SFSpeechRecognizer file fallback when both local Parakeet and server fail.
+    private func appleSpeechFallback(wav: URL) async -> String? {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer(),
+              rec.isAvailable else { return nil }
+        return await withCheckedContinuation { cont in
+            let req = SFSpeechURLRecognitionRequest(url: wav)
+            if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+            var resumed = false
+            var best = ""
+            let finish: (String?) -> Void = { val in
+                guard !resumed else { return }
+                resumed = true
+                cont.resume(returning: val)
+            }
+            let task = rec.recognitionTask(with: req) { res, err in
+                if let t = res?.bestTranscription.formattedString, !t.isEmpty { best = t }
+                if err != nil || res?.isFinal == true { finish(best.isEmpty ? nil : best) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
+                task.cancel()
+                finish(best.isEmpty ? nil : best)
+            }
+        }
     }
 
     private func runTranscription(wav: URL) async -> String? {
-        var output: String?
+        let stats = Self.wavAudioStats(wavURL: wav)
+        guard stats.sampleCount >= 800, stats.peak > 0 else { return "" }
         let nonEmpty = { (s: String?) -> String? in
             let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return t.isEmpty ? nil : t
         }
+        var output: String?
         switch route {
         case .local:
-            if let fast = nonEmpty(await warm.transcribe(wav.path)) {
-                output = fast
-            } else {
-                let command = Process()
-                process = command
-                let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
-                    IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
-                }.value
-                output = ok ? nonEmpty(text) : nil
-                warm.warmup()
+            // Only accept a non-empty result immediately; if warm worker returns "" on real audio, fall through to fresh stt-cmd, VM, and Apple Speech!
+            if let warmText = nonEmpty(await warm.transcribe(wav.path)) {
+                return warmText
             }
-            if output == nil, IdeStore.shared.node != nil {
+            let command = Process()
+            process = command
+            let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
+                IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
+            }.value
+            if ok, let coldText = nonEmpty(text) {
+                warm.restart()
+                return coldText
+            }
+            warm.restart()
+            if IdeStore.shared.node != nil {
                 output = nonEmpty(await IdeStore.shared.transcribeVoice(wav))
+            }
+            if output == nil {
+                output = nonEmpty(await appleSpeechFallback(wav: wav))
             }
         case .vm:
             output = nonEmpty(await IdeStore.shared.transcribeVoice(wav))
             if output == nil, localReady {
                 output = nonEmpty(await warm.transcribe(wav.path))
+            }
+            if output == nil {
+                output = nonEmpty(await appleSpeechFallback(wav: wav))
             }
         }
         return output
@@ -468,19 +671,34 @@ final class VoiceEngine: ObservableObject {
 
     private func transcribe(_ destination: Target, wav: URL?) async {
         guard !Task.isCancelled, let wav else { return }
-        let output = await runTranscription(wav: wav)
+        let stats = Self.wavAudioStats(wavURL: wav)
+        let speechPresent = Self.hasSpeechEnergy(wavURL: wav)
+        let output = speechPresent ? await runTranscription(wav: wav) : ""
         guard !Task.isCancelled else { return }
         process = nil
         try? FileManager.default.removeItem(at: activeMarkerURL)
         setDictatingLock(false)
         let words = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if words.isEmpty {
-            let size = (try? FileManager.default.attributesOfItem(atPath: wav.path)[.size] as? Int) ?? 0
-            // Never delete recorded audio on failure: if >16 KB (~0.5s) was captured, offer 1-click Retry.
-            if size > 16_000 {
+            if stats.peak == 0 && stats.sampleCount >= 16_000 {
+                // Recording was >=1s of pure digital zero (CoreAudio denied/muted input, NOT "no speech").
+                if Self.isExecutableStaleOnDisk() {
+                    phase = .relaunchNeeded
+                } else {
+                    phase = .notice("Mic delivered digital silence — check Mic Settings")
+                }
+                return
+            }
+            if !speechPresent {
+                if stats.sampleCount < 9_600 { try? FileManager.default.removeItem(at: wav) }
+                showNotice("No speech detected", dismissAfter: 1.8)
+                return
+            }
+            // NEVER delete or discard a real recording (>0.6s with audio energy): always keep the WAV and offer 1-click Retry.
+            if stats.sampleCount >= 9_600 {
                 phase = .retry(wav, destination)
             } else {
-                showNotice("No speech detected", dismissAfter: 5.0)
+                showNotice("No speech detected", dismissAfter: 2.0)
             }
             return
         }
@@ -488,16 +706,27 @@ final class VoiceEngine: ObservableObject {
         lastTranscript = words
         saveTranscript(words, target: destination)
         let submitQB = autoSubmitQuickBar; autoSubmitQuickBar = false
+        let destDraftKey = composerDraftKey; composerDraftKey = nil
         switch destination {
-        case .composer: Self.append(words, to: &IdeStore.shared.input)
+        case .composer:
+            let store = IdeStore.shared
+            if let k = destDraftKey, k != store.activeDraftKey {
+                var cur = store.draft(for: k)
+                Self.append(words, to: &cur)
+                store.saveDraft(k, cur)
+            } else {
+                Self.append(words, to: &store.input)
+            }
         case .idea: Self.append(words, to: &IdeStore.shared.idea)
         case .quickBar:
             Self.append(words, to: &QuickBar.shared.text); target = nil
+            MacWakeWordListener.shared.resumeAfterDictation()
             if submitQB { QuickBar.shared.send() }
             return
         case .superwhisper: deliver(words); return
         }
         target = nil
+        MacWakeWordListener.shared.resumeAfterDictation()
     }
 
     private func saveTranscript(_ words: String, target: Target) {
@@ -509,7 +738,7 @@ final class VoiceEngine: ObservableObject {
             let file = dir.appendingPathComponent("transcripts.jsonl")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let row: [String: Any] = ["at": nowMs, "target": targetName, "text": words]
-            guard let json = try? JSONSerialization.data(withJSONObject: row), var line = String(data: json, encoding: .utf8) else { return }
+            guard var line = safeJSONString(row) else { return }
             line.append("\n")
             let data = Data(line.utf8)
             if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
@@ -551,9 +780,10 @@ final class VoiceEngine: ObservableObject {
         }
     }
 
-    func installLocal() {
+    func installLocal(for requested: Target? = nil) {
         guard !installing else { return }
         installing = true
+        if let requested { target = requested } else if target == nil { target = .composer }
         phase = .installing
         Task {
             let ok = await Task.detached { [path = IdeStore.shared.loginPath] in
@@ -564,7 +794,7 @@ final class VoiceEngine: ObservableObject {
             installing = false
             if ok && localReady { warm.warmup() }
             guard phase == .installing, target != nil else { return }
-            phase = .notice(ok && localReady ? (settings.runOn == "vm" ? "Ready · select Local" : "Parakeet ready & warming in RAM") : "Install failed")
+            phase = .notice(ok && localReady ? (settings.runOn == "vm" ? "Ready — select Local" : "Parakeet ready & warming in RAM") : "Install failed")
         }
     }
 
@@ -641,7 +871,7 @@ final class VoiceEngine: ObservableObject {
                 if !saved.isEmpty { board.writeObjects(saved) }
             }
         }
-        let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
+        let label = settings.copyClipboard ? "Pasted & copied" : "Pasted"
         finish(label)
         // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
         Task {
@@ -719,24 +949,44 @@ struct VoiceMic: View {
 struct VoiceStatus: View {
     let target: VoiceEngine.Target
     @ObservedObject private var voice = VoiceEngine.shared
+    @State private var dismissedLocalBanner = false
     private var pill: Bool { target == .superwhisper }
 
     var body: some View {
-        if voice.target == target {
+        if target == .composer && voice.target != target && !voice.localReady && !dismissedLocalBanner {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle").font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.honey)
+                Text("Dictate offline on this Mac").font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                Button("Download local transcription model (~640 MB)") { voice.installLocal(for: .composer) }
+                    .font(inter(12, .semibold)).foregroundStyle(Ink.honey).buttonStyle(HandPlain()).handCursor()
+                Spacer(minLength: 0)
+                Button { dismissedLocalBanner = true } label: {
+                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Ink.faint)
+                        .frame(width: 20, height: 20).contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).help("Hide")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+        } else if voice.target == target {
             HStack(spacing: 9) {
                 switch voice.phase {
                 case .starting:
                     Spinner()
                     Text("Starting mic…")
                 case .listening(let start):
-                    Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
-                        .symbolEffect(.pulse, options: .repeating)
+                    HStack(spacing: 2) {
+                        let lvl = CGFloat(voice.micLevel)
+                        ForEach(0..<3, id: \.self) { i in
+                            let h = max(4, min(14, 4 + lvl * (i == 1 ? 12 : 8)))
+                            RoundedRectangle(cornerRadius: 1.5).fill(lvl > 0.04 ? Color.red : Ink.faint).frame(width: 2.5, height: h)
+                        }
+                    }.frame(height: 14).animation(.easeOut(duration: 0.15), value: voice.micLevel)
                     TimelineView(.periodic(from: start, by: 1)) { tick in
                         let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
                         Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
                     }
                     let armed = voice.escArmedUntil.map { $0 > Date() } ?? false
-                    Text(armed ? "Esc again to discard" : (pill ? "Listening · fn" : target == .quickBar ? "Listening · fn+Shift to send" : "Listening"))
+                    Text(armed ? "Esc again to discard" : (pill ? "Listening (fn)" : target == .quickBar ? "Listening (fn+Shift to send)" : "Listening"))
                         .foregroundStyle(armed ? Ink.honey : Ink.text)
                 case .transcribing:
                     Spinner()
@@ -748,6 +998,9 @@ struct VoiceStatus: View {
                     Text(pill ? "Allow mic in Settings" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
                     Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
                         .foregroundStyle(Ink.honey).fixedSize()
+                case .relaunchNeeded:
+                    Text("Hive updated — relaunch for mic").foregroundStyle(Ink.muted)
+                    Button("Relaunch") { voice.relaunchInstalledApp() }.foregroundStyle(Ink.honey).fixedSize()
                 case .notice(let note):
                     Text(note).foregroundStyle(Ink.muted)
                     if !voice.localReady {
@@ -760,10 +1013,10 @@ struct VoiceStatus: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
                     Text(label).fixedSize()
                 case .manual(let words):
-                    Text("Saved · Couldn’t copy").foregroundStyle(Ink.muted)
+                    Text("Saved — couldn’t copy").foregroundStyle(Ink.muted)
                     Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
                 case .retry(let wav, let dest):
-                    Text("Audio saved · Retry?").foregroundStyle(Ink.muted)
+                    Text("Audio saved — retry?").foregroundStyle(Ink.muted)
                     Button("Retry") { voice.retry(wav, destination: dest) }.foregroundStyle(Ink.honey).fixedSize()
                 }
                 if !pill || !voice.phase.hidesClose {
@@ -855,5 +1108,262 @@ private final class VoicePillPanel: QuickBarPanel {
     func hide() {
         draggedCenter = nil
         orderOut(nil)
+    }
+}
+
+/// Optional on-device macOS wake-word listener ("Hive" / "Hey Hive") that opens the floating Quick Bar
+/// hands-free and either starts listening or immediately submits a spoken quick question.
+/// Automatically pauses whenever Parakeet dictation or any in-app mic is active so audio input never conflicts.
+@MainActor
+final class MacWakeWordListener: ObservableObject {
+    static let shared = MacWakeWordListener()
+    static let prefKey = "hive.mac.wakeword"
+
+    @Published private(set) var enabled: Bool = UserDefaults.standard.bool(forKey: MacWakeWordListener.prefKey)
+    @Published private(set) var active = false
+    @Published private(set) var statusNote = ""
+    @Published private(set) var lastHeard = ""
+
+    private var engine = AVAudioEngine(); private var configObserver: NSObjectProtocol?; private var configRestartWork: DispatchWorkItem?
+    private let bufLock = NSLock()
+    private var recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
+    private var req: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var debounce: DispatchWorkItem?
+    private var renewTimer: DispatchWorkItem?
+    private var resumeWork: DispatchWorkItem?
+    private var tapInstalled = false
+    private var pausedForDictation = false
+    private var preferOnDevice = true
+    private var consecutiveErrors = 0
+    private var lastTriggerAt: Date = .distantPast
+    private var lastDispatched = ""
+
+    private init() {}
+
+    /// Pure parser for wake-word transcripts: matches whole word "hive" (never substrings like "archive" or "beehive").
+    /// Returns nil if not triggered, or (triggered: true, command: trailing words if spoken after "hive").
+    nonisolated static func parseWakeTranscript(_ transcript: String) -> (triggered: Bool, command: String)? {
+        let words = transcript.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard let idx = words.lastIndex(where: { $0.lowercased() == "hive" }) else { return nil }
+        let trailing = words[(idx + 1)...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (true, trailing.count >= 2 ? trailing : "")
+    }
+
+    func startIfEnabled() {
+        guard enabled, !pausedForDictation, !VoiceEngine.shared.isActive else { return }
+        requestAndStart()
+    }
+
+    func setEnabled(_ on: Bool) {
+        enabled = on
+        UserDefaults.standard.set(on, forKey: Self.prefKey)
+        statusNote = ""
+        if !on {
+            pausedForDictation = false
+            stopEngine()
+            return
+        }
+        requestAndStart()
+    }
+
+    func pauseForDictation() {
+        resumeWork?.cancel(); resumeWork = nil
+        guard enabled else { return }
+        pausedForDictation = true
+        stopEngine()
+    }
+
+    func resumeAfterDictation() {
+        resumeWork?.cancel(); resumeWork = nil
+        guard enabled else { pausedForDictation = false; return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pausedForDictation = false
+            guard self.enabled, !VoiceEngine.shared.isActive else { return }
+            self.startEngineAndRecognition()
+        }
+        resumeWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: w)
+    }
+
+    func stop() {
+        resumeWork?.cancel(); resumeWork = nil
+        pausedForDictation = false
+        stopEngine()
+    }
+
+    private func requestAndStart() {
+        SFSpeechRecognizer.requestAuthorization { auth in
+            DispatchQueue.main.async {
+                guard auth == .authorized else {
+                    self.enabled = false
+                    UserDefaults.standard.set(false, forKey: Self.prefKey)
+                    self.statusNote = "Allow Speech Recognition in System Settings → Privacy & Security."
+                    return
+                }
+                let proceed = {
+                    guard self.enabled, !self.pausedForDictation, !VoiceEngine.shared.isActive else { return }
+                    self.preferOnDevice = true
+                    self.startEngineAndRecognition()
+                }
+                switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                case .authorized:
+                    proceed()
+                case .notDetermined:
+                    AVCaptureDevice.requestAccess(for: .audio) { ok in
+                        DispatchQueue.main.async {
+                            if ok { proceed() }
+                            else {
+                                self.enabled = false
+                                UserDefaults.standard.set(false, forKey: Self.prefKey)
+                                self.statusNote = "Allow Microphone access in System Settings."
+                            }
+                        }
+                    }
+                default:
+                    self.enabled = false
+                    UserDefaults.standard.set(false, forKey: Self.prefKey)
+                    self.statusNote = "Allow Microphone access in System Settings."
+                }
+            }
+        }
+    }
+
+    private func cancelTaskOnly() {
+        debounce?.cancel(); debounce = nil
+        renewTimer?.cancel(); renewTimer = nil
+        bufLock.lock(); let cur = req; req = nil; bufLock.unlock()
+        cur?.endAudio()
+        task?.cancel(); task = nil
+    }
+
+    private func stopEngine() {
+        cancelTaskOnly(); configRestartWork?.cancel(); configRestartWork = nil
+        if let obs = configObserver { NotificationCenter.default.removeObserver(obs); configObserver = nil }
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
+        if engine.isRunning { engine.stop() }; engine.reset(); active = false
+    }
+
+    /// Avoid switching Bluetooth/AirPods headphones out of A2DP stereo into mono HFP call mode:
+    /// when the system default input is Bluetooth, route wake-word listening to the Mac's built-in mic instead.
+    private static func preferredBuiltInInputIfDefaultIsBluetooth() -> AudioDeviceID? {
+        var defID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var defAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defAddr, 0, nil, &size, &defID) == noErr, defID != 0 else { return nil }
+        var transport: UInt32 = 0
+        var tSize = UInt32(MemoryLayout<UInt32>.size)
+        var tAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(defID, &tAddr, 0, nil, &tSize, &transport) == noErr else { return nil }
+        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else { return nil }
+        var devAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var listSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &listSize) == noErr, listSize > 0 else { return nil }
+        var devs = [AudioDeviceID](repeating: 0, count: Int(listSize) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &listSize, &devs) == noErr else { return nil }
+        for d in devs {
+            var dt: UInt32 = 0; var dts = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(d, &tAddr, 0, nil, &dts, &dt) == noErr, dt == kAudioDeviceTransportTypeBuiltIn else { continue }
+            var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+            var sSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(d, &streamAddr, 0, nil, &sSize) == noErr, sSize > 0 { return d }
+        }
+        return nil
+    }
+
+    private func startEngineAndRecognition() {
+        guard enabled, !pausedForDictation, !VoiceEngine.shared.isActive else { return }
+        if engine.isRunning && tapInstalled { active = true; rotateRecognitionTask(); return }
+        stopEngine(); engine = AVAudioEngine()
+        let input = engine.inputNode
+        if var builtIn = Self.preferredBuiltInInputIfDefaultIsBluetooth(), let unit = input.audioUnit {
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &builtIn, UInt32(MemoryLayout<AudioDeviceID>.size))
+            engine.reset()
+        }
+        let hwFmt = input.inputFormat(forBus: 0)
+        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0 else { statusNote = "Microphone unavailable"; return }
+        // Passing format: nil adopts the live hardware format and prevents AVAudioEngineGraph format-mismatch NSException crashes.
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
+            guard let self else { return }
+            self.bufLock.lock(); let cur = self.req; self.bufLock.unlock(); cur?.append(buf)
+        }
+        tapInstalled = true
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.enabled, !self.pausedForDictation else { return }
+                self.stopEngine()
+                let w = DispatchWorkItem { [weak self] in Task { @MainActor [weak self] in self?.startEngineAndRecognition() } }
+                self.configRestartWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
+            }
+        }
+        engine.prepare()
+        do { try engine.start(); active = true; statusNote = ""; rotateRecognitionTask() }
+        catch { stopEngine(); statusNote = error.localizedDescription }
+    }
+
+    private func rotateRecognitionTask() {
+        guard active, enabled, !pausedForDictation, !VoiceEngine.shared.isActive else { return }
+        if VoiceEngine.isExecutableStaleOnDisk() {
+            stopEngine()
+            statusNote = "Hive was updated on disk — relaunch Hive to restore microphone access."
+            return
+        }
+        if !engine.isRunning { startEngineAndRecognition(); return }
+        cancelTaskOnly()
+        guard let rec = recognizer, rec.isAvailable else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.rotateRecognitionTask() }
+            return
+        }
+        let r = SFSpeechAudioBufferRecognitionRequest()
+        r.shouldReportPartialResults = true
+        if preferOnDevice && rec.supportsOnDeviceRecognition { r.requiresOnDeviceRecognition = true }
+        bufLock.lock(); req = r; bufLock.unlock()
+        let renew = DispatchWorkItem { [weak self] in self?.rotateRecognitionTask() }
+        renewTimer = renew
+        DispatchQueue.main.asyncAfter(deadline: .now() + 48, execute: renew)
+        task = rec.recognitionTask(with: r) { [weak self] res, err in
+            DispatchQueue.main.async {
+                guard let self, self.active, self.enabled, !self.pausedForDictation else { return }
+                if let txt = res?.bestTranscription.formattedString, !txt.isEmpty { self.consecutiveErrors = 0 }
+                if let txt = res?.bestTranscription.formattedString,
+                   let parsed = Self.parseWakeTranscript(txt), parsed.triggered {
+                    let cmd = parsed.command
+                    let sig = cmd.isEmpty ? "__wake__" : cmd.lowercased()
+                    if sig != self.lastDispatched || Date().timeIntervalSince(self.lastTriggerAt) > 3.0 {
+                        self.debounce?.cancel()
+                        let delay: Double = cmd.isEmpty ? 0.75 : 1.05
+                        let w = DispatchWorkItem { [weak self] in
+                            guard let self, self.active, self.enabled, !self.pausedForDictation else { return }
+                            self.lastTriggerAt = Date()
+                            self.lastDispatched = sig
+                            self.lastHeard = cmd.isEmpty ? "Hive" : cmd
+                            self.cancelTaskOnly()
+                            if cmd.isEmpty {
+                                QuickBar.shared.openFromWakeWord(question: nil)
+                            } else {
+                                QuickBar.shared.openFromWakeWord(question: cmd)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                                    guard let self, self.active, self.enabled, !self.pausedForDictation else { return }
+                                    self.lastDispatched = ""
+                                    self.rotateRecognitionTask()
+                                }
+                            }
+                        }
+                        self.debounce = w
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+                    }
+                }
+                if let err {
+                    self.consecutiveErrors += 1
+                    if self.preferOnDevice && (err as NSError).code != 1110 { self.preferOnDevice = false }
+                    let backoff = min(60.0, 0.6 * pow(2.2, Double(min(self.consecutiveErrors - 1, 6))))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in self?.rotateRecognitionTask() }
+                } else if res?.isFinal == true {
+                    self.consecutiveErrors = 0
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.rotateRecognitionTask() }
+                }
+            }
+        }
     }
 }
