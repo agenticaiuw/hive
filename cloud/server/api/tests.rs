@@ -1311,3 +1311,34 @@ fn orphaned_working_worker_and_null_thread_resume_reconcile_cleanly() {
     assert_eq!(hive.db.get("select status from tasks where id=?", args!(orphan_ck)).unwrap()["status"], "idle");
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn subagent_handoff_preserves_parent_needs_and_idle_agent_rebinds_root_task() {
+    let (hive, state) = test_hive("handoff-needs-preserve", true);
+    let ts = crate::db::now() - 600_000;
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','App audit','idle',?,?)", args!(ts, ts));
+    let root_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,why,need,progress,at,updated,mode) values(0,'demo-app','Fix release','fix','[\"vm\"]','normal','needs',?,'Verified blockers','Choose release strategy','[blocked] Choose release strategy',?,?,'direct')", args!(aid, ts, ts));
+    let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Checklist step','step','[\"vm\"]','normal','idle',?,?,?,'checklist')", args!(aid, ts, ts));
+    // Agent task_id points to checklist subtask while root task is awaiting owner input (`needs`).
+    hive.db.run("update agents set task_id=? where id=?", args!(ck_tid, aid));
+
+    // 1. Subagent handoff must log the completion without wiping parent's `needs`, `why`, or `need` or dropping it to `queued`.
+    hive.message_task(root_tid, 0, "Subagent #99 finished: Full Safari audit done", "handoff").unwrap();
+    let after_handoff = hive.db.get("select status, why, need from tasks where id=?", args!(root_tid)).unwrap();
+    assert_eq!((&after_handoff["status"], &after_handoff["why"], &after_handoff["need"]), (&json!("needs"), &json!("Verified blockers"), &json!("Choose release strategy")));
+    assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(root_tid)).iter().any(|r| s(&r["text"]).contains("Full Safari audit done")));
+
+    // 2. Owner reply to root_tid while idle agent's task_id points at checklist subtask must rebind agent.task_id and resume (not trap in `queued`).
+    hive.message_task(root_tid, 0, "Go with option 1", "owner").unwrap();
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"], "working");
+    assert_eq!(hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"], root_tid);
+
+    // 3. Any stale unscheduled `queued` task whose agent is idle (even when a.task_id != t.id) reconciles to `idle`.
+    let idle_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Idle worker','idle',?,?)", args!(ts, ts));
+    let idle_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Idle checklist','step','[\"vm\"]','normal','idle',?,?,?,'checklist')", args!(idle_aid, ts, ts));
+    let q_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Stuck queued','q','[\"vm\"]','normal','queued',?,?,?,'direct')", args!(idle_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(idle_ck, idle_aid));
+    hive.reconcile_statuses();
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(q_tid)).unwrap()["status"], "idle");
+    std::fs::remove_dir_all(state).ok();
+}

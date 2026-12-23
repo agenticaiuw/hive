@@ -141,9 +141,9 @@ impl Hive {
         );
         self.db.run("update tasks set status='done' where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]);
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
-        for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.task_id=t.id and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
+        for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce((select json_extract(r.context,'$.run_at') from requests r where r.id=t.request_id),0) as integer) as run_at from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
             let (tid, aid) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0));
-            if live.contains(&aid) || q["resume_at"].as_i64().unwrap_or(0) > now() || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
+            if live.contains(&aid) || q["resume_at"].as_i64().unwrap_or(0) > now() || q["run_at"].as_i64().unwrap_or(0) > now() || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
             self.db.run("update tasks set status='idle' where id=?", args!(tid));
         }
         let ts = now();
@@ -997,15 +997,24 @@ impl Hive {
             let _ = (msg_id, was_idle);
             return Ok(());
         }
+        if from == "handoff" && was_needs {
+            self.db.run("update tasks set updated=? where id=?", args!(now(), task_id));
+            self.bump();
+            return Ok(());
+        }
         if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on") {
             let sql = if was_needs { "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, updated=? where id=?" };
             self.db.run(sql, args!(now(), task_id));
         }
         if from == "owner" { ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
         if a["task_id"] != task["id"] {
-            self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), task_id));
-            self.bump();
-            return Ok(());
+            let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
+            if busy {
+                self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), task_id));
+                self.bump();
+                return Ok(());
+            }
+            self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, now(), agent));
         }
         let _lock = self.assignments.lock().unwrap();
         self.kill_running(agent);

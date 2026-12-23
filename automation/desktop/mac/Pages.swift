@@ -158,7 +158,7 @@ struct AgentsPage: View {
     }
     static func isSessionReviewed(_ t: TaskItem) -> Bool { t.reviewedAt > 0 && t.reviewedAt >= t.updated }
     static func isReviewablePending(_ t: TaskItem) -> Bool {
-        (t.status == "idle" || t.status == "open" || t.status == "waiting_on") && !isScheduled(t)
+        (t.status == "idle" || t.status == "open" || t.status == "waiting_on" || t.status == "queued") && !isScheduled(t)
     }
     static func homeGroups(_ sessions: [BoardSession]) -> (needs: [BoardSession], working: [BoardSession], readyToReview: [BoardSession], pinned: [BoardSession], scheduled: [BoardSession], paused: [BoardSession], archivedDone: [BoardSession]) {
         var needs: [BoardSession] = [], working: [BoardSession] = [], ready: [BoardSession] = [], pinned: [BoardSession] = [], sched: [BoardSession] = [], paused: [BoardSession] = [], done: [BoardSession] = []

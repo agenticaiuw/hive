@@ -316,7 +316,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
 
 export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
   const aps = state.approvals || [], needs = [], active = [], readyToReview = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
-  const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on') && !isScheduled(t, now);
+  const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on' || t.status === 'queued') && !isScheduled(t, now);
   const sessionReviewed = t => !t ? true : (t.status === 'done' ? Boolean(isReviewed(t)) : (Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated || 0)));
   for (const ts of sessions) {
     const t = ts[0];

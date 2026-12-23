@@ -337,7 +337,7 @@ public sealed partial class MainWindow {
                     || t.Progress.Contains("auto-retry", StringComparison.OrdinalIgnoreCase)
                     || t.Need.Contains("auto-resum", StringComparison.OrdinalIgnoreCase))));
         static bool IsSessionReviewed(TaskItem t) => t.ReviewedAt > 0 && t.ReviewedAt >= t.Updated;
-        static bool IsReviewablePending(TaskItem t) => (t.Status is "idle" or "open" or "waiting_on") && !IsScheduled(t);
+        static bool IsReviewablePending(TaskItem t) => (t.Status is "idle" or "open" or "waiting_on" or "queued") && !IsScheduled(t);
         var waitingAll = sessions[2].Concat(sessions[4].Where(t => t.Status == "waiting_on")).ToList();
         var scheduled = waitingAll.Where(IsScheduled).ToList();
         var reviewPending = waitingAll.Where(t => IsReviewablePending(t) && !IsSessionReviewed(t)).ToList();
