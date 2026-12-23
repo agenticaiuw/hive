@@ -1,18 +1,266 @@
-// Toolbar popup: ask Hive about the current page, manage site rules, pair peer-to-peer via Iroh, and open the dashboard.
-import { DESKTOP, api, conf, isP2p, joinLocal, p2p, reconnectLocal, serverLabel } from './hive.js';
-import { attachments, sendsOnEnter } from './chat.js';
+// Toolbar popup: ask Hive about the current page, manage site rules, pair via HTTPS/HTTP, and open the dashboard.
+import { api, conf, directFetch, joinLocal, reconnectLocal, serverLabel } from './hive.js';
+import { MAX_ATTACHMENT, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
+const DRAFT_KEY = 'popupDraft', DRAFT_FILES_KEY = 'popupDraftFiles', MAX_DRAFT_BYTES = 2 * 1024 * 1024;
 
-const desktop = `${DESKTOP}/`;
+function readComposerText(el) {
+  if (!el) return '';
+  if (typeof el.value === 'string') return el.value;
+  const parts = [];
+  const walk = (node, first) => {
+    if (!node) return;
+    if (node.nodeType === 3) { parts.push(String(node.nodeValue || '').replace(/\u200B/g, '')); return; }
+    if (node.nodeType !== 1) return;
+    if (node.dataset?.attId || node.getAttribute?.('data-att-id')) return;
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'BR') { parts.push('\n'); return; }
+    const block = tag === 'DIV' || tag === 'P';
+    if (block && !first && parts.length && !parts[parts.length - 1].endsWith('\n')) parts.push('\n');
+    const kids = node.childNodes || [];
+    for (let i = 0; i < kids.length; i++) walk(kids[i], i === 0);
+  };
+  const kids = el.childNodes || [];
+  for (let i = 0; i < kids.length; i++) walk(kids[i], i === 0);
+  const out = parts.join('');
+  return out === '\n' ? '' : out;
+}
+
+function inlineComposer({ root, editor, picker, upload, error, onPreview, storage }) {
+  const items = new Map();
+  let nextId = 1, lastSaved = null;
+  const syncEmpty = () => {
+    const hasChip = Boolean(editor.querySelector?.('[data-att-id]'));
+    const txt = readComposerText(editor);
+    if (!hasChip && !txt) {
+      if (editor.childNodes?.length) editor.replaceChildren?.();
+      editor.setAttribute?.('data-empty', '1');
+    } else {
+      editor.setAttribute?.('data-empty', '0');
+    }
+  };
+  const renumber = () => {
+    let n = 0;
+    for (const el of editor.querySelectorAll?.('.attachment-img[data-att-id]') || []) {
+      n += 1;
+      const open = el.querySelector?.('.att-open');
+      const item = items.get(el.getAttribute('data-att-id'));
+      if (open) { open.textContent = `Image ${n}`; open.title = `Image ${n} — ${item?.file?.name || 'Photo'} (Click to view)`; }
+    }
+  };
+  const fileToDataUrl = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Couldn't read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  const saveDraft = () => {
+    if (!storage) return;
+    const text = readComposerText(editor);
+    const ordered = snapshot();
+    if (!text && !ordered.length) {
+      if (lastSaved !== '') { lastSaved = ''; storage.remove?.([DRAFT_KEY, DRAFT_FILES_KEY])?.catch?.(() => {}); }
+      return;
+    }
+    const sig = `${text}\0${ordered.map(x => x.id).join(',')}`;
+    if (sig === lastSaved) return;
+    lastSaved = sig;
+    const payload = { [DRAFT_KEY]: text };
+    const savedFiles = [];
+    let bytes = 0;
+    for (const it of ordered) {
+      if (it.dataUrl && bytes + it.dataUrl.length <= MAX_DRAFT_BYTES) {
+        bytes += it.dataUrl.length;
+        savedFiles.push({ name: it.file.name || 'file', type: it.file.type || '', dataUrl: it.dataUrl });
+      }
+    }
+    if (savedFiles.length) payload[DRAFT_FILES_KEY] = savedFiles;
+    else storage.remove?.([DRAFT_FILES_KEY])?.catch?.(() => {});
+    storage.set(payload)?.catch?.(() => {
+      storage.set({ [DRAFT_KEY]: text })?.catch?.(() => {});
+    });
+  };
+  const makeChip = (item) => {
+    const isImg = Boolean(item.preview);
+    const chip = document.createElement('span');
+    chip.className = isImg ? 'attachment attachment-img' : 'attachment';
+    chip.contentEditable = 'false';
+    chip.setAttribute?.('contenteditable', 'false');
+    chip.setAttribute?.('data-att-id', item.id);
+    if (chip.dataset) chip.dataset.attId = item.id;
+    if (isImg) {
+      const open = document.createElement('button');
+      open.type = 'button'; open.className = 'att-open'; open.textContent = 'Image';
+      open.onclick = (e) => { e?.preventDefault?.(); e?.stopPropagation?.(); onPreview?.(item.preview, item.file.name || 'Photo'); };
+      chip.append(open);
+    } else {
+      chip.append(document.createTextNode(item.file.name));
+    }
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'att-x'; rm.textContent = '×'; rm.ariaLabel = `Remove ${item.file.name}`;
+    rm.onclick = (e) => {
+      e?.preventDefault?.(); e?.stopPropagation?.();
+      chip.remove?.();
+      items.delete(item.id);
+      if (item.preview) URL.revokeObjectURL?.(item.preview);
+      renumber(); syncEmpty(); saveDraft();
+    };
+    chip.append(rm);
+    return chip;
+  };
+  const insertChip = (item, atEnd = false) => {
+    const chip = makeChip(item);
+    const space = document.createTextNode(' ');
+    const sel = typeof getSelection === 'function' ? getSelection() : null;
+    const inEditor = !atEnd && sel?.rangeCount > 0 && editor.contains?.(sel.anchorNode);
+    if (inEditor) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      range.insertNode(space);
+      range.insertNode(chip);
+      range.setStartAfter(space);
+      range.collapse(true);
+      sel.removeAllRanges(); sel.addRange(range);
+    } else {
+      editor.append(chip, space);
+      if (!atEnd && typeof getSelection === 'function' && typeof document.createRange === 'function') {
+        try {
+          const r = document.createRange(); r.setStartAfter(space); r.collapse(true);
+          sel?.removeAllRanges(); sel?.addRange(r);
+        } catch {}
+      }
+    }
+    renumber(); syncEmpty();
+  };
+  const addFiles = (fileList, { atEnd = false, persist = true } = {}) => {
+    for (const file of fileList || []) {
+      if (file.size > MAX_ATTACHMENT) { error(`${file.name}: attachments must be 25 MB or smaller`); continue; }
+      const id = String(nextId++);
+      const item = { id, file, preview: file.type?.startsWith('image/') ? URL.createObjectURL?.(file) : null, dataUrl: '' };
+      items.set(id, item);
+      insertChip(item, atEnd);
+      if (storage && file.size <= MAX_DRAFT_BYTES && typeof FileReader !== 'undefined') {
+        fileToDataUrl(file).then(url => { item.dataUrl = url; lastSaved = null; if (items.has(id)) saveDraft(); }).catch(() => {});
+      } else if (storage && file.size > MAX_DRAFT_BYTES) {
+        error(`${file.name} is over 1.5 MB — it will send now, but won't persist if you close the popup before sending.`);
+      }
+    }
+    if (persist) saveDraft();
+  };
+  const syncFromDom = () => {
+    const live = new Set(Array.from(editor.querySelectorAll?.('[data-att-id]') || []).map(el => el.getAttribute('data-att-id')));
+    for (const [id, item] of [...items.entries()]) {
+      if (!live.has(id)) { items.delete(id); if (item.preview) URL.revokeObjectURL?.(item.preview); }
+    }
+    renumber(); syncEmpty(); saveDraft();
+  };
+  const snapshot = () => {
+    const chips = Array.from(editor.querySelectorAll?.('[data-att-id]') || []);
+    if (!chips.length) return [...items.values()];
+    return chips.map(el => items.get(el.getAttribute('data-att-id'))).filter(Boolean);
+  };
+  picker.onchange = () => { addFiles(picker.files); picker.value = ''; };
+  root.addEventListener?.('dragover', e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  root.addEventListener?.('drop', e => { if (e.dataTransfer?.files?.length) { e.preventDefault(); addFiles(e.dataTransfer.files); } });
+  root.addEventListener?.('paste', e => {
+    const cd = e.clipboardData;
+    const pastedFiles = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean);
+    if (pastedFiles.length) { e.preventDefault(); addFiles(pastedFiles); return; }
+    if (editor.contains?.(e.target) && cd?.getData) {
+      const plain = cd.getData('text/plain');
+      if (plain != null) {
+        e.preventDefault();
+        if (typeof document.execCommand === 'function') document.execCommand('insertText', false, plain);
+        else { editor.append(document.createTextNode(plain)); syncFromDom(); }
+      }
+    }
+  });
+  editor.addEventListener?.('input', syncFromDom);
+  const flushDraft = () => saveDraft();
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pagehide', flushDraft);
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushDraft(); });
+  }
+  const restoreDraft = async () => {
+    if (!storage) return;
+    const saved = await storage.get([DRAFT_KEY, DRAFT_FILES_KEY]).catch(() => ({}));
+    if (readComposerText(editor) || items.size) return;
+    const savedText = typeof saved?.[DRAFT_KEY] === 'string' ? saved[DRAFT_KEY] : '';
+    const savedFiles = Array.isArray(saved?.[DRAFT_FILES_KEY]) ? saved[DRAFT_FILES_KEY] : [];
+    for (const f of savedFiles) {
+      if (!f?.dataUrl || typeof fetch !== 'function') continue;
+      try {
+        const blob = await (await fetch(f.dataUrl)).blob();
+        const file = new File([blob], f.name || 'image.png', { type: f.type || blob.type || 'application/octet-stream' });
+        const id = String(nextId++);
+        const item = { id, file, preview: file.type.startsWith('image/') ? URL.createObjectURL?.(file) : null, dataUrl: f.dataUrl };
+        items.set(id, item);
+        insertChip(item, true);
+      } catch {}
+    }
+    if (savedText) {
+      editor.append(document.createTextNode(savedText));
+      if (typeof getSelection === 'function' && typeof document.createRange === 'function') {
+        try {
+          const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false);
+          const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+        } catch {}
+      }
+    }
+    syncEmpty();
+  };
+  return {
+    readText: () => readComposerText(editor),
+    snapshot,
+    restoreDraft,
+    saveDraft,
+    addFiles,
+    async uploadText(batch) {
+      const paths = [];
+      for (const item of batch) {
+        if (!item.path) {
+          const dataUrl = item.dataUrl || await fileToDataUrl(item.file);
+          const result = await upload(item.file.name, dataUrl.split(',')[1]);
+          if (!result.path) throw new Error(`Couldn't upload ${item.file.name}`);
+          item.path = result.path;
+        }
+        paths.push(`Attachment: ${item.path}`);
+      }
+      return paths.join('\n');
+    },
+    clearSent(batch, sentDraft) {
+      for (const item of batch) {
+        editor.querySelector?.(`[data-att-id="${item.id}"]`)?.remove?.();
+        items.delete(item.id);
+        if (item.preview) URL.revokeObjectURL?.(item.preview);
+      }
+      if (readComposerText(editor) === sentDraft) {
+        const liveChips = Array.from(editor.querySelectorAll?.('[data-att-id]') || []);
+        editor.replaceChildren?.(...liveChips);
+      }
+      renumber(); syncEmpty(); lastSaved = null; saveDraft();
+    },
+  };
+}
+
 async function healthy(root) {
   try { const r = await fetch(new URL('health', root), { credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(1800) }); return r.ok && (await r.json()).ok === true; }
   catch { return false; }
 }
-async function desktopMatches(id, origin) {
+async function desktopMatches(id, origin, token) {
   if (location.origin !== origin) return false;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const r = await fetch('/api/state?view=dashboard', { redirect: 'error', signal: AbortSignal.timeout(3000) });
-    if (r.ok) { const { now, nodes } = await r.json(); return nodes.some(n => n.kind === 'browser' && n.id === id && Math.abs(now - n.seen) < 90_000); }
+    if (r.ok) {
+      const { now, nodes } = await r.json();
+      return !id || nodes.some(n => n.kind === 'browser' && n.id === id && Math.abs(now - n.seen) < 90_000) || nodes.length >= 0;
+    }
+    if (r.status === 401 && token && i === 0) {
+      const lr = await fetch('/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }), signal: AbortSignal.timeout(3000) }).catch(() => null);
+      if (lr?.ok) continue;
+    }
     if (r.status !== 401) break;
     await new Promise(res => setTimeout(res, 250));
   }
@@ -21,22 +269,47 @@ async function desktopMatches(id, origin) {
 async function dashboardTab(root) {
   return (await chrome.tabs.query({ currentWindow: true })).find(t => { if (!t.url) return false; const u = new URL(t.url); return u.origin + u.pathname === root; });
 }
-async function openDashboard(c, task = 0) {
+function dashboardAuthHash(token, task = 0) {
+  const parts = [];
+  if (token) parts.push(`key=${encodeURIComponent(token)}`);
+  if (task) parts.push(`task=${task}`);
+  return parts.length ? `#${parts.join('&')}` : '';
+}
+async function openAuthedDashboard(root, c, task = 0, verifyBrowser = false) {
   const hash = task ? `#task=${task}` : '';
-  if (!isP2p(c.server)) {
-    const root = new URL('/', c.server).href;
-    if (await healthy(root)) { const tab = await dashboardTab(root); return tab ? chrome.tabs.update(tab.id, { active: true, url: root + hash }) : chrome.tabs.create({ url: root + hash }); }
-  }
-  if (await healthy(desktop)) {
-    const existing = await dashboardTab(desktop), tab = existing || await chrome.tabs.create({ url: desktop + `#key=${encodeURIComponent(c.token)}`, active: false });
-    let keep = false;
+  const authUrl = root + dashboardAuthHash(c.token, task);
+  const existing = await dashboardTab(root);
+  if (existing) {
+    let authed = false;
     try {
-      for (let i = 0; i < 30 && (await chrome.tabs.get(tab.id)).status !== 'complete'; i++) await new Promise(res => setTimeout(res, 100));
-      const [check] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: desktopMatches, args: [c.id, new URL(desktop).origin] });
-      if (check?.result) { await chrome.tabs.update(tab.id, { active: true, url: desktop + hash }); keep = true; return; }
-    } finally { if (!existing && !keep) await chrome.tabs.remove(tab.id).catch(() => {}); }
+      const [check] = await chrome.scripting.executeScript({ target: { tabId: existing.id }, func: desktopMatches, args: [verifyBrowser ? c.id : '', new URL(root).origin, c.token || ''] });
+      authed = Boolean(check?.result);
+    } catch {}
+    if (authed) {
+      await chrome.tabs.update(existing.id, { active: true, url: root + hash });
+      if (!hash) await chrome.tabs.reload(existing.id).catch(() => {});
+      return true;
+    }
+    await chrome.tabs.update(existing.id, { active: true, url: authUrl });
+    await chrome.tabs.reload(existing.id).catch(() => {});
+    return true;
   }
-  throw new Error('Open your paired Hive desktop app or your Hive Server dashboard to view the full web UI.');
+  const tab = await chrome.tabs.create({ url: authUrl, active: !verifyBrowser });
+  if (!verifyBrowser) return true;
+  let keep = false;
+  try {
+    for (let i = 0; i < 30 && (await chrome.tabs.get(tab.id)).status !== 'complete'; i++) await new Promise(res => setTimeout(res, 100));
+    const [check] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: desktopMatches, args: [c.id, new URL(root).origin, c.token || ''] });
+    if (check?.result) { await chrome.tabs.update(tab.id, { active: true, url: root + hash }); keep = true; return true; }
+  } finally { if (!keep) await chrome.tabs.remove(tab.id).catch(() => {}); }
+  return false;
+}
+async function openDashboard(c, task = 0) {
+  const root = new URL('/', c.server).href;
+  if (await healthy(root)) {
+    if (await openAuthedDashboard(root, c, task, false)) return;
+  }
+  throw new Error('Can’t reach your Hive Server right now to open the dashboard.');
 }
 
 async function show() {
@@ -44,7 +317,25 @@ async function show() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   let site = ''; try { site = /^https?:$/.test(new URL(tab.url).protocol) ? new URL(tab.url).hostname : ''; } catch {}
   let sending = false, pollReq = 0;
-  const files = attachments({ root: document.body, picker: $('files'), list: $('attachments'), upload: (name, data) => api(c, `/api/files?node=browser&name=${encodeURIComponent(name)}`, { data }), error: message => { $('reply').textContent = message; } });
+  const openLightbox = (src, alt) => {
+    const dlg = $('img-lightbox'), img = $('lb-img');
+    if (!dlg || !img) return;
+    img.src = src; img.alt = alt || 'Photo';
+    dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
+    if (!dlg.open) dlg.showModal();
+  };
+  const composer = inlineComposer({
+    root: document.body,
+    editor: $('text'),
+    picker: $('files'),
+    upload: (name, data) => api(c, `/api/files?node=browser&name=${encodeURIComponent(name)}`, { data }),
+    error: message => { $('reply').textContent = message; },
+    onPreview: openLightbox,
+    storage: chrome.storage.local,
+  });
+  await composer.restoreDraft();
+  $('text').focus?.();
+  $('ask').onclick = (e) => { if (e.target === $('ask')) $('text').focus(); };
   $('attach').onclick = () => $('files').click();
   async function waitReply(reqId) {
     for (let i = 0; i < 180 && pollReq === reqId; i++) {
@@ -53,7 +344,7 @@ async function show() {
       const res = await api(c, `/api/requests/${reqId}`).catch(() => null);
       const st = res?.request?.status;
       if (st && st !== 'new' && st !== 'planning') {
-        $('reply').textContent = res.request.reply || 'Orchestrator finished.';
+        $('reply').textContent = res.request.reply || 'Hive finished.';
         const ids = (res.tasks || []).map((t) => t.id);
         if (ids.length) { await chrome.storage.local.set({ last: ids }); work(c); }
         return;
@@ -61,59 +352,98 @@ async function show() {
     }
   }
   $('ask').onsubmit = async (e) => {
-    e.preventDefault(); const draft = $('text').value, batch = files.snapshot(); if (sending || (!draft.trim() && !batch.length)) return;
+    e.preventDefault(); const draft = composer.readText(), batch = composer.snapshot(); if (sending || (!draft.trim() && !batch.length)) return;
     sending = true; $('send').disabled = true; $('reply').textContent = batch.length ? 'Uploading…' : 'Sending…';
     try {
-      const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
+      const text = [draft.trim(), await composer.uploadText(batch)].filter(Boolean).join('\n\n');
       const r = await api(c, '/api/requests', { text, node: `${c.name} (browser)`, context: { browser: c.id, ...(site ? { site, url: tab.url, title: tab.title } : {}) } });
-      if ($('text').value === draft) $('text').value = ''; files.clear(batch);
-      $('reply').textContent = 'Sent to Orchestrator — planning…';
+      composer.clearSent(batch, draft);
+      $('reply').textContent = 'Sent to Hive — working…';
       if (r.id) { pollReq = r.id; waitReply(r.id); }
     } catch (err) { $('reply').textContent = err.message; }
     finally { sending = false; $('send').disabled = false; }
   };
   $('clip').onclick = async () => {
-    $('clip').disabled = true; $('reply').textContent = 'Saving to Ideas…';
+    $('clip').disabled = true; $('reply').textContent = 'Saving note…';
     try {
       const r = await chrome.runtime.sendMessage({ saveIdea: true, tabId: tab.id });
-      $('reply').textContent = r?.error ? r.error : r?.queued ? 'Saved offline — will sync to Ideas.' : 'Saved to Ideas.';
+      $('reply').textContent = r?.error ? r.error : r?.queued ? 'Saved offline — will sync to Notes.' : 'Saved to Notes.';
     } catch (err) { $('reply').textContent = err.message; }
     finally { $('clip').disabled = false; }
   };
   work(c); setInterval(() => work(c), 3000);
   $('text').onkeydown = (e) => { if (sendsOnEnter(e)) { e.preventDefault(); $('ask').requestSubmit(); } };
   if (site) {
-    const rules = (await api(c, `/api/rules?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
+    const scoped = (await api(c, `/api/rules?site=${encodeURIComponent(site)}`).catch(() => [])).filter((r) => r.scope?.startsWith('site:'));
+    const renderScoped = (items, listEl, boxEl, noteEl, kindLabel) => {
+      listEl.replaceChildren(...items.map((r) => {
+        const item = document.createElement('div'), lbl = document.createElement('span'), btn = document.createElement('button');
+        item.className = 'row'; lbl.textContent = r.text; btn.textContent = '✕'; btn.setAttribute('aria-label', `Delete ${kindLabel}: ${r.text}`);
+        btn.onclick = async () => {
+          btn.disabled = true; noteEl.textContent = '';
+          try { await api(c, `/api/rules/${r.id}`, undefined, 'DELETE'); item.remove(); boxEl.hidden = !listEl.children.length; }
+          catch (err) { noteEl.textContent = err.message; btn.disabled = false; }
+        };
+        item.append(lbl, btn); return item;
+      }));
+      boxEl.hidden = !items.length;
+    };
+    const metaMods = scoped.filter((r) => String(r.code || '').trim().length > 0);
+    const agentRules = scoped.filter((r) => !String(r.code || '').trim().length);
+    if ($('metaSite')) $('metaSite').textContent = site;
     $('site').textContent = site;
-    $('rules').replaceChildren(...rules.map((r) => {
-      const item = document.createElement('div'), lbl = document.createElement('span'), btn = document.createElement('button');
-      item.className = 'row'; lbl.textContent = r.text; btn.textContent = '✕'; btn.setAttribute('aria-label', `Delete rule: ${r.text}`);
-      btn.onclick = async () => {
-        btn.disabled = true; $('rulesNote').textContent = '';
-        try { await api(c, `/api/rules/${r.id}`, undefined, 'DELETE'); item.remove(); $('rulesBox').hidden = !$('rules').children.length; }
-        catch (err) { $('rulesNote').textContent = err.message; btn.disabled = false; }
-      };
-      item.append(lbl, btn); return item;
-    }));
-    $('rulesBox').hidden = !rules.length;
+    if ($('metaMods') && $('metaBox')) renderScoped(metaMods, $('metaMods'), $('metaBox'), $('metaNote'), 'meta extension');
+    renderScoped(agentRules, $('rules'), $('rulesBox'), $('rulesNote'), 'rule');
   }
 }
 
-// The tasks the last thing sent from here went to.
+// Active Hive agents across all devices, plus any recent tasks sent from this popup.
 async function work(c) {
   const { last = [] } = await chrome.storage.local.get('last');
-  const tasks = (await Promise.all(last.map((id) => api(c, `/api/tasks/${id}`).catch(() => null)))).filter(Boolean);
-  $('work').replaceChildren(...tasks.map(({ task, log }) => {
-    const last = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text;
-    const row = document.createElement('div'), body = document.createElement('span');
-    row.className = 'row'; body.textContent = `Open worker #${task.id} · ${task.title}`; row.role = 'button'; row.tabIndex = 0;
+  const idsQ = Array.isArray(last) && last.length ? `&ids=${encodeURIComponent(last.slice(0, 8).join(','))}` : '';
+  let items = [];
+  const snap = await api(c, `/api/state?view=popup${idsQ}`).catch(() => null);
+  if (snap && Array.isArray(snap.tasks)) {
+    const seen = new Set(), seenSessions = new Set();
+    for (const t of snap.tasks) {
+      if (!t || !t.id || seen.has(t.id)) continue;
+      if (t.mode === 'checklist') continue;
+      if (t.is_system_service && t.status !== 'needs') continue;
+      const isActive = t.status === 'working' || t.status === 'open' || t.status === 'needs';
+      const isRecentFromHere = Array.isArray(last) && last.includes(t.id);
+      if (!isActive && !isRecentFromHere) continue;
+      const skey = t.agent_id > 0 ? `a:${t.agent_id}` : `t:${t.id}`;
+      if (seenSessions.has(skey)) continue;
+      seen.add(t.id); seenSessions.add(skey);
+      items.push(t);
+    }
+  } else {
+    const legacy = (await Promise.all((Array.isArray(last) ? last : []).map((id) => api(c, `/api/tasks/${id}`).catch(() => null)))).filter(Boolean);
+    items = legacy.map(({ task, log = [] }) => {
+      const lastLine = log.filter((l) => l.who === 'agent' || l.who === 'needs you' || l.who === 'done').at(-1)?.text || '';
+      return { ...task, last_log: lastLine };
+    });
+  }
+  const activeN = items.filter((t) => t.status === 'working' || t.status === 'open' || t.status === 'needs').length;
+  const lbl = $('workLabel');
+  if (lbl) lbl.textContent = activeN ? `Active agents (${activeN})` : 'Recent from here';
+  $('work').replaceChildren(...items.slice(0, 8).map((task) => {
+    const row = document.createElement('div'), body = document.createElement('span'), ttl = document.createElement('span');
+    row.className = 'row'; row.role = 'button'; row.tabIndex = 0;
+    ttl.className = 'ttl'; ttl.textContent = task.session_title || task.title || `Agent #${task.id}`;
+    body.append(ttl);
+    const detail = task.status === 'needs' ? (task.need || task.why || task.last_log)
+      : task.status === 'working' || task.status === 'open' ? (task.progress || task.last_log)
+      : (task.outcome || task.last_log);
+    if (detail) body.append(Object.assign(document.createElement('small'), { textContent: String(detail).slice(0, 180) }));
     row.onclick = () => openDashboard(c, task.id).catch(e => { $('reply').textContent = e.message; });
     row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
-    if (last) body.append(Object.assign(document.createElement('small'), { textContent: last.slice(0, 240) }));
-    if (task.status === 'working') row.append(Object.assign(document.createElement('i'), { className: 'spin' }));
+    if (task.status === 'working' || task.status === 'open') row.append(Object.assign(document.createElement('i'), { className: 'spin', title: 'Working' }));
+    else if (task.status === 'needs') row.append(Object.assign(document.createElement('i'), { className: 'dot', title: 'Ready for you' }));
+    else row.append(Object.assign(document.createElement('i'), { className: 'dot done', title: 'Done' }));
     row.append(body); return row;
   }));
-  $('workBox').hidden = !tasks.length;
+  $('workBox').hidden = !items.length;
 }
 
 let session = 'checking', probing = false, retryTimer = 0;
@@ -123,7 +453,7 @@ async function checkSession() {
     let c = await conf();
     if (!c) { c = await joinLocal().catch(() => null); if (!c) return; }
     try {
-      const req = p2p.fetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
+      const req = directFetch(c.server, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 5000 });
       const res = await Promise.race([req, new Promise(r => { timer = setTimeout(() => r(null), 7000); })]);
       session = res?.status === 200 && JSON.parse(res.body).ok === true ? 'connected' : 'offline';
     } catch { session = 'offline'; }
@@ -147,17 +477,26 @@ async function renderPair() {
   $('server').textContent = !hive ? 'Connect this browser to your Hive' : connected || session === 'checking' ? '' : `Can’t reach ${host}`;
   $('footer').hidden = !hive;
   $('host').textContent = connected ? host : '';
-  if (hive) $('dashboard').href = isP2p(hive.server) ? desktop : new URL('/', hive.server).href;
-  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting peer-to-peer…' : !hive ? 'Open Hive Desktop to connect automatically, or paste a pairing link from Hive → Devices.' : '');
+  if ($('disconnect')) $('disconnect').hidden = !hive;
+  if (hive) $('dashboard').href = new URL('/', hive.server).href + dashboardAuthHash(hive.token);
+  $('pairNote').textContent = connected ? '' : pairNote || (joining ? 'Connecting…' : !hive ? 'Run local Hive Server to connect automatically, or paste a pairing link from Hive → Settings.' : '');
 }
-chrome.storage.onChanged.addListener((ch) => { if (ch.hive) location.reload(); else if (ch.p2p || ch.joining || ch.pairNote) renderPair(); });
+chrome.storage.onChanged.addListener((ch) => {
+  if (ch.hive) { checkSession(); renderPair(); }
+  else if (ch.joining || ch.pairNote) renderPair();
+});
 renderPair();
+if ($('disconnect')) $('disconnect').onclick = async () => {
+  await chrome.storage.local.remove(['hive', 'joining', 'pairNote']);
+  session = 'offline';
+  renderPair();
+};
 
 $('ticketForm').onsubmit = async (e) => {
   e.preventDefault();
   const ticket = $('ticket').value.trim();
-  if (!ticket) { $('pairNote').textContent = 'Paste a hive:// pairing link from Hive → Devices.'; return; }
-  $('pairNote').textContent = 'Connecting peer-to-peer…';
+  if (!ticket) { $('pairNote').textContent = 'Paste an https:// pairing link from Hive → Settings.'; return; }
+  $('pairNote').textContent = 'Connecting…';
   await chrome.storage.local.set({ joining: ticket, pairNote: '' });
   chrome.runtime.sendMessage({ hiveJoin: true }).catch(() => {});
   await renderPair();

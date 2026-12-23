@@ -12,24 +12,16 @@ const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
 const hiveSrc = code('hive.js').replace(/^export /gm, '');
-function hive({ answers = {}, fetch } = {}) {
-  const seen = [], stored = {};
-  const answer = (key) => answers[key] || { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' };
-  const lib = vm.runInNewContext(`${hiveSrc}\n({ DESKTOP, LOCAL, api, parseTicket, isP2p, serverLabel, joinTicket, joinLocal, switchToDesktop, reconnectLocal })`, {
+function hive({ fetch } = {}) {
+  const stored = {};
+  const lib = vm.runInNewContext(`${hiveSrc}\n({ LOCAL, api, directFetch, parseTicket, serverLabel, joinTicket, joinLocal, reconnectLocal })`, {
     URL, URLSearchParams, Response, AbortSignal, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
       storage: { local: { get: async () => stored, set: async (o) => Object.assign(stored, o) } },
-      runtime: {
-        sendMessage: async ({ p2p, op, args }) => {
-          const [id, path, init] = args;
-          seen.push([p2p, op, id, path, init?.method, init?.headers?.authorization, init?.body]);
-          return answer(`iroh://${id}${path}`);
-        },
-      },
     },
   });
-  return { lib, seen, stored };
+  return { lib, stored };
 }
 
 test('background screenshots never select or capture another tab or fullscreen Space', async () => {
@@ -41,17 +33,18 @@ test('background screenshots never select or capture another tab or fullscreen S
 });
 
 test('new agent tabs open in the background and prefer non-fullscreen windows', async () => {
-  await handlers(
+  let updated = false;
+  const h = handlers(
     {
       create: async (o) => { assert.equal(o.active, false); assert.equal(o.windowId, 2); return { id: 12 }; },
       get: async () => ({ id: 12, status: 'complete', active: false }),
+      update: async (id, o) => { assert.equal(id, 12); assert.equal(o.active, false); updated = true; return { id: 12 }; },
     },
     { getAll: async () => [{ id: 1, state: 'fullscreen' }, { id: 2, state: 'normal' }] },
-  ).browser_open({ tab: 0, url: 'https://example.com' });
-  await handlers({
-    get: async () => ({ id: 12, status: 'complete', active: false }),
-    update: async (id, o) => { assert.equal(id, 12); assert.equal(o.active, false); return { id: 12 }; },
-  }).browser_open({ tab: 12, url: 'https://example.com/2' });
+  );
+  await h.browser_open({ tab: 0, url: 'https://example.com' });
+  await h.browser_open({ tab: 12, url: 'https://example.com/2' });
+  assert.equal(updated, true);
 });
 
 test('background browser_type, browser_type_password, and iframe runJs never steal OS focus', () => {
@@ -62,43 +55,48 @@ test('background browser_type, browser_type_password, and iframe runJs never ste
   assert.ok(src.includes('if (document.hasFocus()) el.scrollIntoView'), 'browser_click must skip scrollIntoView in background tabs');
 });
 
-test('P2P pairing ticket pairs over Iroh WASM and saves canonical iroh:// server', async () => {
-  const eid = 'a'.repeat(64);
-  const { lib, seen, stored } = hive({
-    answers: { [`iroh://${eid}/api/pair`]: { status: 200, headers: { 'content-type': 'application/json' }, body: '{"token":"p2p-token"}' } },
-  });
-  assert.deepEqual({ ...lib.parseTicket(`hive://${eid}#secret123456`) }, { id: eid, code: 'secret123456' });
-  assert.equal(lib.parseTicket('http://127.0.0.1:8790'), null);
-  const c = await lib.joinTicket(`hive://${eid}#secret123456`);
-  assert.equal(c.server, `iroh://${eid}`);
-  assert.equal(stored.hive.token, 'p2p-token');
-  assert.equal(seen.length, 1);
-  assert.equal(seen[0][2], eid);
-  assert.equal(seen[0][3], '/api/pair');
-  assert.equal(JSON.parse(seen[0][6]).code, 'secret123456');
+test('HTTPS Edge pairing link pairs directly over fetch and saves canonical server URL', async () => {
+  const calls = [];
+  const edge = 'https://hive-edge.example.workers.dev';
+  const fetch = async (url, init) => {
+    calls.push([url, init.method, init.headers?.authorization, init.body]);
+    const body = url.endsWith('/api/pair') ? '{"token":"edge-token"}' : '{"ok":true}';
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const { lib, stored } = hive({ fetch });
+  assert.deepEqual({ ...lib.parseTicket(`${edge}#secret123456`) }, { server: edge, code: 'secret123456' });
+  assert.deepEqual({ ...lib.parseTicket(`${edge}?code=abc123`) }, { server: edge, code: 'abc123' });
+  assert.equal(lib.parseTicket(`hive://${'a'.repeat(64)}#code`), null);
+  assert.equal(lib.serverLabel(edge), 'hive-edge.example.workers.dev');
+  const c = await lib.joinTicket(`${edge}#secret123456`);
+  assert.equal(c.server, edge);
+  assert.equal(stored.hive.token, 'edge-token');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], `${edge}/api/pair`);
+  assert.equal(JSON.parse(calls[0][3]).code, 'secret123456');
   await lib.api(c, '/api/node/hello', {});
-  assert.equal(seen.length, 2);
-  assert.equal(seen[1][5], 'Bearer p2p-token');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][2], 'Bearer edge-token');
 });
 
-test('local Hive Server is reached directly without P2P WASM', async () => {
+test('local Hive Server pairs directly on 127.0.0.1:8790', async () => {
   const direct = [];
   const fetch = async (url, init) => {
     direct.push([url, init.method, init.credentials]);
     const body = url.endsWith('/api/pair') ? '{"token":"local-token"}' : '{"ok":true}';
     return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
   };
-  const { lib, seen, stored } = hive({ fetch });
+  const { lib, stored } = hive({ fetch });
   const c = await lib.joinLocal();
   assert.equal(c.server, 'http://127.0.0.1:8790');
   assert.equal(stored.hive.token, 'local-token');
+  assert.equal(lib.serverLabel(lib.LOCAL), 'Local Hive');
   await lib.api(c, '/api/node/hello', {});
-  assert.equal(seen.length, 0);
   assert.equal(direct.length, 3);
 });
 
 test('410 moved_to switches the extension to join the new Hive Server', async () => {
-  const next = `iroh://${'b'.repeat(64)}`;
+  const next = 'https://hive-next.example.workers.dev';
   const fetch = async () => new Response(
     JSON.stringify({ error: 'This Hive Server has moved.', moved_to: next }),
     { status: 410, headers: { 'content-type': 'application/json' } }
@@ -108,106 +106,59 @@ test('410 moved_to switches the extension to join the new Hive Server', async ()
   assert.equal(stored.joining, next);
 });
 
-test('joinLocal auto-pairs via Hive Desktop :8791 proxy, joinTicket prefers :8791, P2P blocked error is friendly, and popup CSS prevents clipping', async () => {
-  const eid = 'c'.repeat(64), other = 'd'.repeat(64);
-  const { lib: l1, stored: s1 } = hive({ fetch: async (u) => { if (u.startsWith('http://127.0.0.1:8790')) throw new Error('ECONNREFUSED'); return new Response(u.endsWith('/api/pair') ? '{"token":"desk-tok"}' : `{"ok":true,"endpoint_id":"${eid}"}`, { status: 200 }); } });
-  const c1 = await l1.joinLocal();
-  assert.deepEqual([c1.server, s1.hive.token, l1.serverLabel(l1.DESKTOP), l1.serverLabel(l1.LOCAL)], [l1.DESKTOP, 'desk-tok', 'Hive Desktop', 'Local Hive']);
-  const { lib: l2, seen: p2pCalls } = hive({ answers: { [`iroh://${other}/api/pair`]: { status: 200, headers: { 'content-type': 'application/json' }, body: '{"token":"p2p-tok"}' } }, fetch: async (u) => new Response(u.endsWith('/api/pair') ? '{"token":"via-desk"}' : `{"ok":true,"endpoint_id":"${eid}"}`, { status: 200 }) });
-  const c2 = await l2.joinTicket(`hive://${eid}#paircode`);
-  assert.deepEqual([c2.server, c2.token, p2pCalls.length], [l2.DESKTOP, 'via-desk', 0]);
-  assert.equal((await l2.joinTicket(`hive://${other}#paircode`)).server, `iroh://${other}`);
-  assert.equal(p2pCalls.length, 1);
-  // reconnectLocal silently recovers when Desktop :8791 comes back or rotates token (no manual paste-link).
+test('reconnectLocal recovers local token rotation, rejects invalid links, and popup CSS prevents clipping', async () => {
   const { lib: lrec, stored: srec } = hive({
     fetch: async (u) => {
       if (u.endsWith('/health')) return new Response('{"ok":true}', { status: 200 });
       if (u.endsWith('/api/me')) return new Response('{"error":"unauthorized"}', { status: 401 });
-      if (u.endsWith('/api/pair')) return new Response('{"token":"fresh-desk-tok"}', { status: 200 });
+      if (u.endsWith('/api/pair')) return new Response('{"token":"fresh-local-tok"}', { status: 200 });
       return new Response('{}', { status: 404 });
     },
   });
-  const healed = await lrec.reconnectLocal({ server: lrec.DESKTOP, token: 'stale-tok', id: 'b-1', name: 'Safari' });
-  assert.deepEqual([healed?.server, healed?.token, srec.hive?.token], [lrec.DESKTOP, 'fresh-desk-tok', 'fresh-desk-tok']);
-  const { lib: l3 } = hive({ answers: { [`iroh://${eid}/api/pair`]: { error: 'No addressing information available' } } });
-  await assert.rejects(() => l3.joinTicket(`hive://${eid}#code123`), /relays may be blocked.*Keep Hive Desktop open/);
-  const { lib: l4, stored: s4 } = hive({ fetch: async (u) => new Response(u.endsWith('/health') ? `{"ok":true,"endpoint_id":"${eid}"}` : '{"ok":true}', { status: 200 }) });
-  assert.equal(await l4.switchToDesktop({ server: `iroh://${other}`, token: 't', id: 'b1', name: 'Safari' }), null);
-  assert.equal((await l4.switchToDesktop({ server: `iroh://${eid}`, token: 't', id: 'b1', name: 'Safari' })).server, l4.DESKTOP);
-  assert.equal(s4.hive.server, l4.DESKTOP);
+  const healed = await lrec.reconnectLocal({ server: lrec.LOCAL, token: 'stale-tok', id: 'b-1', name: 'Safari' });
+  assert.deepEqual([healed?.server, healed?.token, srec.hive?.token], [lrec.LOCAL, 'fresh-local-tok', 'fresh-local-tok']);
+  await assert.rejects(() => lrec.joinTicket('bad-link'), /Paste an https:\/\//);
   const html = code('popup.html'), pop = code('popup.js');
   assert.ok(/#pair\{[^}]*width:100%/.test(html) && /#ticketForm\{[^}]*display:flex[^}]*max-width:100%/.test(html) && /#join\{[^}]*flex:none[^}]*white-space:nowrap/.test(html));
-  assert.ok(pop.includes('Open Hive Desktop to connect automatically, or paste a pairing link from Hive → Devices.'));
+  assert.ok(pop.includes('Run local Hive Server to connect automatically, or paste a pairing link from Hive → Settings.'));
+  assert.ok(html.includes('id="workLabel"') && pop.includes('/api/state?view=popup') && pop.includes('Active agents'));
+  assert.ok(html.includes('Meta extensions on') && html.includes('id="metaMods"') && html.includes('Agent rules on') && pop.includes('String(r.code || \'\').trim()'), 'Popup must separate Meta extensions from Agent rules');
+  assert.ok(html.includes('--honey:#5b9bf8') && !html.includes('#f0b43a'), 'Popup must use obsidian blue tokens (no yellow accent)');
+  assert.ok(html.includes('class="footer-acts"') && html.includes('class="footer-meta"'), 'Popup footer must separate host status from action buttons to prevent truncation');
+  assert.ok(pop.includes('dashboardAuthHash') && pop.includes('openAuthedDashboard') && pop.includes('seenSessions'), 'Popup must pass #key token when opening dashboard and deduplicate active sessions');
 });
 
 test('browser_verify exposes schema, hooks console/network errors without mutating behavior, checks DOM, and captures screenshot', async () => {
   const listeners = {}, origCalls = [], dom = {
-    h1: [{ innerText: '  Owner   Dashboard  ' }],
-    '#save-btn': [{ textContent: 'Save changes' }],
-    '.present-badge': [{ innerText: 'Live' }],
-    'input[type=password]': [{ type: 'password', value: 'super-secret-pw' }],
-  };
-  const pageWin = {
-    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+    h1: [{ innerText: '  Owner   Dashboard  ' }], '#save-btn': [{ textContent: 'Save changes' }],
+    '.present-badge': [{ innerText: 'Live' }], 'input[type=password]': [{ type: 'password', value: 'super-secret-pw' }],
   };
   const pageConsole = { error: (...a) => { origCalls.push(a); return 'orig-ret'; } };
-  const okRes = { ok: true, status: 200, url: 'https://app.example/ok' };
-  const errRes = { ok: false, status: 500, statusText: 'Server Error', url: 'https://app.example/api/save' };
-  const pageFetch = async (url) => {
-    if (url.endsWith('/ok')) return okRes;
-    if (url.endsWith('/save')) return errRes;
-    throw new Error('ECONNREFUSED');
-  };
+  const okRes = { ok: true, status: 200, url: 'https://app.example/ok' }, errRes = { ok: false, status: 500, statusText: 'Server Error', url: 'https://app.example/api/save' };
   const pageCtx = {
-    window: pageWin,
-    document: {
-      title: 'Dashboard',
-      querySelectorAll: (sel) => {
-        if (sel === '[[invalid') throw new SyntaxError('invalid selector');
-        return dom[sel] || [];
-      },
-    },
-    location: { href: 'https://app.example/dash' },
-    console: pageConsole,
-    fetch: pageFetch,
-    setTimeout,
+    window: { addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); } },
+    document: { title: 'Dashboard', querySelectorAll: (sel) => { if (sel === '[[invalid') throw new SyntaxError('invalid selector'); return dom[sel] || []; } },
+    location: { href: 'https://app.example/dash' }, console: pageConsole, setTimeout,
+    fetch: async (url) => (url.endsWith('/ok') ? okRes : url.endsWith('/save') ? errRes : Promise.reject(new Error('ECONNREFUSED'))),
   };
   pageCtx.globalThis = pageCtx;
-
-  const shot = 'data:image/jpeg;base64,/9j/verifyshot';
-  let execCalls = 0;
+  const shot = 'data:image/jpeg;base64,/9j/verifyshot'; let execCalls = 0;
   const { TOOLS, RUN } = workerCtx({
     tabs: {
       query: async () => [{ id: 9, active: true, windowId: 3, title: 'Dashboard', url: 'https://app.example/dash' }],
       captureVisibleTab: async (wid, opts) => { assert.equal(wid, 3); assert.equal(opts.format, 'jpeg'); return shot; },
     },
     windows: { get: async () => ({ id: 3, state: 'normal', focused: true }) },
-    scripting: {
-      executeScript: async ({ target, world, func, args }) => {
-        assert.equal(target.tabId, 9);
-        assert.equal(world, 'MAIN');
-        execCalls += 1;
-        const fn = vm.runInNewContext(`(${func.toString()})`, pageCtx);
-        return [{ result: await fn(...args) }];
-      },
-    },
+    scripting: { executeScript: async ({ target, world, func, args }) => { assert.equal(target.tabId, 9); assert.equal(world, 'MAIN'); execCalls += 1; return [{ result: await vm.runInNewContext(`(${func.toString()})`, pageCtx)(...args) }]; } },
   });
-
   const schema = TOOLS.find((t) => t.name === 'browser_verify');
   assert.ok(schema, 'browser_verify must be registered in TOOLS');
   assert.deepEqual(plain(schema.inputSchema.required), []);
   assert.ok(schema.inputSchema.properties.tab && schema.inputSchema.properties.checks && schema.inputSchema.properties.wait_ms);
-
-  // First call attaches hooks cleanly (and waits wait_ms) without mutating page behavior.
   const first = await RUN.browser_verify({ wait_ms: 5, checks: [{ selector: 'h1', text: 'Owner Dashboard' }] });
-  assert.equal(first.url, 'https://app.example/dash');
-  assert.equal(first.title, 'Dashboard');
-  assert.equal(first.screenshot, shot);
+  assert.deepEqual([first.url, first.title, first.screenshot, JSON.parse(first.text).screenshot], ['https://app.example/dash', 'Dashboard', shot, 'attached']);
   assert.deepEqual(plain(first.images), [shot]);
-  assert.equal(JSON.parse(first.text).screenshot, 'attached');
   assert.deepEqual(plain(first.dom_checks), [{ selector: 'h1', ok: true, detail: 'matched (Owner Dashboard)' }]);
-
-  // Trigger page runtime errors, console.error, and failed fetches; confirm original behavior is untouched.
   assert.equal(pageConsole.error('Boom', { code: 500 }, undefined), 'orig-ret');
   assert.deepEqual(origCalls, [['Boom', { code: 500 }, undefined]]);
   listeners.error[0]({ message: 'Uncaught ReferenceError: x', filename: 'app.js', lineno: 42 });
@@ -216,69 +167,28 @@ test('browser_verify exposes schema, hooks console/network errors without mutati
   assert.equal(await pageCtx.fetch('https://app.example/ok'), okRes);
   assert.equal(await pageCtx.fetch('https://app.example/api/save', { method: 'POST' }), errRes);
   await assert.rejects(() => pageCtx.fetch('https://app.example/down'), /ECONNREFUSED/);
-
-  // Second call reuses existing hooks (idempotent) and reports all collected errors + DOM pass/fail matrix.
   const wrappedFetch = pageCtx.fetch;
-  const second = await RUN.browser_verify({
-    checks: [
-      { selector: 'h1', text: 'Owner Dashboard' },
-      { selector: 'h1', text: 'Missing' },
-      { selector: '#save-btn' },
-      { selector: '.missing' },
-      { selector: '.error-banner', exists: false },
-      { selector: '.present-badge', exists: false },
-      { selector: 'input[type=password]' },
-      { selector: '[[invalid' },
-    ],
-  });
-  assert.equal(execCalls, 2);
-  assert.equal(pageCtx.fetch, wrappedFetch, 'hook attachment must be idempotent');
-  assert.equal(second.console_errors.length, 3);
+  const second = await RUN.browser_verify({ checks: [{ selector: 'h1', text: 'Owner Dashboard' }, { selector: 'h1', text: 'Missing' }, { selector: '#save-btn' }, { selector: '.missing' }, { selector: '.error-banner', exists: false }, { selector: '.present-badge', exists: false }, { selector: 'input[type=password]' }, { selector: '[[invalid' }] });
+  assert.equal(execCalls, 2); assert.equal(pageCtx.fetch, wrappedFetch, 'hook attachment must be idempotent');
   assert.deepEqual(plain(second.console_errors).map((e) => e.type), ['console.error', 'error', 'unhandledrejection']);
   assert.ok(second.console_errors[0].message.includes('Boom {"code":500} undefined'));
   assert.equal(second.console_errors[1].source, 'app.js:42');
-  assert.equal(second.failed_requests.length, 3);
-  assert.equal(second.failed_requests[0].url, 'https://app.example/bad.js');
+  assert.equal(second.failed_requests.length, 3); assert.equal(second.failed_requests[0].url, 'https://app.example/bad.js');
   assert.deepEqual(plain(second.failed_requests[1]), { url: 'https://app.example/api/save', method: 'POST', status: 500, statusText: 'Server Error' });
   assert.equal(second.failed_requests[2].status, 0);
-
-  assert.deepEqual(
-    plain(second.dom_checks).map((c) => [c.selector, c.ok]),
-    [
-      ['h1', true],
-      ['h1', false],
-      ['#save-btn', true],
-      ['.missing', false],
-      ['.error-banner', true],
-      ['.present-badge', false],
-      ['input[type=password]', true],
-      ['[[invalid', false],
-    ],
-  );
+  assert.deepEqual(plain(second.dom_checks).map((c) => [c.selector, c.ok]), [['h1', true], ['h1', false], ['#save-btn', true], ['.missing', false], ['.error-banner', true], ['.present-badge', false], ['input[type=password]', true], ['[[invalid', false]]);
   assert.ok(!second.dom_checks[6].detail.includes('super-secret-pw'), 'must never leak password field value');
 });
 
 test('browser_verify inspects a specified background tab without switching focus or capturing a screenshot', async () => {
   let captured = false;
-  const pageCtx = {
-    window: { addEventListener: () => {} },
-    document: { title: 'BG Tab', querySelectorAll: () => [] },
-    location: { href: 'https://bg.example' },
-    setTimeout,
-  };
+  const pageCtx = { window: { addEventListener: () => {} }, document: { title: 'BG Tab', querySelectorAll: () => [] }, location: { href: 'https://bg.example' }, setTimeout };
   pageCtx.globalThis = pageCtx;
   const res = await workerCtx({
-    tabs: {
-      get: async (id) => ({ id, active: false, windowId: 1, title: 'BG Tab', url: 'https://bg.example' }),
-      captureVisibleTab: async () => { captured = true; return 'data:image/jpeg;base64,x'; },
-    },
-    scripting: {
-      executeScript: async ({ func, args }) => [{ result: await vm.runInNewContext(`(${func.toString()})`, pageCtx)(...args) }],
-    },
+    tabs: { get: async (id) => ({ id, active: false, windowId: 1, title: 'BG Tab', url: 'https://bg.example' }), captureVisibleTab: async () => { captured = true; return 'data:image/jpeg;base64,x'; } },
+    scripting: { executeScript: async ({ func, args }) => [{ result: await vm.runInNewContext(`(${func.toString()})`, pageCtx)(...args) }] },
   }).RUN.browser_verify({ tab: 42, checks: [{ selector: '.ok' }] });
-  assert.equal(captured, false);
-  assert.equal(res.screenshot, null);
-  assert.equal(res.images, undefined);
+  assert.deepEqual([captured, res.screenshot, res.images], [false, null, undefined]);
   assert.deepEqual(plain(res.dom_checks), [{ selector: '.ok', ok: false, detail: 'not found' }]);
 });
 
@@ -287,68 +197,30 @@ test('clipPage & saveIdeaClip generalize across feeds, video timestamps, selecti
   for (const forbidden of ['x.com', 'twitter.com', 'youtube.com', 'youtu.be', 'reddit.com', 'tiktok.com', 'instagram.com', 'tweetText', 'ytd-']) {
     assert.ok(!src.toLowerCase().includes(forbidden.toLowerCase()), `clipper must never hardcode platform identifier: ${forbidden}`);
   }
-  // Feed item (<article> + <time> permalink + author) with tracking params stripped
   const timeAnchor = { href: 'https://social.example/alice/status/99?utm_source=share&fbclid=1&id=7#frag' };
   const article = {
-    tagName: 'ARTICLE',
-    innerText: 'Agents need formal proofs, not markdown bloat.',
+    tagName: 'ARTICLE', innerText: 'Agents need formal proofs, not markdown bloat.',
     closest: (sel) => (sel.includes('article') ? article : null),
     querySelector: (sel) => sel === 'time' ? { closest: () => timeAnchor } : sel.includes('author') ? { textContent: '@alice' } : null,
     cloneNode: () => ({ innerText: 'Agents need formal proofs, not markdown bloat.', querySelectorAll: () => [] }),
   };
-  const posted = [];
-  const store = { hive: { server: 'http://127.0.0.1:8790', token: 'tok', id: 'b1', name: 'Chrome' } };
+  const posted = [], store = { hive: { server: 'http://127.0.0.1:8790', token: 'tok', id: 'b1', name: 'Chrome' } };
+  const storageApi = { local: { get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : { ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} } };
   const ctx = clipCtx({
-    tabs: { get: async (id) => ({ id, title: 'Feed', url: 'https://social.example/home' }) },
-    storage: { local: { get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : { ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} } },
-    scripting: {
-      executeScript: async ({ func, args }) => [{
-        result: vm.runInNewContext(`(${func.toString()})`, {
-          URL,
-          location: { href: 'https://social.example/home' },
-          window: { getSelection: () => ({ toString: () => '' }) },
-          document: { title: 'Feed', querySelector: (s) => (s.includes('article') ? article : null), querySelectorAll: (s) => (s === ':hover' ? [{ closest: () => article }] : []) },
-        })(...args),
-      }],
-    },
+    tabs: { get: async (id) => ({ id, title: 'Feed', url: 'https://social.example/home' }) }, storage: storageApi,
+    scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { href: 'https://social.example/home' }, window: { getSelection: () => ({ toString: () => '' }) }, document: { title: 'Feed', querySelector: (s) => (s.includes('article') ? article : null), querySelectorAll: (s) => (s === ':hover' ? [{ closest: () => article }] : []) } })(...args) }] },
   }, async (_c, p, body) => { posted.push({ p, body }); return { id: 101 }; });
   const saved = await ctx.saveIdeaClip(7, '');
-  assert.equal(saved.id, 101);
-  assert.equal(posted[0].p, '/api/objects');
-  assert.equal(posted[0].body.kind, 'note');
-  assert.equal(posted[0].body.data.clip_kind, 'post');
-  assert.equal(posted[0].body.data.author, '@alice');
-  assert.equal(posted[0].body.data.url, 'https://social.example/alice/status/99?id=7');
-
-  // Video timestamp extraction (<video currentTime=142>) + offline queue when API fails
+  assert.deepEqual([saved.id, posted[0].p, posted[0].body.kind, posted[0].body.data.clip_kind, posted[0].body.data.author, posted[0].body.data.url], [101, '/api/objects', 'note', 'post', '@alice', 'https://social.example/alice/status/99?id=7']);
   let failApi = true;
   const ctx2 = clipCtx({
-    tabs: { get: async (id) => ({ id, title: 'Talk', url: 'https://video.example/watch?v=abc&si=track' }) },
-    storage: { local: { get: async (k) => (typeof k === 'string' ? { [k]: store[k] } : { ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} } },
-    scripting: {
-      executeScript: async ({ func, args }) => [{
-        result: vm.runInNewContext(`(${func.toString()})`, {
-          URL,
-          location: { href: 'https://video.example/watch?v=abc&si=track' },
-          window: { getSelection: () => ({ toString: () => '' }) },
-          document: {
-            title: 'Systems Talk',
-            querySelector: (s) => s === 'video,audio' ? { currentTime: 142.8 } : s.includes('og:title') ? { getAttribute: () => 'Systems Talk' } : null,
-            querySelectorAll: () => [],
-          },
-        })(...args),
-      }],
-    },
+    tabs: { get: async (id) => ({ id, title: 'Talk', url: 'https://video.example/watch?v=abc&si=track' }) }, storage: storageApi,
+    scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { href: 'https://video.example/watch?v=abc&si=track' }, window: { getSelection: () => ({ toString: () => '' }) }, document: { title: 'Systems Talk', querySelector: (s) => s === 'video,audio' ? { currentTime: 142.8 } : s.includes('og:title') ? { getAttribute: () => 'Systems Talk' } : null, querySelectorAll: () => [] } })(...args) }] },
   }, async (_c, p, body) => { if (failApi) throw new Error('offline'); posted.push({ p, body }); return { id: 102 }; });
   const queued = await ctx2.saveIdeaClip(8, '');
-  assert.equal(queued.queued, true);
-  assert.equal(store.ideaClipQueue.length, 1);
-  assert.equal(store.ideaClipQueue[0].data.media_time, '2:22');
-  assert.equal(store.ideaClipQueue[0].data.url, 'https://video.example/watch?v=abc');
-  failApi = false;
-  await ctx2.flushIdeaQueue();
-  assert.equal(store.ideaClipQueue.length, 0);
-  assert.equal(posted.length, 2);
+  assert.deepEqual([queued.queued, store.ideaClipQueue.length, store.ideaClipQueue[0].data.media_time, store.ideaClipQueue[0].data.url], [true, 1, '2:22', 'https://video.example/watch?v=abc']);
+  failApi = false; await ctx2.flushIdeaQueue();
+  assert.deepEqual([store.ideaClipQueue.length, posted.length], [0, 2]);
 });
 
 test('browser_type_password matches www and apex subdomains safely, rejects spoofs/sub-subdomains, and supports optional enter', async () => {
@@ -356,36 +228,408 @@ test('browser_type_password matches www and apex subdomains safely, rejects spoo
     let submitted = false, events = [];
     class FakeInput {
       constructor() { this.type = 'password'; this._v = ''; this.form = { requestSubmit: () => { submitted = true; } }; }
-      get value() { return this._v; }
-      set value(v) { this._v = v; }
+      get value() { return this._v; } set value(v) { this._v = v; }
       dispatchEvent(ev) { events.push(ev.type); return true; }
     }
     const input = new FakeInput();
     const h = workerCtx({
-      scripting: {
-        executeScript: async ({ func, args }) => [{
-          result: vm.runInNewContext(`(${func.toString()})`, {
-            URL,
-            location: { protocol: 'https:', hostname },
-            document: { querySelector: () => input },
-            HTMLInputElement: FakeInput,
-            Event: class { constructor(type) { this.type = type; } },
-            InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } },
-            KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } },
-          })(...args),
-        }],
-      },
+      scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { protocol: 'https:', hostname }, document: { querySelector: () => input }, HTMLInputElement: FakeInput, Event: class { constructor(type) { this.type = type; } }, InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } }, KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } } })(...args) }] },
     }).RUN;
     const msg = await h.browser_type_password({ tab: 1, i: 3, site, password: 's3cr3t', enter });
     return { msg, value: input.value, submitted, events };
   };
   const ok1 = await runPw('accounts.google.com', 'google.com', true);
-  assert.equal(ok1.value, 's3cr3t');
-  assert.equal(ok1.submitted, true);
-  assert.ok(ok1.events.includes('input') && ok1.events.includes('change'));
+  assert.equal(ok1.value, 's3cr3t'); assert.equal(ok1.submitted, true); assert.ok(ok1.events.includes('input') && ok1.events.includes('change'));
   assert.equal((await runPw('www.github.com', 'github.com')).value, 's3cr3t');
-  await assert.rejects(() => runPw('evilgoogle.com', 'google.com'), /not on the requested login site/);
-  await assert.rejects(() => runPw('bank.co.uk', 'co.uk'), /not on the requested login site/);
-  await assert.rejects(() => runPw('evil.login.example.com', 'login.example.com'), /not on the requested login site/);
-  await assert.rejects(() => runPw('example.com', 'login.example.com'), /not on the requested login site/);
+  for (const [host, site] of [['evilgoogle.com', 'google.com'], ['bank.co.uk', 'co.uk'], ['evil.login.example.com', 'login.example.com'], ['example.com', 'login.example.com']]) {
+    await assert.rejects(() => runPw(host, site), /not on the requested login site/);
+  }
+});
+
+test('popup composer embeds Image 1 chips inline in #text and persists/restores drafts safely across close, failure, and in-flight typing', async () => {
+  const html = code('popup.html'), popSrc = code('popup.js');
+  assert.ok(html.includes('id="text" contenteditable="true"') && !html.includes('id="attachments"'), 'popup #text must be inline contenteditable without a separate attachment strip above it');
+  const helpersSrc = popSrc.replace(/^import .*$/gm, '').split('async function healthy(')[0];
+  const makeNode = (tag, nodeType = 1, text = '') => {
+    const attrs = {}, listeners = {};
+    return {
+      tagName: String(tag || '').toUpperCase(), nodeType, nodeValue: text, className: '', dataset: {}, childNodes: [], parentNode: null,
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'data-att-id') this.dataset.attId = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      append(...kids) { for (const k of kids) { k.parentNode = this; this.childNodes.push(k); } },
+      replaceChildren(...kids) { this.childNodes = []; this.append(...kids); },
+      remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter(x => x !== this); this.parentNode = null; },
+      addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+      dispatch(ev, arg = {}) { for (const fn of listeners[ev] || []) fn(arg); },
+      contains(x) { return x === this || this.childNodes.some(c => c.contains?.(x)); },
+      querySelectorAll(sel) {
+        const out = [], m = sel.match(/^\[data-att-id="([^"]+)"\]$/);
+        const match = (el) => el.nodeType === 1 && (sel === '[data-att-id]' ? el.getAttribute('data-att-id') != null : sel === '.attachment-img[data-att-id]' ? el.className.includes('attachment-img') && el.getAttribute('data-att-id') != null : sel === '.att-open' ? el.className.includes('att-open') : m ? el.getAttribute('data-att-id') === m[1] : false);
+        const walk = (el) => { for (const c of el.childNodes || []) { if (match(c)) out.push(c); walk(c); } }; walk(this); return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+  };
+  const stored = {}, storage = {
+    get: async (keys) => { const out = {}; for (const k of (Array.isArray(keys) ? keys : [keys])) if (k in stored) out[k] = stored[k]; return out; },
+    set: async (obj) => { Object.assign(stored, obj); },
+    remove: async (keys) => { for (const k of (Array.isArray(keys) ? keys : [keys])) delete stored[k]; },
+  }, winEv = {}, docEv = {};
+  const mount = () => {
+    const editor = makeNode('div'), root = makeNode('body'), picker = {}, previews = [];
+    const doc = { visibilityState: 'visible', createElement: (t) => makeNode(t, 1), createTextNode: (t) => makeNode('#text', 3, t), addEventListener: (ev, fn) => { (docEv[ev] ||= []).push(fn); } };
+    const ctx = vm.runInNewContext(`const MAX_ATTACHMENT = 25 * 1024 * 1024;\n${helpersSrc}\n({ readComposerText, inlineComposer })`, {
+      document: doc, window: { addEventListener: (ev, fn) => { (winEv[ev] ||= []).push(fn); } },
+      URL: { createObjectURL: (f) => `blob:${f.name}`, revokeObjectURL() {} }, File,
+      fetch: async (url) => ({ blob: async () => new Blob([Buffer.from(url.split(',')[1] || '', 'base64')], { type: 'image/png' }) }),
+      FileReader: class { async readAsDataURL(f) { this.result = 'data:image/png;base64,' + Buffer.from(await f.arrayBuffer()).toString('base64'); this.onload(); } },
+    });
+    return { comp: ctx.inlineComposer({ root, editor, picker, storage, upload: async (name) => ({ path: `/files/${name}` }), error: () => {}, onPreview: (src, name) => previews.push([src, name]) }), editor, picker, doc, previews };
+  };
+  const p1 = mount(); p1.picker.files = [new File(['png1'], 'shot1.png', { type: 'image/png' })]; p1.picker.onchange();
+  await new Promise(r => setTimeout(r, 20));
+  const chips1 = p1.editor.querySelectorAll('.attachment-img[data-att-id]');
+  assert.equal(chips1.length, 1); assert.equal(chips1[0].querySelector('.att-open').textContent, 'Image 1');
+  chips1[0].querySelector('.att-open').onclick({}); assert.deepEqual(p1.previews, [['blob:shot1.png', 'shot1.png']]);
+  p1.editor.append(makeNode('#text', 3, 'fix youtube sidebar')); p1.editor.dispatch('input');
+  for (const fn of winEv.pagehide || []) fn(); p1.doc.visibilityState = 'hidden'; for (const fn of docEv.visibilitychange || []) fn();
+  assert.deepEqual([stored.popupDraft, stored.popupDraftFiles?.length], [' fix youtube sidebar', 1]);
+  const p2 = mount(); await p2.comp.restoreDraft();
+  assert.deepEqual([p2.comp.readText().trim(), p2.editor.querySelectorAll('.attachment-img[data-att-id]').length], ['fix youtube sidebar', 1]);
+  const snapFail = p2.comp.snapshot(), draftFail = p2.comp.readText(); assert.equal(snapFail.length, 1);
+  p2.editor.append(makeNode('#text', 3, ' + also dark mode')); p2.editor.dispatch('input');
+  p2.comp.clearSent(snapFail, draftFail);
+  assert.equal(p2.comp.readText().trim(), 'fix youtube sidebar + also dark mode');
+  assert.equal(p2.editor.querySelectorAll('[data-att-id]').length, 0);
+  assert.equal(stored.popupDraftFiles, undefined); assert.ok(stored.popupDraft.includes('also dark mode'));
+  const draftOk = p2.comp.readText(); p2.comp.clearSent([], draftOk);
+  assert.deepEqual([p2.comp.readText(), stored.popupDraft], ['', undefined]);
+});
+
+function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, safariWindows = false, failWindowCreate = false } = {}) {
+  const src = code('worker.js');
+  const start = src.indexOf('const agentTabs = new Map();'), end = src.indexOf('\nasync function run(', start);
+  assert.ok(start >= 0 && end > start);
+  const tabs = new Map([
+    [101, { id: 101, windowId: 1, active: true, status: 'complete', title: 'YouTube Video', url: 'https://www.youtube.com/watch?v=abc' }],
+    [102, { id: 102, windowId: 1, active: false, status: 'complete', title: 'Owner Background Tab', url: 'https://docs.example.com' }],
+  ]);
+  const windowsMap = new Map([[1, { id: 1, state: 'normal', focused: true }]]);
+  const groups = new Map();
+  let nextId = 200, nextWinId = 50, nextGroupId = 70;
+  const updated = [], removed = [], moved = [], groupCalls = [], groupUpdates = [], ungroupCalls = [], winCreated = [], winRemoved = [];
+  const badges = [], badgeColors = [], scriptCalls = [], cssCalls = [], listeners = {};
+  const sessionStore = {}, localStore = { ...initialLocal };
+  const storage = { local: { get: async (k) => ({ [k]: localStore[k] }), set: async (o) => Object.assign(localStore, o) } };
+  if (hasSession) storage.session = { get: async (k) => ({ [k]: sessionStore[k] }), set: async (o) => Object.assign(sessionStore, o) };
+  const windowsApi = {
+    getAll: async () => [...windowsMap.values()],
+    get: async (id) => { const w = windowsMap.get(id); if (!w) throw new Error('missing window'); return w; },
+    remove: async (id) => { winRemoved.push(id); windowsMap.delete(id); },
+    onRemoved: { addListener: (fn) => { listeners.winRemoved = fn; } },
+  };
+  if (safariWindows) {
+    windowsApi.create = async ({ url, focused }) => {
+      winCreated.push({ url, focused });
+      if (failWindowCreate) throw new Error('windows.create blocked');
+      const wid = nextWinId++;
+      const tab = { id: nextId++, windowId: wid, active: true, status: 'complete', title: 'Agent Page', url };
+      tabs.set(tab.id, tab);
+      const w = { id: wid, state: 'normal', focused: !!focused, tabs: [tab] };
+      windowsMap.set(wid, w);
+      return w;
+    };
+  }
+  const tabsApi = {
+    onRemoved: { addListener: (fn) => { listeners.removed = fn; } },
+    onCreated: { addListener: (fn) => { listeners.created = fn; } },
+    onUpdated: { addListener: (fn) => { listeners.updated = fn; } },
+    query: async (q = {}) => [...tabs.values()].filter((t) => q.windowId == null || t.windowId === q.windowId),
+    get: async (id) => { const t = tabs.get(id); if (!t) throw new Error('missing'); return t; },
+    create: async ({ url, active, windowId = 1 }) => { const t = { id: nextId++, windowId, active: !!active, status: 'complete', title: 'Agent Page', url }; tabs.set(t.id, t); return t; },
+    update: async (id, patch) => { updated.push([id, patch]); return Object.assign(tabs.get(id), patch); },
+    move: async (id, opts) => { moved.push([id, opts]); const t = tabs.get(id); if (t && opts.windowId != null) t.windowId = opts.windowId; return t; },
+    remove: async (id) => { removed.push(id); tabs.delete(id); },
+  };
+  let tabGroupsApi;
+  if (nativeTabGroups) {
+    tabsApi.group = async ({ groupId, tabIds }) => {
+      groupCalls.push({ groupId, tabIds: [...tabIds] });
+      let gid = groupId;
+      if (gid != null) { if (!groups.has(gid)) throw new Error('missing group'); }
+      else {
+        gid = nextGroupId++;
+        const first = tabs.get(tabIds[0]);
+        groups.set(gid, { id: gid, windowId: first?.windowId ?? 1, title: '', color: 'grey', collapsed: false });
+      }
+      for (const tid of tabIds) { const t = tabs.get(tid); if (t) t.groupId = gid; }
+      return gid;
+    };
+    tabsApi.ungroup = async (tabIds) => {
+      const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+      ungroupCalls.push(ids);
+      for (const tid of ids) { const t = tabs.get(tid); if (t) t.groupId = -1; }
+    };
+    tabGroupsApi = {
+      query: async (q = {}) => [...groups.values()].filter((g) => (q.windowId == null || g.windowId === q.windowId) && (q.title == null || g.title === q.title)),
+      update: async (gid, patch) => { groupUpdates.push([gid, patch]); const g = groups.get(gid); if (!g) throw new Error('missing group'); return Object.assign(g, patch); },
+      onRemoved: { addListener: (fn) => { listeners.groupRemoved = fn; } },
+    };
+  }
+  const ctx = vm.runInNewContext(
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, getAgentWindowId: () => agentWindowId, badgeAgentPage, unbadgeAgentPage, markAgentTab, ensureHiveTabGroup, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
+    {
+      api,
+      chrome: {
+        action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
+        storage, windows: windowsApi, tabs: tabsApi, ...(tabGroupsApi ? { tabGroups: tabGroupsApi } : {}),
+        scripting: {
+          insertCSS: async (opts) => { cssCalls.push(opts); },
+          executeScript: async (opts) => { scriptCalls.push(opts); return [{ result: 'ok' }]; },
+        },
+      },
+      loaded: async (id) => tabs.get(id), verifyInPage: () => {}, inTab: async () => 'ok', runJs: async () => 'ok', captureVisible: async () => null,
+    },
+  );
+  return { ctx, tabs, windowsMap, groups, updated, removed, moved, groupCalls, groupUpdates, ungroupCalls, winCreated, winRemoved, badges, badgeColors, scriptCalls, cssCalls, listeners, sessionStore, localStore };
+}
+
+test('browser_open never hijacks owner active/unowned tabs, uses obsidian blue badges (zero yellow), and browser_close protects owner tabs', async () => {
+  const workerCode = code('worker.js');
+  assert.ok(!/#(?:d99a26|f0b43a)|rgba\(240,\s*180,\s*58|color:\s*['"]yellow['"]/i.test(workerCode), 'worker.js must use #5b9bf8 obsidian blue with zero yellow accents');
+  const { ctx, tabs, updated, removed, badges, badgeColors, scriptCalls, localStore } = makeAgentTabHarness();
+  const out1 = await ctx.RUN.browser_open({ url: 'https://www.youtube.com/playlist?list=WL', tab: 101, _owner_label: 'Index My Life' });
+  assert.match(out1, /^Tab 200:/); assert.equal(tabs.get(101).url, 'https://www.youtube.com/watch?v=abc');
+  assert.equal(updated.length, 0); assert.equal(ctx.agentTabs.get(200).label, 'Index My Life'); assert.equal(ctx.agentTabs.get(200).takenOver, false);
+  assert.ok(badges.includes('1') && badgeColors.every((c) => c === '#5b9bf8'));
+  assert.ok(scriptCalls.some((c) => c.target?.tabId === 200 && c.args?.[0] === 'Index My Life'));
+  assert.ok(localStore.hiveAgentTabs?.some(([id]) => id === 200), 'agentTabs must persist to local storage for Safari wakes');
+  const out2 = await ctx.RUN.browser_open({ url: 'https://example.org', tab: 102, _owner_label: 'Grant Scout' });
+  assert.match(out2, /^Tab 201:/); assert.equal(tabs.get(102).url, 'https://docs.example.com'); assert.ok(badges.includes('2'));
+  const tabList = await ctx.RUN.browser_tabs();
+  assert.match(tabList, /200 \[Hive agent: Index My Life\]:/); assert.match(tabList, /201 \[Hive agent: Grant Scout\]:/); assert.doesNotMatch(tabList, /101.*Hive agent/);
+  const out3 = await ctx.RUN.browser_open({ url: 'https://www.youtube.com/feed/subscriptions', tab: 200, _owner_label: 'Index My Life' });
+  assert.match(out3, /^Tab 200:/); assert.equal(updated.length, 1); assert.deepEqual([updated[0][0], updated[0][1].active], [200, false]);
+  await assert.rejects(() => ctx.RUN.browser_close({ tab: 101 }), /Refused to close owner tab/);
+  await assert.rejects(() => ctx.RUN.browser_close({ tab: 102 }), /Refused to close owner tab/);
+  assert.equal(await ctx.RUN.browser_close({ tab: 200 }), 'Closed.');
+  assert.deepEqual(removed, [200]); assert.equal(badges[badges.length - 1], '1');
+  assert.doesNotMatch(code('popup.html'), /Save to Ideas|Idea Space/);
+  assert.doesNotMatch(code('popup.js'), /Sent to Orchestrator|Hive → Devices|Saving to Ideas/);
+  assert.doesNotMatch(workerCode, /Save to Hive Ideas/); assert.doesNotMatch(code('manifest.json'), /Save to Hive Ideas/); assert.doesNotMatch(code('hive.js'), /Hive → Devices/);
+});
+
+test('SPA title/favicon MutationObserver resists overwrites when ungrouped (clean ● dot), omits title prefix when grouped, and Take over / Close act cleanly', async () => {
+  const { ctx } = makeAgentTabHarness();
+  const makePageDom = (title) => {
+    const makeEl = (tag) => {
+      const attrs = {};
+      return {
+        tagName: String(tag).toUpperCase(), id: '', className: '', textContent: '', childNodes: [], parentNode: null,
+        setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
+        getAttribute(k) { return attrs[k] ?? null; },
+        removeAttribute(k) { delete attrs[k]; },
+        append(...kids) { for (const k of kids) { k.parentNode = this; this.childNodes.push(k); } },
+        remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((x) => x !== this); this.parentNode = null; },
+        querySelector(sel) {
+          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          const find = (n) => { for (const c of n.childNodes || []) { if (cls && c.className === cls) return c; const r = find(c); if (r) return r; } return null; };
+          return find(this);
+        },
+      };
+    };
+    const head = makeEl('head'), root = makeEl('html'), origIcon = makeEl('link');
+    origIcon.setAttribute('rel', 'icon'); origIcon.setAttribute('href', 'https://mail.example/orig.ico'); head.append(origIcon); root.append(head);
+    const allNodes = (n, out = []) => { for (const c of n.childNodes || []) { out.push(c); allNodes(c, out); } return out; };
+    const doc = {
+      title, head, documentElement: root,
+      createElement: (t) => makeEl(t),
+      getElementById: (id) => allNodes(root).find((n) => n.id === id) || null,
+      querySelector: () => null,
+      querySelectorAll: (sel) => allNodes(root).filter((n) => {
+        if (sel.includes('data-hive-orig-rel')) return n.tagName === 'LINK' && n.getAttribute('data-hive-orig-rel') != null;
+        if (sel.includes('link[rel~="icon"]')) return n.tagName === 'LINK' && /\bicon\b|shortcut icon|mask-icon/.test(n.getAttribute('rel') || '');
+        return false;
+      }),
+    };
+    return { doc, head, origIcon, makeEl };
+  };
+  // 1. Ungrouped fallback in a mixed window: uses clean '● ' marker (no '[Hive] ' spam) + blue favicon + bar + pill.
+  const { doc, head, origIcon, makeEl } = makePageDom('Inbox (3)');
+  const sent = []; let obsCb = null, obsDisconnected = false, obsTarget = null;
+  class FakeObserver { constructor(cb) { obsCb = cb; } observe(t) { obsTarget = t; } disconnect() { obsDisconnected = true; } }
+  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Safari Sweep', 200, false)`, {
+    window: {}, document: doc, MutationObserver: FakeObserver,
+    chrome: { runtime: { sendMessage: async (m) => { sent.push(m); } } },
+  });
+  assert.equal(doc.title, '● Inbox (3)'); assert.ok(!doc.title.includes('[Hive]')); assert.equal(obsTarget, head);
+  assert.equal(origIcon.getAttribute('rel'), 'hive-orig-icon');
+  const hiveFav = doc.getElementById('__hive_agent_favicon');
+  assert.ok(hiveFav && hiveFav.getAttribute('href').includes('%235b9bf8'), 'must inject crisp blue SVG Hive favicon');
+  const topBar = doc.getElementById('__hive_agent_top_bar'), pill = doc.getElementById('__hive_agent_tab_badge');
+  assert.ok(topBar && topBar.getAttribute('style').includes('height:2px') && topBar.getAttribute('style').includes('#5b9bf8'));
+  assert.ok(pill && pill.getAttribute('style').includes('rgba(17,19,23,.94)') && !pill.getAttribute('style').includes('f0b43a'));
+  assert.equal(pill.querySelector('.__hive_lbl').textContent, 'Hive: Safari Sweep');
+  // Simulate SPA overwriting title and injecting a new favicon.
+  doc.title = 'Inbox (4) - Mail';
+  const spaIcon = makeEl('link'); spaIcon.setAttribute('rel', 'shortcut icon'); spaIcon.setAttribute('href', '/unread4.ico'); head.append(spaIcon);
+  obsCb();
+  assert.equal(doc.title, '● Inbox (4) - Mail'); assert.equal(spaIcon.getAttribute('rel'), 'hive-orig-icon');
+  assert.equal(doc.getElementById('__hive_agent_favicon').getAttribute('rel'), 'icon');
+  // Close button messages worker; Take over strips all indicators, restores original favicon & title, and opts out.
+  pill.querySelector('.__hive_close').onclick(); assert.deepEqual(plain(sent[0]), { hiveAgentTab: 'close', tabId: 200 });
+  pill.querySelector('.__hive_takeover').onclick(); assert.deepEqual(plain(sent[1]), { hiveAgentTab: 'takeover', tabId: 200 });
+  assert.equal(obsDisconnected, true); assert.equal(doc.title, 'Inbox (4) - Mail');
+  assert.equal(origIcon.getAttribute('rel'), 'icon'); assert.equal(doc.getElementById('__hive_agent_tab_badge'), null);
+  assert.equal(doc.getElementById('__hive_agent_top_bar'), null); assert.equal(doc.getElementById('__hive_agent_favicon'), null);
+  // 2. Cleanly grouped (Chrome Tab Group or Safari agent window): zero title/favicon mutation, keeps blue top bar + pill.
+  const gPage = makePageDom('Pull Requests');
+  let gObserved = false;
+  class NoObs { observe() { gObserved = true; } disconnect() {} }
+  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Code Review', 201, true)`, {
+    window: {}, document: gPage.doc, MutationObserver: NoObs,
+    chrome: { runtime: { sendMessage: async () => {} } },
+  });
+  assert.equal(gPage.doc.title, 'Pull Requests');
+  assert.equal(gPage.origIcon.getAttribute('rel'), 'icon');
+  assert.equal(gPage.doc.getElementById('__hive_agent_favicon'), null);
+  assert.equal(gObserved, false);
+  assert.ok(gPage.doc.getElementById('__hive_agent_top_bar') && gPage.doc.getElementById('__hive_agent_tab_badge'));
+});
+
+test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on tabs.onUpdated, opt out on Take over, and auto-close on completion & 3m idle TTL', async () => {
+  const h = makeAgentTabHarness({ hasSession: false }); // Safari mode without windows.create (iOS/fallback): local storage only!
+  // 1. Same task opening same origin reuses existing background tab instead of leaking duplicates.
+  await h.ctx.RUN.browser_open({ url: 'https://mail.google.com/mail/u/0/#inbox', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42 });
+  await h.ctx.RUN.browser_open({ url: 'https://mail.google.com/mail/u/0/#sent', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42 });
+  assert.equal(h.updated.length, 1); assert.equal(h.updated[0][0], 200); assert.equal(h.tabs.has(201), false);
+  // 2. Child tab spawned via target="_blank" / openerTabId inherits task tracking and gets badged.
+  h.tabs.set(205, { id: 205, windowId: 1, active: false, status: 'loading', title: 'Google Drive', url: 'https://drive.google.com/file/1', openerTabId: 200 });
+  await h.listeners.created(h.tabs.get(205)); assert.equal(h.ctx.agentTabs.get(205).taskId, 42);
+  // 3. tabs.onUpdated re-injects badge on SPA title overwrite and ignores already-marked titles (no loop).
+  const beforeScripts = h.scriptCalls.length;
+  await h.listeners.updated(200, { title: '● Inbox' }); assert.equal(h.scriptCalls.length, beforeScripts);
+  await h.listeners.updated(200, { title: 'Inbox (5)' }); assert.equal(h.scriptCalls.length, beforeScripts + 1);
+  // 4. Open a second tab for task 42 and Take it over + keep_open tab + label-only tab (current hive-server format).
+  await h.ctx.RUN.browser_open({ url: 'https://discord.com/channels/1', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42 });
+  await h.ctx.RUN.browser_open({ url: 'https://docs.example/keep', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42, keep_open: true });
+  await h.ctx.RUN.browser_open({ url: 'https://hub.example/tasks', tab: 0, _owner_label: 'Grant Scout Daily' });
+  const discordId = 201, keepId = 202, labelOnlyId = 203;
+  assert.equal(await h.ctx.takeoverAgentTab(discordId), true); assert.equal(h.ctx.agentTabs.get(discordId).takenOver, true);
+  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: discordId }), /Refused to close owner tab/);
+  const scriptsBeforeTakeoverUpdate = h.scriptCalls.length;
+  await h.listeners.updated(discordId, { status: 'complete', title: 'Discord' });
+  assert.equal(h.scriptCalls.length, scriptsBeforeTakeoverUpdate, 'taken-over tab must never be re-badged');
+  // 5. While tasks 42 and 77 are working, reapAgentTabs binds label-only tab -> taskId 77 and closes nothing.
+  const t0 = Date.now();
+  const c1 = await h.ctx.reapAgentTabs({}, { now: t0 + 15_000, force: true, fetchWorking: async () => [{ id: 42, title: 'Safari Web & Cloud Delta Sweep', status: 'working' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
+  assert.deepEqual(plain(c1), []); assert.equal(h.ctx.agentTabs.get(labelOnlyId).taskId, 77);
+  // 6. Task 42 finishes (done/needs/failed/dropped) -> closes tab 200 & child 205, keeps takenOver (201), keepOpen (202), and active task 77 (203).
+  const c2 = await h.ctx.reapAgentTabs({}, { now: t0 + 30_000, force: true, fetchWorking: async () => [{ id: 42, status: 'needs' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
+  assert.deepEqual(plain(c2).sort((a, b) => a - b), [200, 205]); assert.ok(h.tabs.has(discordId) && h.tabs.has(keepId) && h.tabs.has(labelOnlyId));
+  // 7. Safari restart simulation: fresh worker recovers tabs from local storage (no session storage), browser_read refreshes lastUsedAt, then >3m idle TTL reaps 203!
+  const h2 = makeAgentTabHarness({ initialLocal: { hiveAgentTabs: h.localStore.hiveAgentTabs }, hasSession: false });
+  for (const [id, url] of [[discordId, 'https://discord.com/channels/1'], [keepId, 'https://docs.example/keep'], [labelOnlyId, 'https://hub.example/tasks']]) h2.tabs.set(id, { id, windowId: 1, active: false, status: 'complete', title: 'T', url });
+  await h2.ctx.loadAgentTabs();
+  h2.ctx.agentTabs.get(labelOnlyId).lastUsedAt = t0 - 10_000;
+  await h2.ctx.RUN.browser_read({ tab: labelOnlyId });
+  assert.ok(h2.ctx.agentTabs.get(labelOnlyId).lastUsedAt >= t0, 'browser_read must refresh lastUsedAt');
+  assert.deepEqual(plain(await h2.ctx.reapAgentTabs(null, { now: h2.ctx.agentTabs.get(labelOnlyId).lastUsedAt + h2.ctx.IDLE_TAB_TTL_MS - 1000, force: true })), []);
+  assert.deepEqual(plain(await h2.ctx.reapAgentTabs(null, { now: h2.ctx.agentTabs.get(labelOnlyId).lastUsedAt + h2.ctx.IDLE_TAB_TTL_MS + 1000, force: true })), [labelOnlyId]);
+  assert.ok(h2.tabs.has(discordId) && h2.tabs.has(keepId), 'idle TTL must never close takenOver or keepOpen tabs');
+  // 8. User Close button removes tab cleanly even if active.
+  h2.tabs.get(keepId).active = true; assert.equal(await h2.ctx.closeAgentTabByUser(keepId), true); assert.equal(h2.tabs.has(keepId), false);
+});
+
+test('Chrome/Chromium native tabGroups groups multiple agent tabs and controlled background tabs into one blue Hive group without [Hive] title spam', async () => {
+  const manifest = JSON.parse(code('manifest.json'));
+  assert.ok(manifest.permissions.includes('tabGroups'), 'manifest.json must request tabGroups permission');
+  const h = makeAgentTabHarness({ nativeTabGroups: true });
+  // Open two agent tabs (concurrently!) -> must share ONE blue "Hive" tab group.
+  await Promise.all([
+    h.ctx.RUN.browser_open({ url: 'https://alpha.example', tab: 0, _owner_label: 'Research', _task_id: 11 }),
+    h.ctx.RUN.browser_open({ url: 'https://beta.example', tab: 0, _owner_label: 'Research', _task_id: 11 }),
+  ]);
+  assert.equal(h.groups.size, 1, 'concurrent agent opens in same window must share a single Hive group');
+  const [gid, group] = [...h.groups.entries()][0];
+  assert.deepEqual([group.title, group.color, group.collapsed], ['Hive', 'blue', false]);
+  assert.equal(h.tabs.get(200).groupId, gid); assert.equal(h.tabs.get(201).groupId, gid);
+  assert.ok(h.groupUpdates.some(([id, p]) => id === gid && p.title === 'Hive' && p.color === 'blue' && p.collapsed === false));
+  // Badge scripts received grouped=true (so no [Hive] title prefix spam!).
+  const badgeCalls = h.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
+  assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === true), 'natively grouped tabs must pass grouped=true to badgeAgentPage');
+  // Controlling an existing background tab (102) groups it into the same blue Hive group without making it closable; active owner tab (101) is untouched.
+  await h.ctx.RUN.browser_click({ tab: 102, i: 1 });
+  assert.equal(h.tabs.get(102).groupId, gid);
+  assert.equal(h.groups.size, 1);
+  await h.ctx.RUN.browser_js({ tab: 101, code: '1+1' });
+  assert.equal(h.tabs.get(101).groupId, undefined, 'active owner tab must not be pulled into Hive group');
+  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: 102 }), /Refused to close owner tab/);
+  // Taking over an agent tab ungroups it cleanly.
+  await h.ctx.takeoverAgentTab(201);
+  assert.deepEqual(plain(h.ungroupCalls), [[201]]);
+  assert.equal(h.tabs.get(201).groupId, -1);
+  // Auto-close via closeAllAgentTabs closes remaining agent tab 200, keeps taken-over 201, and clears group tracking.
+  const closed = await h.ctx.closeAllAgentTabs();
+  assert.deepEqual(plain(closed), [200]);
+  assert.equal(h.ctx.hiveGroupIds.size, 0);
+  assert.ok(h.tabs.has(201) && h.tabs.has(102) && h.tabs.has(101));
+});
+
+test('Safari (no tabGroups) isolates all agent tabs into one dedicated unfocused agent window and falls back to right-aligned tabs if windows.create fails', async () => {
+  const h = makeAgentTabHarness({ safariWindows: true, hasSession: false });
+  // Open multiple agent tabs concurrently -> exactly ONE unfocused dedicated agent window created, owner window 1 untouched!
+  await Promise.all([
+    h.ctx.RUN.browser_open({ url: 'https://first.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
+    h.ctx.RUN.browser_open({ url: 'https://second.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
+  ]);
+  await h.ctx.RUN.browser_open({ url: 'https://third.example', tab: 0, _owner_label: 'Scout', _task_id: 21 });
+  assert.equal(h.winCreated.length, 1, 'Safari must create exactly ONE dedicated agent window');
+  assert.equal(h.winCreated[0].focused, false, 'Safari agent window must open unfocused');
+  const agentWin = h.ctx.getAgentWindowId();
+  assert.ok(agentWin && agentWin !== 1);
+  assert.deepEqual([h.tabs.get(200).windowId, h.tabs.get(201).windowId, h.tabs.get(202).windowId], [agentWin, agentWin, agentWin]);
+  assert.deepEqual([...h.tabs.values()].filter((t) => t.windowId === 1).map((t) => t.id), [101, 102], 'owner personal window must have zero scattered agent tabs');
+  // Dedicated Safari agent window tabs pass grouped=true (no [Hive] title spam) and persist hiveAgentWindowId.
+  const badgeCalls = h.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
+  assert.ok(badgeCalls.length >= 3 && badgeCalls.every((c) => c.args[2] === true));
+  assert.equal(h.localStore.hiveAgentWindowId, agentWin);
+  // First tab in dedicated window has active:true inside agentWin, yet agent can still update/reuse and close it cleanly.
+  assert.equal(h.tabs.get(200).active, true);
+  await h.ctx.RUN.browser_open({ url: 'https://first.example/page2', tab: 200, _owner_label: 'Scout', _task_id: 21 });
+  assert.equal(h.tabs.get(200).url, 'https://first.example/page2');
+  assert.equal(await h.ctx.RUN.browser_close({ tab: 200 }), 'Closed.');
+  assert.equal(h.winRemoved.length, 0, 'agent window stays open while tabs 201 & 202 remain');
+  // Task completes -> reapAgentTabs closes 201 & 202 and closes the now-empty Safari agent window cleanly!
+  const reaped = await h.ctx.reapAgentTabs({}, { force: true, fetchWorking: async () => [] });
+  assert.deepEqual(plain(reaped).sort((a, b) => a - b), [201, 202]);
+  assert.deepEqual(plain(h.winRemoved), [agentWin]);
+  assert.equal(h.ctx.getAgentWindowId(), null);
+  assert.equal(h.localStore.hiveAgentWindowId, null);
+  // Fallback when windows.create fails: moves agent tabs contiguously to far-right (index: -1) with grouped=false.
+  const fb = makeAgentTabHarness({ safariWindows: true, failWindowCreate: true, hasSession: false });
+  await fb.ctx.RUN.browser_open({ url: 'https://fallback.example', tab: 0, _owner_label: 'Fallback', _task_id: 22 });
+  assert.equal(fb.tabs.get(200).windowId, 1);
+  assert.deepEqual(plain(fb.moved), [[200, { index: -1 }]]);
+  const fbBadge = fb.scriptCalls.find((c) => c.func?.name === 'badgeAgentPage');
+  assert.equal(fbBadge.args[2], false, 'mixed-window fallback must pass grouped=false for clean ● dot indicator');
+});
+
+test('auto-close cleanup closes task tabs via closeAllAgentTabs and detaches Safari agent window without closing taken-over user tabs', async () => {
+  const h = makeAgentTabHarness({ safariWindows: true, hasSession: false });
+  await h.ctx.RUN.browser_open({ url: 'https://keep.example', tab: 0, _owner_label: 'TaskA', _task_id: 31 });
+  await h.ctx.RUN.browser_open({ url: 'https://drop.example', tab: 0, _owner_label: 'TaskA', _task_id: 31 });
+  await h.ctx.RUN.browser_open({ url: 'https://other.example', tab: 0, _owner_label: 'TaskB', _task_id: 32 });
+  const agentWin = h.ctx.getAgentWindowId();
+  await h.ctx.takeoverAgentTab(200);
+  // Task-scoped cleanup closes only task 31's non-taken-over tab (201), keeping task 32 (202) and taken-over (200).
+  const cTask = await h.ctx.closeAllAgentTabs({ taskId: 31 });
+  assert.deepEqual(plain(cTask), [201]);
+  assert.equal(h.ctx.getAgentWindowId(), agentWin);
+  // Full cleanup closes remaining active agent tab (202), detaches agentWindowId, and NEVER closes the window holding user's taken-over tab 200!
+  const cAll = await h.ctx.closeAllAgentTabs();
+  assert.deepEqual(plain(cAll), [202]);
+  assert.equal(h.ctx.getAgentWindowId(), null);
+  assert.deepEqual(plain(h.winRemoved), [], 'must not close window while user taken-over tab remains');
+  assert.ok(h.tabs.has(200));
 });
