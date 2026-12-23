@@ -1,6 +1,35 @@
 import Foundation
-// MARK: - Models & Store
-
+// MARK: - Safe JSON Serialization & Models
+private func sanitizeJSONValue(_ v: Any) -> Any {
+    if v is NSNull || v is String { return v }
+    if let n = v as? NSNumber { return (CFGetTypeID(n) == CFBooleanGetTypeID() || n.doubleValue.isFinite) ? n : 0 }
+    if let d = v as? Double { return d.isFinite ? d : 0 }; if let f = v as? Float { return f.isFinite ? f : 0 }
+    if let a = v as? [Any] { return a.map(sanitizeJSONValue) }; if let d = v as? [String: Any] { return d.mapValues(sanitizeJSONValue) }
+    return "\(v)"
+}
+/// Validates and sanitizes values before JSON encoding so primitives, NSNull, and NaN never throw ObjC `NSInvalidArgumentException`.
+func safeJSONData(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
+    if JSONSerialization.isValidJSONObject(obj) { return try? JSONSerialization.data(withJSONObject: obj, options: options) } // @rule-exempt:hive.no-raw-swift-json-serialization reason="validated by isValidJSONObject inside safeJSONData"
+    let c = sanitizeJSONValue(obj)
+    let ok = options.contains(.fragmentsAllowed) ? (c is String || c is NSNumber || c is NSNull || JSONSerialization.isValidJSONObject(c)) : JSONSerialization.isValidJSONObject(c)
+    return ok ? (try? JSONSerialization.data(withJSONObject: c, options: options)) : nil // @rule-exempt:hive.no-raw-swift-json-serialization reason="sanitized and validated inside safeJSONData"
+}
+func safeJSONString(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> String? { safeJSONData(obj, options: options).flatMap { String(data: $0, encoding: .utf8) } }
+struct QuotaBucket: Identifiable, Equatable {
+    let id, label, window, resetTime: String; let remainingPct: Int
+    init(_ d: [String: Any]) {
+        id = d["id"] as? String ?? UUID().uuidString; label = d["label"] as? String ?? ""; window = d["window"] as? String ?? ""
+        remainingPct = max(0, min(100, (d["remaining_pct"] as? NSNumber)?.intValue ?? 0))
+        let fmt = DateFormatter(); fmt.dateFormat = "MMM d, h:mm a"
+        if let iso = d["reset_time"] as? String, !iso.isEmpty { resetTime = ISO8601DateFormatter().date(from: iso).map { "Resets \(fmt.string(from: $0))" } ?? iso }
+        else if let ep = (d["resets_at"] as? NSNumber)?.doubleValue, ep > 0 { resetTime = "Resets \(fmt.string(from: Date(timeIntervalSince1970: ep)))" }
+        else { resetTime = "" }
+    }
+}
+struct ProviderQuota: Equatable {
+    let source, plan: String; let buckets: [QuotaBucket]
+    init(_ d: [String: Any]) { source = d["source"] as? String ?? ""; plan = d["plan"] as? String ?? ""; buckets = (d["buckets"] as? [[String: Any]] ?? []).map(QuotaBucket.init) }
+}
 struct ProviderInfo: Identifiable {
     let id, label: String
     var installed = true, signedIn = false, isDefault = false
@@ -8,7 +37,25 @@ struct ProviderInfo: Identifiable {
     var detail = "", loginUrl = "", loginCode = "", loginError = ""
     var needsCode = false, pending = false
 }
-struct ChatEntry: Identifiable, Equatable { let id: Int; var who, text: String; var task = 0; var tag = ""; var detail = "" }
+struct ChatEntry: Identifiable, Equatable {
+    let id: Int
+    var who, text: String
+    var task = 0, tag = "", detail = ""
+    var stepKind = "", stepBadge = "", stepInput = "", stepOutput = ""
+    var stepAdded = 0, stepRemoved = 0
+    var originTask = 0, truncated = false
+    var at: Int64 = 0
+    var inputLabel: String? {
+        switch who {
+        case "session input": return "Agent instructions"
+        default: return nil
+        }
+    }
+    var fullInputPath: String? {
+        guard truncated, originTask > 0, inputLabel != nil else { return nil }
+        return "/api/tasks/\(originTask)/inputs/\(id)"
+    }
+}
 struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
 private func hiveTriggerLabel(_ raw: String) -> String {
     switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -21,24 +68,109 @@ private func hiveTriggerLabel(_ raw: String) -> String {
     }
 }
 struct ClarifyOption: Identifiable, Equatable { var id: Int { index }; let index: Int; let label, detail: String; let recommended: Bool }
+struct SessionTag: Equatable {
+    let name: String
+    let isFolder: Bool
+    let detail: String
+}
+
 struct TaskItem: Identifiable, Equatable {
-    let id: Int; let title: String; var status: String; let project: String; var need: String; var updated: Int64
+    let id: Int; var title: String; var status: String; var project: String; var need: String; var updated: Int64
     var sessionTitle = ""
     var why = "", quote = "", outcome = "", progress = "", lastLog = "", lastLogWho = "", mode = "", device = ""
-    var displayTitle: String { sessionTitle.isEmpty ? title : sessionTitle }
-    var hasView = false, viewRev: Int64 = 0, parentTaskId = 0
+    var sourceNode = "", origin = ""
+    var originLabel: String {
+        let o = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !o.isEmpty { return "From \(o)" }
+        let low = sourceNode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.hasPrefix("phone") || low.contains("iphone") || low.contains("android") || low.contains("mobile") || low == "ios" || low.hasPrefix("ios:") { return "From Mobile" }
+        if low.contains("browser") { return "From Browser" }
+        return ""
+    }
+    var originIcon: String {
+        switch originLabel {
+        case "From Mobile": return "iphone"
+        case "From Browser": return "globe"
+        default: return ""
+        }
+    }
+    var codexThreadID: UUID? {
+        guard agentRole == "external" || mode == "external", agentName.hasPrefix("codex:") else { return nil }
+        return UUID(uuidString: String(agentName.dropFirst("codex:".count)))
+    }
+
+    mutating func applyChatName(from names: [String: String]) {
+        localChatName = codexThreadID.flatMap { names[$0.uuidString.lowercased()] }
+    }
+
+    var topic: String? {
+        if title.hasPrefix("Life Coach Lookup:") { return "Life Coach" }
+        if title.hasPrefix("Index My Life (Incremental") { return "Index My Life" }
+        return nil
+    }
+    var localChatName: String? = nil
+    var hiveTitle: String { sessionTitle.isEmpty ? title : sessionTitle }
+    var displayTitle: String { localChatName ?? hiveTitle }
+    var hasView = false, workspaceDecision = false, question = "", viewRev: Int64 = 0, parentTaskId = 0, handoffFrom = ""
     var agentId = 0, agentRole = "", agentKind = "", agentName = "", provider = "", agentModel = "", agentEffort = ""
+    var isSubagentTask: Bool {
+        parentTaskId > 0 || !handoffFrom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || agentRole == "subagent" || mode == "subagent"
+    }
     var toolCalls = 0, toolErrors = 0, tokens = 0
     var checksPassed = 0, checksFailed = 0, diffStat = "", contextInjectTrigger = "", contextInjectNote = "", contextInjectRules: [Int] = [], contextInjectCount = 0
     var clarifyOptions: [ClarifyOption] = []
+    var clarifyTaskId = 0
     var needsIsError: Bool? = nil
     var isSystemService = false
     var reviewedAt: Int64 = 0
     var checkedAt: Int64 = 0
     var checkedLogId = 0
     var unreadUpdates = 0
+    var pinned = false
+    var outcomeComplete = false
+    var hasOutcomeHtml = false
+    var hasOutcomeDiff = false
+    var dependsOn: [Int] = []
+    var followsUpId = 0
+    var threadRootId = 0
+    var isExternalSession: Bool { agentRole == "external" || mode == "external" }
+    var canRetire: Bool { status != "dropped" }
     var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }
-    var effectiveNeedsIsError: Bool { needsIsError ?? (status == "queued" && !why.isEmpty) }
+    var effectiveNeedsIsError: Bool {
+        guard status != "waiting_on" else { return false }
+        return needsIsError ?? (status == "queued" && !why.isEmpty)
+    }
+    var statusLabel: String {
+        switch status {
+        case "waiting_on": return "Up next"
+        case "needs": return effectiveNeedsIsError ? "Needs attention" : (clarifyOptions.isEmpty ? "Waiting" : "Choose")
+        case "working": return "Working"
+        case "done": return "Done"
+        case "open": return "Pending"
+        case "queued": return "Queued"
+        case "idle": return "Idle"
+        case "dropped": return "Dropped"
+        default: return status.capitalized
+        }
+    }
+    var isProviderError: Bool {
+        guard effectiveNeedsIsError else { return false }
+        let combined = "\(why) \(need)".lowercased()
+        let gateMarkers = ["completion check", "missing workspace", "stale workspace", "anti-bloat", "unverified edit", "unrecovered failure", "protected path", "check_cmd failed", "not a model or quota issue"]
+        if gateMarkers.contains(where: { combined.contains($0) }) { return false }
+        return true
+    }
+    var decisionPrompt: String { [question, need, why, title].first { !$0.isEmpty } ?? "" }
+    var homeHeading: String { status == "needs" ? decisionPrompt : displayTitle }
+    var homeDetail: String {
+        if status == "needs" {
+            // A clipped first prompt isn't useful context for a concrete next action.
+            if topic != nil && displayTitle == title { return "" }
+            return displayTitle != homeHeading && (localChatName != nil || displayTitle.count < 48) ? displayTitle : ""
+        }
+        return [status == "working" ? progress : outcome, title, progress]
+            .first { !$0.isEmpty && $0 != homeHeading && !$0.hasPrefix(homeHeading) } ?? ""
+    }
     var needsSummary: String {
         let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard let first = parts.first else { return "" }
@@ -53,6 +185,7 @@ struct TaskItem: Identifiable, Equatable {
         return mode == "direct" ? "Direct" : "Orchestrator"
     }
     var harness: String { ["Orchestrator", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
+    var showsRepliesInWorkspace: Bool { id > 0 && agentRole != "external" && mode != "external" && harness == "Hive" }
     // The conversation it belongs to: tasks sharing an agent (or an outside harness session) are one session.
     var sessionKey: String? {
         if agentRole == "external" && !agentName.isEmpty { return "x:\(agentName)" }
@@ -70,24 +203,20 @@ struct TaskItem: Identifiable, Equatable {
         }
         return "\(count) tok"
     }
-    var proofStrip: (line: String, help: String) {
+    var proofStrip: (items: [String], help: String) {
         var parts: [String] = [], help: [String] = []
         if toolCalls > 0 {
             let err = toolErrors > 0 ? " (\(toolErrors) error\(toolErrors == 1 ? "" : "s"))" : ""
             let s = "\(toolCalls) tool\(toolCalls == 1 ? "" : "s")\(err)"
             parts.append(s); help.append(s)
         }
-        if checksPassed > 0 || checksFailed > 0 {
-            if checksPassed > 0 && checksFailed > 0 {
-                parts.append("\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed · \(checksFailed) failed")
-                help.append("Checks: \(checksPassed) passed, \(checksFailed) failed")
-            } else if checksPassed > 0 {
-                let s = "\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed"
-                parts.append(s); help.append("Checks: \(checksPassed) passed")
-            } else {
-                let s = "\(checksFailed) check\(checksFailed == 1 ? "" : "s") failed"
-                parts.append(s); help.append("Checks: \(checksFailed) failed")
-            }
+        if checksPassed > 0 {
+            let s = "\(checksPassed) check\(checksPassed == 1 ? "" : "s") passed"
+            parts.append(s); help.append("Checks passed: \(checksPassed)")
+        }
+        if checksFailed > 0 {
+            let s = "\(checksFailed) check\(checksFailed == 1 ? "" : "s") failed"
+            parts.append(s); help.append("Checks failed: \(checksFailed)")
         }
         let diff = diffStat.trimmingCharacters(in: .whitespacesAndNewlines)
         if !diff.isEmpty {
@@ -103,14 +232,11 @@ struct TaskItem: Identifiable, Equatable {
         let note = contextInjectNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let ciCount = max(contextInjectRules.count, contextInjectCount)
         if !contextInjectRules.isEmpty {
-            let preview = contextInjectRules.prefix(3).map { "R\($0)" }.joined(separator: ", ")
-            let more = contextInjectRules.count > 3 ? ", +\(contextInjectRules.count - 3)" : ""
-            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") (\(preview)\(more))")
-            let ids = contextInjectRules.map { "R\($0)" }.joined(separator: ", ")
-            help.append("Injected rules: \(ids)" + (trig.isEmpty ? "" : " (\(trig))"))
+            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") applied")
+            help.append("\(ciCount) active rule\(ciCount == 1 ? "" : "s") applied" + (trig.isEmpty ? "" : " (\(trig))"))
         } else if ciCount > 0 {
-            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") injected" + (trig.isEmpty ? "" : " (\(trig))"))
-            help.append("Injected rules: \(ciCount)" + (trig.isEmpty ? "" : " (\(trig))"))
+            parts.append("\(ciCount) rule\(ciCount == 1 ? "" : "s") applied")
+            help.append("\(ciCount) active rule\(ciCount == 1 ? "" : "s") applied" + (trig.isEmpty ? "" : " (\(trig))"))
         } else if !trig.isEmpty {
             parts.append("context injected (\(trig))")
             help.append("Trigger: \(trig)")
@@ -118,19 +244,144 @@ struct TaskItem: Identifiable, Equatable {
             parts.append(note)
         }
         if !note.isEmpty { help.append(note) }
-        return (parts.joined(separator: " · "), help.joined(separator: "\n"))
+        return (parts, help.joined(separator: "\n"))
     }
 }
+struct OutboundPreview: Equatable {
+    let recipients, subject, body, html: String
+    var hasHtml: Bool { !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var isEmpty: Bool { recipients.isEmpty && subject.isEmpty && body.isEmpty && html.isEmpty }
+}
+
 struct ApprovalItem: Identifiable, Equatable {
-    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon", "outbound_message", "one_way_door"]
+    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon", "outbound_message", "publish_action", "restart_hive", "one_way_door"]
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
-    let taskTitle: String, detail: String?; let canAlwaysAllow: Bool
-    init(id: String, taskId: Int, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, canAlwaysAllow: Bool? = nil) {
+    let taskTitle: String, detail: String?, previewHtml: String; let canAlwaysAllow: Bool
+    let directExec: Bool; let directExecSilent: Bool
+    init(id: String, taskId: Int, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, previewHtml: String = "", canAlwaysAllow: Bool? = nil, directExec: Bool = false, directExecSilent: Bool = false) {
         self.id = id; self.taskId = taskId; self.tool = tool; self.action = action; self.summary = summary
         self.targetApp = targetApp; self.targetUrl = targetUrl; self.status = status; self.taskTitle = taskTitle; self.detail = detail
+        self.previewHtml = previewHtml
         self.canAlwaysAllow = canAlwaysAllow ?? !Self.askFirstActions.contains(action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        self.directExec = directExec
+        self.directExecSilent = directExecSilent
     }
     var rescue: Bool { tool == "human_rescue" }
+    func primaryActionLabel(hasEdits: Bool) -> String {
+        if rescue { return "I finished this" }
+        let a = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isOutbound { return hasEdits ? "Send edited" : (directExec ? "Send now" : "Approve & send") }
+        if directExec && !hasEdits {
+            switch a {
+            case "restart_hive": return "Restart & Install Now"
+            case "rename_session": return "Rename now"
+            case "install_addon": return "Install now"
+            case "git_push": return "Push now"
+            default: return "Run now"
+            }
+        }
+        return hasEdits ? "Approve edited" : "Approve"
+    }
+    func primaryConsequence(hasEdits: Bool) -> String {
+        if rescue { return "Pressing tells the agent you completed this step and to continue." }
+        let a = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isOutbound {
+            if hasEdits { return "Sends your edited text to the agent to deliver verbatim." }
+            return directExec ? "Sends/publishes this exact content immediately." : "Lets the agent send/publish this exact content."
+        }
+        if directExec && !hasEdits {
+            switch a {
+            case "restart_hive": return "Runs the install script immediately and relaunches Hive (no extra agent turn)."
+            case "rename_session": return "Renames this session immediately (no extra agent turn)."
+            case "install_addon": return "Installs this add-on immediately."
+            case "git_push": return "Runs this git push immediately."
+            default:
+                return directExecSilent
+                    ? "Runs this exact script immediately (no extra agent turn)."
+                    : "Runs this exact script immediately, then reports the output to the agent."
+            }
+        }
+        return "Tells the agent to proceed with this action."
+    }
+    var isOutbound: Bool {
+        let a = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return a == "outbound_message" || a == "publish_action" || tool == "publish_approval" || !previewHtml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var outboundPreview: OutboundPreview? {
+        let raw = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitHtml = previewHtml.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty || !explicitHtml.isEmpty else { return nil }
+        if raw.hasPrefix("{"), let d = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           (obj["format"] as? String) == "outbound_preview" {
+            let html = explicitHtml.isEmpty ? (obj["html"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : explicitHtml
+            let p = OutboundPreview(
+                recipients: (obj["recipients"] as? String ?? obj["to"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                subject: (obj["subject"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                body: (obj["body"] as? String ?? obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                html: html
+            )
+            return p.isEmpty ? nil : p
+        }
+        guard isOutbound else { return nil }
+        var recipients = "", subject = "", bodyLines: [String] = []
+        var inBody = false
+        for line in raw.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            let low = t.lowercased()
+            if !inBody && (low.hasPrefix("to:") || low.hasPrefix("recipients:") || low.hasPrefix("audience:")) {
+                recipients = t.split(separator: ":", maxSplits: 1).dropFirst().joined().trimmingCharacters(in: .whitespaces)
+            } else if !inBody && low.hasPrefix("subject:") {
+                subject = t.split(separator: ":", maxSplits: 1).dropFirst().joined().trimmingCharacters(in: .whitespaces)
+            } else if !inBody && low.hasPrefix("body:") {
+                inBody = true
+                let rest = t.split(separator: ":", maxSplits: 1).dropFirst().joined().trimmingCharacters(in: .whitespaces)
+                if !rest.isEmpty { bodyLines.append(rest) }
+            } else {
+                bodyLines.append(line)
+            }
+        }
+        let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let looksHtml = explicitHtml.isEmpty && body.range(of: #"<(?:html|body|div|table|p|h[1-6]|section|article)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let html = !explicitHtml.isEmpty ? explicitHtml : (looksHtml ? body : "")
+        let p = OutboundPreview(recipients: recipients, subject: subject, body: looksHtml ? "" : body, html: html)
+        return p.isEmpty ? nil : p
+    }
+    var cleanSummary: String {
+        var text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["Run on Mac: ", "Run on Windows: ", "Run on VM: "] {
+            if text.hasPrefix(prefix) { text = String(text.dropFirst(prefix.count)); break }
+        }
+        return text.isEmpty ? "Approve action" : text
+    }
+    var contextLabel: String {
+        if let u = URL(string: targetUrl), let host = u.host, !host.isEmpty {
+            let clean = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            if !cleanSummary.localizedCaseInsensitiveContains(clean) { return clean }
+        }
+        let app = targetApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !app.isEmpty && !cleanSummary.localizedCaseInsensitiveContains(app) { return app }
+        return ""
+    }
+    var cleanDetail: String? {
+        if outboundPreview != nil { return nil }
+        let raw = [detail ?? "", targetUrl, targetApp]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let raw, raw.caseInsensitiveCompare(cleanSummary) != .orderedSame else { return nil }
+        return raw
+    }
+}
+struct ApprovalPolicyItem: Identifiable, Equatable {
+    let id: String; let tool, action, label, detail: String; let configurable, allowed: Bool; let allowId: Int
+    init(_ r: [String: Any]) {
+        let s = { (k: String) in r[k] as? String ?? "" }
+        tool = s("tool"); action = s("action"); label = s("label"); detail = s("detail")
+        id = "\(tool):\(action)"
+        configurable = (r["configurable"] as? Bool) ?? (((r["configurable"] as? NSNumber)?.intValue ?? 0) != 0)
+        allowed = (r["allowed"] as? Bool) ?? (((r["allowed"] as? NSNumber)?.intValue ?? 0) != 0)
+        allowId = (r["allow_id"] as? NSNumber)?.intValue ?? 0
+    }
 }
 struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
@@ -168,7 +419,7 @@ struct DataOrigin: Equatable {
         recordedAt = (r["recorded_at"] as? NSNumber)?.int64Value ?? 0
     }
     var label: String {
-        if !sessionTitle.isEmpty && !source.isEmpty && sessionTitle != source { return "\(sessionTitle) · \(source)" }
+        if !sessionTitle.isEmpty && !source.isEmpty && sessionTitle != source { return "\(sessionTitle) (\(source))" }
         return !sessionTitle.isEmpty ? sessionTitle : source
     }
     var isEmpty: Bool { taskId <= 0 && sessionTitle.isEmpty && source.isEmpty && context.isEmpty }
@@ -188,7 +439,7 @@ struct ObjectItem: Identifiable, Equatable {
         why = data["why"] as? String ?? ""; action = data["action"] as? String ?? ""
         actionLabel = str("action_label"); actionSummary = str("action_summary")
         origin = DataOrigin((r["origin"] as? [String: Any]) ?? (data["_origin"] as? [String: Any]))
-        dataJson = (try? JSONSerialization.data(withJSONObject: data)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        dataJson = safeJSONString(data) ?? "{}"
     }
     static func cleanSummary(kind: String, server: String, data: [String: Any]) -> String {
         if kind == "transcript" { return "" }
@@ -199,13 +450,7 @@ struct ObjectItem: Identifiable, Equatable {
             if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return "\(k.replacingOccurrences(of: "_", with: " ")): \(n)" }
             if let a = v as? [Any] { return "\(a.count) \(k.replacingOccurrences(of: "_", with: " "))" }
             return nil
-        }.prefix(3).joined(separator: " · ")
-    }
-    init(localNote id: Int, text: String, scope: String = "", status: String = "open", updated: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
-        self.id = id; kind = "note"; self.scope = scope; self.status = status
-        title = String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(240))
-        summary = ""; hasView = false; self.text = text; taskId = 0; requestId = 0; self.updated = updated
-        why = ""; action = ""; actionLabel = ""; actionSummary = ""; origin = .empty; dataJson = "{}"
+        }.prefix(3).joined(separator: ", ")
     }
     var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
@@ -320,13 +565,13 @@ struct AlwaysOnAgent: Identifiable, Equatable {
     let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openGaps, activeTaskId: Int
     init(_ r: [String: Any]) {
         id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "watching"
-        statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Live · Watching")
+        statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Watching")
         lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
         openGaps = (r["open_gaps"] as? NSNumber)?.intValue ?? 0; activeTaskId = (r["active_task_id"] as? NSNumber)?.intValue ?? 0
         if let s = r["summary"] as? String, !s.isEmpty { summary = s }
         else if let m = r["last_summary"] as? [String: Any] {
             let cm = (m["contacts_merged"] as? NSNumber)?.intValue ?? 0, ou = (m["orgs_unified"] as? NSNumber)?.intValue ?? 0, pr = (m["pruned"] as? NSNumber)?.intValue ?? 0
-            summary = [cm > 0 ? "\(cm) dupes merged" : "", ou > 0 ? "\(ou) orgs unified" : "", pr > 0 ? "\(pr) pruned" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+            summary = [cm > 0 ? "\(cm) dupes merged" : "", ou > 0 ? "\(ou) orgs unified" : "", pr > 0 ? "\(pr) pruned" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
         } else { summary = "" }
     }
 }
@@ -364,15 +609,17 @@ struct BoardSession: Identifiable {
     let focus: TaskItem
     var id: String { focus.groupKey }
     var title: String { focus.displayTitle }
+    var pinned: Bool { tasks.contains { $0.pinned } }
     init(_ group: [TaskItem]) {
         tasks = group
-        focus = group.first { $0.status == "needs" } ?? group.first { $0.status == "working" }
-            ?? group.first { IdeStore.pending.contains($0.status) } ?? group[0]
+        let primary = group.filter { $0.mode != "checklist" }
+        let pool = primary.isEmpty ? group : primary
+        focus = pool.first { $0.status == "needs" } ?? pool.first { $0.status == "working" }
+            ?? pool.first { IdeStore.pending.contains($0.status) } ?? pool[0]
     }
     static func grouped(_ tasks: [TaskItem]) -> [BoardSession] {
         let nonDrop = tasks.filter { $0.status != "dropped" }
-        let ids = Set(nonDrop.map(\.id))
-        let newest = nonDrop.filter { !($0.parentTaskId > 0 && ids.contains($0.parentTaskId) && $0.status != "needs") }
+        let newest = nonDrop.filter { !$0.isSubagentTask }
             .sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
         return Dictionary(grouping: newest, by: \.groupKey).values.map(BoardSession.init).sorted {
             ($0.tasks[0].updated, $0.tasks[0].id) > ($1.tasks[0].updated, $1.tasks[0].id)
@@ -407,20 +654,16 @@ struct LifePlanItem: Identifiable, Equatable {
         due = s("due"); list = s("list"); category = s("category"); rationale = s("rationale")
         status = s("status"); externalId = s("external_id")
     }
-    var timeLabel: String {
-        if kind == "calendar" {
-            let fmt = ISO8601DateFormatter()
-            if let st = fmt.date(from: start), let en = fmt.date(from: end) {
-                let d = DateFormatter(); d.dateFormat = "EEE h:mm a"
-                let t = DateFormatter(); t.dateFormat = "h:mm a"
-                return "\(d.string(from: st)) – \(t.string(from: en))"
-            }
-            return [start, end].filter { !$0.isEmpty }.joined(separator: " – ")
-        }
-        guard !due.isEmpty else { return list.isEmpty ? "Reminder" : list }
-        let fmt = ISO8601DateFormatter()
-        if let dd = fmt.date(from: due) { let d = DateFormatter(); d.dateFormat = "EEE MMM d, h:mm a"; return "Due \(d.string(from: dd))" }
-        return due
+
+}
+struct CoachTurnEntry: Identifiable, Equatable {
+    var id: String { "\(at)-\(user.prefix(24))" }
+    let at: Int64
+    let user, coach: String
+    init(_ r: [String: Any]) {
+        at = (r["at"] as? NSNumber)?.int64Value ?? 0
+        user = r["user"] as? String ?? ""
+        coach = r["coach"] as? String ?? ""
     }
 }
 struct LifePlannerState: Equatable {
@@ -429,6 +672,7 @@ struct LifePlannerState: Equatable {
     let lastRunAt, generatedAt, appliedAt: Int64
     let running: Bool
     let items: [LifePlanItem]
+    let thread: [CoachTurnEntry]
     init(_ r: [String: Any] = [:]) {
         mode = r["mode"] as? String ?? "propose"
         intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 12
@@ -442,9 +686,24 @@ struct LifePlannerState: Equatable {
         generatedAt = (p["generated_at"] as? NSNumber)?.int64Value ?? 0
         appliedAt = (p["applied_at"] as? NSNumber)?.int64Value ?? 0
         items = (p["items"] as? [[String: Any]] ?? []).map(LifePlanItem.init)
+        let c = r["coach"] as? [String: Any] ?? [:]
+        thread = (c["thread"] as? [[String: Any]] ?? []).map(CoachTurnEntry.init)
     }
     var pendingItems: [LifePlanItem] { items.filter { $0.status == "pending" } }
     var appliedItems: [LifePlanItem] { items.filter { $0.status == "applied" && !$0.externalId.isEmpty } }
+}
+struct CoachNextPrompt: Equatable {
+    let id: Int
+    let completedTitle, goalNote, nextId, nextTitle: String
+    init?(_ r: [String: Any]?) {
+        guard let r, let c = r["completed_title"] as? String, !c.isEmpty else { return nil }
+        id = (r["id"] as? NSNumber)?.intValue ?? 0
+        completedTitle = c
+        goalNote = r["goal_note"] as? String ?? ""
+        let nb = r["next_block"] as? [String: Any]
+        nextId = nb?["id"] as? String ?? ""
+        nextTitle = nb?["title"] as? String ?? ""
+    }
 }
 struct QuickTask: Identifiable { let id: Int; let title, status: String }
 extension IdeStore {
@@ -485,4 +744,275 @@ extension IdeStore {
             }
         }
     }
+}
+
+extension ChatEntry {
+    nonisolated private static func shortTail(_ path: String) -> String {
+        let segs = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
+        return segs.count >= 2 ? "\(segs[segs.count - 2])/\(segs[segs.count - 1])" : (segs.last ?? path)
+    }
+
+    nonisolated private static func countDiffLines(_ args: [String: Any]) -> (Int, Int) {
+        let countLines: (Any?) -> Int = { raw in
+            guard let s = raw as? String, !s.isEmpty else { return 0 }
+            return s.components(separatedBy: "\n").count
+        }
+        if let a = (args["added"] as? NSNumber)?.intValue, let r = (args["removed"] as? NSNumber)?.intValue, (a > 0 || r > 0) {
+            return (a, r)
+        }
+        if let edits = (args["Edits"] ?? args["edits"]) as? [[String: Any]] {
+            return edits.reduce((0, 0)) { acc, e in
+                let old = max(countLines(e["Target"]), countLines(e["old_string"]))
+                let neu = max(countLines(e["Replacement"]), countLines(e["new_string"]))
+                return (acc.0 + neu, acc.1 + old)
+            }
+        }
+        let old = max(countLines(args["Target"]), max(countLines(args["old_string"]), countLines(args["TargetContent"])))
+        let neu = max(countLines(args["Replacement"]), max(countLines(args["new_string"]), max(countLines(args["ReplacementContent"]), max(countLines(args["Content"]), countLines(args["content"])))))
+        return (neu, old)
+    }
+
+    nonisolated private static func cleanArgLines(_ args: [String: Any], omit: Set<String> = []) -> String {
+        args.keys.sorted().compactMap { k -> String? in
+            if omit.contains(k) || k.hasPrefix("_") { return nil }
+            guard let val = args[k], !(val is NSNull) else { return nil }
+            let rendered: String
+            if let s = val as? String { rendered = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            else if let n = val as? NSNumber { rendered = CFGetTypeID(n) == CFBooleanGetTypeID() ? (n.boolValue ? "true" : "false") : n.stringValue }
+            else if let j = safeJSONString(val, options: [.sortedKeys]) { rendered = j }
+            else { rendered = "\(val)" }
+            return (rendered.isEmpty || rendered == "{}" || rendered == "[]") ? nil : "\(k): \(rendered.prefix(4000))"
+        }.joined(separator: "\n")
+    }
+
+    nonisolated static func fromStepRow(id: Int, who: String, text: String) -> (entry: ChatEntry, key: String?)? {
+        let str = { (d: [String: Any], keys: [String]) -> String in
+            for k in keys { if let v = d[k] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return v.trimmingCharacters(in: .whitespacesAndNewlines) } }
+            return ""
+        }
+        if who == "files" {
+            if text.hasPrefix("{"), let v = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
+                if let changes = v["changes"] as? [[String: Any]], !changes.isEmpty {
+                    let labels = changes.prefix(4).compactMap { ch -> String? in
+                        guard let p = ch["path"] as? String, !p.isEmpty else { return nil }
+                        let verb = switch (ch["kind"] as? String ?? "").lowercased() {
+                        case "add", "create", "created": "Created"
+                        case "delete", "remove", "deleted": "Deleted"
+                        case "move", "rename", "renamed": "Moved"
+                        default: "Edited"
+                        }
+                        return "\(verb) \(shortTail(p))"
+                    }
+                    let paths = changes.compactMap { $0["path"] as? String }.filter { !$0.isEmpty }
+                    let more = changes.count > 4 ? " (+\(changes.count - 4) more)" : ""
+                    let add = changes.reduce(0) { $0 + (($1["added"] as? NSNumber)?.intValue ?? 0) }
+                    let rem = changes.reduce(0) { $0 + (($1["removed"] as? NSNumber)?.intValue ?? 0) }
+                    return (ChatEntry(id: id, who: "tool", text: labels.joined(separator: ", ") + more, detail: paths.joined(separator: "\n"), stepKind: "edit", stepInput: paths.joined(separator: "\n"), stepAdded: add, stepRemoved: rem), v["id"].map { "\($0)" })
+                }
+                let p = str(v, ["path", "file_path", "Path"])
+                if !p.isEmpty {
+                    let kind = str(v, ["kind"]).lowercased()
+                    let verb = (kind == "create" || kind == "add") ? "Created" : "Edited"
+                    let (add, rem) = countDiffLines(v)
+                    let fOut = String(str(v, ["output"]).prefix(12000))
+                    return (ChatEntry(id: id, who: "tool", text: "\(verb) \(shortTail(p))", detail: [p, fOut].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepInput: p, stepOutput: fOut, stepAdded: add, stepRemoved: rem), nil)
+                }
+            }
+            let first = String(text.split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if first.isEmpty { return nil }
+            let lbl = (first.hasPrefix("/") || first.hasPrefix("~")) ? "Edited \(shortTail(first))" : String(first.prefix(130))
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: first, stepKind: "edit", stepInput: first), nil)
+        }
+        if who == "subagent" {
+            let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+            let name = str(v, ["name"]).isEmpty ? "Subagent" : str(v, ["name"])
+            let st = str(v, ["status"])
+            let inp = str(v, ["prompt"])
+            let out = str(v, ["summary"])
+            let det = [inp, out].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            return (ChatEntry(id: id, who: "tool", text: "Subagent: \(name)", detail: det, stepKind: "subagent", stepBadge: st, stepInput: inp, stepOutput: out), v["id"].map { "\($0)" })
+        }
+        if who == "command" {
+            let lines = text.components(separatedBy: "\n")
+            let first = String((lines.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(130))
+            let out = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (ChatEntry(id: id, who: "tool", text: first, detail: String(out.prefix(12000)), stepKind: "cmd", stepOutput: String(out.prefix(12000))), nil)
+        }
+        let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+        if v.isEmpty {
+            let first = String(text.split(separator: "\n").first ?? "").prefix(130)
+            return (ChatEntry(id: id, who: "tool", text: String(first), stepKind: "tool"), nil)
+        }
+        let name = str(v, ["tool", "command", "type"])
+        let low = name.lowercased()
+        let args = (v["arguments"] as? [String: Any]) ?? [:]
+        let status = str(v, ["status"])
+        let badge = status == "failed" ? "failed" : status == "inProgress" ? "running" : ""
+        let outText = String(str(v, ["output"]).prefix(12000))
+        let key = v["id"].map { "\($0)" }
+        if ["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit", "write"].contains(low) {
+            let p = str(args, ["Path", "path", "file_path", "TargetFile"])
+            let (add, rem) = countDiffLines(args)
+            let verb = low.hasPrefix("write") ? "Wrote" : "Edited"
+            let lbl = p.isEmpty ? "\(verb) file" : "\(verb) \(shortTail(p))"
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [p, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepBadge: badge, stepInput: p, stepOutput: outText, stepAdded: add, stepRemoved: rem), key)
+        }
+        if ["read_file", "view_file", "read", "grep_search", "grep", "find_by_name", "glob", "list_dir", "search_web"].contains(low) {
+            let target = str(args, ["Path", "path", "target", "query", "Query", "Pattern", "pattern", "SearchPath"])
+            let sl = (args["StartLine"] ?? args["start_line"]) as? Int
+            let el = (args["EndLine"] ?? args["end_line"]) as? Int
+            let range = (sl != nil && el != nil) ? " (L\(sl!)–\(el!))" : ""
+            let lbl = low == "search_web" ? "Web search: \(target.prefix(70))" : (low.contains("grep") ? "Searched \(target.prefix(70))" : (target.isEmpty ? "Read file" : "Read \(shortTail(target))\(range)"))
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [target, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "read", stepBadge: badge, stepInput: target, stepOutput: outText), key)
+        }
+        if ["manage_worker", "handoff", "send_message", "delegate", "message_task", "sessions"].contains(low) {
+            let act = str(args, ["action"]).lowercased()
+            let tid = (args["task"] as? NSNumber)?.intValue ?? 0
+            let recip = str(args, ["Recipient", "recipient", "title"])
+            let sent = str(args, ["message", "Message", "text", "prompt", "request", "Prompt"])
+            let targetLbl = tid > 0 ? "worker #\(tid)" : (!recip.isEmpty ? String(recip.prefix(40)) : "agent")
+            let verb = act == "check_in" ? "Checked in on" : (low == "handoff" ? "Handed off to" : (act == "list" ? "Listed" : "Messaged"))
+            let lbl = act == "list" ? "Listed live sessions" : "\(verb) \(targetLbl)"
+            let inp = !sent.isEmpty ? sent : cleanArgLines(args)
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "agent", stepBadge: badge, stepInput: String(inp.prefix(700)), stepOutput: outText), key)
+        }
+        if ["spawn_subagent", "invoke_subagent"].contains(low) {
+            let title = str(args, ["title", "Role", "role", "TypeName"])
+            let prompt = str(args, ["prompt", "Prompt"])
+            return (ChatEntry(id: id, who: "tool", text: title.isEmpty ? "Launched subagent" : "Launched subagent: \(title.prefix(64))", detail: [prompt, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "subagent", stepBadge: badge, stepInput: String(prompt.prefix(700)), stepOutput: outText), key)
+        }
+        if ["add_tasks", "end_tasks", "schedule_task"].contains(low) {
+            let batch = args["tasks"] as? [[String: Any]] ?? []
+            let titles = batch.compactMap { $0["title"] as? String }.filter { !$0.isEmpty }
+            let single = str(args, ["title", "outcome"])
+            let lbl: String
+            if low == "add_tasks" {
+                lbl = !titles.isEmpty ? "Created \(titles.count) task\(titles.count == 1 ? "" : "s")" : (!single.isEmpty ? "Created task: \(single.prefix(64))" : "Created task")
+            } else if low == "end_tasks" {
+                let n = batch.count
+                lbl = n > 1 ? "Completed \(n) tasks" : (args["done"] as? Bool == false ? "Paused task for input" : "Completed task")
+            } else {
+                lbl = !single.isEmpty ? "Scheduled: \(single.prefix(64))" : "Scheduled task"
+            }
+            let inp = !titles.isEmpty ? titles.map { "• \($0)" }.joined(separator: "\n") : (!single.isEmpty ? single : cleanArgLines(args))
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "task", stepBadge: badge, stepInput: String(inp.prefix(700)), stepOutput: outText), key)
+        }
+        if ["run_command", "mac_shell", "vm_shell", "windows_shell", "bash"].contains(low) {
+            let cmd = str(args, ["command", "CommandLine", "toolSummary"])
+            let lbl = cmd.isEmpty ? name : "$ \(cmd.split(separator: "\n").first.map(String.init)?.prefix(110) ?? "")"
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: outText, stepKind: "cmd", stepBadge: badge, stepInput: String(cmd.prefix(4000)), stepOutput: outText), key)
+        }
+        if low.hasPrefix("browser_") {
+            let u = str(args, ["url", "text"])
+            let verb = name.replacingOccurrences(of: "browser_", with: "").replacingOccurrences(of: "_", with: " ").capitalized
+            let lbl = u.isEmpty ? "Browser: \(verb)" : "Browser \(verb): \(u.prefix(64))"
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [cleanArgLines(args), outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "browser", stepBadge: badge, stepInput: cleanArgLines(args), stepOutput: outText), key)
+        }
+        if ["rule", "add_rule", "memory", "objects", "ui", "report_progress"].contains(low) {
+            let act = str(args, ["action", "phase"])
+            let what = str(args, ["text", "title", "summary", "query", "key"])
+            let nice = low == "report_progress" ? "Progress" : (low == "ui" ? "Workspace" : name.replacingOccurrences(of: "_", with: " ").capitalized)
+            let lbl = [nice, act, String(what.prefix(64))].filter { !$0.isEmpty }.joined(separator: " ")
+            let inp = cleanArgLines(args, omit: ["html"])
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "tool", stepBadge: badge, stepInput: String(inp.prefix(500)), stepOutput: outText), key)
+        }
+        let inp = cleanArgLines(args)
+        let firstVal = args.keys.sorted().first.flatMap { args[$0] }.map { "\($0)".replacingOccurrences(of: "\n", with: " ").prefix(48) }
+        let lbl = firstVal.map { "\(name): \($0)" } ?? (name.isEmpty ? "Step" : name)
+        return (ChatEntry(id: id, who: "tool", text: String(lbl.prefix(120)), detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "tool", stepBadge: badge, stepInput: String(inp.prefix(500)), stepOutput: outText), key)
+    }
+}
+
+struct TaskRecalledItem: Identifiable, Equatable {
+    let kind: String
+    let itemId: Int
+    let title: String
+    let detail: String
+    let quote: String
+    let defaultAction: String
+    let changedTo: String
+    let createdAt: Int64
+    let source: String
+    var id: String { "\(kind):\(itemId):\(title)" }
+}
+
+struct TaskLogStep: Identifiable, Equatable {
+    let id: Int
+    let at: Int64
+    let who: String
+    let text: String
+}
+
+struct TaskThreadItem: Identifiable, Equatable {
+    let id: Int
+    let title: String
+    let status: String
+    let updated: Int64
+    let outcome: String
+}
+
+struct TaskOutcomeDetail: Equatable {
+    let id: Int
+    let title: String
+    let status: String
+    let quote: String
+    let outcome: String
+    let outcomeHtml: String
+    let outcomeDiff: String
+    let why: String
+    let need: String
+    let updated: Int64
+    let reviewedAt: Int64
+    var dependsOn: [Int] = []
+    var followsUpId: Int = 0
+    var threadRootId: Int = 0
+    var threadChain: [TaskThreadItem] = []
+    var followUps: [TaskThreadItem] = []
+    var controls: [TaskSettingControl] = []
+    var recalled: [TaskRecalledItem] = []
+    var steps: [TaskLogStep] = []
+}
+
+enum SettingsOverlay: String, Identifiable, Equatable {
+    case rules, brief, playbooks, diagnostics, autopilot
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .rules: return "Agent Rules"
+        case .brief: return "Context Summary"
+        case .playbooks: return "Site Playbooks"
+        case .diagnostics: return "Archived & Tool Telemetry"
+        case .autopilot: return "Autopilot & Device Management"
+        }
+    }
+}
+
+struct ReplyTargetChip: Identifiable, Equatable { let id: Int; let title: String }
+
+struct QueuedMessageItem: Identifiable, Equatable {
+    let id: Int
+    let at: Int64
+    let text: String
+    let followsUpTaskId: Int
+    init(_ r: [String: Any]) {
+        id = (r["id"] as? NSNumber)?.intValue ?? 0
+        at = (r["at"] as? NSNumber)?.int64Value ?? 0
+        text = r["text"] as? String ?? ""
+        followsUpTaskId = (r["follows_up_task_id"] as? NSNumber)?.intValue ?? 0
+    }
+}
+
+struct TtsStatusInfo: Equatable {
+    var vmInstalled = false
+    var localInstalled = false
+    var runOn = "auto"
+    var sizeMb = 310
+    var model = "kokoro-en-v0_19"
+    var anyReady: Bool { localInstalled || vmInstalled }
+}
+
+struct PendingTtsDownload: Equatable {
+    let text: String
+    let label: String
+    let sizeMb: Int
 }

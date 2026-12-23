@@ -2,11 +2,15 @@
 
 mod gates;
 pub mod planner;
+pub mod router;
 pub mod runner;
 mod scheduler;
 #[cfg(test)]
 mod tests;
-pub use tools::schema as tools_schema;
+#[cfg(test)]
+mod tests_extra;
+pub mod tool_schema;
+pub use tool_schema as tools_schema;
 mod tools;
 
 use crate::{args, db::{now, Db}};
@@ -23,6 +27,8 @@ use std::time::{Duration, Instant};
 pub(super) struct TurnEvidence {
     pub(super) last_failed: Option<String>,
     pub(super) edited: bool,
+    pub(super) ever_edited: bool,
+    pub(super) had_baseline_diff: bool,
     pub(super) gate_rejections: u8,
     pub(super) last_gate_tag: String,
     pub(super) verifier_done: bool,
@@ -30,6 +36,10 @@ pub(super) struct TurnEvidence {
     pub(super) workspace_updated: bool,
     pub(super) calls_since_view: u32,
     pub(super) base_head: Option<String>,
+    pub(super) protected_baseline: Option<HashMap<String, Option<String>>>,
+    pub(super) needs_add_task: Option<String>,
+    pub(super) seen_jit_rules: HashSet<i64>,
+    pub(super) pending_follows_up: i64,
 }
 
 #[derive(Clone)]
@@ -48,6 +58,7 @@ pub(crate) struct TokenCache {
 
 pub(crate) type RuleRefsPair = (HashMap<i64, Vec<Value>>, Vec<Value>);
 type RuleRefsKey = (String, String, u128, u64);
+type UiElementsCache = HashMap<String, (String, String, HashMap<i64, (String, String)>)>;
 
 pub struct Hive {
     pub db: Db,
@@ -72,9 +83,12 @@ pub struct Hive {
     pub moved_to: Mutex<Option<String>>,
     model_cache: Mutex<HashMap<String, ModelCatalog>>,
     pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
+    pub(super) ui_elements: Mutex<UiElementsCache>,
+    pub(super) agent_tabs: Mutex<HashMap<i64, Vec<(String, i64)>>>,
     pub(crate) token_cache: Mutex<TokenCache>,
     pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
+    pub(crate) sent_ids: Mutex<HashMap<String, (Instant, Value)>>,
 }
 
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
@@ -194,48 +208,17 @@ pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> 
 }
 
 pub(crate) fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
-    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) {
-        return None;
-    }
-    let exact = format!("{base}-{effort}");
-    if raw_models.iter().any(|m| m == &exact) {
-        return Some(exact);
-    }
-    if matches!(effort, "xhigh" | "ultra" | "max") {
-        let xh = format!("{base}-xhigh");
-        if raw_models.iter().any(|m| m == &xh) {
-            return Some(xh);
-        }
-        let high = format!("{base}-high");
-        if raw_models.iter().any(|m| m == &high) {
-            return Some(high);
-        }
-    }
-    if raw_models.iter().any(|m| m == base) {
-        return Some(base.to_string());
-    }
-    let med = format!("{base}-medium");
-    if raw_models.iter().any(|m| m == &med) {
-        return Some(med);
-    }
-    raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned()
+    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) { return None; }
+    let mut cands = vec![format!("{base}-{effort}")];
+    if matches!(effort, "xhigh" | "ultra" | "max") { cands.push(format!("{base}-xhigh")); cands.push(format!("{base}-high")); }
+    cands.push(base.to_string());
+    cands.push(format!("{base}-medium"));
+    cands.into_iter().find(|c| raw_models.iter().any(|m| m == c)).or_else(|| raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned())
 }
 
 pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> String {
-    let eff = match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => fallback,
-        "fast" => "low",
-        "deep" => "high",
-        "none" => "none",
-        "minimal" => "minimal",
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" => "xhigh",
-        "max" => "max",
-        "ultra" => "ultra",
-        _ => fallback,
-    };
+    let low = raw.trim().to_ascii_lowercase();
+    let eff = match low.as_str() { "" | "default" => fallback, "fast" => "low", "deep" => "high", x @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra") => x, _ => fallback };
     match eng {
         Engine::Codex { .. } => match eff { "none" | "minimal" => "low", _ => eff }.into(),
         Engine::Claude { .. } => match eff { "ultra" => "max", "none" | "minimal" => "low", _ => eff }.into(),
@@ -265,7 +248,7 @@ pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
 pub(crate) const AGY_PLANNER: (&str, &str) = ("gemini-4-neon-medium", "medium");
 pub(super) const CLAUDE_AGENT: &str = "claude-agent";
 pub(super) const AGY_AGENT: &str = "agy";
-pub(super) const STALL_MS: i64 = 240_000;
+pub(super) const STALL_MS: i64 = 25 * 60_000;
 pub(super) const MAX_STALL_CHECKS: u8 = 2;
 pub(crate) const PHONE_ID: &str = "phone-iphone";
 pub(super) const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
@@ -300,10 +283,10 @@ pub(super) fn names(tools: &[Value]) -> String {
 pub(super) fn end_schema() -> Value {
     let st = |d: &str| json!({ "type": "string", "description": d });
     json!({
-        "type": "object", "additionalProperties": false, "required": ["done", "outcome", "why", "need"],
+        "type": "object", "additionalProperties": false, "required": ["done", "reply", "outcome", "why", "need"],
         "properties": {
             "done": { "type": "boolean", "description": "True ONLY after every requested observable deliverable has already happened, been delivered/rendered, and been verified." },
-            "reply": st("Direct plain-English answer or explanation shown to the owner in chat (ALWAYS put your full spoken answer to owner questions here)."),
+            "reply": st("Full answer shown in Workspace. Put all suggestions, explanations and feedback here. Keep the outcome and progress updates to short status summaries."),
             "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Concise reason you stopped."), "need": st("Concise 1-sentence question/action needed from owner.")
         }
     })
@@ -336,7 +319,7 @@ impl Hive {
         version: String,
         local: String,
     ) -> Arc<Hive> {
-        Arc::new(Hive {
+        let hive = Arc::new(Hive {
             db,
             state,
             repo,
@@ -359,10 +342,34 @@ impl Hive {
             moved_to: Mutex::new(None),
             model_cache: Mutex::new(HashMap::new()),
             call_loops: Mutex::new(HashMap::new()),
+            ui_elements: Mutex::new(HashMap::new()),
+            agent_tabs: Mutex::new(HashMap::new()),
             token_cache: Mutex::new(TokenCache { rev: u64::MAX, ..Default::default() }),
             hive_rules_cache: Mutex::new(HashMap::new()),
             rule_refs_cache: Mutex::new(HashMap::new()),
-        })
+            sent_ids: Mutex::new(HashMap::new()),
+        });
+        crate::db::builtin_apps::seed_builtin_apps(&hive);
+        hive
+    }
+
+    pub fn dedup_sent_get(&self, key: &str) -> Option<Value> {
+        let k = key.trim();
+        if k.is_empty() { return None; }
+        let mut g = self.sent_ids.lock().unwrap();
+        let ttl = Duration::from_secs(600);
+        g.retain(|_, (at, _)| at.elapsed() < ttl);
+        g.get(k).map(|(_, v)| v.clone())
+    }
+
+    pub fn dedup_sent_put(&self, key: &str, val: Value) {
+        let k = key.trim();
+        if k.is_empty() || k.len() > 160 { return; }
+        let mut g = self.sent_ids.lock().unwrap();
+        let ttl = Duration::from_secs(600);
+        g.retain(|_, (at, _)| at.elapsed() < ttl);
+        if g.len() >= 512 { g.clear(); }
+        g.insert(k.to_string(), (Instant::now(), val));
     }
 
     pub fn state_ver(&self) -> u64 {
@@ -610,7 +617,7 @@ impl Hive {
 
     pub fn log(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
         let t_now = now();
-        let body = if matches!(who, "tool-item" | "orchestrator input" | "session input" | "model input") {
+        let body = if matches!(who, "owner" | "agent" | "tool-item" | "orchestrator input" | "session input" | "model input") {
             text.to_string()
         } else {
             short(text, 20000)
@@ -625,39 +632,39 @@ impl Hive {
         self.bump();
     }
 
+    pub(crate) fn norm_hash(text: &str) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_lowercase()) { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+        format!("{h:016x}")
+    }
+
+    pub fn bg_budget_ok(&self, kind: &str, max_runs_24h: i64) -> bool {
+        if max_runs_24h <= 0 { return false; }
+        let since = now().saturating_sub(86_400_000);
+        let n = match kind {
+            "monitor" => self.db.get("select count(*) as n from requests where node like 'monitor:#%' and at>=?", args!(since)),
+            "continuous" => self.db.get("select count(*) as n from requests where node='continuous' and at>=?", args!(since)),
+            other => self.db.get("select count(*) as n from log where who=? and at>=?", args!(other, since)),
+        }.and_then(|r| r["n"].as_i64()).unwrap_or(0);
+        n < max_runs_24h
+    }
+
     pub(crate) fn maybe_schedule_monitor(&self, task: i64, reason: &str, prompt: &str) -> bool {
-        if task <= 0 {
-            return false;
-        }
+        if task <= 0 || !self.bg_budget_ok("monitor", 24) { return false; }
         let node = format!("monitor:#{task}");
-        if self
-            .db
-            .get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone()))
-            .is_some()
-        {
-            return false;
-        }
-        let t_now = now();
+        if self.db.get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone())).is_some() { return false; }
+        let (t_now, rhash) = (now(), Self::norm_hash(prompt));
         if reason == "stall" {
-            let last_act = self
-                .db
-                .get("select coalesce(updated,at,0) as u from tasks where id=?", args!(task))
-                .and_then(|r| r["u"].as_i64())
-                .unwrap_or(0);
             let mut m = self.monitors.lock().unwrap();
             let e = m.entry(task).or_insert((0, 0));
-            if last_act > e.0 {
-                e.1 = 0;
-            }
-            if e.1 >= MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < STALL_MS) {
-                return false;
-            }
+            if e.1 >= MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < STALL_MS) { return false; }
             *e = (t_now, e.1 + 1);
+        } else if reason == "needs" {
+            let ext = self.db.get("select t.mode, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task))
+                .is_some_and(|r| s(&r["mode"]) == "external" || s(&r["role"]) == "external" || s(&r["kind"]) == "claude");
+            if ext || self.db.get("select 1 from requests where node=?1 and json_extract(context,'$.reason')='needs' and (at>=?2 or (json_extract(context,'$.reason_hash')=?3 and at>=?4)) limit 1", args!(node.clone(), t_now - 3_600_000, rhash.clone(), t_now - 86_400_000)).is_some() { return false; }
         }
-        let rid = self.db.run(
-            "insert into requests(at,node,agent,text,context) values(?,?,'',?,?)",
-            args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason}).to_string()),
-        );
+        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason,"reason_hash":rhash}).to_string()));
         self.log(0, task, rid, "monitor", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
         true
     }
@@ -683,6 +690,11 @@ impl Hive {
 
     fn project_cwd(&self, proj: &str, task_id: &str) -> PathBuf {
         if !proj.is_empty() {
+            if proj.eq_ignore_ascii_case("hive") {
+                if let Some(r) = &self.repo {
+                    if r.is_dir() { return r.clone(); }
+                }
+            }
             if let Ok(dir) = self.project_dir(proj) {
                 if dir.is_dir() {
                     return dir;
@@ -692,6 +704,12 @@ impl Hive {
                 let pb = PathBuf::from(&p);
                 if pb.is_dir() {
                     return pb;
+                }
+                // Cross-device fallback: Mac path `/Users/.../<repo>` -> VM checkout `/opt/<repo>` or `/home/ubuntu/<repo>`.
+                if let Some(base) = p.rsplit('/').next().filter(|b| !b.is_empty()) {
+                    for cand in [PathBuf::from("/opt").join(base), PathBuf::from("/home/ubuntu").join(base)] {
+                        if cand.is_dir() { return cand; }
+                    }
                 }
             }
         }
@@ -765,6 +783,9 @@ impl Hive {
 
     pub fn release_all(self: &Arc<Self>, agent: i64) {
         crate::ops::expire_takeover_approvals(self, agent);
+        for row in self.db.all("select id from tasks where agent_id=?", args!(agent)) {
+            if let Some(tid) = row["id"].as_i64() { self.close_agent_tabs(tid); }
+        }
         let (t0, mut macs) = (now(), vec![]);
         self.locks.lock().unwrap().retain(|lock, v| {
             if v.0 != agent {
@@ -807,5 +828,47 @@ impl Hive {
         std::fs::write(&path, data).ok();
         self.bump();
         path
+    }
+
+    pub(crate) fn infer_external_provider(agent: &str) -> String {
+        match agent.trim().to_ascii_lowercase().split_once(':').map(|(p, _)| p).unwrap_or("") {
+            "antigravity" | "agy" => "antigravity".into(),
+            "codex" => "codex".into(),
+            "claude" | "claude-code" => "claude".into(),
+            "cursor" => "cursor".into(),
+            "gemini" | "gemini-cli" => "gemini".into(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn sync_external_agent_meta(&self, aid: i64, provider: &str, model: &str, effort: &str) -> bool {
+        let (prov, mdl, eff) = (short(provider.trim(), 48), short(model.trim(), 96), short(effort.trim(), 32));
+        if aid <= 0 || (prov.is_empty() && mdl.is_empty() && eff.is_empty()) { return false; }
+        let Some(a) = self.db.get("select coalesce(model,'') as model, coalesce(effort,'') as effort from agents where id=?", args!(aid)) else { return false; };
+        let (cur_m, cur_e) = (s(&a["model"]), s(&a["effort"]));
+        let (next_m, next_e) = (if mdl.is_empty() { cur_m.clone() } else { mdl.clone() }, if eff.is_empty() { cur_e.clone() } else { eff.clone() });
+        let mut changed = false;
+        if next_m != cur_m || next_e != cur_e {
+            self.db.run("update agents set model=?, effort=? where id=?", args!(next_m, next_e, aid));
+            changed = true;
+        }
+        for t in self.db.all("select id, coalesce(provider,'') as provider, coalesce(model,'') as model, coalesce(effort,'') as effort from tasks where agent_id=? and status in ('working','open','idle','needs','queued','waiting_on')", args!(aid)) {
+            let (tid, tp, tm, te) = (t["id"].as_i64().unwrap_or(0), s(&t["provider"]), s(&t["model"]), s(&t["effort"]));
+            let (np, nm, ne) = (if prov.is_empty() { tp.clone() } else { prov.clone() }, if mdl.is_empty() { tm.clone() } else { mdl.clone() }, if eff.is_empty() { te.clone() } else { eff.clone() });
+            if np != tp || nm != tm || ne != te {
+                self.db.run("update tasks set provider=?, model=?, effort=? where id=?", args!(np, nm, ne, tid));
+                changed = true;
+            }
+        }
+        if changed { self.bump(); }
+        changed
+    }
+
+    pub(crate) fn shell_quote(raw: &str) -> String { format!("'{}'", raw.replace('\'', "'\\''")) }
+
+    pub(crate) fn remote_cli_resume_cmd(cli: &str, args_vec: &[String], cwd: &str) -> String {
+        let cmd = std::iter::once(cli).chain(args_vec.iter().map(String::as_str)).map(Self::shell_quote).collect::<Vec<_>>().join(" ");
+        let bg = format!("(PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nohup {cmd} </dev/null >/dev/null 2>&1 &)");
+        if cwd.trim().is_empty() { bg } else { format!("cd {} && {bg}", Self::shell_quote(cwd.trim())) }
     }
 }

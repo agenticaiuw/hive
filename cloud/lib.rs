@@ -1,4 +1,4 @@
-//! Shared Hive node protocol: HTTP client, Iroh P2P transport, device loop, auto-update, Base64, and MCP JSON-RPC.
+//! Shared Hive node protocol: HTTP client, Cloudflare Edge transport, device loop, auto-update, Base64, and MCP JSON-RPC.
 pub mod p2p;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -188,8 +188,9 @@ pub fn infer_project(folder: &str) -> String {
 pub fn folder_matches(folder: &str, scope_folder: &str) -> bool {
     let norm = |s: &str| s.trim().trim_end_matches(&['/', '\\'][..]).to_string();
     let (fr, vr, fc, vc) = (norm(folder), norm(scope_folder), canonical_folder(folder), canonical_folder(scope_folder));
-    let within = |f: &str, v: &str| !f.is_empty() && !v.is_empty() && (f == v || f.strip_prefix(v).is_some_and(|r| r.starts_with('/') || r.starts_with('\\')));
-    within(&fr, &vr) || within(&fc, &vc) || within(&fc, &vr) || within(&fr, &vc)
+    let within = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && (a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/') || r.starts_with('\\')));
+    // Bidirectional ancestor/descendant match so opening a repo root also loads child-folder rules while keeping sibling folders isolated.
+    within(&fr, &vr) || within(&vr, &fr) || within(&fc, &vc) || within(&vc, &fc) || within(&fc, &vr) || within(&vr, &fc) || within(&fr, &vc) || within(&vc, &fr)
 }
 pub fn short(t: &str, n: usize) -> String {
     if t.chars().count() <= n {
@@ -210,12 +211,54 @@ pub fn derive_session_title(raw: &str, project: &str) -> String {
     while let Some((cmd, tail)) = s.strip_prefix('/').and_then(|r| r.split_once(' ')) {
         if cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { s = tail.trim().into(); } else { break }
     }
+    // Strip leading conversational/dictation fillers so titles start with the actual subject.
+    const FILLERS: &[&str] = &[
+        "oh so i was just thinking", "just for these things like in", "just for these things like", "just for these things",
+        "we also need to make sure", "also at the same time", "and also at the same time",
+        "i need to be able to", "i need a way to", "i need to", "i want to", "keep trying to",
+        "help me", "and also", "also", "hey hive", "hey", "ok so", "okay so", "well", "actually",
+        "just", "so", "um", "uh", "like", "please", "can you", "could you",
+    ];
+    for _ in 0..5 {
+        let low = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for f in FILLERS {
+            if let Some(rest) = low.strip_prefix(f) {
+                let tail = &s[f.len()..];
+                let next_ok = rest.is_empty() || rest.starts_with([' ', ',', ':', ';', '-', '—']);
+                if next_ok {
+                    let clean = tail.trim_start_matches([' ', ',', ':', ';', '-', '—']);
+                    if clean.chars().count() >= 10 {
+                        s = clean.to_string();
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !stripped { break; }
+    }
+    // Collapse spoken hesitation fillers ("um", "uh") inside dictated prompts.
+    let collapsed: Vec<&str> = s.split_whitespace().filter(|w| !matches!(w.trim_matches([',', '.', ';']).to_ascii_lowercase().as_str(), "um" | "uh")).collect();
+    if !collapsed.is_empty() { s = collapsed.join(" "); }
     if let Some(p) = s.find('(') { if p >= 6 && (!s[p..].contains(')') || s.chars().count() > 44) { s = s[..p].trim().into(); } }
     s = s.trim_end_matches(['?', '!', '.', ',', ':', ';', '…', ' ']).trim().into();
     if s.chars().count() > 52 {
         let mut cut: String = s.chars().take(52).collect();
         if let Some(sp) = cut.rfind(' ') { if sp >= 18 { cut.truncate(sp); } }
         s = cut.trim().into();
+    }
+    // Trim dangling trailing connector words after truncation.
+    const TRAIL: &[&str] = &["like", "and", "or", "the", "a", "an", "to", "for", "with", "of", "in", "on", "that", "this", "is", "are", "was", "be", "my", "our", "same"];
+    loop {
+        let t = s.trim_end_matches(['?', '!', '.', ',', ':', ';', '…', ' ']).trim();
+        let Some((head, last)) = t.rsplit_once(' ') else { s = t.into(); break; };
+        if head.chars().count() >= 14 && TRAIL.contains(&last.to_ascii_lowercase().as_str()) {
+            s = head.trim().into();
+        } else {
+            s = t.into();
+            break;
+        }
     }
     if s.is_empty() || (is_noisy_question_title(line) && !project.trim().is_empty()) {
         let p = project.split(['_', '-']).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); c.next().map(|h| format!("{}{}", h.to_ascii_uppercase(), c.as_str())).unwrap_or_default() }).collect::<Vec<_>>().join(" ");
@@ -250,23 +293,18 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
     let (c, handle) = (Arc::new(c), Arc::new(handle));
     let hello =
         json!({"id":c.id,"kind":node.kind,"name":node.name,"version":DEVICES,"notes":node.notes,"tools":node.tools});
-    let (mut last_hello, mut tried, mut last_rel) = (Instant::now() - Duration::from_secs(3600), (String::new(), Instant::now()), Instant::now() - Duration::from_secs(1800));
+    let (mut last_hello, mut tried, mut last_rel, mut err_streak) = (
+        Instant::now() - Duration::from_secs(3600),
+        (String::new(), Instant::now()),
+        Instant::now() - Duration::from_secs(1800),
+        0u32,
+    );
     loop {
         if last_hello.elapsed() > Duration::from_secs(60) {
             match call(&c, "POST", "/api/node/hello", Some(&hello), 20) {
                 Ok((200, v)) => {
                     last_hello = Instant::now();
-                    if let Some(pid) = v["p2p"]["id"].as_str().filter(|s| !s.is_empty()) {
-                        let list = |k: &str| {
-                            v["p2p"][k]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect::<Vec<_>>()
-                        };
-                        p2p::save_hints(&conf_path("p2p-hints"), pid, &list("direct_addrs"), &list("direct_tls"));
-                    }
+                    err_streak = 0;
                     let srv_diff = should_update(DEVICES, v["version"].as_str().unwrap_or(""));
                     let want = if (srv_diff && last_rel.elapsed() > Duration::from_secs(300)) || last_rel.elapsed() > Duration::from_secs(1800) {
                         last_rel = Instant::now();
@@ -288,19 +326,22 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                 Ok((st, v)) => {
                     eprintln!("hello: {st} {v}");
                     check_moved_conf(&c);
-                    std::thread::sleep(Duration::from_secs(10));
+                    err_streak = err_streak.saturating_add(1);
+                    std::thread::sleep(Duration::from_secs((1u64 << err_streak.min(2)).min(5)));
                     continue;
                 }
                 Err(e) => {
                     eprintln!("hello: {e}");
                     check_moved_conf(&c);
-                    std::thread::sleep(Duration::from_secs(10));
+                    err_streak = err_streak.saturating_add(1);
+                    std::thread::sleep(Duration::from_secs((1u64 << err_streak.min(2)).min(5)));
                     continue;
                 }
             }
         }
         match call(&c, "GET", &format!("/api/node/next?id={}", c.id), None, 40) {
             Ok((200, job)) => {
+                err_streak = 0;
                 let (c, handle) = (c.clone(), handle.clone());
                 std::thread::spawn(move || {
                     let result = match handle(job["tool"].as_str().unwrap_or(""), &job["args"]) {
@@ -317,17 +358,21 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                     }
                 });
             }
-            Ok((204, _)) => {}
+            Ok((204, _)) => { err_streak = 0; }
             Ok((410, v)) => follow_move(&c, v["moved_to"].as_str()),
             Ok((st, v)) => {
                 eprintln!("next: {st} {v}");
                 check_moved_conf(&c);
-                std::thread::sleep(Duration::from_secs(5));
+                err_streak = err_streak.saturating_add(1);
+                last_hello = Instant::now() - Duration::from_secs(61);
+                std::thread::sleep(Duration::from_secs((1u64 << err_streak.min(2)).min(5)));
             }
             Err(e) => {
                 eprintln!("next: {e}");
                 check_moved_conf(&c);
-                std::thread::sleep(Duration::from_secs(5));
+                err_streak = err_streak.saturating_add(1);
+                last_hello = Instant::now() - Duration::from_secs(61);
+                std::thread::sleep(Duration::from_secs((1u64 << err_streak.min(2)).min(5)));
             }
         }
     }
@@ -672,6 +717,11 @@ pub mod mcp {
         let id = m.get("id").cloned()?;
         let ok = |mut r: Value| {
             r["resultType"] = json!("complete");
+            // The 2026-07-28 protocol requires cache hints even for uncached discovery.
+            if matches!(m["method"].as_str(), Some("server/discover" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read")) {
+                r["ttlMs"] = json!(0);
+                r["cacheScope"] = json!("private");
+            }
             Some(json!({"jsonrpc":"2.0","id":id,"result":r}))
         };
         let err = |code: i64, msg: String, data: Value| {
@@ -705,6 +755,7 @@ pub mod mcp {
             }
             "ping" => ok(json!({})),
             "tools/list" => ok(json!({"tools":tools()})),
+            "resources/templates/list" if !resources.is_empty() => ok(json!({"resourceTemplates":[]})),
             "resources/list" if !resources.is_empty() => {
                 let list: Vec<Value> = resources.iter().map(|r| json!({"uri":r.uri,"name":r.name,"mimeType":r.mime,"icons":crate::hive_icons(),"_meta":r.meta})).collect();
                 ok(json!({"resources":list}))
@@ -764,6 +815,8 @@ pub mod mcp {
                 ),
                 (json!("2026-07-28"), json!("hive"))
             );
+            assert_eq!(f["result"]["ttlMs"].as_u64(), Some(0));
+            assert_eq!(f["result"]["cacheScope"], "private");
             let old = a(json!({"id":9,"method":"tools/list","params":mod_p("1900-01-01")})).unwrap();
             assert_eq!(
                 (&old["error"]["code"], &old["error"]["data"]["requested"]),
@@ -771,7 +824,7 @@ pub mod mcp {
             );
             assert_eq!(
                 a(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":mod_p("2026-07-28")})).unwrap(),
-                json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools(),"resultType":"complete"}})
+                json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools(),"resultType":"complete","ttlMs":0,"cacheScope":"private"}})
             );
             let call = answer(
                 &json!({"jsonrpc":"2.0","id":"3","method":"tools/call","params":{"name":"shot","arguments":{"a":1}}}),
@@ -807,83 +860,130 @@ pub mod mcp {
 pub mod addon {
     use std::path::{Path, PathBuf};
     use std::process::Command;
-
     pub const PARAKEET_DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
     const PARAKEET_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
-
-    fn conf_root() -> Result<PathBuf, String> {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| PathBuf::from(h).join(".config/hive")).ok_or_else(|| "No home directory.".into())
-    }
-
-    pub fn write_parakeet_runner(root: &Path, py: &Path) -> Result<PathBuf, String> {
-        let (model, cmd) = (root.join("addons/parakeet-voice").join(PARAKEET_DIR), root.join("stt-cmd"));
-        let script = format!(
-            "#!/bin/sh\nexec \"{}\" -u - \"{}\" \"$1\" <<'PY'\nimport array, json, sys, wave, sherpa_onnx\nd, arg = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else \"\")\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\ndef join_chunks(parts):\n    out = []\n    for p in parts:\n        w = p.split()\n        if not w: continue\n        if out:\n            best = 0\n            for k in range(min(4, len(out), len(w)), 0, -1):\n                if [x.strip(\".,!?;:'\\\"\").lower() for x in out[-k:]] == [x.strip(\".,!?;:'\\\"\").lower() for x in w[:k]]:\n                    best = k; break\n            w = w[best:]\n        out.extend(w)\n    return \" \".join(out)\ndef decode(wav):\n    with wave.open(wav, \"rb\") as w:\n        sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\n    pcm = array.array(\"h\", raw)\n    samples = [pcm[i] / 32768.0 for i in range(0, len(pcm), max(1, ch))]\n    if not samples: return \"\"\n    win, step = int(sr * 25.0), int(sr * 24.6)\n    if len(samples) <= int(sr * 28.0):\n        s = r.create_stream(); s.accept_waveform(sr, samples); r.decode_stream(s)\n        return s.result.text.strip()\n    parts, i = [], 0\n    while i < len(samples):\n        seg = samples[i:i + win]\n        if parts and len(seg) < int(sr * 0.2): break\n        s = r.create_stream(); s.accept_waveform(sr, seg); r.decode_stream(s)\n        t = s.result.text.strip()\n        if t: parts.append(t)\n        if i + win >= len(samples): break\n        i += step\n    return join_chunks(parts)\nif arg == \"--serve\":\n    print(\"READY\", flush=True)\n    for line in sys.stdin:\n        wav = line.strip()\n        if not wav: continue\n        try: print(json.dumps({{\"text\": decode(wav)}}), flush=True)\n        except Exception as e: print(json.dumps({{\"error\": str(e)}}), flush=True)\nelse:\n    print(decode(arg))\nPY\n",
-            py.display(), model.display()
-        );
+    pub const KOKORO_DIR: &str = "kokoro-en-v0_19";
+    const KOKORO_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2";
+    const KOKORO_LEXICON_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt";
+    const KOKORO_PY: &str = r#"import array, os, re, sys, wave, sherpa_onnx
+d, text_file, out_wav = sys.argv[1], sys.argv[2], sys.argv[3]
+sid, speed = (int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else 0), (float(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else 1.05)
+ONES = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
+TENS = '  twenty thirty forty fifty sixty seventy eighty ninety'.split(' ')
+UNITS = {'mo': 'month', 'yr': 'year', 'hr': 'hour', 'wk': 'week', 'day': 'day'}
+def int_words(n):
+    if n < 0: return 'minus ' + int_words(-n)
+    if n < 20: return ONES[n]
+    if n < 100: return TENS[n // 10] + ('' if n % 10 == 0 else ' ' + ONES[n % 10])
+    if n < 1000: return ONES[n // 100] + ' hundred' + ('' if n % 100 == 0 else ' ' + int_words(n % 100))
+    for sc, nm in ((10**9, 'billion'), (10**6, 'million'), (10**3, 'thousand')):
+        if n >= sc: return int_words(n // sc) + ' ' + nm + ('' if n % sc == 0 else ' ' + int_words(n % sc))
+    return ' '.join(ONES[int(c)] for c in str(n))
+def num_sub(m):
+    raw_n, s = m.group(0), m.group(0).replace(',', '')
+    if '.' in s: a, b = s.split('.', 1); return int_words(int(a)) + ' point ' + ' '.join(ONES[int(c)] for c in b)
+    v = int(s)
+    if ',' not in raw_n and len(s) == 4 and 1900 <= v <= 2099 and not (2000 <= v <= 2009):
+        hi, lo = v // 100, v % 100; return int_words(hi) + (' hundred' if lo == 0 else (' oh ' if lo < 10 else ' ') + int_words(lo))
+    return int_words(v) if v < 10**12 else ' '.join(ONES[int(c)] for c in s)
+def clean_text(t):
+    for a, b in (('\u2019', "'"), ('\u2018', "'"), ('\u201c', '"'), ('\u201d', '"')): t = t.replace(a, b)
+    t = re.sub(r'https?://(?:www\.)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?:/[^\s)`"\']*[^\s)`"\'.,;:!?])?', lambda m: m.group(1).replace('.', ' dot '), re.sub(r'!?\[([^\]]*)\]\([^)]+\)', r'\1', re.sub(r'```[\s\S]*?```', ' code block ', t)))
+    t = re.sub(r"(?<!\w)'|'(?!\w)", ' ', re.sub(r'[`*_~#>\[\]|"]+|-{3,}', ' ', re.sub(r'(?m)^\s*[-*•·]+\s+', '', t)))
+    num = r'([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)'
+    t = re.sub(num + r'%', lambda m: f'{m.group(1)} percent', re.sub(r'\$' + num, lambda m: f"{m.group(1)} {'dollar' if m.group(1) == '1' else 'dollars'}", re.sub(r'\$' + num + r'\s*/\s*(mo|yr|hr|wk|day)\b', lambda m: f"{m.group(1)} dollars a {UNITS[m.group(2).lower()]}", t, flags=re.I)))
+    t = re.sub(r'\b[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?\b|\b[0-9]+(?:\.[0-9]+)?\b', num_sub, re.sub(r'\b([0-9]{1,2}):([0-9]{2})(?:\s*(am|pm))?\b', lambda m: ' '.join(x for x in (int_words(int(m.group(1))), ('oh ' + int_words(int(m.group(2))) if 0 < int(m.group(2)) < 10 else ('' if int(m.group(2)) == 0 else int_words(int(m.group(2))))), m.group(3) or '') if x), t, flags=re.I))
+    for k, v in (('&', ' and '), ('+', ' plus '), ('=', ' equals '), ('\u2014', ', '), ('\u2013', ', '), ('(', ', '), (')', ', '), ('/', ' ')): t = t.replace(k, v)
+    return re.sub(r'\s+', ' ', re.sub(r'\s+([,.;:!?])', r'\1', re.sub(r',\s*([.;:!?])', r'\1', re.sub(r'(?:,\s*){2,}', ', ', t)))).strip(' ,')
+text = clean_text(open(text_file, 'r', encoding='utf-8').read().strip())
+if not text: sys.stderr.write('nothing to speak\n'); sys.exit(1)
+lex = f'{d}/lexicon-en-us.txt'; kw = dict(model=f'{d}/model.onnx', voices=f'{d}/voices.bin', tokens=f'{d}/tokens.txt', data_dir=f'{d}/espeak-ng-data')
+if os.path.exists(lex): kw['lexicon'] = lex
+audio = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(**kw), num_threads=4, provider='cpu'), max_num_sentences=1)).generate(text, sid=sid, speed=speed)
+if not audio.samples or audio.sample_rate <= 0: sys.stderr.write('kokoro generated empty audio\n'); sys.exit(2)
+pcm = array.array('h', (max(-32767, min(32767, int(s * 32767.0))) for s in audio.samples))
+with wave.open(out_wav, 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(audio.sample_rate); w.writeframes(pcm.tobytes())"#;
+    fn conf_root() -> Result<PathBuf, String> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".config/hive")).ok_or_else(|| "No home directory.".into()) }
+    fn has_kokoro_lexicon(model_dir: &Path) -> bool { std::fs::metadata(model_dir.join("lexicon-en-us.txt")).is_ok_and(|m| m.len() >= 100_000) }
+    fn write_exec_script(root: &Path, name: &str, script: &str) -> Result<PathBuf, String> {
+        let cmd = root.join(name);
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         std::fs::write(&cmd, script).map_err(|e| format!("write {}: {e}", cmd.display()))?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        }
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
         Ok(cmd)
     }
-
-    pub fn status_json(slug: &str) -> String {
-        let slug = if slug.is_empty() { "parakeet-voice" } else { slug };
-        let (installed, cmd_s) = conf_root().map(|root| {
-            let cmd = root.join("stt-cmd");
-            let model = root.join("addons/parakeet-voice").join(PARAKEET_DIR).join("encoder.int8.onnx");
-            (cmd.exists() && model.exists(), cmd.to_string_lossy().into_owned())
-        }).unwrap_or((false, String::new()));
-        serde_json::json!({"slug": slug, "installed": installed, "model": PARAKEET_DIR, "size_mb": 640, "cmd": cmd_s}).to_string()
-    }
-
-    pub fn install(slug: &str) -> Result<String, String> {
-        if !slug.trim().eq_ignore_ascii_case("parakeet-voice") {
-            return Err(format!("Unknown local add-on '{slug}'. Supported: parakeet-voice"));
-        }
-        let root = conf_root()?;
-        let base = root.join("addons/parakeet-voice");
+    fn ensure_sherpa_venv(base: &Path, label: &str, slug: &str) -> Result<PathBuf, String> {
         let venv = base.join(".venv");
         let py = if cfg!(windows) { venv.join("Scripts/python.exe") } else { venv.join("bin/python3") };
-        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-        if !py.exists() {
-            let ok = Command::new("uv").args(["venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success())
-                || Command::new("python3").args(["-m", "venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success());
-            if !ok { return Err("Need python3 or uv installed to set up Parakeet local voice.".into()); }
-        }
-        let pip_ok = Command::new("uv").args(["pip", "install", "--python", &py.to_string_lossy(), "sherpa-onnx"]).status().is_ok_and(|s| s.success())
-            || Command::new(&py).args(["-m", "pip", "install", "-q", "sherpa-onnx"]).status().is_ok_and(|s| s.success());
-        if !pip_ok { return Err("Failed to install sherpa-onnx into ~/.config/hive/addons/parakeet-voice/.venv.".into()); }
-        let model_dir = base.join(PARAKEET_DIR);
-        if !model_dir.join("encoder.int8.onnx").exists() {
-            let tar = base.join("parakeet.tar.bz2");
-            let dl = Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tar.to_string_lossy(), PARAKEET_URL]).status().map_err(|e| format!("curl: {e}"))?;
-            if !dl.success() { return Err("Failed downloading NVIDIA Parakeet TDT 0.6B v3 INT8 (~465 MB).".into()); }
-            let ex = Command::new("tar").args(["-xjf", &tar.to_string_lossy(), "-C", &base.to_string_lossy()]).status().map_err(|e| format!("tar: {e}"))?;
-            let _ = std::fs::remove_file(&tar);
-            if !ex.success() || !model_dir.join("encoder.int8.onnx").exists() { return Err("Failed extracting Parakeet model archive.".into()); }
-        }
-        let cmd = write_parakeet_runner(&root, &py)?;
-        Ok(format!("Installed NVIDIA Parakeet TDT 0.6B v3 INT8 (~640 MB) at {}. Press fn and click mic to dictate locally.", cmd.display()))
+        std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+        if !py.exists() && !Command::new("uv").args(["venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success()) && !Command::new("python3").args(["-m", "venv", &venv.to_string_lossy()]).status().is_ok_and(|s| s.success()) { return Err(format!("Need python3 or uv installed to set up {label}.")); }
+        if !Command::new("uv").args(["pip", "install", "--python", &py.to_string_lossy(), "sherpa-onnx"]).status().is_ok_and(|s| s.success()) && !Command::new(&py).args(["-m", "pip", "install", "-q", "sherpa-onnx"]).status().is_ok_and(|s| s.success()) { return Err(format!("Failed to install sherpa-onnx into ~/.config/hive/addons/{slug}/.venv.")); }
+        Ok(py)
     }
-
+    fn download_tarball(base: &Path, tar_name: &str, url: &str, check: &Path, label: &str) -> Result<(), String> {
+        if check.exists() { return Ok(()); }
+        let tar = base.join(tar_name);
+        if !Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tar.to_string_lossy(), url]).status().map_err(|e| format!("curl: {e}"))?.success() { return Err(format!("Failed downloading {label}.")); }
+        let ex = Command::new("tar").args(["-xjf", &tar.to_string_lossy(), "-C", &base.to_string_lossy()]).status().map_err(|e| format!("tar: {e}"))?;
+        let _ = std::fs::remove_file(&tar);
+        if ex.success() && check.exists() { Ok(()) } else { Err(format!("Failed extracting {label} archive.")) }
+    }
+    pub fn write_tts_runner(root: &Path, py: &Path) -> Result<PathBuf, String> { write_exec_script(root, "tts-cmd", &format!("#!/bin/sh\nexec \"{}\" -u - \"{}\" \"$1\" \"$2\" \"$3\" \"$4\" <<'PY'\n{KOKORO_PY}\nPY\n", py.display(), root.join("addons/kokoro-tts").join(KOKORO_DIR).display())) }
+    pub fn write_parakeet_runner(root: &Path, py: &Path) -> Result<PathBuf, String> {
+        write_exec_script(root, "stt-cmd", &format!("#!/bin/sh\nexec \"{}\" -u - \"{}\" \"$1\" <<'PY'\nimport array, gc, json, sys, wave, sherpa_onnx\nd, arg = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else \"\")\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\ndef join_chunks(parts):\n    out = []\n    punc = \".,!?;:'\" + chr(34)\n    for p in parts:\n        w = p.split()\n        if not w: continue\n        if out:\n            best = 0\n            for k in range(min(8, len(out), len(w)), 0, -1):\n                if [x.strip(punc).lower() for x in out[-k:]] == [x.strip(punc).lower() for x in w[:k]]:\n                    best = k; break\n            w = w[best:]\n        out.extend(w)\n    return \" \".join(out)\ndef find_split(samples, sr, start, target, lo, hi):\n    win = max(1, int(sr * 0.25))\n    best_i, best_e, step = target, None, max(1, int(sr * 0.1))\n    for i in range(max(start + lo, start), min(start + hi, len(samples) - win), step):\n        seg = samples[i:i + win]\n        e = sum(x * x for x in seg)\n        if best_e is None or e < best_e:\n            best_e, best_i = e, i + win // 2\n    return best_i\ndef normalize_quiet(samples):\n    peak = max((abs(x) for x in samples), default=0.0)\n    if 0.0005 < peak < 0.18:\n        g = min(18.0, 0.55 / peak)\n        return [max(-1.0, min(1.0, x * g)) for x in samples]\n    return samples\ndef decode(wav):\n    try:\n        with wave.open(wav, \"rb\") as w:\n            sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\n        pcm = array.array(\"h\", raw)\n        samples = [pcm[i] / 32768.0 for i in range(0, len(pcm), max(1, ch))]\n    except Exception:\n        data = open(wav, \"rb\").read()\n        if len(data) <= 44: return \"\"\n        body = data[44:len(data) - ((len(data) - 44) % 2)]\n        sr, samples = 16000, [x / 32768.0 for x in array.array(\"h\", body)]\n    if not samples: return \"\"\n    samples = normalize_quiet(samples)\n    pad_lead, pad_trail = [0.0] * int(sr * 0.2), [0.0] * int(sr * 0.8)\n    if len(samples) <= int(sr * 180.0):\n        s = r.create_stream(); s.accept_waveform(sr, pad_lead + samples + pad_trail); r.decode_stream(s)\n        out = s.result.text.strip(); del s\n        if len(samples) > int(sr * 45.0): gc.collect()\n        return out\n    parts, i, overlap = [], 0, int(sr * 3.0)\n    while i < len(samples):\n        if len(samples) - i <= int(sr * 165.0):\n            seg, nxt = samples[i:], len(samples)\n        else:\n            cut = find_split(samples, sr, i, i + int(sr * 140.0), int(sr * 115.0), int(sr * 155.0))\n            seg, nxt = samples[i:cut], max(i + int(sr * 60.0), cut - overlap)\n        s = r.create_stream(); s.accept_waveform(sr, pad_lead + seg + pad_trail); r.decode_stream(s)\n        t = s.result.text.strip(); del s\n        if t: parts.append(t)\n        if nxt >= len(samples): break\n        i = nxt\n    gc.collect()\n    return join_chunks(parts)\nif arg == \"--serve\":\n    print(\"READY\", flush=True)\n    for line in sys.stdin:\n        wav = line.strip()\n        if not wav: continue\n        try: print(json.dumps({{\"text\": decode(wav)}}), flush=True)\n        except Exception as e: print(json.dumps({{\"error\": str(e)}}), flush=True)\nelse:\n    print(decode(arg))\nPY\n", py.display(), root.join("addons/parakeet-voice").join(PARAKEET_DIR).display()))
+    }
+    pub fn status_json(slug: &str) -> String {
+        let slug = if slug.is_empty() { "parakeet-voice" } else { slug };
+        let is_kokoro = slug.eq_ignore_ascii_case("kokoro-tts");
+        let (out_slug, cmd_name, rel, model_file, model_name, size_mb) = if is_kokoro {
+            ("kokoro-tts", "tts-cmd", format!("addons/kokoro-tts/{KOKORO_DIR}"), "model.onnx", KOKORO_DIR, 310)
+        } else { (slug, "stt-cmd", format!("addons/parakeet-voice/{PARAKEET_DIR}"), "encoder.int8.onnx", PARAKEET_DIR, 640) };
+        let (installed, cmd_s) = conf_root().map(|root| {
+            let (cmd, dir) = (root.join(cmd_name), root.join(&rel));
+            (cmd.exists() && dir.join(model_file).exists() && (!is_kokoro || has_kokoro_lexicon(&dir)), cmd.to_string_lossy().into_owned())
+        }).unwrap_or((false, String::new()));
+        serde_json::json!({"slug": out_slug, "installed": installed, "model": model_name, "size_mb": size_mb, "cmd": cmd_s}).to_string()
+    }
+    pub fn install(slug: &str) -> Result<String, String> {
+        let (slug_norm, root) = (slug.trim().to_ascii_lowercase(), conf_root()?);
+        if slug_norm == "kokoro-tts" {
+            let base = root.join("addons/kokoro-tts");
+            let py = ensure_sherpa_venv(&base, "Kokoro local TTS", "kokoro-tts")?;
+            let model_dir = base.join(KOKORO_DIR);
+            download_tarball(&base, "kokoro.tar.bz2", KOKORO_URL, &model_dir.join("model.onnx"), "Kokoro-82M ONNX TTS (~310 MB)")?;
+            if !has_kokoro_lexicon(&model_dir) {
+                let (lex, tmp) = (model_dir.join("lexicon-en-us.txt"), model_dir.join("lexicon-en-us.txt.tmp"));
+                let ok = Command::new("curl").args(["-fSL", "--retry", "2", "-o", &tmp.to_string_lossy(), KOKORO_LEXICON_URL]).status().map_err(|e| format!("curl: {e}"))?.success();
+                if !ok || std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) < 100_000 { let _ = std::fs::remove_file(&tmp); return Err("Failed downloading Kokoro English lexicon (lexicon-en-us.txt).".into()); }
+                std::fs::rename(&tmp, &lex).map_err(|e| format!("save lexicon: {e}"))?;
+            }
+            return Ok(format!("Installed Kokoro-82M ONNX local TTS (~310 MB) at {}. Click Read Unread in any session to listen.", write_tts_runner(&root, &py)?.display()));
+        }
+        if slug_norm != "parakeet-voice" { return Err(format!("Unknown local add-on '{slug}'. Supported: parakeet-voice, kokoro-tts")); }
+        let base = root.join("addons/parakeet-voice");
+        let py = ensure_sherpa_venv(&base, "Parakeet local voice", "parakeet-voice")?;
+        download_tarball(&base, "parakeet.tar.bz2", PARAKEET_URL, &base.join(PARAKEET_DIR).join("encoder.int8.onnx"), "NVIDIA Parakeet TDT 0.6B v3 INT8 (~465 MB)")?;
+        Ok(format!("Installed NVIDIA Parakeet TDT 0.6B v3 INT8 (~640 MB) at {}. Press fn and click mic to dictate locally.", write_parakeet_runner(&root, &py)?.display()))
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
         #[test]
-        fn writes_executable_parakeet_v3_int8_runner() {
+        fn writes_executable_runners_and_normalizes_kokoro_speech() {
             let dir = std::env::temp_dir().join(format!("hive-proto-addon-{}", std::process::id()));
             std::fs::remove_dir_all(&dir).ok();
-            let cmd = write_parakeet_runner(&dir, Path::new("/tmp/venv/bin/python3")).unwrap();
-            let body = std::fs::read_to_string(&cmd).unwrap();
-            assert!(body.contains("sherpa_onnx.OfflineRecognizer.from_transducer") && body.contains("nemo_transducer") && body.contains("encoder.int8.onnx") && body.contains("--serve") && body.contains("READY"));
-            assert!(install("unknown").is_err());
-            std::fs::remove_dir_all(&dir).ok();
+            let stt = std::fs::read_to_string(write_parakeet_runner(&dir, Path::new("/tmp/venv/bin/python3")).unwrap()).unwrap();
+            assert!(stt.contains("sherpa_onnx.OfflineRecognizer.from_transducer") && stt.contains("nemo_transducer") && stt.contains("encoder.int8.onnx") && stt.contains("--serve") && stt.contains("READY"));
+            let tts = std::fs::read_to_string(write_tts_runner(&dir, Path::new("/tmp/venv/bin/python3")).unwrap()).unwrap();
+            assert!(tts.contains("lexicon-en-us.txt") && tts.contains("max_num_sentences=1") && tts.contains("kokoro generated empty audio") && tts.contains("def clean_text"));
+            let model_dir = dir.join("addons/kokoro-tts").join(KOKORO_DIR);
+            std::fs::create_dir_all(&model_dir).unwrap(); assert!(!has_kokoro_lexicon(&model_dir));
+            std::fs::write(model_dir.join("lexicon-en-us.txt"), vec![b'a'; 100_000]).unwrap(); assert!(has_kokoro_lexicon(&model_dir));
+            if let Ok(out) = Command::new("python3").args(["-c", &format!("import re\n{}\nprint(clean_text('**Plan** (2026): $64/mo for 25,050 users — 100% at 1:13pm (CST)! [docs](https://example.com) https://a.example.org/x'))", KOKORO_PY.split("text = clean_text").next().unwrap().lines().skip(3).collect::<Vec<_>>().join("\n"))]).output() {
+                if out.status.success() { let s = String::from_utf8_lossy(&out.stdout); assert!(s.contains("sixty four dollars a month") && s.contains("twenty five thousand fifty") && s.contains("one hundred percent") && s.contains("one thirteen pm, CST") && s.contains("twenty twenty six") && s.contains("a dot example dot org"), "got: {s}"); }
+            }
+            assert!(install("unknown").is_err()); std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
@@ -1093,24 +1193,28 @@ pub mod sync {
     }
 }
 
-/// Compacts oversized `tool-item` JSON blobs in task log rows so full session histories transfer fast over P2P.
+/// Compacts oversized `tool-item` JSON blobs in task log rows so full session histories transfer fast over HTTP/Edge.
 pub fn compact_log_row(row: &mut Value) {
     if row["who"].as_str() != Some("tool-item") { return; }
     let Some(raw) = row["text"].as_str() else { return };
     if raw.len() <= 2_400 { return; }
     let Ok(mut v) = serde_json::from_str::<Value>(raw) else { return };
+    let tool = v["tool"].as_str().unwrap_or("").to_ascii_lowercase();
+    let preserve_full = matches!(tool.as_str(), "read_file" | "view_file" | "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "run_command" | "mac_shell" | "windows_shell" | "bash" | "grep_search" | "find_by_name" | "list_dir");
+    let (arg_cap, out_cap) = if preserve_full { (4_000usize, 12_000usize) } else { (600usize, 1_200usize) };
     if let Some(args) = v.get_mut("arguments").and_then(Value::as_object_mut) {
-        for val in args.values_mut() {
+        for (k, val) in args.iter_mut() {
+            let cap = if k == "html" || k == "outcome_html" { 600 } else { arg_cap };
             if let Some(s) = val.as_str() {
-                if s.len() > 600 { *val = json!(short(s, 600)); }
+                if s.len() > cap { *val = json!(short(s, cap)); }
             } else {
                 let txt = val.to_string();
-                if txt.len() > 600 { *val = json!(short(&txt, 600)); }
+                if txt.len() > cap { *val = json!(short(&txt, cap)); }
             }
         }
     }
     if let Some(out) = v.get("output").and_then(Value::as_str).map(String::from) {
-        if out.len() > 1_200 { v["output"] = json!(short(&out, 1_200)); }
+        if out.len() > out_cap { v["output"] = json!(short(&out, out_cap)); }
     }
     row["text"] = json!(v.to_string());
 }
@@ -1262,4 +1366,67 @@ pub fn local_session_transcript(home: &std::path::Path, agent_name: &str, task_i
     let (has_rows, slice) = (!rows.is_empty(), rows.iter().filter(|r| r["id"].as_i64().unwrap_or(0) > after).cloned().collect::<Vec<_>>());
     if g.len() > 16 { if let Some(k) = g.keys().find(|k| *k != &path).cloned() { g.remove(&k); } }
     has_rows.then_some(slice)
+}
+
+pub fn strip_hive_apple_prefix(title: &str) -> &str {
+    let t = title.trim();
+    if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("[hive]")) {
+        return t[6..].trim_start_matches([' ', ':', '-', '—', '·']);
+    }
+    if t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hive:")) {
+        return t[5..].trim();
+    }
+    t
+}
+
+pub fn tag_hive_apple_item(title: &str, notes: &str, source_quote: &str) -> (String, String) {
+    let raw_t = title.trim();
+    let tagged_title = if raw_t.is_empty() {
+        String::new()
+    } else if raw_t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("[hive]"))
+        || raw_t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hive:"))
+    {
+        raw_t.to_string()
+    } else {
+        format!("[Hive] {raw_t}")
+    };
+    let raw_n = notes.trim();
+    let low_n = raw_n.to_ascii_lowercase();
+    let has_marker = low_n.contains("created by hive")
+        || low_n.contains("hive assignment id:")
+        || low_n.contains("hive exam id:");
+    let quote = source_quote.trim();
+    let stamp = if quote.is_empty() {
+        "Created by Hive".to_string()
+    } else {
+        format!("Created by Hive · From: \"{}\"", short(quote, 140))
+    };
+    let tagged_notes = if has_marker {
+        raw_n.to_string()
+    } else if raw_n.is_empty() {
+        stamp
+    } else {
+        format!("{raw_n}\n{stamp}")
+    };
+    (tagged_title, tagged_notes)
+}
+
+pub fn task_origin_label(source_node: &str) -> &'static str {
+    let low = source_node.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return "";
+    }
+    if low.starts_with("phone")
+        || low.contains("iphone")
+        || low.contains("android")
+        || low.contains("mobile")
+        || low == "ios"
+        || low.starts_with("ios:")
+    {
+        return "Mobile";
+    }
+    if low.contains("browser") {
+        return "Browser";
+    }
+    ""
 }

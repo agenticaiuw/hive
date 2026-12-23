@@ -6,17 +6,28 @@ import SwiftUI
 // MARK: - EventKit Helper (`HiveIDE apple <json>`)
 
 // Picks an explicit calendar, or a dedicated "Hive" calendar (creating it once) so Hive never dumps blocks into specialized calendars like "Exam".
-func hiveEventCalendar(in store: EKEventStore, preferred: String = "") -> EKCalendar? {
-    let all = store.calendars(for: .event).filter(\.allowsContentModifications)
-    let want = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+private func hiveCalendar(in store: EKEventStore, entity: EKEntityType, preferred: String, fallback: EKCalendar?) -> EKCalendar? {
+    let all = store.calendars(for: entity).filter(\.allowsContentModifications), want = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
     if !want.isEmpty, let hit = all.first(where: { $0.title.caseInsensitiveCompare(want) == .orderedSame }) { return hit }
     if let hive = all.first(where: { $0.title.caseInsensitiveCompare("Hive") == .orderedSame }) { return hive }
-    if let src = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .calDAV || $0.sourceType == .local }) {
-        let c = EKCalendar(for: .event, eventStore: store)
-        c.title = "Hive"; c.source = src
+    if let src = fallback?.source ?? store.sources.first(where: { $0.sourceType == .calDAV || $0.sourceType == .local }) {
+        let c = EKCalendar(for: entity, eventStore: store); c.title = "Hive"; c.source = src
         if (try? store.saveCalendar(c, commit: true)) != nil { return c }
     }
-    return store.defaultCalendarForNewEvents
+    return fallback
+}
+func hiveEventCalendar(in store: EKEventStore, preferred: String = "") -> EKCalendar? { hiveCalendar(in: store, entity: .event, preferred: preferred, fallback: store.defaultCalendarForNewEvents) }
+func hiveReminderList(in store: EKEventStore, preferred: String = "") -> EKCalendar? { hiveCalendar(in: store, entity: .reminder, preferred: preferred, fallback: store.defaultCalendarForNewReminders()) }
+
+func tagHiveAppleItem(title: String, notes: String) -> (String, String) {
+    let rawT = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lowT = rawT.lowercased()
+    let taggedTitle = rawT.isEmpty || lowT.hasPrefix("[hive]") || lowT.hasPrefix("hive:") ? rawT : "[Hive] \(rawT)"
+    let rawN = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lowN = rawN.lowercased()
+    let hasMarker = lowN.contains("created by hive") || lowN.contains("hive assignment id:") || lowN.contains("hive exam id:")
+    let taggedNotes = hasMarker ? rawN : (rawN.isEmpty ? "Created by Hive" : "\(rawN)\nCreated by Hive")
+    return (taggedTitle, taggedNotes)
 }
 
 func runAppleEventKit(_ raw: String) {
@@ -24,7 +35,7 @@ func runAppleEventKit(_ raw: String) {
     let act = (req["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let store = EKEventStore(), iso = ISO8601DateFormatter(), isoF = ISO8601DateFormatter()
     isoF.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    func emit(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { print(String(decoding: d, as: UTF8.self)) } }
+    func emit(_ o: [String: Any]) { if let d = safeJSONData(o) { print(String(decoding: d, as: UTF8.self)) } }
     func s(_ k: String) -> String { (req[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     func dt(_ k: String) -> Date? {
         var t = s(k); guard !t.isEmpty else { return nil }
@@ -62,9 +73,10 @@ func runAppleEventKit(_ raw: String) {
             }.prefix(lim).map { $0 }
             emit(["ok": true, "count": items.count, "reminders": items])
         case "create_reminder":
-            guard !s("title").isEmpty, let c = cal(.reminder, "list") ?? store.defaultCalendarForNewReminders() else { emit(["error": "Missing title or list."]); return }
-            let r = EKReminder(eventStore: store); r.title = s("title"); r.calendar = c
-            if let n = req["notes"] as? String { r.notes = n }
+            guard !s("title").isEmpty, let c = hiveReminderList(in: store, preferred: s("list")) else { emit(["error": "Missing title or list."]); return }
+            let taggedRem = tagHiveAppleItem(title: s("title"), notes: (req["notes"] as? String) ?? "")
+            let r = EKReminder(eventStore: store); r.title = taggedRem.0; r.calendar = c
+            r.notes = taggedRem.1
             if let p = req["priority"] as? Int { r.priority = p }
             if !s("due").isEmpty {
                 guard let d = dt("due") else { emit(["error": "Invalid due date."]); return }
@@ -89,9 +101,10 @@ func runAppleEventKit(_ raw: String) {
             emit(["ok": true, "count": evs.count, "tz": TimeZone.current.identifier, "tz_offset_secs": TimeZone.current.secondsFromGMT(), "weekday": Calendar.current.component(.weekday, from: Date()), "local_now": localIso.string(from: Date()), "events": Array(evs)])
         case "create_event":
             guard !s("title").isEmpty, let st = dt("start"), let en = dt("end"), let c = hiveEventCalendar(in: store, preferred: s("calendar")) else { emit(["error": "Missing title/start/end/calendar."]); return }
-            let e = EKEvent(eventStore: store); e.title = s("title"); e.startDate = st; e.endDate = en; e.isAllDay = (req["all_day"] as? Bool) ?? false; e.calendar = c
+            let taggedEv = tagHiveAppleItem(title: s("title"), notes: (req["notes"] as? String) ?? "")
+            let e = EKEvent(eventStore: store); e.title = taggedEv.0; e.startDate = st; e.endDate = en; e.isAllDay = (req["all_day"] as? Bool) ?? false; e.calendar = c
             if let l = req["location"] as? String { e.location = l }
-            if let n = req["notes"] as? String { e.notes = n }
+            e.notes = taggedEv.1
             try store.save(e, span: .thisEvent, commit: true)
             emit(["ok": true, "external_id": e.calendarItemExternalIdentifier ?? e.eventIdentifier ?? "", "title": e.title ?? "", "calendar": c.title])
         case "delete_event":
@@ -110,23 +123,71 @@ struct ContentView: View {
         VStack(spacing: 0) {
             TopBar(s: s)
             Hair()
-            if !s.serverOnline || s.tccNotice { ConnectionBanner(s: s) }
+            if !s.serverOnline || s.tccNotice || s.savedVmBackup != nil { ConnectionBanner(s: s) }
             switch s.page {
             case .chat:
                 Workspace(s: s)
             case .agents: AgentsPage(s: s)
             case .coach: CoachPage(s: s)
-            case .rules: RulesPage(s: s).id(s.searchResult)
+            case .rules: DevicesPage(s: s)
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
             case .apps: AppsPage(s: s)
             case .devices, .accounts: DevicesPage(s: s)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-        .disabled(s.searching)
+        .disabled(s.searching || s.pendingRetire != nil || s.pendingRename != nil || s.pendingTtsDownload != nil)
         .overlay {
             if s.searching {
                 Color.black.opacity(0.45).onTapGesture { s.searching = false }
                 WorkspaceSearch(s: s)
+            } else if let req = s.pendingTtsDownload {
+                ModalBackdrop(onDismiss: { s.pendingTtsDownload = nil }) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Download natural Read Aloud voice?").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Text("Kokoro TTS (~\(req.sizeMb) MB, one-time) sounds much clearer than macOS system speech and runs privately on your Mac.")
+                            .font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Spacer()
+                            Button("Use System Voice") { s.useSystemVoiceAndSpeak() }.buttonStyle(Pill())
+                            Button("Download & Listen") { s.downloadTtsAndSpeak() }.buttonStyle(Pill(primary: true))
+                        }
+                    }
+                    .padding(20).frame(width: 420).background(Ink.card)
+                }
+            } else if let req = s.pendingRetire {
+                ModalBackdrop(onDismiss: { s.pendingRetire = nil }) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Retire session?").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Text("Stops “\(req.title)” and removes all of its open or waiting tasks from Hive Home. Files on disk are not touched.")
+                            .font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Spacer()
+                            Button("Cancel") { s.pendingRetire = nil }.buttonStyle(Pill())
+                            Button {
+                                s.retireTask(req.id, title: req.title, confirm: false)
+                            } label: {
+                                Text("Retire session").font(inter(13, .semibold)).foregroundStyle(Ink.alert)
+                                    .padding(.horizontal, 14).frame(height: 32)
+                                    .background(Ink.alertBg, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Ink.alertLine))
+                            }.buttonStyle(HandPlain()).handCursor()
+                        }
+                    }
+                    .padding(20).frame(width: 400).background(Ink.card)
+                }
+            } else if let ren = s.pendingRename {
+                ModalBackdrop(onDismiss: { s.pendingRename = nil }) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Rename session").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Field(prompt: ren.displayTitle, text: $s.renameDraft) { s.commitRenameTask() }
+                        HStack(spacing: 10) {
+                            Spacer()
+                            Button("Cancel") { s.pendingRename = nil }.buttonStyle(Pill())
+                            Button("Save name") { s.commitRenameTask() }.buttonStyle(Pill(primary: true))
+                        }
+                    }
+                    .padding(20).frame(width: 400).background(Ink.card)
+                }
             }
         }
         .foregroundStyle(Ink.text).font(inter(14)).tint(Ink.honey).preferredColorScheme(.dark).ignoresSafeArea()
@@ -138,9 +199,14 @@ struct WorkspaceSearch: View {
     @State private var query = ""
     @FocusState private var focused: Bool
     private func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
+    private func matchesSession(_ group: BoardSession) -> Bool {
+        let t = group.focus
+        return matches([group.title, t.hiveTitle, t.title, t.agentName, t.project,
+                        s.sessionTag(for: t)?.name ?? "", t.sourceLabel].joined(separator: " "))
+    }
     private func hit(_ label: String, _ text: String, action: @escaping () -> Void) -> some View {
         Button { s.searching = false; action() } label: {
-            HStack { Tag(text: label); Text(text).lineLimit(2).multilineTextAlignment(.leading); Spacer() }
+            HStack { Tag(text: label).frame(maxWidth: 150, alignment: .leading).fixedSize(); Text(text).lineLimit(2).multilineTextAlignment(.leading); Spacer() }
                 .padding(8).contentShape(Rectangle())
         }.buttonStyle(HandPlain())
     }
@@ -149,27 +215,27 @@ struct WorkspaceSearch: View {
         VStack(spacing: 8) {
             HStack {
                 Image(systemName: "magnifyingglass")
-                TextField("Search sessions, tasks, rules and Memory", text: $query).textFieldStyle(.plain).focused($focused)
+                TextField("Search sessions, tasks, rules and Knowledge Base", text: $query).textFieldStyle(.plain).focused($focused)
                 IconButton(icon: "xmark", help: "Close") { s.searching = false }
             }.padding(.horizontal, 8)
             Hair()
             ScrollView {
                 LazyVStack(alignment: .leading) {
-                    ForEach(sessions.filter { matches("\($0.title) \($0.focus.title) \($0.focus.agentName) \($0.focus.project) \($0.focus.sourceLabel)") }) { g in
-                        hit("Session", g.title) { s.open(task: g.focus.id) }
+                    ForEach(sessions.filter(matchesSession)) { g in
+                        hit(s.sessionTag(for: g.focus)?.name ?? "Session", g.title) { s.open(task: g.focus.id) }
                     }
                     if !query.isEmpty {
                         ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
                             hit("#\(t.id)", t.title) { s.open(task: t.id) }
                         }
                         ForEach(s.rules.filter { matches("R\($0.id) \($0.text) \($0.scope) \($0.codeRefs.map(\.label).joined(separator: " "))") }) { r in
-                            hit("R\(r.id)", r.text) { s.show(.rules, result: "r\(r.id)") }
+                            hit(s.developerMode ? "R\(r.id)" : "Rule", r.text) { s.show(.rules, result: "r\(r.id)") }
                         }
                         ForEach(s.facts.filter { matches("\($0.key) \($0.value)") }) { f in
-                            hit(f.section, "\(f.key) · \(f.value)") { s.show(.knowledge, result: f.domain) }
+                            hit(f.section, "\(f.key) — \(f.value)") { s.show(.knowledge, result: f.domain) }
                         }
                         ForEach(s.objects.filter { matches("\($0.kind) \($0.title) \($0.summary)") }) { o in
-                            hit(o.kind, "\(o.title) · \(o.summary)") { s.show(.knowledge, result: "obj:\(o.kind)") }
+                            hit(o.kind, "\(o.title) — \(o.summary)") { s.show(.knowledge, result: "obj:\(o.kind)") }
                         }
                     }
                 }
@@ -179,24 +245,68 @@ struct WorkspaceSearch: View {
         .onAppear { focused = true; s.refreshState() }.onExitCommand { s.searching = false }
     }
 }
+struct OriginBadge: View {
+    let task: TaskItem
+    var body: some View {
+        let lbl = task.originLabel
+        if !lbl.isEmpty {
+            HStack(spacing: 4) {
+                if !task.originIcon.isEmpty { Image(systemName: task.originIcon).font(.system(size: 10.5)).accessibilityHidden(true) }
+                Text(lbl).font(inter(11.5, .medium)).lineLimit(1)
+            }
+            .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Ink.hover, in: Capsule())
+            .help(task.sourceNode.isEmpty ? lbl : "\(lbl) (\(task.sourceNode))")
+        }
+    }
+}
+
 struct TopBar: View {
     @ObservedObject var s: IdeStore
+    @State private var showSessionMenu = false
+    @ViewBuilder private func statusPill(_ t: TaskItem) -> some View {
+        if t.status == "waiting_on" {
+            HStack(spacing: 4) { Image(systemName: "clock").font(.system(size: 10, weight: .medium)); Text(t.statusLabel).font(inter(11.5, .semibold)).lineLimit(1) }
+                .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
+        } else { TaskStatus(t: t) }
+    }
+    private func sessionHeader(_ t: TaskItem) -> some View {
+        let title = Text(t.displayTitle).font(inter(14, .semibold)).lineLimit(1).textSelection(.enabled).help(t.displayTitle)
+        let tag = s.sessionTag(for: t)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) { SessionBadge(tag: tag, size: 14).fixedSize(); title; OriginBadge(task: t).fixedSize(); statusPill(t) }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) { SessionBadge(tag: tag, size: 14).fixedSize(); title.minimumScaleFactor(0.9) }
+                HStack(spacing: 6) { OriginBadge(task: t); statusPill(t) }
+            }
+        }
+    }
+
     var body: some View {
         let chat = s.page == .chat, t = chat ? s.task : nil
         HStack(spacing: 6) {
-            if chat && (s.selectedChat != nil || s.inFolder || s.direct) {
-                Button { s.selectedChat = nil; s.direct = false; s.show(.agents) } label: {
-                    HStack(spacing: 5) { Logo(size: 18); Text("← Hive").font(inter(13, .medium)).foregroundStyle(Ink.muted) }
-                        .padding(.horizontal, 9).frame(height: 28).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
-                }.buttonStyle(HandPlain()).fixedSize()
-                Text(t?.displayTitle ?? (s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)")).font(inter(14, .semibold)).lineLimit(1)
-                if let t { TaskStatus(t: t) }
+            if chat && (s.selectedChat != nil || s.inFolder || s.direct || s.viewingOrchestrator) {
+                Button { s.openHive() } label: {
+                    Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.muted)
+                        .frame(width: 28, height: 28).background(Ink.card, in: Circle()).overlay(Circle().strokeBorder(Ink.line)).contentShape(Circle())
+                }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Back to Home")
+                if let t { sessionHeader(t) }
+                else if s.viewingOrchestrator {
+                    HStack(spacing: 8) {
+                        Text("Orchestrator").font(inter(14, .semibold)).lineLimit(1)
+                        Tag(text: "Router & Monitor", color: Ink.good, fill: Ink.goodBg).fixedSize()
+                    }
+                }
+                else { Text(s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)").font(inter(14, .semibold)).lineLimit(1).textSelection(.enabled) }
             } else if s.page == .coach {
                 Button { s.show(.agents) } label: {
-                    HStack(spacing: 5) { Logo(size: 18); Text("← Hive").font(inter(13, .medium)).foregroundStyle(Ink.muted) }
-                        .padding(.horizontal, 9).frame(height: 28).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
-                }.buttonStyle(HandPlain()).fixedSize()
-                Text("Life Coach").font(inter(14, .semibold)).lineLimit(1)
+                    Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.muted)
+                        .frame(width: 28, height: 28).background(Ink.card, in: Circle()).overlay(Circle().strokeBorder(Ink.line)).contentShape(Circle())
+                }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Back to Home")
+                HStack(spacing: 8) {
+                    Text("Life Coach").font(inter(14, .semibold)).lineLimit(1)
+                    Tag(text: s.lifePlanner.running ? "Updating" : "Active", color: s.lifePlanner.running ? Ink.honey : Ink.good, fill: s.lifePlanner.running ? Ink.honeyBg : Ink.goodBg).fixedSize()
+                }
             } else {
                 let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
                 let activeCnt = needsCnt + s.sessions.filter { !$0.focus.isBackgroundService && $0.focus.status == "working" }.count
@@ -210,46 +320,48 @@ struct TopBar: View {
                         }
                     }.padding(.horizontal, 10).frame(height: 28).background(s.page == .agents ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
                 }.buttonStyle(HandPlain()).fixedSize()
-                tabButton("Rules", on: s.page == .rules) { s.show(.rules) }
-                tabButton("Memory", on: s.page == .knowledge) { s.show(.knowledge) }
-                tabButton("Add-ons", on: s.page == .apps) { s.show(.apps) }
-                tabButton("Settings", on: s.page == .devices || s.page == .accounts) { s.show(.devices) }
+                tabButton("Knowledge Base", on: s.page == .knowledge) { s.show(.knowledge) }
+                tabButton("Apps", on: s.page == .apps) { s.show(.apps) }
+                tabButton("Settings", on: s.page == .devices || s.page == .accounts || s.page == .rules) { s.show(.devices) }
             }
             Spacer(minLength: 8)
+            if s.ttsSpeaking {
+                Button { s.stopReadAloud() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "stop.fill").font(.system(size: 10.5))
+                        Text("Stop").font(inter(12, .semibold))
+                        Text("Esc").font(mono(9.5)).foregroundStyle(Ink.alert.opacity(0.85))
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Ink.alert.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .foregroundStyle(Ink.alert)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .background(Ink.alertBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Ink.alertLine))
+                }.buttonStyle(HandPlain()).handCursor().fixedSize().help(s.ttsLabel.isEmpty ? "Stop reading aloud (Esc)" : "Stop reading “\(s.ttsLabel)” (Esc)")
+            }
+            if s.macUpdateNeedsRestart || s.macUpdateAvailable {
+                let hasSessionCta = t != nil && !s.inFolder, restart = s.macUpdateNeedsRestart
+                Button { restart ? s.restartToApplyMacUpdate() : s.installMacApp() } label: {
+                    HStack(spacing: 5) {
+                        if s.macUpdateInstalling { Spinner() } else { Image(systemName: restart ? "arrow.clockwise.circle.fill" : "arrow.down.circle.fill").font(.system(size: 11.5)).foregroundStyle(hasSessionCta ? Ink.honey : Ink.onHoney) }
+                        Text(restart ? "Restart to Update" : (s.macUpdateInstalling ? "Installing…" : "Install Update")).font(inter(12, .semibold))
+                    }
+                }.buttonStyle(Pill(primary: !hasSessionCta)).disabled(s.macUpdateInstalling).fixedSize().help(restart ? "Restart Hive to launch the installed update (drafts save automatically)" : "\(s.macUpdateDetail) — installs without restarting")
+            }
             if !s.statusNote.isEmpty { Text(s.statusNote).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
             if let t, !s.inFolder {
-                let q = s.catchupQueue
-                let idx = q.firstIndex { $0.id == t.id || (t.agentId > 0 && $0.agentId == t.agentId) }
-                let prevId = idx.flatMap { $0 > 0 ? q[$0 - 1].id : nil }
-                let nextId = idx.flatMap { $0 + 1 < q.count ? q[$0 + 1].id : nil } ?? q.first(where: { $0.id != t.id && (t.agentId == 0 || $0.agentId != t.agentId) })?.id
-                if t.status == "working" || t.status == "open" {
-                    Button { s.pauseTask(t.id) } label: { HStack(spacing: 5) { Image(systemName: "pause.fill").font(.system(size: 10)); Text("Pause") }.frame(minWidth: 64) }
-                        .buttonStyle(Pill()).fixedSize().help("Pause this agent (keep its progress to resume later)")
-                } else if t.status == "idle" {
-                    Button { s.resumeTask(t.id) } label: { HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 10)); Text("Resume") }.frame(minWidth: 64) }
-                        .buttonStyle(Pill()).fixedSize().help("Resume this paused agent")
+                if t.isSubagentTask && t.parentTaskId > 0 {
+                    Button("← Parent session") { s.open(task: t.parentTaskId) }.buttonStyle(Pill()).fixedSize().help("Return to parent session")
                 }
-                if q.count > 1 {
-                    HStack(spacing: 2) {
-                        Button { if let p = prevId { s.open(task: p) } } label: { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
-                            .buttonStyle(HandPlain()).disabled(prevId == nil).foregroundStyle(prevId == nil ? Ink.faint : Ink.muted)
-                        Text("\((idx ?? 0) + 1)/\(q.count)").font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.faint).frame(minWidth: 26)
-                        Button { if let n = nextId { s.open(task: n) } } label: { Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold)).frame(width: 22, height: 22) }
-                            .buttonStyle(HandPlain()).disabled(nextId == nil).foregroundStyle(nextId == nil ? Ink.faint : Ink.muted)
-                    }.padding(.horizontal, 4).padding(.vertical, 2).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).fixedSize()
-                }
-                if t.status == "needs" {
-                    if let nextId { Button("Next ›") { s.open(task: nextId) }.buttonStyle(Pill(primary: true)).fixedSize().help("Skip to the next session") }
-                } else if idx != nil || (t.status == "done" && !s.isDoneReviewed(t)) {
-                    let cta = t.status == "done" ? (nextId != nil ? "Reviewed & Next ✓" : "Reviewed ✓") : (nextId != nil ? "Caught up & Next ✓" : "Caught up ✓")
-                    Button { s.markCaughtUp(t, advance: true) } label: { Text(cta).frame(minWidth: 126) }
-                        .buttonStyle(Pill(primary: true)).fixedSize().help("Mark caught up and move to the next session")
-                }
-                let taskCnt = s.sessions.first { $0.id == t.groupKey }?.tasks.count ?? 1
                 HStack(spacing: 2) {
-                    tabButton("Workspace", on: s.sessionTab == .workspace) { s.sessionTab = .workspace }
-                    tabButton("Tasks", on: s.sessionTab == .tasks, count: taskCnt) { s.sessionTab = .tasks }
-                    tabButton("Activity", on: s.sessionTab == .activity) { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }
+                    tabButton("Workspace", on: s.sessionTab == .workspace || s.sessionTab == .tasks) { s.sessionTab = .workspace }
+                    tabButton("Logs", on: s.sessionTab == .activity) { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }
+                }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
+            } else if s.page == .coach {
+                HStack(spacing: 2) {
+                    tabButton("Workspace", on: s.coachTab == .workspace) { s.coachTab = .workspace }
+                    tabButton("Logs", on: s.coachTab == .activity) { s.coachTab = .activity }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
             if s.inFolder {
@@ -258,30 +370,79 @@ struct TopBar: View {
                 }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
             }
             if t != nil || s.inFolder {
-                Menu {
-                    if let t { Text("Harness: \(t.harness)") }
-                    if let t, t.status == "needs" || IdeStore.active.contains(t.status) { Button("Retire") { s.retireTask(t.id, title: t.displayTitle) } }
-                    if s.inFolder {
-                        Button("Terminal") { s.showTerm.toggle() }
-                        if s.vmConnected { Button("Transfer workspace to VM") { s.transferWorkspaceToVm() } }
-                    }
-                    if let path = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path { Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) } }
-                } label: { Image(systemName: "ellipsis").frame(width: 24, height: 28) }
-                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().handCursor().help("Session actions")
+                Button { showSessionMenu.toggle() } label: {
+                    HStack(spacing: 6) { Text("Session"); Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)) }
+                }.buttonStyle(Pill()).fixedSize().help("Session actions")
+                .popover(isPresented: $showSessionMenu, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let t {
+                            let q = s.catchupQueue
+                            let idx = q.firstIndex { $0.id == t.id || (t.agentId > 0 && $0.agentId == t.agentId) }
+                            Text(t.harness).font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.vertical, 4)
+                            if t.status == "working" || t.status == "open" {
+                                DarkPopoverRow(title: "Pause", icon: "pause") { showSessionMenu = false; s.pauseTask(t.id) }
+                            } else if t.status == "idle" {
+                                DarkPopoverRow(title: "Resume", icon: "play") { showSessionMenu = false; s.resumeTask(t.id) }
+                            }
+                            DarkPopoverRow(title: t.pinned ? "Unpin from Home" : "Pin to Home", icon: t.pinned ? "pin.slash" : "pin") { showSessionMenu = false; s.setPinned(t, pinned: !t.pinned) }
+                            DarkPopoverRow(title: "Rename session…", icon: "pencil") { showSessionMenu = false; s.promptRenameTask(t) }
+                            DarkPopoverRow(title: "Stage in Life Coach", icon: "calendar.badge.plus") { showSessionMenu = false; s.stageThoughtToCoach(t) }
+                            if s.vmConnected {
+                                Hair().padding(.vertical, 3)
+                                DarkPopoverRow(title: "Run Local on Mac", icon: "laptopcomputer") { showSessionMenu = false; s.handoffSession(taskId: t.id, target: "mac") }
+                                DarkPopoverRow(title: "Hand off to Cloud VM", icon: "cloud") { showSessionMenu = false; s.handoffSession(taskId: t.id, target: "vm") }
+                            }
+                            if let idx, q.count > 1 {
+                                Hair().padding(.vertical, 3)
+                                Text("Session \(idx + 1) of \(q.count)").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.vertical, 2)
+                                DarkPopoverRow(title: "Previous session", icon: "chevron.left", disabled: idx == 0) { showSessionMenu = false; if idx > 0 { s.open(task: q[idx - 1].id) } }
+                                DarkPopoverRow(title: "Next session", icon: "chevron.right") { showSessionMenu = false; s.open(task: q[(idx + 1) % q.count].id) }
+                            }
+                            Hair().padding(.vertical, 3)
+                        }
+                        DarkPopoverRow(title: "Search", icon: "magnifyingglass") { showSessionMenu = false; s.searching = true }
+                        if s.inFolder {
+                            DarkPopoverRow(title: "Terminal", icon: "terminal") { showSessionMenu = false; s.showTerm.toggle() }
+                            if s.vmConnected { DarkPopoverRow(title: "Transfer workspace to VM", icon: "icloud.and.arrow.up") { showSessionMenu = false; s.transferWorkspaceToVm() } }
+                        }
+                        if let rawPath = s.projects.first(where: { $0.slug == t?.project && !$0.path.isEmpty })?.path {
+                            let path = IdeStore.resolveLocalPath(rawPath, slug: t?.project ?? "")
+                            if !path.isEmpty {
+                                DarkPopoverRow(title: "Open Folder", icon: "folder") { showSessionMenu = false; NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                            }
+                        }
+                        if let t, t.status != "dropped" {
+                            Hair().padding(.vertical, 3)
+                            DarkPopoverRow(title: "Retire session…", icon: "archivebox", destructive: true) { showSessionMenu = false; s.retireTask(t.id, title: t.displayTitle) }
+                        }
+                    }.padding(8).frame(minWidth: 215).background(Ink.card).preferredColorScheme(.dark)
+                }
+            } else {
+                Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
+                    .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
             }
-            Button { s.searching = true } label: { Label("⌘K", systemImage: "magnifyingglass") }
-                .buttonStyle(Pill()).keyboardShortcut("k").help("Search")
         }.padding(.leading, 76).padding(.trailing, 16).frame(height: 54).lineLimit(1)
     }
 }
 
-// What stands between you and Hive: the server can't be reached (retry, or run it right here), or macOS reset Hive's permissions.
+// Connection/permission banners above the workspace.
 struct ConnectionBanner: View {
     @ObservedObject var s: IdeStore
     var body: some View {
         VStack(spacing: 8) {
+            if s.savedVmBackup != nil {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle").font(.system(size: 18, weight: .medium)).foregroundStyle(Ink.honey)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Running on local Mac server").font(inter(13.5, .semibold))
+                        Text("Your Cloud VM data is still safe on your VM.").font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Button { s.reconnectToCloudVM() } label: { HStack(spacing: 6) { if s.reconnecting { Spinner() }; Text("Reconnect to Cloud VM") } }.buttonStyle(Pill(primary: true)).disabled(s.reconnecting)
+                }.padding(.horizontal, 14).padding(.vertical, 10).background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
+            }
             if !s.serverOnline {
-                let detail = [s.serverAddress, s.connectionError].filter { !$0.isEmpty }.joined(separator: " · ")
+                let detail = [s.serverAddress, s.connectionError].filter { !$0.isEmpty }.joined(separator: " — "), offerLocal = IdeStore.shouldOfferRunLocally(nodeServer: s.configuredNodeServer)
                 HStack(spacing: 12) {
                     Image(systemName: "bolt.horizontal.circle").font(.system(size: 18, weight: .medium)).foregroundStyle(Ink.alert)
                     VStack(alignment: .leading, spacing: 2) {
@@ -289,31 +450,26 @@ struct ConnectionBanner: View {
                         if !detail.isEmpty { Text(detail).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }
                     }
                     Spacer(minLength: 8)
-                    Button("Retry") { s.refreshAll() }.buttonStyle(Pill())
-                    Button { s.runLocally() } label: { HStack(spacing: 6) { if s.startingLocal { Spinner() }; Text("Run Locally (Zero VM)") } }
-                        .buttonStyle(Pill(primary: true)).disabled(s.startingLocal)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.alertLine))
+                    Button { s.retryConnection() } label: { HStack(spacing: 6) { if s.reconnecting { Spinner() }; Text(offerLocal ? "Retry" : "Retry Connection") } }.buttonStyle(Pill(primary: !offerLocal)).disabled(s.reconnecting)
+                    if offerLocal { Button { s.runLocally() } label: { HStack(spacing: 6) { if s.startingLocal { Spinner() }; Text("Run Locally (Zero VM)") } }.buttonStyle(Pill(primary: true)).disabled(s.startingLocal) }
+                }.padding(.horizontal, 14).padding(.vertical, 10).background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.alertLine))
             }
             if s.tccNotice {
                 HStack(spacing: 10) {
                     Image(systemName: "lock.shield").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Ink.honey)
-                    Text("macOS reset Hive’s screen/accessibility access — re-add Hive in Privacy Settings.").font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2)
-                        .help("In Privacy & Security → Accessibility and Screen Recording, select Hive, click “–”, then “+” to add it again.")
+                    Text("macOS reset Hive’s screen/accessibility access — open Privacy Settings, remove Hive (–), re-add it (+), then click Restart Hive.").font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(3)
                     Spacer(minLength: 8)
                     Button { s.openPrivacySettings() } label: { Text("Open Privacy Settings").font(inter(12.5, .semibold)).foregroundStyle(Ink.link).underline(true, color: Ink.link.opacity(0.45)) }.buttonStyle(HandPlain()).fixedSize()
+                    Button("Restart Hive") { let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", "nohup /bin/sh -c 'sleep 0.5; open /Applications/Hive.app' </dev/null >/dev/null 2>&1 &"]; try? p.run(); AppDelegate.quitCompletely() }.buttonStyle(Pill()).fixedSize()
                     Button { s.dismissTcc() } label: { Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Dismiss")
-                }
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                }.padding(.horizontal, 12).padding(.vertical, 7).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
         }.padding(.horizontal, 22).padding(.bottom, 8)
     }
 }
 // MARK: - App Entry & Lifecycle
 @_silgen_name("proc_pidpath")
-private func hiveProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ bufferSize: UInt32) -> Int32
+func hiveProcPidPath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ bufferSize: UInt32) -> Int32
 @_silgen_name("flock")
 private func hiveFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
@@ -373,6 +529,17 @@ enum HiveInstance {
         let copy = Process(); copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto"); copy.arguments = ["--noqtn", here.path, staged.path]
         guard (try? copy.run()) != nil else { return false }; copy.waitUntilExit()
         guard copy.terminationStatus == 0 else { try? fm.removeItem(at: staged); return false }
+        // Stop any existing installed HiveIDE BEFORE replacing /Applications/Hive.app so macOS tccd never sees ENOENT on a live process vnode.
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let bid = Bundle.main.bundleIdentifier {
+            for other in NSRunningApplication.runningApplications(withBundleIdentifier: bid) where other.processIdentifier != me && !other.isTerminated {
+                if executablePath(for: other).hasPrefix(installedApp + "/") {
+                    other.terminate()
+                    for _ in 0..<25 where !other.isTerminated { Thread.sleep(forTimeInterval: 0.08) }
+                    if !other.isTerminated { other.forceTerminate() }
+                }
+            }
+        }
         do {
             if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: staged, backupItemName: nil, options: [.usingNewMetadataOnly]) }
             else { try fm.moveItem(at: staged, to: dest) }
@@ -470,7 +637,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func quitCompletely() { allowFullQuit = true; NSApp.terminate(nil) }
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
+    static weak var shared: AppDelegate?
+    static func quitCompletely() {
+        shared?.allowFullQuit = true
+        NSApp.terminate(nil)
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
         let bin = ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "") + "/hive"
         if FileManager.default.isExecutableFile(atPath: bin) {
             let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = ["daemon"]
@@ -492,8 +665,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in self?.showDesktopWindow() }
         Task { @MainActor in
-            HiveInstance.registerSafariExtension(); IdeStore.shared.loadNotesCache(); IdeStore.shared.recordLifePulse("app_start"); IdeStore.shared.syncAppleCalendarOverlay()
-            MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup()
+            HiveInstance.registerSafariExtension(); IdeStore.shared.refreshTtsStatus(); IdeStore.shared.recordLifePulse("app_start"); IdeStore.shared.syncAppleCalendarOverlay()
+            MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.recoverPendingOnLaunch(); MacWakeWordListener.shared.startIfEnabled()
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            if ev.keyCode == 53 && ev.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                if IdeStore.shared.ttsSpeaking && !VoiceEngine.shared.isActive {
+                    IdeStore.shared.stopReadAloud()
+                    return nil
+                }
+            }
+            return ev
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -507,12 +689,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if host == "task", let tid = segs.first.flatMap(Int.init), tid > 0 {
                 let lid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "log" }?.value.flatMap(Int.init) ?? 0
                 IdeStore.shared.open(task: tid, focusLogId: lid)
-                if lid == 0 { IdeStore.shared.dashboard = segs.dropFirst().first?.lowercased() != "activity" }
+                if lid == 0 { IdeStore.shared.dashboard = !["activity", "logs"].contains(segs.dropFirst().first?.lowercased() ?? "") }
             } else if host == "tasks" || host == "agents" { IdeStore.shared.show(.agents) }
+            else if host == "orchestrator" { IdeStore.shared.openOrchestrator() }
             else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id { IdeStore.shared.open(task: cur); IdeStore.shared.dashboard = true }
         }
     }
-    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) { IdeStore.shared.flushAllDraftsSynchronously(); IdeStore.shared.applyStagedUpdateOnQuitIfPending(); VoiceEngine.shared.shutdown() }
 }
 
 @main
@@ -521,7 +704,15 @@ enum HiveEntry {
         if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "apple" { runAppleEventKit(CommandLine.arguments[2]); exit(0) }
         if HiveInstance.installToApplicationsIfNeeded() { exit(0) }
         HiveInstance.enforceSingleInstance()
-        if let font = Bundle.main.url(forResource: "inter", withExtension: "woff2") { CTFontManagerRegisterFontsForURL(font as CFURL, .process, nil) }
+        if let fontsDir = Bundle.main.resourceURL?.appendingPathComponent("Fonts"),
+           let urls = try? FileManager.default.contentsOfDirectory(at: fontsDir, includingPropertiesForKeys: nil) {
+            for u in urls where u.pathExtension.lowercased() == "ttf" || u.pathExtension.lowercased() == "otf" {
+                CTFontManagerRegisterFontsForURL(u as CFURL, .process, nil)
+            }
+        }
+        if let urls = Bundle.main.urls(forResourcesWithExtension: "ttf", subdirectory: nil) {
+            for u in urls { CTFontManagerRegisterFontsForURL(u as CFURL, .process, nil) }
+        }
         HiveIDEApp.main()
     }
 }
@@ -581,12 +772,10 @@ struct HiveIDEApp: App {
                 }
                 CommandGroup(after: .toolbar) {
                     Button("Hive") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")
-                    Button("Rules") { IdeStore.shared.show(.rules) }.keyboardShortcut("2")
-                    Button("Memory") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("3")
-                    Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("4")
-                    Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("5")
+                    Button("Knowledge Base") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("2")
+                    Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("3")
+                    Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("4")
                     Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
-                    Button("Refresh") { IdeStore.shared.refreshAll() }.keyboardShortcut("r")
                 }
             }
         MenuBarExtra {
