@@ -9,6 +9,10 @@ extern "C" {
     fn IsSecureEventInputEnabled() -> bool;
 }
 
+pub fn virtual_hid_installed() -> bool {
+    std::path::Path::new("/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice").exists()
+}
+
 pub(super) fn is_system_auth_proc(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     ["securityagent", "authenticationservices", "localauthentication", "coreservicesuiagent", "amsengagement"]
@@ -56,7 +60,11 @@ pub(super) fn verify_password_entry(before_len: Option<usize>, after_len: Option
     if after_len == Some(0) {
         return Err(if target_is_mac {
             if secure_input {
-                "Password field is still empty after typing — macOS Secure Event Input blocked automated entry on this protected dialog. Keep the dialog open and pause with end_turn(done=false) so the owner can type or use Touch ID."
+                if virtual_hid_installed() {
+                    "Password field is still empty after typing — macOS Secure Event Input blocked CGEventPost (Karabiner VirtualHIDDevice is detected on this Mac; enable rootd/VirtualHID bridge for hardware-level entry, or type/Touch ID now)."
+                } else {
+                    "Password field is still empty after typing — macOS Secure Event Input blocked automated entry on this protected dialog. Keep the dialog open and pause with end_turn(done=false) so the owner can type or use Touch ID."
+                }
             } else {
                 "Password field is still empty after typing (field did not accept keyboard input — click the Password field first or verify focus)."
             }

@@ -283,7 +283,38 @@ fn restore_focus(pid: i32) {
     if pid <= 0 || frontmost_pid() == pid { return; }
     unsafe { let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid]; if !app.is_null() { let _: bool = objc2::msg_send![app, activateWithOptions: 2usize]; } }
 }
-pub fn blocks_automation_popup(cmd: &str) -> bool { let l = cmd.to_ascii_lowercase(); l.contains("osascript") && (l.contains("tell application") || l.contains("tell app ")) }
+/// Detects whether Hive's macOS Autopilot MDM profile (`app.hive.autopilot.macos`) is installed,
+/// granting pre-approved AppleEvents PPPC for curated target apps without triggering Automation popups.
+pub fn has_mdm_autopilot_profile() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        Command::new("/usr/bin/profiles")
+            .args(["list", "-output", "stdout-xml"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("app.hive.autopilot.macos"))
+    })
+}
+
+pub fn blocks_automation_popup(cmd: &str) -> bool {
+    let l = cmd.to_ascii_lowercase();
+    if !(l.contains("osascript") && (l.contains("tell application") || l.contains("tell app "))) {
+        return false;
+    }
+    if has_mdm_autopilot_profile() {
+        let curated = [
+            "safari", "google chrome", "brave browser", "microsoft edge", "mail", "messages",
+            "notes", "finder", "system events", "terminal", "calendar", "reminders", "spotify",
+            "music", "textedit", "preview", "keynote", "pages", "numbers", "visual studio code",
+            "slack", "discord", "zoom.us", "notion", "obsidian",
+        ];
+        if curated.iter().any(|app| l.contains(&format!("\"{app}\"")) || l.contains(&format!("'{app}'"))) {
+            return false;
+        }
+    }
+    true
+}
 pub fn developer_mode() -> bool { std::fs::read_to_string(hive_protocol::conf_path("developer")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["enabled"] == true) }
 pub fn full_disk_access() -> bool { let b = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library"); [b.join("Safari/History.db"), b.join("Messages/chat.db")].iter().any(|p| std::fs::File::open(p).is_ok()) || std::fs::read_dir(b.join("Mail")).is_ok() }
 fn ensure_app_windows(app: &str) -> Result<Vec<(Target, String)>, String> {

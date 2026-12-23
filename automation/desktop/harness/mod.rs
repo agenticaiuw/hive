@@ -1,15 +1,13 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
-
-const DONE_INVARIANT: &str = "Call `end_task(task=ID, done=true, outcome=..., influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it (pass `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]` whenever an injected rule or memory actually changed what you would have done; use `done=false, why, need` when blocked, when a multi-stage goal still has a pending next stage or owner-only personal sign-in step, OR when awaiting owner confirmation/design sign-off so Hive keeps it surfaced in Needs You). Refer to tasks and rules in plain language when replying to the owner — never expose raw internal IDs like `#88` or `R12`.";
+const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it. Use rich Markdown (tables, clickable `[Label](hive://...)` links, rendered screenshots `![caption](/api/files/...)` for UI changes), optional `outcome_html` for dark-mode interactive widgets, and `outcome_diff` for unified git diffs (pass `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]` whenever an injected rule or memory actually changed your action; use `done=false, why, need` when blocked, when a multi-stage goal has a pending next stage or owner-only sign-in, OR when awaiting owner sign-off). Never expose raw internal IDs like `#88` or `R12` to the owner.";
+const RULE_CAPTURE: &str = "Save durable corrections in Hive via `add_tasks.rules` or `add_rule` and confirm the rule ID before writing local memory. Default to `folder:<cwd>` (project scope); use `scope=\"\"` ONLY for truly domain-independent principles that cannot conflict with other project types (e.g. games needing WASD), and ask the owner when global vs project scope is ambiguous. Skip one-offs, duplicates and secrets.";
 const MEMORY_INVARIANT: &str = "Save durable facts/contacts/playbooks via `memory` or `objects` (never secrets, logs, or `instruction_ledger`) and search them before asking.";
-
 pub fn urlencode(v: &str) -> String {
     v.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect()
 }
-
 fn harness_kind(name: &str) -> &str {
     let low = name.to_ascii_lowercase();
     ["antigravity", "claude", "codex", "cursor", "gemini"].into_iter().find(|k| low.contains(k)).unwrap_or("")
@@ -38,26 +36,76 @@ pub fn lookup_session_at(path: &std::path::Path, client_name: &str, folder: &str
     let last = map.get(&format!("last:{h}"))?;
     let sid = last["session"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
     let lf = last["folder"].as_str().map(canonical_folder).unwrap_or_default();
-    Some((sid.into(), format!("{h}:{sid}"), if !f.is_empty() && lf.is_empty() { f } else { lf }))
+    if !f.is_empty() && !lf.is_empty() && f != lf { return None; }
+    Some((sid.into(), format!("{h}:{sid}"), if lf.is_empty() { f } else { lf }))
 }
-
+pub(super) fn parse_agy_transcript_model(tail: &str) -> Option<(String, String)> {
+    for line in tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"].as_str() != Some("PLANNER_RESPONSE") { continue; }
+        let Some(raw) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let low = raw.to_ascii_lowercase();
+        for eff in ["xhigh", "high", "medium", "low", "max", "minimal", "none"] {
+            if let Some(n) = low.strip_suffix(&format!("-{eff}")).map(str::len).filter(|&n| n > 0) { return Some((raw[..n].into(), eff.into())); }
+        }
+        return Some((raw.into(), String::new()));
+    }
+    None
+}
+fn read_agy_transcript_tail(home: &std::path::Path, session: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let sid = session.trim();
+    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return None; }
+    let mut f = std::fs::File::open(home.join(".gemini/antigravity/brain").join(sid).join(".system_generated/logs/transcript.jsonl")).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(65_536);
+    if start > 0 { f.seek(SeekFrom::Start(start)).ok()?; }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.take(65_536).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+pub(super) fn parse_latest_agy_reply(tail: &str) -> Option<(i64, String)> {
+    for line in tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"].as_str() != Some("PLANNER_RESPONSE") { continue; }
+        if let Some(txt) = v["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) { return Some((v["step_index"].as_i64().unwrap_or(0), txt.into())); }
+    }
+    None
+}
+fn agy_home() -> Option<std::path::PathBuf> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) }
+pub(super) fn detect_agy_model_effort(session: &str) -> Option<(String, String)> { detect_agy_model_effort_in(&agy_home()?, session) }
+fn detect_agy_model_effort_in(home: &std::path::Path, session: &str) -> Option<(String, String)> { read_agy_transcript_tail(home, session).and_then(|t| parse_agy_transcript_model(&t)) }
+pub(super) fn detect_agy_latest_reply(session: &str) -> Option<(i64, String)> { read_agy_transcript_tail(&agy_home()?, session).and_then(|t| parse_latest_agy_reply(&t)) }
+pub(super) fn dirty_file_count(folder: &str) -> usize {
+    if folder.is_empty() || !std::path::Path::new(folder).is_dir() { return 0; }
+    std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok()
+        .filter(|o| o.status.success())
+        .map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
+}
 pub mod hook_state {
     use super::write_atomic;
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
-
-    pub fn default_path() -> PathBuf { hive_protocol::conf_path("hook-state") }
+    #[cfg(not(test))] pub fn default_path() -> PathBuf { hive_protocol::conf_path("hook-state") }
+    #[cfg(test)] pub fn default_path() -> PathBuf { std::env::temp_dir().join(format!("hive-test-hook-{}-{}.json", std::process::id(), format!("{:?}", std::thread::current().id()).chars().filter(char::is_ascii_alphanumeric).collect::<String>())) }
     fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "local" } else { s } }
-    fn read_doc(p: &Path) -> Value { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
+    pub(super) fn read_doc(p: &Path) -> Value { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
     fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
-    fn cap_chars(s: &str, max: usize) -> String {
-        if s.chars().count() <= max { s.into() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" }
+    fn cap_chars(s: &str, max: usize) -> String { if s.chars().count() <= max { s.into() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } }
+    fn norm_words(s: &str) -> String { s.replace("@[Quote]", " ").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+    fn quote_matches(q: &str, p: &str) -> bool {
+        let (qn, pn) = (norm_words(q), norm_words(p));
+        if qn.is_empty() || pn.is_empty() { return false; }
+        if qn == pn || (qn.len() >= 10 && pn.contains(&qn)) || (pn.len() >= 10 && qn.contains(&pn)) { return true; }
+        let (qw, pw): (Vec<&str>, Vec<&str>) = (qn.split_whitespace().filter(|w| w.len() >= 3).collect(), pn.split_whitespace().filter(|w| w.len() >= 3).collect());
+        let ml = qw.len().min(pw.len());
+        ml >= 2 && { let h = qw.iter().filter(|w| pw.contains(*w)).count(); h >= 2 && h * 2 >= ml }
     }
+    pub fn prompt_tracked_in_tasks(prompt: &str, tasks: &[Value]) -> bool { tasks.iter().any(|t| t["quote"].as_str().is_some_and(|q| quote_matches(q, prompt))) }
     fn push_capped(arr: &mut Vec<String>, item: String, max_items: usize, max_item: usize, max_total: Option<usize>) {
         let clean = cap_chars(&item.split_whitespace().collect::<Vec<_>>().join(" "), max_item);
         if clean.is_empty() { return; }
-        arr.retain(|x| !x.eq_ignore_ascii_case(&clean));
-        arr.push(clean);
+        arr.retain(|x| !x.eq_ignore_ascii_case(&clean)); arr.push(clean);
         if arr.len() > max_items { arr.drain(0..arr.len() - max_items); }
         if let Some(cap) = max_total {
             while arr.len() > 1 && arr.iter().map(|s| s.chars().count() + 3).sum::<usize>() > cap { arr.remove(0); }
@@ -65,206 +113,159 @@ pub mod hook_state {
         }
     }
     fn str_list(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
-
-    fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>, u64)) {
-        let mut doc = read_doc(p);
-        if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
-        let sid = sid_key(session).to_string();
-        let now = now_secs();
+    pub(super) fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Map<String, Value>, u64)) {
+        let mut doc = read_doc(p); if !doc["sessions"].is_object() { doc["sessions"] = json!({}); }
+        let (sid, now) = (sid_key(session).to_string(), now_secs());
         let map = doc["sessions"].as_object_mut().unwrap();
-        let entry = map.entry(sid).or_insert_with(|| json!({}));
-        if !entry.is_object() { *entry = json!({}); }
-        let s = entry.as_object_mut().unwrap();
-        s.insert("at".into(), json!(now));
-        f(s, now);
+        let entry = map.entry(sid).or_insert_with(|| json!({})); if !entry.is_object() { *entry = json!({}); }
+        let s = entry.as_object_mut().unwrap(); s.insert("at".into(), json!(now)); f(s, now);
         if map.len() > 48 {
             let mut keys: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect();
-            keys.sort_by_key(|(_, ts)| *ts);
-            for (k, _) in keys.into_iter().take(map.len() - 48) { map.remove(&k); }
+            keys.sort_by_key(|(_, ts)| *ts); for (k, _) in keys.into_iter().take(map.len() - 48) { map.remove(&k); }
         }
         if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(p, &jb); }
     }
-
     pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
-        let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-        if clean.is_empty() { return; }
-        mutate(p, session, |s, _| {
-            let mut prompts = str_list(s.get("prompts").unwrap_or(&Value::Null));
-            push_capped(&mut prompts, clean, 6, 200, None);
-            s.insert("prompts".into(), json!(prompts));
-        });
+        let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" "); if clean.is_empty() { return; }
+        mutate(p, session, |s, _| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
     }
-
-    pub fn prune_prompts(p: &Path, session: &str) {
-        if session.trim().is_empty() { return; }
-        mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); });
-    }
-
+    pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); }); } }
     pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
         let clean = cap_chars(&prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" "), 140);
         if clean.is_empty() || session.trim().is_empty() { return; }
         mutate(p, session, |s, now| {
+            s.remove("waiting_bg_at");
             let prepaid = s.get("prepaid_at").and_then(Value::as_u64).unwrap_or(0);
-            if prepaid > 0 && now.saturating_sub(prepaid) <= 15 { s.remove("prepaid_at"); s.remove("pending_prompt"); }
+            let pqs = str_list(s.get("prepaid_quotes").unwrap_or(&Value::Null));
+            let hit = (!pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 600 && pqs.iter().any(|q| quote_matches(q, prompt)))
+                || (pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 20);
+            if hit { s.remove("prepaid_at"); s.remove("prepaid_quotes"); s.remove("pending_prompt"); }
             else { s.insert("pending_prompt".into(), json!({"preview": clean, "at": now})); }
         });
     }
     pub fn pending_prompt(p: &Path, session: &str) -> Option<String> {
         if session.trim().is_empty() { return None; }
-        let doc = read_doc(p);
-        let pp = &doc["sessions"][sid_key(session)]["pending_prompt"];
+        let doc = read_doc(p); let pp = &doc["sessions"][sid_key(session)]["pending_prompt"];
         let preview = pp["preview"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
         let at = pp["at"].as_u64().unwrap_or(0);
         (at == 0 || now_secs().saturating_sub(at) <= 1800).then(|| preview.into())
     }
-    pub fn mark_task_recorded(p: &Path, session: &str, allow_prepay: bool) {
+    pub fn mark_task_recorded(p: &Path, session: &str, allow_prepay: bool) { mark_task_recorded_with(p, session, allow_prepay, &[]); }
+    pub fn mark_task_recorded_with(p: &Path, session: &str, allow_prepay: bool, quotes: &[String]) {
         if session.trim().is_empty() { return; }
         mutate(p, session, |s, now| {
-            if s.remove("pending_prompt").is_some() { s.insert("last_cleared_at".into(), json!(now)); s.remove("prepaid_at"); }
-            else if allow_prepay && s.get("last_cleared_at").and_then(Value::as_u64).is_none_or(|c| c == 0 || now.saturating_sub(c) > 30) { s.insert("prepaid_at".into(), json!(now)); }
+            if s.remove("pending_prompt").is_some() { s.insert("last_cleared_at".into(), json!(now)); s.remove("prepaid_at"); s.remove("prepaid_quotes"); return; }
+            if !allow_prepay { return; }
+            let vq: Vec<String> = quotes.iter().map(|q| norm_words(q)).filter(|n| n.len() >= 10 || n.split_whitespace().filter(|w| w.len() >= 3).count() >= 2).collect();
+            if !vq.is_empty() {
+                let mut cur = str_list(s.get("prepaid_quotes").unwrap_or(&Value::Null));
+                for q in vq { push_capped(&mut cur, q, 8, 200, None); }
+                s.insert("prepaid_quotes".into(), json!(cur)); s.insert("prepaid_at".into(), json!(now));
+            } else if s.get("last_cleared_at").and_then(Value::as_u64).is_none_or(|c| c == 0 || now.saturating_sub(c) > 30) {
+                s.remove("prepaid_quotes"); s.insert("prepaid_at".into(), json!(now));
+            }
         });
     }
-
-    pub fn session_state(p: &Path, session: &str) -> (Vec<String>, Vec<String>) {
-        let doc = read_doc(p);
-        let s = &doc["sessions"][sid_key(session)];
-        (str_list(&s["prompts"]), str_list(&s["constraints"]))
+    pub fn set_session_folder(p: &Path, session: &str, folder: &str) { let f = super::canonical_folder(folder); if !session.trim().is_empty() && !f.is_empty() { mutate(p, session, |s, _| { s.insert("folder".into(), json!(f)); }); } }
+    pub fn session_folder(p: &Path, session: &str) -> Option<String> { (!session.trim().is_empty()).then(|| read_doc(p)["sessions"][sid_key(session)]["folder"].as_str().map(super::canonical_folder)).flatten().filter(|s| !s.is_empty()) }
+    pub fn mark_waiting_bg(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, now| { s.insert("waiting_bg_at".into(), json!(now)); }); } }
+    pub fn is_waiting_bg(p: &Path, session: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)]["waiting_bg_at"].as_u64().is_some_and(|t| t > 0 && now_secs().saturating_sub(t) <= 600) }
+    pub fn record_touched(p: &Path, session: &str, files: &[(String, isize)]) {
+        if session.trim().is_empty() { return; }
+        let ps: Vec<String> = files.iter().map(|(f, _)| super::canonical_folder(f)).filter(|s| !s.is_empty()).collect();
+        if !ps.is_empty() { mutate(p, session, |s, _| { let mut cur = str_list(s.get("touched").unwrap_or(&Value::Null)); for f in ps { if !cur.contains(&f) { cur.push(f); } } if cur.len() > 128 { cur.drain(0..cur.len() - 128); } s.insert("touched".into(), json!(cur)); }); }
     }
-
+    pub fn touched_files(p: &Path, session: &str) -> Vec<String> { if session.trim().is_empty() { vec![] } else { str_list(&read_doc(p)["sessions"][sid_key(session)]["touched"]) } }
+    pub fn cached_get(p: &Path, key: &str, ttl: u64, fetch: impl FnOnce() -> Result<Value, String>) -> Value {
+        if ttl == 0 { return fetch().unwrap_or(Value::Null); }
+        let (now, mut doc) = (now_secs(), read_doc(p));
+        if doc["cache"][key]["at"].as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= ttl) && !doc["cache"][key]["v"].is_null() { return doc["cache"][key]["v"].clone(); }
+        let Ok(v) = fetch() else { return Value::Null };
+        if !doc["cache"].is_object() { doc["cache"] = json!({}); }
+        doc["cache"][key] = json!({"at": now, "v": v});
+        if let Some(m) = doc["cache"].as_object_mut() { if m.len() > 32 { m.retain(|_, e| now.saturating_sub(e["at"].as_u64().unwrap_or(0)) <= ttl); } }
+        if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(p, &jb); }
+        v
+    }
+    pub fn session_state(p: &Path, session: &str) -> (Vec<String>, Vec<String>) { let d = read_doc(p); let s = &d["sessions"][sid_key(session)]; (str_list(&s["prompts"]), str_list(&s["constraints"])) }
     pub fn session_base_head(p: &Path, folder: &str, session: &str) -> String {
         if folder.is_empty() || !Path::new(folder).is_dir() { return String::new(); }
-        let doc = read_doc(p);
-        let key = format!("bh:{}", super::canonical_folder(folder));
-        if let Some(h) = doc["sessions"][sid_key(session)][&key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return h.into();
-        }
+        let (doc, key) = (read_doc(p), format!("bh:{}", super::canonical_folder(folder)));
+        if let Some(h) = doc["sessions"][sid_key(session)][&key].as_str().map(str::trim).filter(|s| !s.is_empty()) { return h.into(); }
         if !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return String::new(); }
         let Ok(o) = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output() else { return String::new() };
         if !o.status.success() { return String::new(); }
         let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !head.is_empty() {
-            let h = head.clone();
-            mutate(p, session, |s, _| { s.insert(key, json!(h)); });
-        }
+        if !head.is_empty() { let h = head.clone(); mutate(p, session, |s, _| { s.insert(key, json!(h)); }); }
         head
     }
-
-    pub fn record_offline(p: &Path, session: &str, prompt: &str) {
-        record_prompt(p, session, prompt);
-        mutate(p, session, |s, _| {
-            let mut items = str_list(s.get("offline_open").unwrap_or(&Value::Null));
-            push_capped(&mut items, prompt.trim().replace('\n', " "), 10, 220, None);
-            s.insert("offline_open".into(), json!(items));
-        });
+    pub fn check_growth(folder: &str, session: &str) -> Result<(), String> {
+        let path = default_path(); let touched = touched_files(&path, session);
+        if touched.is_empty() { return Ok(()); }
+        if let Some(reason) = hive_protocol::rules::bloat_report_scoped(folder, &session_base_head(&path, folder, session), &[], &touched) { return Err(reason); }
+        for (key, base) in read_doc(&path)["sessions"][sid_key(session)].as_object().into_iter().flatten() {
+            if let (Some(dir), Some(head)) = (key.strip_prefix("bh:"), base.as_str()) { if dir != folder { if let Some(reason) = hive_protocol::rules::bloat_report_scoped(dir, head, &[], &touched) { return Err(reason); } } }
+        }
+        Ok(())
     }
-
-    pub fn offline_open(p: &Path, session: &str) -> String {
-        let doc = read_doc(p);
-        str_list(&doc["sessions"][sid_key(session)]["offline_open"])
-            .into_iter().take(10).map(|s| format!("- [ ] {s}")).collect::<Vec<_>>().join("\n")
-    }
+    pub fn record_offline(p: &Path, session: &str, prompt: &str) { record_prompt(p, session, prompt); mutate(p, session, |s, _| { let mut it = str_list(s.get("offline_open").unwrap_or(&Value::Null)); push_capped(&mut it, prompt.trim().replace('\n', " "), 10, 220, None); s.insert("offline_open".into(), json!(it)); }); }
+    pub fn offline_open(p: &Path, session: &str) -> String { str_list(&read_doc(p)["sessions"][sid_key(session)]["offline_open"]).into_iter().take(10).map(|s| format!("- [ ] {s}")).collect::<Vec<_>>().join("\n") }
     pub fn set_flag(p: &Path, session: &str, key: &str) { set_flag_val(p, session, key, true); }
     pub fn set_flag_val(p: &Path, session: &str, key: &str, val: bool) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert(key.into(), json!(val)); }); } }
     pub fn has_flag(p: &Path, session: &str, key: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)][key] == true }
 }
-
 pub mod connect {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
-
-    const CLAUDE_EVENTS: &[(&str, &str, bool)] = &[
-        ("SessionStart", "SessionStart", false),
-        ("UserPromptSubmit", "UserPromptSubmit", false),
-        ("PreToolUse", "PreToolUse", true),
-        ("PostToolUse", "PostToolUse", false),
-        ("PreCompact", "PreCompact", false),
-        ("Stop", "Stop", false),
-    ];
-    const GEMINI_EVENTS: &[(&str, &str, bool)] = &[
-        ("SessionStart", "SessionStart", false),
-        ("BeforeAgent", "UserPromptSubmit", false),
-        ("BeforeTool", "PreToolUse", true),
-        ("PreCompress", "PreCompact", false),
-        ("AfterAgent", "Stop", false),
-    ];
+    const CLAUDE_EVENTS: &[(&str, &str, bool)] = &[("SessionStart", "SessionStart", false), ("UserPromptSubmit", "UserPromptSubmit", false), ("PreToolUse", "PreToolUse", true), ("PostToolUse", "PostToolUse", false), ("PreCompact", "PreCompact", false), ("Stop", "Stop", false)];
+    const GEMINI_EVENTS: &[(&str, &str, bool)] = &[("SessionStart", "SessionStart", false), ("BeforeAgent", "UserPromptSubmit", false), ("BeforeTool", "PreToolUse", true), ("PreCompress", "PreCompact", false), ("AfterAgent", "Stop", false)];
     const AGY_EVENTS: &[(&str, u64)] = &[("SessionStart", 15), ("PreInvocation", 30), ("Stop", 15)];
-
-    fn home() -> Result<PathBuf, String> {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or("No home directory.".into())
-    }
-
+    fn home() -> Result<PathBuf, String> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or("No home directory.".into()) }
     fn hive_bin() -> String {
         #[cfg(target_os = "macos")]
         if Path::new("/Applications/Hive.app/Contents/MacOS/hive").exists() { return "/Applications/Hive.app/Contents/MacOS/hive".into(); }
         std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "hive".into())
     }
-
     pub fn run(target: &str) -> Result<String, String> { connect_in(&home()?, &hive_bin(), target) }
     pub fn auto() { if let Ok(h) = home() { auto_in(&h, &hive_bin()); } }
     pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in(&h)).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| "[]".into()) }
-    fn auto_in(home: &Path, bin: &str) {
-        for h in detect_in(home) {
-            if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) {
-                if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); }
-            }
-        }
-    }
-
+    fn auto_in(home: &Path, bin: &str) { for h in detect_in(home) { if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) { if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); } } } }
     fn read_json(p: &Path) -> Value { std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) }
     fn has_mcp(p: &Path) -> bool { read_json(p)["mcpServers"]["hive"].is_object() }
-    fn has_nested_hook(doc: &Value, ev: &str) -> bool {
-        doc["hooks"][ev].as_array().into_iter().flatten().any(|e| {
-            e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))
-        })
-    }
+    fn has_nested_hook(doc: &Value, ev: &str) -> bool { doc["hooks"][ev].as_array().into_iter().flatten().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))) }
     fn wire_nested_hooks(doc: &mut Value, events: &[(&str, &str, bool)], bin: &str, harness: &str) {
         if !doc["hooks"].is_object() { doc["hooks"] = json!({}); }
         for (ev, mapped, with_matcher) in events {
             if !doc["hooks"][*ev].is_array() { doc["hooks"][*ev] = json!([]); }
             let arr = doc["hooks"][*ev].as_array_mut().unwrap();
-            let has = arr.iter().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook"))));
-            if !has {
-                let cmd = format!("\"{bin}\" hook {harness} {mapped}");
-                let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": if *mapped == "UserPromptSubmit" { 30 } else { 15 } }] });
+            if !arr.iter().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))) {
+                let mut entry = json!({ "hooks": [{ "type": "command", "command": format!("\"{bin}\" hook {harness} {mapped}"), "timeout": if *mapped == "UserPromptSubmit" { 30 } else { 15 } }] });
                 if *with_matcher { entry["matcher"] = json!("*"); }
                 arr.push(entry);
             }
         }
     }
-
     fn edit_json(p: &Path, init: Value, f: impl FnOnce(&mut Value)) -> Result<(), String> {
-        let mut doc = if p.exists() {
-            let raw = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            if raw.trim().is_empty() { init } else { serde_json::from_str(&raw).map_err(|e| format!("JSON {}: {e}", p.display()))? }
-        } else { init };
+        let mut doc = if p.exists() { let raw = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?; if raw.trim().is_empty() { init } else { serde_json::from_str(&raw).map_err(|e| format!("JSON {}: {e}", p.display()))? } } else { init };
         if !doc.is_object() { return Err(format!("expected JSON object in {}", p.display())); }
-        f(&mut doc);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+        f(&mut doc); if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
         std::fs::write(p, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("write {}: {e}", p.display()))
     }
-
     pub fn detect_in(home: &Path) -> Vec<Value> {
         let agy_p = home.join(".gemini/config/plugins/hive");
-        let agy_hooks = read_json(&agy_p.join("hooks.json"));
-        let agy_legacy = read_json(&home.join(".gemini/config/hooks.json"));
-        let agy_mcp = read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"].clone();
+        let (agy_hooks, agy_legacy, agy_mcp) = (read_json(&agy_p.join("hooks.json")), read_json(&home.join(".gemini/config/hooks.json")), read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"].clone());
         let agy_plugin_ok = agy_p.join("plugin.json").exists() && agy_p.join("assets/logo.svg").exists() && agy_mcp["url"].as_str().is_some_and(|u| u.starts_with("http://127.0.0.1:"));
-        let agy_hooks_ok = (agy_hooks["hive"]["PreInvocation"].is_array() && agy_hooks["hive"]["Stop"].is_array())
-            || (agy_legacy["hive"]["PreInvocation"].is_array() && agy_legacy["hive"]["Stop"].is_array());
-        let claude = read_json(&home.join(".claude/settings.json"));
-        let codex_h = read_json(&home.join(".codex/hooks.json"));
-        let cursor = read_json(&home.join(".cursor/hooks.json"));
-        let gemini = read_json(&home.join(".gemini/settings.json"));
-        let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default();
+        let agy_hooks_ok = (agy_hooks["hive"]["PreInvocation"].is_array() && agy_hooks["hive"]["Stop"].is_array()) || (agy_legacy["hive"]["PreInvocation"].is_array() && agy_legacy["hive"]["Stop"].is_array());
+        let (claude, codex_h, cursor, gemini, codex) = (read_json(&home.join(".claude/settings.json")), read_json(&home.join(".codex/hooks.json")), read_json(&home.join(".cursor/hooks.json")), read_json(&home.join(".gemini/settings.json")), std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default());
+        let has_cli = |name: &str| [home.join(".local/bin"), home.join(".claude/local"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")].iter().any(|d| d.join(name).is_file()) || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
         vec![
-            json!({"id":"antigravity","name":"Antigravity","installed":home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists(),"mcp":agy_plugin_ok,"hooks":agy_hooks_ok}),
-            json!({"id":"claude","name":"Claude Code","installed":home.join(".claude").exists()||home.join(".claude.json").exists(),"mcp":has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")),"hooks":has_nested_hook(&claude,"UserPromptSubmit")&&has_nested_hook(&claude,"Stop")}),
-            json!({"id":"codex","name":"Codex","installed":home.join(".codex").exists(),"mcp":codex.contains("[mcp_servers.hive]"),"hooks":has_nested_hook(&codex_h,"UserPromptSubmit")&&has_nested_hook(&codex_h,"Stop")}),
-            json!({"id":"cursor","name":"Cursor","installed":home.join(".cursor").exists(),"mcp":has_mcp(&home.join(".cursor/mcp.json")),"hooks":cursor["hooks"]["beforeSubmitPrompt"].is_array()&&cursor["hooks"]["stop"].is_array()}),
-            json!({"id":"gemini","name":"Gemini CLI","installed":home.join(".gemini/settings.json").exists(),"mcp":has_mcp(&home.join(".gemini/settings.json")),"hooks":has_nested_hook(&gemini,"BeforeAgent")&&has_nested_hook(&gemini,"AfterAgent")}),
+            json!({"id":"antigravity","name":"Antigravity","installed":home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists()||has_cli("agy"),"mcp":agy_plugin_ok,"hooks":agy_hooks_ok}),
+            json!({"id":"claude","name":"Claude Code","installed":home.join(".claude").exists()||home.join(".claude.json").exists()||has_cli("claude"),"mcp":has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")),"hooks":has_nested_hook(&claude,"UserPromptSubmit")&&has_nested_hook(&claude,"Stop")}),
+            json!({"id":"codex","name":"Codex CLI","installed":home.join(".codex").exists()||has_cli("codex"),"mcp":codex.contains("[mcp_servers.hive]"),"hooks":has_nested_hook(&codex_h,"UserPromptSubmit")&&has_nested_hook(&codex_h,"Stop")}),
+            json!({"id":"cursor","name":"Cursor","installed":home.join(".cursor").exists()||has_cli("cursor"),"mcp":has_mcp(&home.join(".cursor/mcp.json")),"hooks":cursor["hooks"]["beforeSubmitPrompt"].is_array()&&cursor["hooks"]["stop"].is_array()}),
+            json!({"id":"gemini","name":"Gemini CLI","installed":home.join(".gemini/settings.json").exists()||has_cli("gemini"),"mcp":has_mcp(&home.join(".gemini/settings.json")),"hooks":has_nested_hook(&gemini,"BeforeAgent")&&has_nested_hook(&gemini,"AfterAgent")}),
         ]
     }
-
     fn connect_in(home: &Path, bin: &str, target: &str) -> Result<String, String> {
         let t = target.trim().to_ascii_lowercase();
         let targets = match t.as_str() {
@@ -293,47 +294,19 @@ pub mod connect {
                     let pdir = home.join(".gemini/config/plugins/hive");
                     std::fs::create_dir_all(pdir.join("assets")).map_err(|e| e.to_string())?;
                     std::fs::write(pdir.join("assets/logo.svg"), hive_protocol::HIVE_SVG).map_err(|e| e.to_string())?;
-                    edit_json(&pdir.join("plugin.json"), json!({}), |doc| {
-                        *doc = json!({
-                            "name": "hive",
-                            "displayName": "Hive",
-                            "version": "1.0.0",
-                            "description": "Control your live browser, Mac, Windows, and iPhone, hand off tasks to Claude/Codex/VM, and share tasks, rules, and memory across agents.",
-                            "logo": "assets/logo.svg",
-                            "homepage": "https://github.com/agenticaiuw/hive",
-                            "repository": "https://github.com/agenticaiuw/hive"
-                        });
-                    })?;
-                    edit_json(&pdir.join("mcp_config.json"), json!({}), |doc| {
-                        doc["mcpServers"] = json!({"hive": {"url": super::mcp::HTTP_MCP_URL}});
-                    })?;
+                    edit_json(&pdir.join("plugin.json"), json!({}), |doc| { *doc = json!({"name":"hive","displayName":"Hive","version":"1.0.0","description":"Control your live browser, Mac, Windows, and iPhone, hand off tasks to Claude/Codex/VM, and share tasks, rules, and memory across agents.","logo":"assets/logo.svg","homepage":"https://github.com/agenticaiuw/hive","repository":"https://github.com/agenticaiuw/hive"}); })?;
+                    edit_json(&pdir.join("mcp_config.json"), json!({}), |doc| { doc["mcpServers"] = json!({"hive": {"url": super::mcp::HTTP_MCP_URL}}); })?;
                     edit_json(&pdir.join("hooks.json"), json!({}), |doc| {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
                         h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":15}]}]));
                         doc["hive"] = Value::Object(h);
                     })?;
-                    // Remove legacy loose entries so Antigravity loads Hive cleanly through the plugin (with logo, zero duplicates).
-                    for legacy in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] {
-                        let lp = home.join(legacy);
-                        if lp.exists() {
-                            let _ = edit_json(&lp, json!({}), |doc| {
-                                if let Some(m) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) { m.remove("hive"); }
-                            });
-                        }
-                    }
-                    let lh = home.join(".gemini/config/hooks.json");
-                    if lh.exists() {
-                        let _ = edit_json(&lh, json!({}), |doc| {
-                            if let Some(m) = doc.as_object_mut() { m.remove("hive"); }
-                        });
-                    }
+                    for legacy in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] { let lp = home.join(legacy); if lp.exists() { let _ = edit_json(&lp, json!({}), |doc| { if let Some(m) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) { m.remove("hive"); } }); } }
+                    let lh = home.join(".gemini/config/hooks.json"); if lh.exists() { let _ = edit_json(&lh, json!({}), |doc| { if let Some(m) = doc.as_object_mut() { m.remove("hive"); } }); }
                     #[cfg(not(test))]
                     if let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) {
-                        if !addr.is_empty() && !tok.is_empty() {
-                            let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"))
-                                .timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#);
-                        }
+                        if !addr.is_empty() && !tok.is_empty() { let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers")).timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#); }
                     }
                     lines.push("Antigravity: installed Hive plugin (logo + MCP + SessionStart/PreInvocation/PreToolUse/Stop hooks)".into());
                 }
@@ -363,7 +336,6 @@ pub mod connect {
         }
         Ok(lines.join("\n"))
     }
-
     fn wire_mcp(p: &Path, bin: &str, hooks: Option<(&str, &[(&str, &str, bool)])>) -> Result<(), String> {
         edit_json(p, json!({}), |doc| {
             if !doc["mcpServers"].is_object() { doc["mcpServers"] = json!({}); }
@@ -373,7 +345,6 @@ pub mod connect {
             }
         })
     }
-
     fn wire_codex(p: &Path, bin: &str) -> Result<(), String> {
         let src = std::fs::read_to_string(p).unwrap_or_default();
         let block = format!("[mcp_servers.hive]\ncommand = \"{}\"\nargs = [\"mcp\"]\n", bin.replace('\\', "\\\\").replace('"', "\\\""));
@@ -392,124 +363,84 @@ pub mod connect {
         if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
         std::fs::write(p, text).map_err(|e| format!("write {}: {e}", p.display()))
     }
-
     #[cfg(test)]
     mod tests {
         use super::*;
         #[test]
         fn connects_and_detects_antigravity_claude_codex_cursor_idempotently() {
-            let dir = std::env::temp_dir().join(format!("hive-connect-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
-            std::fs::create_dir_all(dir.join(".codex")).unwrap();
+            let dir = std::env::temp_dir().join(format!("hive-connect-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok();
+            for sub in [".codex", ".claude", ".gemini/config", ".cursor", ".t3/userdata/providers/antigravity/example/config"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
             std::fs::write(dir.join(".codex/config.toml"), "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n").unwrap();
             std::fs::write(dir.join(".codex/hooks.json"), r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"other.py"}]}]}}"#).unwrap();
-            std::fs::create_dir_all(dir.join(".claude")).unwrap();
             std::fs::write(dir.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
-            std::fs::create_dir_all(dir.join(".gemini/config")).unwrap();
             std::fs::write(dir.join(".gemini/config/hooks.json"), r#"{"other":{"Stop":[]},"hive":{"Stop":[]}}"#).unwrap();
             std::fs::write(dir.join(".gemini/config/mcp_config.json"), r#"{"mcpServers":{"other":{"url":"https://x"},"hive":{"command":"old"}}}"#).unwrap();
-            std::fs::create_dir_all(dir.join(".cursor")).unwrap();
-            std::fs::create_dir_all(dir.join(".t3/userdata/providers/antigravity/example/config")).unwrap();
             std::fs::write(dir.join(".t3/userdata/providers/antigravity/example/config/mcp_config.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
             let bin = "/Applications/Hive.app/Contents/MacOS/hive";
-            connect_in(&dir, bin, "all").unwrap();
-            connect_in(&dir, bin, "all").unwrap();
-            let claude = read_json(&dir.join(".claude/settings.json"));
+            connect_in(&dir, bin, "all").unwrap(); connect_in(&dir, bin, "all").unwrap();
+            let (claude, codex_h, gemini) = (read_json(&dir.join(".claude/settings.json")), read_json(&dir.join(".codex/hooks.json")), read_json(&dir.join(".gemini/settings.json")));
             assert_eq!((&claude["theme"], &claude["mcpServers"]["hive"]["args"]), (&json!("dark"), &json!(["mcp"])));
             for (ev, _, _) in CLAUDE_EVENTS { assert_eq!(claude["hooks"][*ev].as_array().unwrap().len(), 1); }
-            let codex_h = read_json(&dir.join(".codex/hooks.json"));
-            assert_eq!(codex_h["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 2);
-            assert!(has_nested_hook(&codex_h, "Stop") && has_nested_hook(&codex_h, "PreToolUse"));
-            let gemini = read_json(&dir.join(".gemini/settings.json"));
+            assert!(codex_h["hooks"]["UserPromptSubmit"].as_array().unwrap().len() == 2 && has_nested_hook(&codex_h, "Stop") && has_nested_hook(&codex_h, "PreToolUse"));
             assert!(has_nested_hook(&gemini, "BeforeAgent") && has_nested_hook(&gemini, "BeforeTool") && has_nested_hook(&gemini, "AfterAgent"));
-            let agy_legacy = read_json(&dir.join(".gemini/config/hooks.json"));
-            assert!(agy_legacy["other"].is_object() && agy_legacy.get("hive").is_none());
-            assert!(read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"].get("hive").is_none());
-            assert!(read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"]["other"].is_object());
-            let agy_p = dir.join(".gemini/config/plugins/hive");
-            assert_eq!(read_json(&agy_p.join("plugin.json"))["logo"], json!("assets/logo.svg"));
-            assert!(std::fs::read_to_string(agy_p.join("assets/logo.svg")).unwrap().contains("<svg"));
-            assert!(read_json(&agy_p.join("hooks.json"))["hive"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook antigravity PreInvocation"));
+            let (agy_legacy, agy_p) = (read_json(&dir.join(".gemini/config/hooks.json")), dir.join(".gemini/config/plugins/hive"));
+            assert!(agy_legacy["other"].is_object() && agy_legacy.get("hive").is_none() && read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"].get("hive").is_none() && read_json(&dir.join(".gemini/config/mcp_config.json"))["mcpServers"]["other"].is_object());
+            assert!(read_json(&agy_p.join("plugin.json"))["logo"] == json!("assets/logo.svg") && std::fs::read_to_string(agy_p.join("assets/logo.svg")).unwrap().contains("<svg") && read_json(&agy_p.join("hooks.json"))["hive"]["PreInvocation"][0]["command"].as_str().unwrap().contains("hook antigravity PreInvocation"));
             let det = detect_in(&dir);
-            for id in ["antigravity", "claude", "codex", "cursor", "gemini"] {
-                let d = det.iter().find(|x| x["id"] == id).unwrap();
-                assert_eq!((&d["installed"], &d["mcp"], &d["hooks"]), (&json!(true), &json!(true), &json!(true)), "harness {id} not fully wired: {d}");
-            }
+            for id in ["antigravity", "claude", "codex", "cursor", "gemini"] { let d = det.iter().find(|x| x["id"] == id).unwrap(); assert_eq!((&d["installed"], &d["mcp"], &d["hooks"]), (&json!(true), &json!(true), &json!(true)), "harness {id} not fully wired: {d}"); }
             let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
-            assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1);
-            assert_eq!(read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"]["url"], json!(crate::mcp::HTTP_MCP_URL));
-            for p in [".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] {
-                assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"]));
-            }
+            assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1 && read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"]["url"] == json!(crate::mcp::HTTP_MCP_URL));
+            for p in [".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] { assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"])); }
             std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
 
 pub mod hook {
-    use super::{canonical_folder, hook_state, infer_project, mcp::{call, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT};
-    use hive_protocol::rules::{bloat_report_from, bloat_report_staged, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
+    use super::{canonical_folder, detect_agy_model_effort, hook_state, infer_project, mcp::{call, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT, RULE_CAPTURE};
+    use hive_protocol::rules::{bloat_report_scoped, bloat_report_staged, git_commit_target, git_push_target, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::{Path, PathBuf};
+    #[cfg(not(test))] const PRETOOL_CACHE_TTL: u64 = 20;
+    #[cfg(test)] const PRETOOL_CACHE_TTL: u64 = 0;
 
     pub fn run(args: &[String]) {
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input).ok();
+        let mut input = String::new(); std::io::stdin().read_to_string(&mut input).ok();
         let e: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, 15);
-        if let Some(reply) = handle_with_seen(&e, args.first().map(String::as_str).unwrap_or(""), args.get(1).map(String::as_str).unwrap_or(""), &hive, Some(&hive_protocol::conf_path("hook-seen"))) {
-            println!("{reply}");
-        }
+        let ev = args.get(1).map(String::as_str).unwrap_or("");
+        let to = if norm_event(ev) == "PreToolUse" { 2 } else { 15 };
+        let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, to);
+        if let Some(reply) = handle_with_seen(&e, args.first().map(String::as_str).unwrap_or(""), ev, &hive, Some(&hive_protocol::conf_path("hook-seen"))) { println!("{reply}"); }
     }
 
     fn fnv1a(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
     fn session_id(e: &Value) -> &str { ["session_id", "sessionId", "conversation_id", "conversationId"].iter().find_map(|k| e[*k].as_str()).unwrap_or("") }
     fn root_session_id(e: &Value) -> &str { ["rootConversationId", "root_conversation_id"].iter().find_map(|k| e[*k].as_str()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| session_id(e)) }
-    fn is_agy(e: &Value, cli: &str) -> bool {
-        cli.eq_ignore_ascii_case("antigravity") || ["hookEventName", "lastUserInput", "workspacePaths", "conversationId", "invocationNum", "continuationActive"].iter().any(|k| e.get(*k).is_some())
-    }
-    fn resolve_folder(e: &Value) -> String {
-        e["workspacePaths"].as_array().into_iter().flatten().filter_map(Value::as_str)
-            .chain(["cwd", "workspace", "project_dir"].iter().filter_map(|k| e[*k].as_str()))
-            .map(canonical_folder).find(|s| !s.is_empty()).unwrap_or_default()
-    }
-    struct SeenCache {
-        path: Option<PathBuf>,
-        list: Vec<String>,
-        dirty: bool,
-    }
+    fn is_agy(e: &Value, cli: &str) -> bool { cli.eq_ignore_ascii_case("antigravity") || ["hookEventName", "lastUserInput", "workspacePaths", "conversationId", "invocationNum", "continuationActive"].iter().any(|k| e.get(*k).is_some()) }
+    fn resolve_folder(e: &Value) -> String { e["workspacePaths"].as_array().into_iter().flatten().filter_map(Value::as_str).chain(["cwd", "workspace", "project_dir"].iter().filter_map(|k| e[*k].as_str())).map(canonical_folder).find(|s| !s.is_empty()).unwrap_or_default() }
+    pub(super) struct SeenCache { path: Option<PathBuf>, list: Vec<String>, dirty: bool }
     impl SeenCache {
-        fn load(path: Option<&Path>) -> Self {
-            let list = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            Self { path: path.map(PathBuf::from), list, dirty: false }
-        }
+        pub(super) fn load(path: Option<&Path>) -> Self { Self { path: path.map(PathBuf::from), list: path.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), dirty: false } }
         fn has(&self, key: &str) -> bool { self.path.is_some() && self.list.iter().any(|k| k == key) }
-        fn mark_once(&mut self, key: &str) -> bool {
+        pub(super) fn mark_once(&mut self, key: &str) -> bool {
             if self.path.is_none() { return false; }
             if self.list.iter().any(|k| k == key) { return true; }
-            self.list.push(key.into());
-            if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
-            self.dirty = true;
-            false
+            self.list.push(key.into()); if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
+            self.dirty = true; false
         }
         fn clear_compacted(&mut self, session: &str) {
             if self.path.is_none() || session.is_empty() { return; }
-            let (rk, tp, pp, mp) = (format!("rules:{session}"), format!("toolrule:{session}:"), format!("promptrule:{session}:"), format!("mem:{session}:"));
-            let before = self.list.len();
+            let (rk, tp, pp, mp, before) = (format!("rules:{session}"), format!("toolrule:{session}:"), format!("promptrule:{session}:"), format!("mem:{session}:"), self.list.len());
             self.list.retain(|k| k != &rk && !k.starts_with(&tp) && !k.starts_with(&pp) && !k.starts_with(&mp));
             if self.list.len() != before { self.dirty = true; }
         }
-        fn prompt_repeated(&mut self, session: &str, hash: u64) -> bool {
+        fn key_repeated(&mut self, prefix: &str, val: &str) -> bool {
             if self.path.is_none() { return false; }
-            let prefix = format!("last_prompt:{session}=");
-            let entry = format!("{prefix}{hash:016x}");
+            let entry = format!("{prefix}{val}");
             if self.list.iter().any(|k| k == &entry) { return true; }
-            self.list.retain(|k| !k.starts_with(&prefix));
-            self.list.push(entry);
-            if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
-            self.dirty = true;
-            false
+            self.list.retain(|k| !k.starts_with(prefix)); self.list.push(entry); if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
+            self.dirty = true; false
         }
         fn heartbeat_due(&mut self, session: &str) -> bool {
             if session.is_empty() { return false; }
@@ -517,13 +448,7 @@ pub mod hook {
             self.path.is_none() || !self.mark_once(&format!("hb:{session}:{bucket}"))
         }
     }
-    impl Drop for SeenCache {
-        fn drop(&mut self) {
-            if self.dirty {
-                if let (Some(p), Ok(b)) = (&self.path, serde_json::to_vec(&self.list)) { write_atomic(p, &b); }
-            }
-        }
-    }
+    impl Drop for SeenCache { fn drop(&mut self) { if self.dirty { if let (Some(p), Ok(b)) = (&self.path, serde_json::to_vec(&self.list)) { write_atomic(p, &b); } } } }
     fn norm_event(raw: &str) -> &str {
         match raw.trim() {
             "BeforeAgent" | "beforeSubmitPrompt" | "UserPromptSubmit" => "UserPromptSubmit",
@@ -547,73 +472,36 @@ pub mod hook {
         let raw = tool_roots(e).into_iter()
             .filter_map(|obj| ["file_path", "path", "Path", "TargetFile", "target_file", "AbsolutePath"].iter().find_map(|k| obj[*k].as_str()))
             .find(|s| !s.trim().is_empty()).unwrap_or("");
-        if raw.is_empty() { String::new() } else if is_abs_path(raw) || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
+        resolve_path(raw, folder)
     }
-    fn extract_commit_msg(seg: &str) -> String {
-        let bytes = seg.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if (seg[i..].starts_with("-m") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                || (seg[i..].starts_with("-am") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                || (seg[i..].starts_with("-qm") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-                || (seg[i..].starts_with("--message") && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-            {
-                let mut j = i + if seg[i..].starts_with("--message") { 9 } else if seg[i..].starts_with("-m") { 2 } else { 3 };
-                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'=') { j += 1; }
-                if j >= bytes.len() { break; }
-                let q = bytes[j];
-                if q == b'"' || q == b'\'' {
-                    let start = j + 1;
-                    let mut k = start;
-                    while k < bytes.len() && bytes[k] != q {
-                        if q == b'"' && bytes[k] == b'\\' && k + 1 < bytes.len() { k += 2; continue; }
-                        k += 1;
-                    }
-                    return seg[start..k].trim().into();
-                }
-                let start = j;
-                while j < bytes.len() && !bytes[j].is_ascii_whitespace() { j += 1; }
-                return seg[start..j].trim().into();
-            }
-            i += 1;
+    fn resolve_path(raw: &str, folder: &str) -> String {
+        if raw.is_empty() || is_abs_path(raw) || folder.is_empty() { canonical_folder(raw) } else { canonical_folder(&format!("{folder}/{raw}")) }
+    }
+    // Codex sends a whole patch in command, including edits to several files.
+    fn edits(e: &Value, folder: &str) -> Vec<(String, isize)> {
+        if tool_name(e) != "apply_patch" {
+            let path = touched_path(e, folder);
+            let delta = write_payload_lines(e, &path) as isize;
+            return vec![(path, delta)];
         }
-        String::new()
-    }
-    fn git_commit_target(cmd: &str, default_folder: &str) -> Option<(String, bool, String)> {
-        let (mut cur_dir, mut saw_add_all) = (default_folder.trim().to_string(), false);
-        for seg in cmd.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
-            let toks: Vec<&str> = seg.split_whitespace().collect();
-            let mut i = 0;
-            while i < toks.len() && toks[i].contains('=') && !toks[i].starts_with('-') { i += 1; }
-            if i >= toks.len() { continue; }
-            if toks[i] == "cd" && i + 1 < toks.len() {
-                let d = toks[i + 1].trim_matches(&['"', '\''][..]);
-                if !d.is_empty() && !d.starts_with('-') { cur_dir = d.to_string(); }
-                continue;
-            }
-            let bin = toks[i].rsplit('/').next().unwrap_or(toks[i]);
-            if bin != "git" { continue; }
-            let (mut j, mut c_dir, mut sub) = (i + 1, String::new(), "");
-            while j < toks.len() {
-                let a = toks[j];
-                if a == "-C" && j + 1 < toks.len() { c_dir = toks[j + 1].trim_matches(&['"', '\''][..]).into(); j += 2; continue; }
-                if (a == "-c" || a == "--git-dir" || a == "--work-tree") && j + 1 < toks.len() { j += 2; continue; }
-                if a.starts_with('-') { j += 1; continue; }
-                sub = a;
-                break;
-            }
-            if sub == "add" && toks[j + 1..].iter().any(|a| matches!(*a, "-A" | "--all" | ".")) {
-                saw_add_all = true;
-            } else if sub == "commit" {
-                let all_flag = saw_add_all || toks[j + 1..].iter().any(|a| *a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a')));
-                let dir = if !c_dir.is_empty() { c_dir } else { cur_dir };
-                return Some((dir, all_flag, extract_commit_msg(seg)));
+        let mut files = Vec::new();
+        for line in e["tool_input"]["command"].as_str().unwrap_or("").lines() {
+            if let Some((op @ ("*** Add File" | "*** Update File" | "*** Delete File" | "*** Move to"), path)) = line.split_once(": ") {
+                let path = resolve_path(path.trim(), folder);
+                let removed = if op == "*** Delete File" {
+                    hive_protocol::rules::read_text_file(Path::new(&path)).map_or(0, |old| old.lines().count() as isize)
+                } else { 0 };
+                // Keep the original as the hunk target so size checks read the file before the move.
+                if op == "*** Move to" && !files.is_empty() { files.insert(files.len() - 1, (path, 0)); }
+                else { files.push((path, -removed)); }
+            } else if let Some((_, delta)) = files.last_mut() {
+                *delta += match line.as_bytes().first() { Some(b'+') => 1, Some(b'-') => -1, _ => 0 };
             }
         }
-        None
+        files
     }
-
     fn shell_cmd(e: &Value) -> Option<&str> {
+        if tool_name(e) == "apply_patch" { return None; }
         tool_roots(e).into_iter().flat_map(|obj| ["command", "CommandLine"].into_iter().filter_map(|k| obj[k].as_str())).find(|s| !s.trim().is_empty())
     }
     fn tool_domain(e: &Value) -> String {
@@ -632,6 +520,14 @@ pub mod hook {
         select_context_rules(slice, event, folder, prompt, full, if full { 1400 } else { 400 })
     }
     fn stop_bucket() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0) }
+    fn append_open_tasks(out: &mut String, tasks: &[Value]) {
+        let tl = open_task_lines(tasks);
+        if tl.is_empty() { return; }
+        *out += &format!("Open Hive Tasks for this session (finish all via `end_tasks`):\n{tl}\n");
+        if tasks.iter().filter(|t| t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).count() >= 2 {
+            *out += "Multiple independent tasks open: proactively launch parallel subagents on disjoint files/scopes instead of working sequentially.\n";
+        }
+    }
     fn open_task_lines(rows: &[Value]) -> String {
         rows.iter().map(|t| {
             let blocked: Vec<String> = t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|d| format!("#{d}")).collect();
@@ -643,23 +539,20 @@ pub mod hook {
         let mut net = 0usize;
         for root in tool_roots(e) {
             if let Some(edits) = root["Edits"].as_array().or_else(|| root["edits"].as_array()) {
-                let mut sum = 0usize;
+                let mut sum = 0isize;
                 for ed in edits {
-                    let add = ed["Replacement"].as_str().or(ed["replacement"].as_str()).map(|s| s.lines().count()).unwrap_or(0);
-                    let rem = ed["Target"].as_str().or(ed["target"].as_str()).map(|s| s.lines().count()).unwrap_or(0);
-                    sum += add.saturating_sub(rem);
+                    let add = ed["Replacement"].as_str().or(ed["replacement"].as_str()).map(|s| s.lines().count() as isize).unwrap_or(0);
+                    let rem = ed["Target"].as_str().or(ed["target"].as_str()).map(|s| s.lines().count() as isize).unwrap_or(0);
+                    sum += add - rem;
                 }
-                if sum > 0 { net = net.max(sum); }
+                if sum > 0 { net = net.max(sum as usize); }
             }
             for k in ["Content", "content", "Replacement", "ReplacementContent", "CodeContent", "new_string", "file_text"] {
                 if let Some(s) = root[k].as_str() {
                     let add = s.lines().count();
                     let rem = ["Target", "old_string", "TargetContent"].iter().find_map(|rk| root[*rk].as_str()).map(|t| t.lines().count())
-                        .unwrap_or_else(|| if matches!(k, "Content" | "content" | "CodeContent" | "file_text") && root["Append"].as_bool() != Some(true) && !target.is_empty() {
-                            std::fs::read_to_string(target).map(|old| old.lines().count()).unwrap_or(0)
-                        } else { 0 });
-                    let diff = add.saturating_sub(rem);
-                    if diff > 0 { net = net.max(diff); }
+                        .unwrap_or_else(|| if matches!(k, "Content" | "content" | "CodeContent" | "file_text") && root["Append"].as_bool() != Some(true) && !target.is_empty() { std::fs::read_to_string(target).map(|old| old.lines().count()).unwrap_or(0) } else { 0 });
+                    if add > rem { net = net.max(add - rem); }
                 }
             }
         }
@@ -667,39 +560,52 @@ pub mod hook {
     }
     fn deny_pretool(agy: bool, reason: String) -> Value { json!({"decision": if agy { "deny" } else { "block" }, "reason": reason}) }
     fn inner_mcp_tool(e: &Value, tname: &str) -> String {
-        let raw = if tname.contains("mcp_tool") {
-            tool_roots(e).into_iter().find_map(|o| o["ToolName"].as_str().or(o["tool_name"].as_str())).unwrap_or(tname)
-        } else { tname };
+        let raw = if tname.contains("mcp_tool") { tool_roots(e).into_iter().find_map(|o| o["ToolName"].as_str().or(o["tool_name"].as_str())).unwrap_or(tname) } else { tname };
         raw.to_ascii_lowercase()
     }
-    fn task_tracking_call(e: &Value, tname: &str) -> Option<bool> {
+    fn norm_tool_base(e: &Value, tname: &str) -> String {
         let low = inner_mcp_tool(e, tname);
-        if matches!(low.as_str(), "add_task" | "hand_off") || low.ends_with("__add_task") || low.ends_with("__hand_off") { return Some(true); }
-        if matches!(low.as_str(), "end_task" | "add_rule") || low.ends_with("__end_task") || low.ends_with("__add_rule") { return Some(false); }
-        if (low == "task_status" || low.ends_with("__task_status")) && tool_roots(e).into_iter().any(|o| o["task"].as_i64().or(o["Arguments"]["task"].as_i64()).or(o["arguments"]["task"].as_i64()).is_some_and(|n| n > 0)) { return Some(false); }
-        None
+        let b = low.rsplit("__").next().unwrap_or(&low);
+        b.rsplit(':').next().unwrap_or(b).rsplit('/').next().unwrap_or(b).to_string()
+    }
+    fn tool_action(e: &Value) -> String {
+        tool_roots(e).into_iter().find_map(|o| o["action"].as_str().or(o["Arguments"]["action"].as_str()).or(o["arguments"]["action"].as_str())).unwrap_or("").trim().to_ascii_lowercase()
+    }
+    fn task_tracking_call(e: &Value, tname: &str) -> Option<bool> { (norm_tool_base(e, tname) == "add_tasks").then_some(true) }
+    fn is_ask_owner(e: &Value, tname: &str) -> bool { norm_tool_base(e, tname) == "ask_owner" }
+    fn extract_task_meta(e: &Value) -> (Vec<String>, String) {
+        let (mut qs, mut folder) = (Vec::new(), String::new());
+        for r in tool_roots(e) {
+            for o in [r, &r["Arguments"], &r["arguments"]] {
+                if folder.is_empty() { if let Some(f) = o["folder"].as_str().or(o["path"].as_str()).map(canonical_folder).filter(|s| !s.is_empty()) { folder = f; } }
+                for k in ["quote", "title", "request"] { if let Some(v) = o[k].as_str().map(str::trim).filter(|s| !s.is_empty()) { qs.push(v.into()); } }
+                for item in o["tasks"].as_array().into_iter().flatten() { for k in ["quote", "title"] { if let Some(v) = item[k].as_str().map(str::trim).filter(|s| !s.is_empty()) { qs.push(v.into()); } } }
+            }
+        }
+        (qs, folder)
+    }
+    fn can_run_before_add_tasks(e: &Value, tname: &str) -> bool {
+        match norm_tool_base(e, tname).as_str() {
+            "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "grep_search" | "find_by_name" | "list_dir" | "glob" | "grep" | "read" | "ls" | "search_web" | "read_url_content" | "list_resources" | "read_resource"
+            | "get_rules" | "task_status" | "sessions" | "ask_owner" | "add_tasks" | "end_tasks" | "history" | "inspect" | "report_progress" | "request_help" | "update_steps" | "update_focus" | "manage_subagents" | "manage_task" => true,
+            "memory" => matches!(tool_action(e).as_str(), "search" | "get" | "list"),
+            "objects" => matches!(tool_action(e).as_str(), "" | "list" | "get" | "search"),
+            "ui" => matches!(tool_action(e).as_str(), "kit_guide" | "list_apps" | "search_addons" | "settings_catalog"),
+            _ => false,
+        }
     }
     fn is_ws_publish(e: &Value, tname: &str) -> bool {
         let low = inner_mcp_tool(e, tname);
-        if low == "ui" || low.ends_with("__ui") {
-            return tool_roots(e).into_iter().any(|o| matches!(o["action"].as_str().or(o["Arguments"]["action"].as_str()).or(o["arguments"]["action"].as_str()), Some("task_view" | "use_interface")));
-        }
+        if low == "ui" || low.ends_with("__ui") { return tool_roots(e).into_iter().any(|o| matches!(o["action"].as_str().or(o["Arguments"]["action"].as_str()).or(o["arguments"]["action"].as_str()), Some("task_view" | "use_interface"))); }
         shell_cmd(e).is_some_and(|c| c.contains("hive view ") || c.contains("/hive view "))
     }
-    fn is_done_end(e: &Value, tname: &str) -> bool {
-        let low = inner_mcp_tool(e, tname);
-        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true || o["tasks"].is_array() || o["Arguments"]["tasks"].is_array())
-    }
-    fn is_pause_end(e: &Value, tname: &str) -> bool {
-        let low = inner_mcp_tool(e, tname);
-        (low == "end_task" || low.ends_with("__end_task")) && tool_roots(e).into_iter().any(|o| o["done"] == false || o["Arguments"]["done"] == false || o["arguments"]["done"] == false)
-    }
+    fn is_done_end(e: &Value, tname: &str) -> bool { let low = inner_mcp_tool(e, tname); (low == "end_tasks" || low.ends_with("__end_tasks")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true || o["tasks"].is_array() || o["Arguments"]["tasks"].is_array()) }
+    fn is_pause_end(e: &Value, tname: &str) -> bool { let low = inner_mcp_tool(e, tname); (low == "end_tasks" || low.ends_with("__end_tasks")) && tool_roots(e).into_iter().any(|o| o["done"] == false || o["Arguments"]["done"] == false || o["arguments"]["done"] == false) }
     fn is_work_tool(e: &Value, tname: &str, is_edit: bool) -> bool {
         if (is_edit && !tname.contains("todo")) || shell_cmd(e).is_some() { return true; }
-        let base = tname.rsplit("__").next().unwrap_or(tname);
-        matches!(base, "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command" | "apply_patch" | "notebookedit" | "strreplace" | "delete" | "invoke_subagent" | "run_workflow" | "agent")
+        matches!(tname.rsplit("__").next().unwrap_or(tname), "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command" | "apply_patch" | "notebookedit" | "strreplace" | "delete" | "invoke_subagent" | "run_workflow" | "agent")
     }
-    fn send_telemetry(hive: Hive, ids: &[i64], trigger: &str, session: &str, note: &str, passed: bool) {
+    pub(super) fn send_telemetry(hive: Hive, ids: &[i64], trigger: &str, session: &str, note: &str, passed: bool) {
         if ids.is_empty() { return; }
         let kind = if trigger == "check" || !passed { "check" } else { "exposure" };
         let _ = hive("POST", "/api/rules/telemetry", Some(&json!({"rule_ids": ids, "passed": passed, "kind": kind, "trigger": trigger, "session": session, "note": note})));
@@ -737,7 +643,43 @@ pub mod hook {
         let t = text.trim();
         (!t.is_empty()).then(|| if agy { json!({"injectSteps":[{"systemMessage":{"systemMessage":t}}]}) } else { json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":t}}) })
     }
-    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str) -> (Value, Vec<Value>, Vec<Value>, bool) {
+    fn inbox_url(session: &str, agy: bool, extra: &str) -> String {
+        let mut url = format!("/api/inbox?session={}", urlencode(session));
+        if !extra.is_empty() { url.push('&'); url.push_str(extra); }
+        if agy {
+            if let Some((m, e)) = detect_agy_model_effort(session) {
+                url.push_str(&format!("&provider=antigravity&model={}", urlencode(&m)));
+                if !e.is_empty() { url.push_str(&format!("&effort={}", urlencode(&e))); }
+            }
+        }
+        url
+    }
+    fn inbox_texts(r: &Value) -> Vec<&str> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty())).collect() }
+    fn stop_msg_reply(agy: bool, msgs: &[&str]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
+    fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
+        let Some((step, reply)) = latest else { return };
+        let (prefix, val) = (format!("agy_reply:{session}="), format!("{step}:{:016x}", fnv1a(&reply)));
+        if seen.has(&format!("{prefix}{val}")) { return; }
+        let first_id = |v: &Value| v.as_array().and_then(|a| a.first()).and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
+        let Some(tid) = first_id(open_tasks).or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| first_id(&v))) else { return };
+        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "agent", "text": hive_protocol::short(&reply, 6000)}))).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
+    }
+    fn check_stop_inbox(hive: Hive, session: &str, agy: bool, mark_idle: bool) -> Option<Value> {
+        if let Some(reply) = hive("GET", &inbox_url(session, agy, ""), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r))) { return Some(reply); }
+        mark_idle.then(|| hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)))).flatten()
+    }
+    fn git_push_auto_allowed(state_path: &Path, hive: Hive) -> bool {
+        let st = hook_state::cached_get(state_path, "autonomy_policies", PRETOOL_CACHE_TTL, || {
+            let v = match hive("GET", "/api/autonomy", None) {
+                Ok(v) if v.get("autonomy_mode").is_some() || v.get("approval_policies").is_some() => v,
+                _ => hive("GET", "/api/state", None)?,
+            };
+            Ok(json!({"autonomy_mode": v["autonomy_mode"], "approval_policies": v["approval_policies"]}))
+        });
+        matches!(st["autonomy_mode"].as_str(), Some("high" | "autopilot")) || st["approval_policies"].as_array().into_iter().flatten()
+            .any(|p| matches!(p["action"].as_str(), Some("git_push" | "non_force_git_push")) && (p["allowed"] == true || p["allow"] == true))
+    }
+    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str, agy: bool) -> (Value, Vec<Value>, Vec<Value>, bool) {
         let rules_res = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None);
         let reachable = rules_res.is_ok();
         let raw_rules = rules_res.unwrap_or(Value::Null);
@@ -746,7 +688,7 @@ pub mod hook {
         } else { Vec::new() };
         let mut msgs = Vec::new();
         if !session.is_empty() {
-            if let Ok(r) = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None) {
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) {
                 msgs = r["messages"].as_array().cloned().unwrap_or_default();
                 if tasks.is_empty() { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); }
             }
@@ -757,135 +699,127 @@ pub mod hook {
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         let mut seen = SeenCache::load(seen_file);
         let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
-        let (agy, session, folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
+        let (agy, session, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
+        let delegated = root_session_id(e) != session || e["is_subagent"] == true
+            || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != session)
+            || e["agent_type"].as_str().is_some_and(|t| !t.is_empty());
+        let folder = if delegated { raw_folder } else { hook_state::session_folder(&state_path, session).unwrap_or(raw_folder) };
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
-        if !session.is_empty() {
-            let temp_test = seen_file.is_none() && (folder.contains("/T/hive-") || folder.contains("/tmp/hive-"));
-            if !temp_test {
-                if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")).or_else(super::sessions_file) {
-                    if root_session_id(e) == session { super::remember_session_at(&sf, harness, &folder, session); }
-                }
-            }
-        }
+        if let Some(sf) = seen_file.filter(|_| !delegated).map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &folder, session); }
         let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
         let event = norm_event(raw_event);
+        super::preferences::observe(&state_path, session, event, e);
         let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
         let base_head = if !folder.is_empty() { hook_state::session_base_head(&state_path, &folder, session) } else { String::new() };
 
         if event == "PreToolUse" {
             let mut notes = Vec::new();
-            if seen.heartbeat_due(session) {
-                if let Ok(r) = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None) {
-                    for m in r["messages"].as_array().into_iter().flatten() {
-                        if let Some(txt) = m["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                            notes.push(format!("Hive inbox / unblocked dependency: {txt}"));
+            if !delegated && seen.heartbeat_due(session) {
+                if agy {
+                    if let Ok(r) = hive("GET", &inbox_url(session, true, "peek=1"), None) {
+                        let msgs = inbox_texts(&r);
+                        if msgs.iter().any(|t| t.starts_with("From owner")) {
+                            let consumed: Vec<String> = hive("GET", &inbox_url(session, true, ""), None).ok().map(|c| inbox_texts(&c).into_iter().map(String::from).collect()).unwrap_or_default();
+                            let delivered = if consumed.is_empty() { msgs.into_iter().map(String::from).collect() } else { consumed };
+                            return Some(deny_pretool(true, format!("Live message from the owner via Hive Desktop — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
+                } else if let Ok(r) = hive("GET", &inbox_url(session, false, ""), None) {
+                    for txt in inbox_texts(&r) { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
                 }
             }
-            let target = touched_path(e, &folder);
-            let write_lines = write_payload_lines(e, &target);
+            let files = edits(e, &folder);
+            let target = files.first().map_or("", |(p, _)| p.as_str());
             let tname = tool_name(e).to_ascii_lowercase();
-            let is_edit = write_lines > 0 || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
-            if let Some(allow_prepay) = task_tracking_call(e, &tname) {
-                hook_state::mark_task_recorded(&state_path, session, allow_prepay);
+            let is_edit = tname == "apply_patch" || files.iter().any(|(_, n)| *n > 0) || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
+            let inner = inner_mcp_tool(e, &tname);
+            if !delegated && (task_tracking_call(e, &tname).is_some() || inner.ends_with("set_project_workspace")) {
+                let (quotes, exp_folder) = extract_task_meta(e);
+                if let Some(prepay) = task_tracking_call(e, &tname) { hook_state::mark_task_recorded_with(&state_path, session, prepay, &quotes); }
+                if !exp_folder.is_empty() && exp_folder != folder && (Path::new(&exp_folder).is_dir() || !Path::new(&folder).is_dir()) {
+                    hook_state::set_session_folder(&state_path, session, &exp_folder);
+                    if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &exp_folder, session); }
+                }
             }
             if is_ws_publish(e, &tname) { hook_state::set_flag_val(&state_path, session, "ws_dirty", false); hook_state::set_flag(&state_path, session, "ws_nudged"); }
-            if is_pause_end(e, &tname) { hook_state::set_flag(&state_path, session, "paused_needs"); }
+            if !delegated && is_ask_owner(e, &tname) { hook_state::mark_task_recorded(&state_path, session, false); hook_state::set_flag(&state_path, session, "paused_needs"); }
+            if !delegated && is_pause_end(e, &tname) { hook_state::set_flag(&state_path, session, "paused_needs"); }
             if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); }
-            if is_edit && !target.is_empty() && is_protected_path(&target) {
-                return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents).")));
-            }
-            if is_edit && !target.is_empty() {
-                if let Ok(locks) = hive("GET", "/api/locks", None) {
-                    let my_aid: i64 = std::env::var("HIVE_AGENT_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let norm_t = normalize_rel_path(&target);
+            if is_edit {
+                if let Some((target, _)) = files.iter().find(|(p, _)| is_protected_path(p)) { return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents)."))); }
+                let locks = hook_state::cached_get(&state_path, "locks", PRETOOL_CACHE_TTL, || hive("GET", "/api/locks", None));
+                let my_aid: i64 = std::env::var("HIVE_AGENT_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                for (target, _) in files.iter().filter(|(p, _)| !p.is_empty()) {
+                    let norm_t = normalize_rel_path(target);
                     for l in locks.as_array().into_iter().flatten() {
                         let raw_lk = l["lock"].as_str().unwrap_or("");
                         if !raw_lk.starts_with("file ") && !raw_lk.contains('/') && !raw_lk.contains('.') { continue; }
-                        let lk = normalize_rel_path(raw_lk);
-                        let holder = l["agent"].as_i64().unwrap_or(0);
-                        if !lk.is_empty() && (my_aid == 0 || holder != my_aid) && (norm_t == lk || norm_t.ends_with(&format!("/{lk}")) || lk.ends_with(&format!("/{norm_t}"))) {
-                            return Some(deny_pretool(agy, format!("Blocked edit to locked file `{target}` (currently locked by Hive agent #{holder}). Coordinate via `sessions` or wait for unlock.")));
-                        }
+                        let (lk, holder) = (normalize_rel_path(raw_lk), l["agent"].as_i64().unwrap_or(0));
+                        if !lk.is_empty() && (my_aid == 0 || holder != my_aid) && (norm_t == lk || norm_t.ends_with(&format!("/{lk}")) || lk.ends_with(&format!("/{norm_t}"))) { return Some(deny_pretool(agy, format!("Blocked edit to locked file `{target}` (currently locked by Hive agent #{holder}). Coordinate via `sessions` or wait for unlock."))); }
                     }
                 }
+                hook_state::record_touched(&state_path, session, &files);
+                if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); }
             }
+            let commit = shell_cmd(e).and_then(|cmd| git_commit_target(cmd, &folder));
             if let Some(cmd) = shell_cmd(e) {
-                if let Some(why) = is_destructive_shell(cmd) {
-                    return Some(deny_pretool(agy, format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended.")));
+                if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
+                if let Some(why) = is_destructive_shell(cmd) { return Some(deny_pretool(agy, format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended."))); }
+                if let Some((false, dest)) = git_push_target(cmd) {
+                    if !git_push_auto_allowed(&state_path, hive) { return Some(deny_pretool(agy, format!("Blocked non-force git push{} (enable 'Non-force git push: Auto-allow' in Hive Settings or ask the owner for explicit confirmation).", if dest.is_empty() { String::new() } else { format!(" ({dest})") }))); }
                 }
                 if let Some(why) = is_one_way_shell(cmd) {
-                    return Some(deny_pretool(agy, format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running.")));
+                    if !(why.contains("git push") && git_push_auto_allowed(&state_path, hive)) { return Some(deny_pretool(agy, format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running."))); }
                 }
-                if let Some((dir, stages_all, _cmsg)) = git_commit_target(cmd, &folder) {
-                    if !dir.is_empty() && Path::new(&dir).is_dir() {
-                        let bh = if dir == folder { base_head.clone() } else { hook_state::session_base_head(&state_path, &dir, session) };
-                        if let Some(msg) = bloat_report_staged(&dir).or_else(|| bloat_report_from(&dir, &bh, 0, "")).or_else(|| stages_all.then(|| bloat_report_from(&dir, "", 0, "")).flatten()) {
-                            return Some(deny_pretool(agy, msg));
-                        }
+                if let Some((dir, commit_all)) = &commit {
+                    if !dir.is_empty() && Path::new(dir).is_dir() {
+                        let msg = bloat_report_staged(dir).or_else(|| {
+                            if !commit_all { return None; }
+                            let bh = if dir == &folder { base_head.clone() } else { hook_state::session_base_head(&state_path, dir, session) };
+                            bloat_report_scoped(dir, &bh, &[], &hook_state::touched_files(&state_path, session))
+                        });
+                        if let Some(msg) = msg { return Some(deny_pretool(agy, msg)); }
                     }
                 }
             }
-            let target_low = target.to_ascii_lowercase();
-            let non_code = target_low.ends_with(".lock") || target_low.ends_with(".md") || target_low.contains("/.gemini/");
-            if write_lines > 250 && !target.is_empty() && !non_code {
-                return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard: adding {write_lines} net lines to `{target}` in one call (limit 250). Reuse existing code, cut boilerplate, or split into smaller verified edits.")));
-            }
-            if is_edit && write_lines > 0 && !folder.is_empty() && !non_code {
-                if let Some(msg) = bloat_report_from(&folder, &base_head, write_lines, &target) {
-                    return Some(deny_pretool(agy, format!("Blocked by Hive anti-bloat guard before adding {write_lines} more lines: {msg}")));
-                }
-            }
-            let is_commit = shell_cmd(e).and_then(|c| git_commit_target(c, &folder)).is_some();
-            if (is_done_end(e, &tname) || is_commit) && hook_state::has_flag(&state_path, session, "ws_dirty") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
+            if (is_done_end(e, &tname) || commit.is_some()) && hook_state::has_flag(&state_path, session, "ws_dirty") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
                 if let Ok(tasks) = hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None) {
                     let arr = tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    let has_existing_view = arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true);
-                    if has_existing_view {
+                    if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) {
                         let arg_tid = tool_roots(e).iter().find_map(|r| r["task"].as_i64().or_else(|| r["Arguments"]["task"].as_i64())).unwrap_or(0);
                         let tid = if arg_tid > 0 { arg_tid } else { arr.first().and_then(|t| t["id"].as_i64()).unwrap_or(0) };
-                        if tid > 0 {
-                            hook_state::set_flag(&state_path, session, "ws_nudged");
-                            return Some(deny_pretool(agy, format!("Hive Workspace is stale (you edited files since updating this session's visual Workspace): refresh it via `ui(action=\"task_view\", task={tid}, ...)` if visual/interactive state changed, call `ui(action=\"clear_view\", task={tid})` if no visual Workspace is needed, or retry to keep as-is.")));
-                        }
+                        if tid > 0 { hook_state::set_flag(&state_path, session, "ws_nudged"); return Some(deny_pretool(agy, format!("Hive Workspace is stale (you edited files since updating this session's visual Workspace): refresh it via `ui(action=\"task_view\", task={tid}, ...)` if visual/interactive state changed, call `ui(action=\"clear_view\", task={tid})` if no visual Workspace is needed, or retry to keep as-is."))); }
                     }
                 }
             }
-            if is_work_tool(e, &tname, is_edit) {
+            if !delegated && !can_run_before_add_tasks(e, &tname) {
                 if let Some(preview) = hook_state::pending_prompt(&state_path, session) {
                     match hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None) {
-                        Ok(open) => {
-                            let open_ids: Vec<String> = open.as_array().into_iter().flatten().filter_map(|t| t["id"].as_i64().map(|id| format!("#{id}"))).take(6).collect();
-                            let cont = if open_ids.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" If this strictly continues an existing open task ({}) with zero new deliverables, call `task_status(task=ID)` once to confirm.", open_ids.join(", "))
-                            };
-                            return Some(deny_pretool(agy, format!("Hive task tracker: record the owner's latest request via `add_task(session=\"{session}\", folder=\"{folder}\")` before editing files or running commands (untracked prompt: \"{preview}\").{cont}")));
-                        }
+                        Ok(_) => return Some(deny_pretool(agy, format!("Hive task tracker: call `add_tasks(session=\"{session}\", folder=\"{folder}\")` FIRST to record the owner's latest prompt before running `{tname}` (untracked prompt: \"{preview}\")."))),
                         Err(_) => hook_state::mark_task_recorded(&state_path, session, false),
                     }
                 }
             }
+            if !delegated && matches!(tname.rsplit("__").next().unwrap_or(&tname), "invoke_subagent" | "run_workflow" | "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(&state_path, session); }
             if !agy {
-                let cmd_s = shell_cmd(e).unwrap_or("");
-                let dom_s = tool_domain(e);
+                let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
                 if !target.is_empty() || !tname.is_empty() || !cmd_s.is_empty() || !dom_s.is_empty() {
-                    let raw_rs = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None).unwrap_or(Value::Null);
+                    let raw_rs = hook_state::cached_get(&state_path, &format!("rules:{folder}:{project}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None));
                     let rows = raw_rs.as_array().map(Vec::as_slice).unwrap_or(&[]);
                     let (mut hits, mut rids) = (Vec::new(), Vec::new());
-                    for r in match_jit_rules(rows, &target, &tname, cmd_s, &dom_s) {
+                    let mut matched = match_jit_rules(rows, target, &tname, cmd_s, &dom_s);
+                    if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { &folder } else { target }, "before_edit", "")); }
+                    for r in matched {
                         let rid = r["id"].as_i64().unwrap_or(0);
                         if !session.is_empty() && seen.mark_once(&format!("toolrule:{session}:{rid}")) { continue; }
                         if rid > 0 { rids.push(rid); }
                         hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
                     }
                     if !hits.is_empty() {
-                        let ctx_lbl = if !target.is_empty() { target.as_str() } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
+                        let ctx_lbl = if !target.is_empty() { target } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
                         send_telemetry(hive, &rids, "before_edit", session, ctx_lbl, true);
-                        notes.push(format!("Matched JIT Hive rule(s) for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
+                        notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
                     }
                 }
             }
@@ -895,21 +829,29 @@ pub mod hook {
 
         if event == "Stop" {
             let reason = e["terminationReason"].as_str().unwrap_or("");
-            if e["continuationActive"].as_bool().unwrap_or(false) || e["stop_hook_active"].as_bool().unwrap_or(false) || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() {
+            if delegated || e["continuationActive"] == true || e["stop_hook_active"] == true || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() { return None; }
+            if let Err(reason) = super::preferences::check(&state_path, session) { return Some(json!({"decision":if agy { "continue" } else { "block" }, "reason":reason})); }
+            let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
+            if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, &mut seen, hive, v, super::detect_agy_latest_reply(session)); } }
+            if hook_state::has_flag(&state_path, session, "paused_needs") {
+                if let Some(wake) = check_stop_inbox(hive, session, agy, true) { hook_state::set_flag_val(&state_path, session, "paused_needs", false); return Some(wake); }
                 return None;
             }
-            let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
-            if hook_state::has_flag(&state_path, session, "paused_needs") { let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None); return None; }
+            let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, session) } else { None };
+            if pending_untracked.is_none() && hook_state::is_waiting_bg(&state_path, session) { return check_stop_inbox(hive, session, agy, true); }
             let list = match &open_res {
-                Ok(v) => open_task_lines(&v.as_array().cloned().unwrap_or_default().into_iter().filter(|t| t["status"] != "needs" && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).collect::<Vec<_>>()),
+                Ok(v) => open_task_lines(&v.as_array().cloned().unwrap_or_default().into_iter().filter(|t| !matches!(t["status"].as_str(), Some("needs" | "waiting_on")) && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).collect::<Vec<_>>()),
                 Err(_) => hook_state::offline_open(&state_path, session),
             };
-            if !list.is_empty() {
-                if seen.mark_once(&format!("stop:{session}:{:016x}:{}", fnv1a(&list), stop_bucket())) { return None; }
-                let msg = format!("Unfinished Hive Tasks remain for this session:\n{list}\nClose EVERY already-completed task immediately via `end_task(task=ID, done=true, outcome=...)` (or batch `end_task(tasks=[{{task, done:true, outcome}}, ...])`), finish remaining work, or pause cleanly via `end_task(task=ID, done=false, why=..., need=...)`. {DONE_INVARIANT}");
-                return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
+            if !list.is_empty() || pending_untracked.is_some() {
+                let sig = format!("{list}|{}", pending_untracked.as_deref().unwrap_or(""));
+                if seen.mark_once(&format!("stop:{session}:{:016x}:{}", fnv1a(&sig), stop_bucket())) { return check_stop_inbox(hive, session, agy, false); }
+                let mut parts = Vec::new();
+                if let Some(preview) = pending_untracked { parts.push(format!("Hive task tracker: you haven't recorded the owner's latest prompt via `add_tasks` yet (\"{preview}\"). Record it with `add_tasks` immediately.")); }
+                if !list.is_empty() { parts.push(format!("Unfinished Hive Tasks remain for this session:\n{list}\nClose EVERY already-completed task immediately via `end_tasks(task=ID, done=true, outcome=...)` (or batch `end_tasks(tasks=[{{task, done:true, outcome}}, ...])`), finish remaining work, or pause cleanly via `end_tasks(task=ID, done=false, why=..., need=...)`. {DONE_INVARIANT}")); }
+                return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": parts.join("\n\n")}));
             }
-            if !folder.is_empty() {
+            if !folder.is_empty() && Path::new(&folder).is_dir() {
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
                     for r in rv.as_array().into_iter().flatten() {
                         let cmd = r["check_cmd"].as_str().unwrap_or("").trim();
@@ -917,122 +859,90 @@ pub mod hook {
                         let rid = r["id"].as_i64().unwrap_or(0);
                         match run_check_cmd(cmd, Path::new(&folder), 30) {
                             Ok(()) => send_telemetry(hive, &[rid], "check_cmd", session, cmd, true),
-                            Err(err) => {
-                                send_telemetry(hive, &[rid], "check_cmd", session, cmd, false);
-                                let msg = format!("Executable Hive rule R{rid} failed (`{cmd}`):\n{err}\nFix before stopping.");
-                                return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
-                            }
+                            Err(err) => { send_telemetry(hive, &[rid], "check_cmd", session, cmd, false); return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Executable Hive rule R{rid} failed (`{cmd}`):\n{err}\nFix before stopping.")})); }
                         }
                     }
                 }
-                if let Some(msg) = bloat_report_from(&folder, &base_head, 0, "") {
-                    if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) {
-                        return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg}));
-                    }
+                let touched = hook_state::touched_files(&state_path, session);
+                if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
+                if hook_state::has_flag(&state_path, session, "acted") {
+                    let n = super::dirty_file_count(&folder);
+                    if n >= 15 && !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Checkpoint commit reminder: {n} uncommitted files in `{folder}` — verify tests and commit/push this milestone before stopping.")})); }
                 }
             }
-            if open_res.is_ok() {
-                hook_state::prune_prompts(&state_path, session);
-                hook_state::mark_task_recorded(&state_path, session, false);
-            }
-            let _ = hive("GET", &format!("/api/inbox?session={}&idle=1", urlencode(session)), None);
-            return None;
+            if let Some(wake) = check_stop_inbox(hive, session, agy, false) { return Some(wake); }
+            if open_res.is_ok() { hook_state::prune_prompts(&state_path, session); hook_state::mark_task_recorded(&state_path, session, false); }
+            return hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)));
         }
 
-        let mut out = String::new();
-        let in_ws = !folder.is_empty() || !project.is_empty();
+        if delegated && event != "SessionStart" { return None; }
+        let (mut out, in_ws) = (String::new(), !folder.is_empty() || !project.is_empty());
         if event == "SessionStart" {
-            let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, session);
+            let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, if delegated { "" } else { session }, agy);
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
-            if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
+            if delegated { return emit(agy, out_event, &out); }
+            if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
-            if in_ws {
-                out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n");
-                if !agy {
-                    out += "If this harness has a native checklist (`TaskCreate`/`TaskUpdate` or `update_plan`), mirror open Hive Tasks there.\n";
-                }
-            } else {
-                out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n";
-            }
-            let tl = open_task_lines(&tasks);
-            if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
+            if in_ws { out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), write minimal code, delete replaced legacy code in the same commit, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n"); if !agy { out += "If this harness has a native checklist, mirror open Hive Tasks there.\n"; } }
+            else { out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n"; }
+            append_open_tasks(&mut out, &tasks);
             let is_compact = e["source"].as_str() == Some("compact");
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
             if is_compact { append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts); }
             append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
             if !is_compact && tasks.is_empty() { hook_state::prune_prompts(&state_path, session); }
-            out += &format!("{MEMORY_INVARIANT}\n");
+            out += &format!("{RULE_CAPTURE} {MEMORY_INVARIANT}\n");
             return emit(agy, out_event, &out);
         }
-        if event == "PreCompact" {
-            seen.clear_compacted(session);
-            return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`) and structured data (`objects`/`memory`, never secrets), and ensure all open asks are tracked in Hive Tasks via `add_task`.");
-        }
+        if event == "PreCompact" { seen.clear_compacted(session); return emit(agy, out_event, "Before compaction: save confirmed rules (`add_rule`) and structured data (`objects`/`memory`, never secrets), and ensure all open asks are tracked in Hive Tasks via `add_tasks`."); }
 
-        let inv = e["invocationNum"].as_i64().unwrap_or(0);
-        let prompt = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim();
+        let (inv, prompt) = (e["invocationNum"].as_i64().unwrap_or(0), e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim());
         if prompt.starts_with("<CONTEXT_SUMMARY>") {
             seen.clear_compacted(session);
-            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
+            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session, agy);
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
-            if !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
+            if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let tl = if reachable { open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
-            if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
+            if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_tasks`):\n{tl}\n"); }
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
-            append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts);
-            append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
-            if in_ws || !tl.is_empty() { out += &format!("Post-compaction recovery: finish all open tasks via `end_task`. {DONE_INVARIANT}\n"); }
+            append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
+            if in_ws || !tl.is_empty() { out += &format!("Post-compaction recovery: finish all open tasks via `end_tasks`. {DONE_INVARIANT}\n"); }
             return emit(agy, out_event, &out);
         }
-        let is_subagent = e["permission_mode"].as_str() == Some("bypassPermissions") || e["is_subagent"] == true || e["agent_type"].as_str().is_some_and(|a| !a.is_empty());
-        let from_owner = !prompt.is_empty() && !is_subagent && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
-        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.prompt_repeated(session, fnv1a(prompt)) {
-            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session);
-            let need_full = session.is_empty() || !seen.mark_once(&format!("rules:{session}"));
-            let ev_tag = if need_full { "after_compact" } else { "on_prompt" };
-            inject_rules(&mut out, &raw_rs, ev_tag, &folder, prompt, need_full, reachable, hive, session, &mut seen);
+        // Codex reports bypassPermissions for the owner's full-access chats too.
+        let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
+        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{session}="), &format!("{:016x}", fnv1a(prompt))) {
+            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session, agy);
+            let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
+            inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
             if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
-            if need_full {
-                append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts);
-                append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
-            }
+            if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
             if reachable {
-                hook_state::record_prompt(&state_path, session, prompt);
-                hook_state::set_flag_val(&state_path, session, "acted", false);
-                hook_state::set_flag_val(&state_path, session, "paused_needs", false);
+                hook_state::record_prompt(&state_path, session, prompt); hook_state::set_flag_val(&state_path, session, "acted", false); hook_state::set_flag_val(&state_path, session, "paused_needs", false);
                 for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
-                let tl = open_task_lines(&tasks);
-                if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_task`):\n{tl}\n"); }
+                append_open_tasks(&mut out, &tasks);
                 if in_ws || !tasks.is_empty() {
-                    if !prompt.trim().is_empty() { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
+                    if !prompt.trim().is_empty() && !hook_state::prompt_tracked_in_tasks(prompt, &tasks) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
-                    if need_full {
-                        out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Log asks via `add_task{scope_arg}`; before committing ambiguous multi-file/architectural work, ground in repo/KB first and if high-impact ambiguity remains pause via `end_task(done=false, why, need, options=[...])` with 1–3 crisp options (one `recommended: true`) rather than guessing; for substantive/multi-step work, publish a project-native interactive visual Workspace via `ui(action=\"task_view\")` (`ui(action=\"kit_guide\")` for primitives); save only personal/project preferences via `add_rule` (universal fixes go in Hive core). {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n");
-                    } else {
-                        out += &format!("Hive: log asks via `add_task{scope_arg}` (use `depends_on=[...]` when a task waits on prerequisites); ground-then-ask via `end_task(done=false, why, need, options=[...])` when genuinely ambiguous; answer first in plain language (no raw `#N` IDs); close each verified task immediately via `end_task`; keep code minimal and add tests for bug fixes.\n");
-                    }
+                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; publish `ui(action=\"task_view\")` only when visual comparison/artifact helps; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
+                    else { out += &format!("Hive: log asks via `add_tasks{scope_arg}` before mutating (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
                 } else {
                     hook_state::mark_task_recorded(&state_path, session, false);
-                    if need_full {
-                        out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). {MEMORY_INVARIANT}\n");
-                    }
+                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). {RULE_CAPTURE} {MEMORY_INVARIANT}\n"); }
                 }
             } else {
-                hook_state::record_offline(&state_path, session, prompt);
-                hook_state::mark_task_recorded(&state_path, session, false);
-                if in_ws || !tasks.is_empty() {
-                    out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n";
-                }
+                hook_state::record_offline(&state_path, session, prompt); hook_state::mark_task_recorded(&state_path, session, false);
+                if in_ws || !tasks.is_empty() { out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n"; }
             }
             return emit(agy, out_event, &out);
         }
         if !session.is_empty() && (inv == 0 || seen.heartbeat_due(session)) {
-            if let Ok(r) = hive("GET", &format!("/api/inbox?session={}", urlencode(session)), None) {
-                for m in r["messages"].as_array().into_iter().flatten() { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) {
+                for txt in inbox_texts(&r) { out += &format!("Message: {txt}\n"); }
             }
         }
         emit(agy, out_event, &out)
@@ -1042,6 +952,50 @@ pub mod hook {
     mod tests {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn full_access_codex_owner_must_track_work_before_running_commands() {
+            let dir = std::env::temp_dir().join(format!("hive-codex-hook-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.json");
+            let state = dir.join("hook-state.json");
+            let hive = |_: &str, path: &str, _: Option<&Value>| Ok(if path.starts_with("/api/rules?") {
+                json!([{"id":8,"text":"Keep it simple","when":{"pin_workspace":true}}])
+            } else { json!([]) });
+            let mut ev = json!({"hook_event_name":"UserPromptSubmit","session_id":"main","cwd":dir,
+                "prompt":"Fix the sidebar","permission_mode":"bypassPermissions"});
+            let send = |e: &Value| handle_with_seen(e, "codex", "", &hive, Some(&seen));
+            let response = send(&ev).unwrap();
+            assert!(response["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_tasks"));
+            let cmd = json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":dir,"tool_name":"Bash"});
+            for key in ["agent_id", "agent_type"] {
+                let mut child = cmd.clone(); child[key] = json!("worker");
+                assert!(send(&child).is_none());
+                child["tool_input"] = json!({"command":"git push --force origin main"});
+                assert_eq!(send(&child).unwrap()["decision"],"block");
+                child["hook_event_name"] = json!("Stop");
+                assert!(send(&child).is_none());
+            }
+            assert_eq!(send(&cmd).unwrap()["decision"], "block");
+            hook_state::mark_task_recorded(&state, "main", true);
+            assert!(send(&cmd).is_none());
+            let patch = |body: &str| send(&json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":dir,
+                "tool_name":"apply_patch","tool_input":{"command":format!("*** Begin Patch\n{body}*** End Patch")}}));
+            let add = "+x\n".repeat(126);
+            let large = format!("*** Add File: a.rs\n{add}*** Add File: b.rs\n{add}");
+            assert!(patch(&large).unwrap()["reason"].as_str().unwrap().contains("250"));
+            let edit = "*** Add File: Menu.svelte\n+x\n";
+            assert!(patch(edit).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R8 Keep it simple"));
+            assert!(patch(edit).is_none());
+            send(&json!({"hook_event_name":"PreCompact","session_id":"main","cwd":dir}));
+            assert!(patch(edit).is_some());
+            assert!(patch(&format!("*** Update File: a.rs\n@@\n{}{add}", "-y\n".repeat(126))).is_none());
+            assert!(patch("*** Add File: a.rs\n+x\n*** Delete File: AGENTS.md\n").unwrap()["reason"].as_str().unwrap().contains("protected"));
+            ev["agent_type"] = json!("explorer"); ev["session_id"] = json!("child");
+            let _ = send(&ev);
+            assert!(hook_state::pending_prompt(&state, "child").is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
 
         #[test]
         fn antigravity_hooks_track_unified_tasks_emit_protojson_and_guard_stop() {
@@ -1059,7 +1013,7 @@ pub mod hook {
             let ev = json!({"hookEventName":"PreInvocation","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"lastUserInput":"fix color shift","invocationNum":0});
             let first = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let sys = first["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(sys.contains("R113 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_task") && first.get("hookSpecificOutput").is_none());
+            assert!(sys.contains("R113 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_tasks") && first.get("hookSpecificOutput").is_none());
             // Zero repo pollution: no .hive/ledger.json created inside the user workspace!
             assert!(!dir.join(".hive").exists());
             let mut ev2 = ev.clone(); ev2["invocationNum"] = json!(1);
@@ -1084,6 +1038,8 @@ pub mod hook {
                 if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":99,"text":"Must pass","scope":"","check_cmd":"exit 1"}])); }
                 Ok(json!({}))
             };
+            // Clear pending prompt from prior turns before verifying check_cmd stop gate.
+            hook_state::mark_task_recorded(&seen.with_file_name("hook-state.json"), "conv-1", false);
             let stop_exec = json!({"hookEventName":"Stop","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
             let blocked = handle_with_seen(&stop_exec, "antigravity", "Stop", &exec_hive, Some(&seen)).unwrap();
             assert_eq!(blocked["decision"], "continue");
@@ -1198,7 +1154,8 @@ pub mod hook {
             assert!(handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"continue"}), "", "", &hive, Some(&seen)).is_some());
             // Gemini CLI BeforeAgent / BeforeTool path_glob / PreCompress / AfterAgent parity.
             let g1 = handle_with_seen(&json!({"hook_event_name":"BeforeAgent","session_id":"g-1","cwd":"/repo","prompt":"hello"}), "gemini", "UserPromptSubmit", &hive, Some(&seen)).unwrap();
-            assert!(g1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_task"));
+            assert!(g1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_tasks"));
+            hook_state::mark_task_recorded(&seen.with_file_name("hook-state.json"), "g-1", false);
             assert!(is_abs_path("/other/foo.rs") && is_abs_path("C:\\repo\\a.rs") && !is_abs_path("src/lib.rs"));
             let shrink_f = std::env::temp_dir().join(format!("hive-shrink-{}.rs", std::process::id()));
             std::fs::write(&shrink_f, "a\nb\nc\nd\ne\n").unwrap();
@@ -1238,7 +1195,7 @@ pub mod hook {
             // Follow-up turn cuts ~1200-char boilerplate to crisp delta & never re-injects memory per turn (KV-cache stability).
             let t2 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Always run cargo test for stack auth","invocationNum":1}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let s2 = t2["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(s2.contains("Hive: log asks") && !s2.contains("personal/project preferences") && !s2.contains("stack: Rust + SQLite"));
+            assert!(s2.contains("Hive: log asks") && s2.contains(RULE_CAPTURE) && !s2.contains("stack: Rust + SQLite"));
             // Blank personal chat: gets compiled brief + universal rules once at SessionStart, ZERO workspace_only CSS rules, ZERO coding boilerplate, and silent follow-up turns!
             let personal_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
                 if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
@@ -1253,7 +1210,7 @@ pub mod hook {
             // Untracked substantive prompt blocks Edit until add_task (or task_status confirmation) runs; then Claude PreToolUse injects path-matched rules & deduplicates until PreCompact clears toolrule:*.
             let tool_ev = json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"Edit","tool_input":{"file_path":dir.join("src/auth.rs").to_string_lossy()}});
             assert_eq!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "block");
-            assert!(handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"mcp__hive__add_task","tool_input":{"title":"Run cargo test"}}), "claude", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"mcp__hive__add_tasks","tool_input":{"title":"Run cargo test"}}), "claude", "PreToolUse", &hive, Some(&seen)).is_none());
             assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style"));
             assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).is_none());
             assert!(handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"conv-c","cwd":&dir_s}), "claude", "PreCompact", &hive, Some(&seen)).is_some());
@@ -1307,17 +1264,17 @@ pub mod hook {
             let bad_sh = handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"g2","cwd":&dir_s,"tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}), "claude", "PreToolUse", &hive, None).unwrap();
             assert_eq!(bad_sh["decision"], "block");
             assert!(handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"g2","cwd":&dir_s,"tool_name":"Bash","tool_input":{"command":"cargo test -p hive"}}), "claude", "PreToolUse", &hive, None).is_none());
-            // Stop check_cmd blocks when failing and succeeds when passing, reporting telemetry both times.
+            // Stop check_cmd blocks when failing, succeeds when passing, and skips deleted/missing workspace folders cleanly.
             let stop = json!({"hook_event_name":"Stop","session_id":"g2","cwd":&dir_s});
             let fail_out = handle_with_seen(&stop, "claude", "Stop", &hive, None).unwrap();
-            assert_eq!(fail_out["decision"], "block");
-            assert!(fail_out["reason"].as_str().unwrap().contains("R88"));
+            assert_eq!((fail_out["decision"].as_str(), fail_out["reason"].as_str().unwrap().contains("R88")), (Some("block"), true));
             pass_flag.set(true);
             assert!(handle_with_seen(&stop, "claude", "Stop", &hive, None).is_none());
             let oks: Vec<Option<bool>> = telem.borrow().iter().map(|v| v["passed"].as_bool()).collect();
-            assert_eq!(oks, vec![Some(false), Some(true)]);
-            assert_eq!(telem.borrow()[0]["rule_ids"], json!([88]));
+            assert_eq!((oks, &telem.borrow()[0]["rule_ids"]), (vec![Some(false), Some(true)], &json!([88])));
             std::fs::remove_dir_all(&dir).ok();
+            pass_flag.set(false);
+            assert!(handle_with_seen(&stop, "claude", "Stop", &hive, None).is_none() && run_check_cmd("exit 1", &dir, 5).is_ok());
         }
 
         #[test]
@@ -1331,43 +1288,49 @@ pub mod hook {
                 if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([])); }
                 Ok(json!({"messages":[],"tasks":[]}))
             };
-            // Substantive prompt sets pending_prompt -> read_file allowed, bare task_status() allowed (does not clear), run_command denied.
+            // Substantive prompt sets pending_prompt -> read-only grounding tools (read_file, grep_search, memory search, objects list, task_status) ARE allowed without clearing pending_prompt, while mutating tools (edit_file, run_command, add_rule, memory write, ui write, handoff) ARE denied until add_tasks runs.
             let p1 = json!({"hookEventName":"PreInvocation","conversationId":"t-1","workspacePaths":[&dir_s],"lastUserInput":"Our target is 5x more compression on audio codecs","invocationNum":4});
             assert!(handle_with_seen(&p1, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.py"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{}}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            for ok_ev in [
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{}}}}),
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.py"}}}),
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"grep_search","args":{"Query":"codec"}}}),
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"memory","Arguments":{"action":"search","query":"codec"}}}}),
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"objects","Arguments":{"action":"list","kind":"fact"}}}}),
+            ] { assert!(handle_with_seen(&ok_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "read-only tool must be allowed before add_tasks: {ok_ev}"); }
+            let edit_ev = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.py","Target":"x","Replacement":"y"}}});
             let run = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"python3 train.py"}}});
-            let denied = handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
-            assert_eq!(denied["decision"], "deny");
-            assert!(denied["reason"].as_str().unwrap().contains("add_task") && denied["reason"].as_str().unwrap().contains("#94"));
+            for bad_ev in [
+                &edit_ev, &run,
+                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_rule","Arguments":{"scope":"","rule":"r","quote":"q"}}}}),
+                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"memory","Arguments":{"action":"save_profile","key":"k","value":"v"}}}}),
+                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"ui","Arguments":{"action":"task_view","html":"<svg/>"}}}}),
+                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"handoff","Arguments":{"request":"do it"}}}}),
+            ] { let d = handle_with_seen(bad_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap(); assert_eq!(d["decision"], "deny"); assert!(d["reason"].as_str().unwrap().contains("add_tasks")); }
+            // Stop is still blocked while pending_prompt has not been recorded via add_tasks or ask_owner.
+            let stop_untracked = json!({"hookEventName":"Stop","conversationId":"t-1","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+            let stop_out = handle_with_seen(&stop_untracked, "antigravity", "Stop", &hive, Some(&seen)).unwrap();
+            assert_eq!(stop_out["decision"], "continue"); assert!(stop_out["reason"].as_str().unwrap().contains("add_tasks"));
             // Parallel session / subagent in the same workspace is NOT blocked.
-            let peer = json!({"hookEventName":"PreToolUse","conversationId":"t-peer","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}});
-            assert!(handle_with_seen(&peer, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            // Calling add_task via Antigravity call_mcp_tool clears pending_prompt -> run_command allowed.
-            let add = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_task","Arguments":{"title":"5x audio compression"}}}});
-            assert!(handle_with_seen(&add, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            // Second substantive prompt immediately re-arms the gate; confirming existing task via task_status(task=94) clears it.
-            let p2 = json!({"hookEventName":"PreInvocation","conversationId":"t-1","workspacePaths":[&dir_s],"lastUserInput":"Make sure Qwen4 vision is integrated cleanly too","invocationNum":9});
-            assert!(handle_with_seen(&p2, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
-            assert_eq!(handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
-            let conf = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{"task":94}}}});
-            assert!(handle_with_seen(&conf, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            // Proactive mid-turn add_task BEFORE delayed PreInvocation avoids false-blocking.
-            let pro = json!({"hookEventName":"PreToolUse","conversationId":"t-pro","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_task","Arguments":{"title":"Fix 0-units bug"}}}});
-            assert!(handle_with_seen(&pro, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            let delayed = json!({"hookEventName":"PreInvocation","conversationId":"t-pro","workspacePaths":[&dir_s],"lastUserInput":"0 units spent wtf? fix metering right now","invocationNum":5});
-            assert!(handle_with_seen(&delayed, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
-            let run_pro = json!({"hookEventName":"PreToolUse","conversationId":"t-pro","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"python3 check.py"}}});
-            assert!(handle_with_seen(&run_pro, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            // Structural gating (no English chitchat blocklist): short real prompts still require tracking before mutating tools, while read-only tools pass.
-            let short_p = json!({"hookEventName":"PreInvocation","conversationId":"t-ack","workspacePaths":[&dir_s],"lastUserInput":"fix bug","invocationNum":0});
-            assert!(handle_with_seen(&short_p, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
-            let read_only = json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}});
-            assert!(handle_with_seen(&read_only, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            let run_ack = json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}});
-            assert_eq!(handle_with_seen(&run_ack, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-peer","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            // Calling add_tasks clears pending_prompt -> edit_file & run_command allowed.
+            let add = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"5x audio compression"}}}});
+            assert!(handle_with_seen(&add, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&edit_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            // Second substantive prompt re-arms gate; task_status does NOT bypass it, while ask_owner clears pending_prompt & allows Stop cleanly.
+            let p2 = json!({"hookEventName":"PreInvocation","conversationId":"t-1","workspacePaths":[&dir_s],"lastUserInput":"Make sure vision model is integrated cleanly too","invocationNum":9});
+            assert!(handle_with_seen(&p2, "antigravity", "PreInvocation", &hive, Some(&seen)).is_some() && handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"] == "deny");
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{"task":94}}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&run, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"] == "deny");
+            let ask = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"ask_owner","Arguments":{"question":"Which vision backend?","grounded_in":"Checked Cargo.toml","options":[{"label":"Local","recommended":true},{"label":"Remote"}]}}}});
+            assert!(handle_with_seen(&ask, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&stop_untracked, "antigravity", "Stop", &hive, Some(&seen)).is_none());
+            // Proactive mid-turn add_tasks BEFORE delayed PreInvocation avoids false-blocking.
+            let pro = json!({"hookEventName":"PreToolUse","conversationId":"t-pro","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"Fix 0-units bug"}}}});
+            assert!(handle_with_seen(&pro, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"t-pro","workspacePaths":[&dir_s],"lastUserInput":"0 units spent? fix metering right now","invocationNum":5}), "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-pro","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"python3 check.py"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            // Short real prompts allow read_file for grounding, while denying mutating tools (edit_file & run_command) until add_tasks runs.
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"t-ack","workspacePaths":[&dir_s],"lastUserInput":"fix bug","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen)).is_some());
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert_eq!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Target":"a","Replacement":"b"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
+            assert_eq!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"t-ack","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
             assert!(!dir.join(".hive").exists());
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -1377,72 +1340,153 @@ pub mod hook {
             #[test]
             fn prop_task_recording_gate_state_machine_invariants(ops in proptest::collection::vec(0u8..7, 1..20)) {
                 let dir = std::env::temp_dir().join(format!("hive-prop-gate-{}-{}", std::process::id(), ops.len()));
-                std::fs::remove_dir_all(&dir).ok();
-                std::fs::create_dir_all(&dir).unwrap();
+                let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
                 let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
-                let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
-                    if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":9,"status":"working","title":"Open"}])); }
-                    if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([])); }
-                    Ok(json!({"messages":[],"tasks":[]}))
-                };
+                let hive = |m: &str, p: &str, _: Option<&Value>| Ok(if m == "GET" && p.starts_with("/api/tasks?") { json!([{"id":9,"status":"working","title":"Open"}]) } else if m == "GET" && p.starts_with("/api/rules?") { json!([]) } else { json!({"messages":[],"tasks":[]}) });
                 let (mut pending, mut prepaid, mut cleared_recently) = (false, false, false);
                 for (step, op) in ops.iter().enumerate() {
+                    let ev = match op {
+                        0 => json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":format!("Build real streaming codec feature step {step}"),"invocationNum":step}),
+                        1 => json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":"<SYSTEM_MESSAGE>ping</SYSTEM_MESSAGE>","invocationNum":step}),
+                        2 => json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"t"}}}}),
+                        3 => json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{"task":9}}}}),
+                        4 => json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}),
+                        5 => json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}}),
+                        _ => json!({"hookEventName":"PreToolUse","conversationId":"peer","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}}),
+                    };
+                    let out = handle_with_seen(&ev, "antigravity", if *op <= 1 { "PreInvocation" } else { "PreToolUse" }, &hive, Some(&seen));
                     match op {
-                        0 => {
-                            let ev = json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":format!("Build real streaming codec feature step {step}"),"invocationNum":step});
-                            let _ = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen));
-                            if prepaid { prepaid = false; pending = false; } else { pending = true; }
-                        }
-                        1 => {
-                            let ev = json!({"hookEventName":"PreInvocation","conversationId":"s1","workspacePaths":[&dir_s],"lastUserInput":"<SYSTEM_MESSAGE>ping</SYSTEM_MESSAGE>","invocationNum":step});
-                            let _ = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen));
-                        }
-                        2 => {
-                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_task","Arguments":{"title":"t"}}}});
-                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-                            if pending { pending = false; cleared_recently = true; prepaid = false; } else if !cleared_recently { prepaid = true; }
-                        }
-                        3 => {
-                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"task_status","Arguments":{"task":9}}}});
-                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-                            if pending { pending = false; cleared_recently = true; prepaid = false; }
-                        }
-                        4 => {
-                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}});
-                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-                        }
-                        5 => {
-                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"s1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}});
-                            let out = handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen));
-                            proptest::prop_assert_eq!(out.is_some(), pending);
-                        }
-                        _ => {
-                            let ev = json!({"hookEventName":"PreToolUse","conversationId":"peer","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo check"}}});
-                            proptest::prop_assert!(handle_with_seen(&ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-                        }
+                        0 => if prepaid { prepaid = false; pending = false; } else { pending = true; },
+                        1 => {}
+                        2 => { proptest::prop_assert!(out.is_none()); if pending { pending = false; cleared_recently = true; prepaid = false; } else if !cleared_recently { prepaid = true; } }
+                        3 | 4 => proptest::prop_assert!(out.is_none()),
+                        5 => proptest::prop_assert_eq!(out.is_some(), pending),
+                        _ => proptest::prop_assert!(out.is_none()),
                     }
                 }
-                proptest::prop_assert!(!dir.join(".hive").exists());
-                std::fs::remove_dir_all(&dir).ok();
+                proptest::prop_assert!(!dir.join(".hive").exists()); std::fs::remove_dir_all(&dir).ok();
             }
         }
         #[test] fn external_workspace_gate_nudges_once_after_edit() {
             let dir = std::env::temp_dir().join(format!("hive-ws-gate-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
-            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("s.json"));
+            let dir2 = std::env::temp_dir().join(format!("hive-rebind-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir2); std::fs::create_dir_all(&dir2).unwrap();
+            let (dir_s, dir2_s, seen) = (dir.to_string_lossy().to_string(), dir2.to_string_lossy().to_string(), dir.join("s.json"));
             let hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":77,"has_view":0}]) } else { json!([]) });
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-            let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
-            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "never coerce a fake Workspace when session has no custom view");
+            let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_tasks","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
             let sh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":78,"has_view":1}]) } else { json!([]) });
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none());
-            assert!(handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
-            let needs_hive = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Old"},{"id":2,"status":"needs","title":"Confirm"}]) } else { json!([]) });
-            assert_eq!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).unwrap()["decision"], "continue");
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws-needs","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_task","Arguments":{"task":2,"done":false,"why":"need choice","need":"pick A or B"}}}}), "antigravity", "PreToolUse", &needs_hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"ws-needs","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &needs_hive, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
+            let mh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Task A"},{"id":2,"status":"working","title":"Task B"}]) } else { json!([]) });
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Handle first workstream now","invocationNum":0}), "antigravity", "PreInvocation", &mh, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("proactively launch parallel subagents"));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"update_focus","args":{"focus":"working"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"invoke_subagent","args":{"Prompt":"x"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).unwrap()["decision"] == "deny");
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"First workstream","quote":"Handle first workstream now","folder":&dir2_s}}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"Keep quoted events inline","quote":"Also keep quoted Life Coach events inline without newlines"}}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Also keep quoted Life Coach events inline without newlines","invocationNum":2}), "antigravity", "PreInvocation", &mh, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains(&dir2_s));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"invoke_subagent","args":{"Prompt":"audit"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"q1","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &mh, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Now update the unrelated database migration script","invocationNum":3}), "antigravity", "PreInvocation", &mh, Some(&seen)).is_some() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"b.rs"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Target":"x","Replacement":"y"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).unwrap()["decision"] == "deny");
+            let (cp, hits) = (seen.with_file_name("hook-state.json"), AtomicUsize::new(0));
+            assert_eq!(hook_state::cached_get(&cp, "locks", 20, || { hits.fetch_add(1, Ordering::SeqCst); Ok(json!([{"lock":"x"}])) }), json!([{"lock":"x"}]));
+            assert_eq!((hook_state::cached_get(&cp, "locks", 20, || { hits.fetch_add(1, Ordering::SeqCst); Ok(json!([])) }), hits.load(Ordering::SeqCst)), (json!([{"lock":"x"}]), 1));
+            std::fs::remove_dir_all(&dir2).ok(); std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn agy_pretool_peeks_inbox_surfaces_owner_steer_and_stop_delivers_unread_or_skips_waiting_on() {
+            let dir = std::env::temp_dir().join(format!("hive-agy-inbox-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+            let (inbox, calls) = (std::cell::RefCell::new(vec![json!({"id":1,"text":"Ambient Manager advisory: check perf"})]), std::cell::RefCell::new(Vec::<String>::new()));
+            let state_resp = std::cell::RefCell::new(json!({"autonomy_mode":"standard","approval_policies":[{"tool":"mac_shell","action":"git_push","allowed":false}]}));
+            let hive = |_m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+                calls.borrow_mut().push(p.to_string());
+                if p == "/api/state" { return Ok(state_resp.borrow().clone()); }
+                if p.starts_with("/api/tasks?") { return Ok(json!([{"id":5,"status":"waiting_on","title":"Wait for dep"}])); }
+                if p.starts_with("/api/inbox?") { return Ok(json!({"messages": if p.contains("peek=1") { inbox.borrow().clone() } else { std::mem::take(&mut *inbox.borrow_mut()) }, "tasks": []})); }
+                Ok(json!([]))
+            };
+            // 1. Non-owner advisory stays unread on PreToolUse (peek=1 only) and is delivered on Stop (no idle=1); waiting_on does not block Stop.
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-adv","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            assert!(inbox.borrow().len() == 1 && calls.borrow().iter().any(|p| p.contains("peek=1")) && !calls.borrow().iter().any(|p| p.starts_with("/api/inbox?") && !p.contains("peek=1")));
+            let stop_ev = json!({"hookEventName":"Stop","conversationId":"agy-adv","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+            let wake = handle_with_seen(&stop_ev, "antigravity", "Stop", &hive, Some(&seen)).unwrap();
+            assert!(wake["decision"] == "continue" && wake["reason"].as_str().unwrap().contains("Ambient Manager advisory") && !calls.borrow().iter().any(|p| p.contains("idle=1")));
+            assert!(handle_with_seen(&stop_ev, "antigravity", "Stop", &hive, Some(&seen)).is_none() && calls.borrow().iter().any(|p| p.contains("idle=1")));
+            // 2. Live "From owner" steer peeks, consumes, and denies immediately (and still works if server ignores peek=1).
+            *inbox.borrow_mut() = vec![json!({"id":2,"text":"From owner about task #5: Switch approach now"})];
+            calls.borrow_mut().clear();
+            let denied = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-steer","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"b.rs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
+            assert!(denied["decision"] == "deny" && denied["reason"].as_str().unwrap().contains("Switch approach now") && inbox.borrow().is_empty() && calls.borrow().iter().any(|p| p.contains("peek=1")) && calls.borrow().iter().any(|p| p.starts_with("/api/inbox?") && !p.contains("peek=1")));
+            let old_msgs = std::cell::RefCell::new(vec![json!({"id":3,"text":"From owner about task #9: Stop deploy"})]);
+            let old_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages": std::mem::take(&mut *old_msgs.borrow_mut()), "tasks": []}) } else { json!([]) });
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-legacy","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"c.rs"}}}), "antigravity", "PreToolUse", &old_hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Stop deploy"));
+            // 3. Claude Stop uses "block"; non-force git push respects approval_policies while force push stays blocked.
+            *inbox.borrow_mut() = vec![json!({"id":4,"text":"From owner about task #5: Hold on"})];
+            assert_eq!(handle_with_seen(&json!({"hook_event_name":"Stop","session_id":"c-inbox","cwd":&dir_s}), "claude", "Stop", &hive, Some(&seen)).unwrap()["decision"], "block");
+            let push_ev = json!({"hookEventName":"PreToolUse","conversationId":"gp-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main"}}});
+            assert_eq!(handle_with_seen(&push_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
+            *state_resp.borrow_mut() = json!({"autonomy_mode":"standard","approval_policies":[{"tool":"mac_shell","action":"git_push","allowed":true}]});
+            assert!(handle_with_seen(&push_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+            *state_resp.borrow_mut() = json!({"autonomy_mode":"autopilot","approval_policies":[{"tool":"mac_shell","action":"git_push","allowed":true}]});
+            assert_eq!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"gp-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"git push --force-with-lease origin main"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"], "deny");
+            // 4. Transcript model+effort parsing, 64 KB tail seek, path-safety, and dirty_file_count + Stop checkpoint nudge.
+            let sample = "truncated\"}\n{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-medium\"}\n{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\"}\n{\"type\":\"TOOL_CALL\",\"model\":\"ignored\"}\n";
+            assert_eq!((super::super::parse_agy_transcript_model(sample), super::super::parse_agy_transcript_model(r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}"#), super::super::parse_agy_transcript_model(r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon"}"#)), (Some(("gemini-4-neon".into(), "xhigh".into())), Some(("gemini-4-neon".into(), "high".into())), Some(("gemini-4-neon".into(), String::new()))));
+            assert!(super::super::parse_agy_transcript_model(r#"{"type":"USER_INPUT","model":"gemini-4-neon-xhigh"}"#).is_none() && detect_agy_model_effort("../evil").is_none() && detect_agy_model_effort("a/b").is_none() && detect_agy_model_effort("").is_none());
+            let tpath = dir.join(".gemini/antigravity/brain/sess-64k/.system_generated/logs/transcript.jsonl"); std::fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+            std::fs::write(&tpath, format!("{}\n{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\"}}\n", "x".repeat(70_000))).unwrap();
+            assert_eq!(super::super::detect_agy_model_effort_in(&dir, "sess-64k"), Some(("gemini-4-neon".into(), "xhigh".into())));
+            let repo = dir.join("ckpt-repo"); std::fs::create_dir_all(&repo).unwrap(); assert_eq!(super::super::dirty_file_count(&repo.to_string_lossy()), 0);
+            if std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "init", "-q"]).status().is_ok_and(|s| s.success()) {
+                std::fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+                for a in [&["add", ".gitignore"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] { let _ = std::process::Command::new("git").arg("-C").arg(&repo).args(a).status(); }
+                std::fs::write(repo.join("ignored.log"), "skip").unwrap(); for i in 0..15 { std::fs::write(repo.join(format!("f{i}.txt")), "x").unwrap(); }
+                let repo_s = repo.to_string_lossy().to_string(); assert_eq!(super::super::dirty_file_count(&repo_s), 15);
+                let ck_stop = json!({"hookEventName":"Stop","conversationId":"ckpt-1","workspacePaths":[&repo_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+                assert!(handle_with_seen(&ck_stop, "antigravity", "Stop", &hive, Some(&seen)).is_none());
+                hook_state::set_flag(&seen.with_file_name("hook-state.json"), "ckpt-1", "acted");
+                let nudge = handle_with_seen(&ck_stop, "antigravity", "Stop", &hive, Some(&seen)).unwrap();
+                assert!(nudge["decision"] == "continue" && nudge["reason"].as_str().unwrap().contains("15 uncommitted files") && handle_with_seen(&ck_stop, "antigravity", "Stop", &hive, Some(&seen)).is_none());
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn commit_staged_autonomy_push_and_agy_reply_sync() {
+            let dir = std::env::temp_dir().join(format!("hive-commit-auto-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(dir.join("src")).unwrap();
+            let (dir_s, seen_p) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+            let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success());
+            std::fs::write(dir.join("src/clean.rs"), "pub fn a() {}\n").unwrap(); std::fs::write(dir.join("src/dirty.rs"), "pub fn b() {}\n").unwrap();
+            git(&["init", "-q"]); git(&["add", "."]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+            std::fs::write(dir.join("src/clean.rs"), "pub fn a() {}\npub fn a2() {}\n").unwrap(); std::fs::write(dir.join("src/dirty.rs"), "pub fn b() {}\n".repeat(400)).unwrap();
+            git(&["add", "src/clean.rs"]);
+            hook_state::record_touched(&seen_p.with_file_name("hook-state.json"), "c-slice", &[(dir.join("src/dirty.rs").to_string_lossy().into_owned(), 1)]);
+            let (auto_resp, calls) = (std::cell::RefCell::new(Ok(json!({"autonomy_mode":"high","approval_policies":[]}))), std::cell::RefCell::new(Vec::<(String, Value)>::new()));
+            let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+                calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null)));
+                if p == "/api/autonomy" { return auto_resp.borrow().clone(); }
+                if p == "/api/state" { return Ok(json!({"autonomy_mode":"standard","approval_policies":[{"action":"git_push","allowed":true}]})); }
+                if p == "/api/tasks?session=s-reply" { return Ok(json!([{"id":88,"status":"done"}])); }
+                Ok(json!([]))
+            };
+            let run_cmd = |cmd: &str| handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"c-slice","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":cmd}}}), "antigravity", "PreToolUse", &hive, Some(&seen_p));
+            assert!(run_cmd("git commit -m \"slice clean\"").is_none() && run_cmd("git commit -m \"mention -a\"").is_none());
+            assert_eq!((run_cmd("git commit -a -m all").unwrap()["decision"].as_str(), run_cmd("git commit --all -m all").unwrap()["decision"].as_str()), (Some("deny"), Some("deny")));
+            assert!(run_cmd("git push origin main").is_none() && calls.borrow().iter().any(|(c, _)| c == "GET /api/autonomy") && !calls.borrow().iter().any(|(c, _)| c == "GET /api/state"));
+            *auto_resp.borrow_mut() = Ok(json!({"autonomy_mode":"standard","approval_policies":[{"action":"git_push","allowed":true}]})); assert!(run_cmd("git push origin main").is_none());
+            *auto_resp.borrow_mut() = Ok(json!({"autonomy_mode":"standard","approval_policies":[{"action":"git_push","allowed":false}]})); assert_eq!(run_cmd("git push origin main").unwrap()["decision"], "deny");
+            *auto_resp.borrow_mut() = Err("404".into()); assert!(run_cmd("git push origin main").is_none() && calls.borrow().iter().any(|(c, _)| c == "GET /api/state"));
+            let sample = "bad\"}\n{\"step_index\":10,\"type\":\"PLANNER_RESPONSE\",\"content\":\"First answer\"}\n{\"step_index\":11,\"type\":\"PLANNER_RESPONSE\",\"content\":\"   \"}\n{\"step_index\":12,\"type\":\"PLANNER_RESPONSE\"}\n{\"step_index\":13,\"type\":\"TOOL_CALL\",\"content\":\"ignored\"}\n";
+            assert_eq!(super::super::parse_latest_agy_reply(sample), Some((10, "First answer".into())));
+            let mut sc = SeenCache::load(Some(&seen_p));
+            sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([{"id":77}]), Some((10, "First answer".into())));
+            sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([{"id":77}]), Some((10, "First answer".into())));
+            sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([]), Some((14, "Second answer".into())));
+            let posts: Vec<(String, Value)> = calls.borrow().iter().filter(|(c, _)| c.starts_with("POST /api/tasks/")).cloned().collect();
+            assert_eq!((posts.len(), posts[0].0.as_str(), posts[0].1["who"].as_str(), posts[0].1["text"].as_str(), posts[1].0.as_str(), posts[1].1["text"].as_str()), (2, "POST /api/tasks/77/progress", Some("agent"), Some("First answer"), "POST /api/tasks/88/progress", Some("Second answer")));
             std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
 
+mod preferences;
 pub mod mcp;
