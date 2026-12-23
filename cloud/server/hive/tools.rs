@@ -1,12 +1,10 @@
 //! HTTP MCP server handler, device/orchestrator tool dispatch, one-way door approvals, and loop breaker.
-
 use super::{end_schema, list, list_values, node_online, Hive, PHONE_ID};
 use crate::{args, db::now, ops::{self, Actor, Role}, tools};
 use hive_protocol::{b64, short, str_val as s};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
 impl Hive {
     pub fn mcp(self: &Arc<Self>, token: &str, m: &Value) -> Result<Option<Value>, String> {
         let agent = self.mcp.lock().unwrap().get(token).copied().ok_or("no such agent")?;
@@ -25,6 +23,7 @@ impl Hive {
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
                 p.insert("outcome".into(), json!({"type":"string","description":"Lead in the first <=12 words with the concrete verified deliverable/status (e.g. 'Uploaded all 3 episodes as unpublished drafts on Spotify'), NEVER chronological setup steps first."}));
+                p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
                 p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }
@@ -42,15 +41,18 @@ impl Hive {
             if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
+            let st = s(&a["session_title"]);
+            if !st.trim().is_empty() && tid > 0 {
+                ops::refine_initial_session_title(self, tid, &st);
+            }
             self.last.lock().unwrap().insert(
                 agent,
-                json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"]})
+                json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"human_required":a["human_required"]})
                     .to_string(),
             );
             (true, "Recorded. End your turn now.".into(), vec![])
         }))
     }
-
     pub(crate) fn kinds(&self) -> Vec<String> {
         let mut k = vec!["vm".to_string()];
         if self.repo.is_some() { k.push("hive".into()); }
@@ -73,30 +75,18 @@ impl Hive {
         }
         out
     }
-
+    fn is_device_tool_name(n: &str) -> bool {
+        n.starts_with("browser_") || n.starts_with("mac_") || n.starts_with("phone_") || n.starts_with("windows_") || matches!(n, "type_password" | "page_code")
+    }
     pub fn device_tools(&self) -> Value {
-        let devices: Vec<Value> = self
-            .db
-            .all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by seen desc", &[])
-            .into_iter()
-            .map(|n| json!({"id": n["id"], "kind": n["kind"], "name": n["name"], "online": node_online(&n)}))
-            .collect();
+        let devices: Vec<Value> = self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by seen desc", &[]).into_iter().map(|n| json!({"id": n["id"], "kind": n["kind"], "name": n["name"], "online": node_online(&n)})).collect();
         let kinds = ["browser", "mac", "phone", "windows"].map(String::from);
-        let tools: Vec<Value> = self
-            .tools_for(&kinds)
-            .into_iter()
-            .filter(|t| {
-                let n = s(&t["name"]);
-                n.starts_with("browser_") || n.starts_with("mac_") || n.starts_with("phone_") || n.starts_with("windows_") || matches!(n.as_str(), "type_password" | "page_code")
-            })
-            .collect();
+        let tools: Vec<Value> = self.tools_for(&kinds).into_iter().filter(|t| Self::is_device_tool_name(&s(&t["name"]))).collect();
         json!({"devices": devices, "tools": tools})
     }
-
     pub fn call_device_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &str) -> Result<(String, Vec<String>), String> {
         let name = tool.trim();
-        let allowed = (name.starts_with("browser_") || name.starts_with("mac_") || name.starts_with("phone_") || name.starts_with("windows_") || matches!(name, "type_password" | "page_code"))
-            && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
+        let allowed = Self::is_device_tool_name(name) && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
         if !allowed {
             return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
         }
@@ -116,7 +106,6 @@ impl Hive {
         }
         if ok { Ok((text, images)) } else { Err(text) }
     }
-
     pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
         let (id, kind) = (s(&node["id"]), s(&node["kind"]));
         if id == PHONE_ID && !hive_phone::connected() {
@@ -159,7 +148,6 @@ impl Hive {
             }
         }
     }
-
     pub(crate) fn run_orchestrator_tool(self: &Arc<Self>, name: &str, a: &Value) -> (bool, String, Vec<String>) {
         let id = crate::api::random(12);
         let rec = |st: &str, out: &str| self.log(0, 0, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)}).to_string());
@@ -188,14 +176,16 @@ impl Hive {
                 }
             }
             "rule" => match s(&a["action"]).trim() {
-                "" | "add" => ops::add_rule_replacing(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), a["replaces"].as_i64().unwrap_or(0)).map(|r| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); format!("Saved as R{r}.") }),
+                "" | "add" => ops::add_rule_in_folder(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0)).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } }),
                 "update" => ops::update_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0), a["text"].as_str(), a["scope"].as_str()).map(|v| { let rid = v["id"].as_i64().unwrap_or(0); ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]); format!("Updated R{rid}.") }),
                 "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0)).map(|_| "Deleted rule.".into()),
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
             },
             "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
             "reinstall" => ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message),
+            "launch_agent" => self.launch_agent_tool(a, 0),
             "schedule_task" => self.schedule_task_tool(a, 0),
+            "life_coach" => crate::db::life_coach_ext::run_life_coach_tool(self, a),
             "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
@@ -204,45 +194,15 @@ impl Hive {
             Err(e) => { rec("failed", &e); (false, e, vec![]) }
         }
     }
-
-    pub(crate) fn run_tool(
-        self: &Arc<Self>,
-        name: &str,
-        a: &Value,
-        agent: i64,
-        task: i64,
-    ) -> (bool, String, Vec<String>) {
+    pub(crate) fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
         self.run_tool_opts(name, a, agent, task, true)
     }
-
-    fn run_tool_opts(
-        self: &Arc<Self>,
-        name: &str,
-        a: &Value,
-        agent: i64,
-        task: i64,
-        check_node: bool,
-    ) -> (bool, String, Vec<String>) {
+    fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
         let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
-        let rec = |st: &str, out: &str| {
-            self.log(
-                agent,
-                task,
-                0,
-                "tool-item",
-                &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out})
-                    .to_string(),
-            )
-        };
+        let rec = |st: &str, out: &str| self.log(agent, task, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out}).to_string());
         rec("inProgress", "");
         let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
-        match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| {
-            if v["error"].is_null() {
-                Ok(v)
-            } else {
-                Err(s(&v["error"]))
-            }
-        }) {
+        match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
             Ok(v) => {
                 self.record_evidence(agent, false, &ev_cmd, None);
                 let images: Vec<String> = v["images"]
@@ -286,8 +246,8 @@ impl Hive {
                 };
                 if agent > 0 && task > 0 && name != "ui" {
                     let n = { let mut g = self.evidence.lock().unwrap(); let e = g.entry(agent).or_default(); e.calls_since_view += 1; e.calls_since_view };
-                    if n % 25 == 0 {
-                        text.push_str("\n[Hive: 25 tool calls since your last Workspace refresh — call ui(action=\"task_view\") if domain-native interactive data/controls changed (never put task completion checklists in Workspace).]");
+                    if n % 25 == 0 && self.db.get("select coalesce(view_html,'') as v from tasks where id=?", args!(task)).is_some_and(|r| !s(&r["v"]).trim().is_empty()) {
+                        text.push_str("\n[Hive: 25 tool calls since your last Workspace refresh — call ui(action=\"task_view\") if domain-native interactive data/controls changed, or ui(action=\"clear_view\") if the Workspace is no longer useful.]");
                     }
                 }
                 rec("completed", &text);
@@ -300,7 +260,6 @@ impl Hive {
             }
         }
     }
-
     fn require_node(&self, task: i64, node: &str) -> Result<(), String> {
         if task <= 0 {
             return Ok(());
@@ -314,7 +273,6 @@ impl Hive {
             Err(format!("Task #{task} is not granted node '{node}'. Call request_help(kind=\"capability\", node=\"{node}\", ...) to ask the orchestrator."))
         }
     }
-
     pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
             let site = s(&a["site"]);
@@ -336,33 +294,34 @@ impl Hive {
         }
         if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
             let cmd = s(&a["command"]);
-            let low = cmd.to_ascii_lowercase();
-            let rm = low.find("rm -rf").or_else(|| low.find("rm -fr")).filter(|_| {
-                [" /", " ~", "$home", "..", "\"/", "'/"].iter().any(|p| low.contains(p))
-            });
+            let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
+            let rm_targets = hive_protocol::rules::destructive_rm_targets(&cmd);
             let push = hive_protocol::rules::git_push_target(&cmd);
+            let (drop_table, drop_db) = hive_protocol::rules::has_sql_drop(&cmd);
             let mut effects = Vec::new();
-            if let Some(start) = rm {
-                let target = cmd[start + 6..].split([';', '&', '|', '\n', '>', '<']).next().unwrap_or("").trim();
-                effects.push(format!("Delete files with {} ({}). This bypasses Trash.", &cmd[start..start + 6], short(target.trim_start_matches("-- "), 90)));
+            if !rm_targets.is_empty() {
+                effects.push(format!("Delete {} permanently (bypasses Trash).", short(&rm_targets.join(", "), 90)));
             }
             if push.as_ref().is_some_and(|(force, _)| *force) {
                 effects.push("Force-push Git changes. This can overwrite remote history.".into());
             }
-            if low.contains("drop table") {
+            if drop_table {
                 effects.push("Drop a database table. This deletes its records.".into());
             }
-            if low.contains("drop database") {
+            if drop_db {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
-            if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
+            if let Some(why) = hive_protocol::rules::is_hive_restart_shell(&cmd) {
+                if effects.is_empty() {
+                    return Some(("restart_hive", format!("{where_lbl}: {why}.")));
+                }
+                effects.push(format!("{why}."));
+            } else if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
                 if why.starts_with("outbound email/message") && effects.is_empty() {
-                    let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
                     return Some(("outbound_message", format!("{where_lbl}: {why}.")));
                 }
                 effects.push(format!("{why}."));
             }
-            let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
             if !effects.is_empty() {
                 return Some(("destructive_shell", format!("{where_lbl}: {}", effects.join(" "))));
             }
@@ -371,27 +330,261 @@ impl Hive {
                 return Some(("git_push", format!("{where_lbl}: Push Git commits to remote{dest}. Remote branches, CI, and collaborators will see them.")));
             }
         }
+        if name == "browser_js" {
+            if let Some(summary) = hive_protocol::rules::classify_browser_js_publish(&s(&a["code"]), &s(&a["target_url"])) {
+                return Some(("publish_action", summary));
+            }
+        }
         if matches!(name, "send_email" | "reply_or_forward_email" | "schedule_email" | "phone_send_sms") || name.ends_with("_send_message") {
             return Some(("outbound_message", format!("Send outbound email/message via {name}. Never send messages as the owner without explicit approval.")));
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
             return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
         }
+        if name == "rename_session" {
+            let next = hive_protocol::short(s(&a["title"]).trim(), 90);
+            if !next.is_empty() {
+                return Some(("rename_session", format!("Rename session to \"{next}\"")));
+            }
+        }
         if a["one_way_door"] == true {
-            return Some(("one_way_door", format!("Run {name}. The agent flagged this action as irreversible.")));
+            let note = s(&a["approval_summary"]).trim().to_string();
+            return Some(("one_way_door", if note.is_empty() { format!("Run {name}. The agent flagged this action as irreversible.") } else { note }));
         }
         None
     }
-
-    pub(super) fn one_way_hash(name: &str, a: &Value) -> String {
+    pub(super) fn cache_ui_elements(&self, name: &str, a: &Value, output: &str) {
+        if name == "browser_read" {
+            let tab = a["tab"].as_i64().unwrap_or(0);
+            if tab <= 0 { return; }
+            let url = output.lines().nth(1).map(str::trim).filter(|l| l.starts_with("http")).unwrap_or("").to_string();
+            let mut map = HashMap::new();
+            let mut body_lines: Vec<&str> = Vec::new();
+            let mut in_els = false;
+            for (idx, line) in output.lines().enumerate() {
+                if line.trim() == "Elements:" { in_els = true; continue; }
+                if !in_els {
+                    if idx >= 2 {
+                        let t = line.trim();
+                        if !t.is_empty() && body_lines.len() < 40 { body_lines.push(t); }
+                    }
+                    continue;
+                }
+                if let Some((i, role, label)) = Self::parse_indexed_ui_line(line) {
+                    map.insert(i, (role, label));
+                }
+            }
+            let excerpt = short(&body_lines.join("\n"), 1200);
+            let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
+            let mut g = self.ui_elements.lock().unwrap();
+            if g.len() > 64 { g.clear(); }
+            g.insert(key, (url, excerpt, map));
+        } else if name == "mac_input" && s(&a["action"]).trim() == "read" {
+            let app = s(&a["app"]).trim().to_string();
+            if app.is_empty() { return; }
+            let ctx = output.lines().next().map(str::trim).unwrap_or(&app).to_string();
+            let mut map = HashMap::new();
+            let mut text_lines: Vec<String> = Vec::new();
+            for line in output.lines().skip(1) {
+                if let Some((i, role, label)) = Self::parse_indexed_ui_line(line) {
+                    if matches!(role.as_str(), "textArea" | "textField" | "staticText") && label.len() >= 12 && text_lines.len() < 12 {
+                        text_lines.push(label.clone());
+                    }
+                    map.insert(i, (role, label));
+                }
+            }
+            let excerpt = short(&text_lines.join("\n"), 1200);
+            let key = format!("mac:{}", app.to_ascii_lowercase());
+            let mut g = self.ui_elements.lock().unwrap();
+            if g.len() > 64 { g.clear(); }
+            g.insert(key, (ctx, excerpt, map));
+        }
+    }
+    fn parse_indexed_ui_line(line: &str) -> Option<(i64, String, String)> {
+        let rest = line.trim().strip_prefix('[')?;
+        let close = rest.find(']')?;
+        let idx: i64 = rest[..close].trim().parse().ok()?;
+        let after = rest[close + 1..].trim();
+        let sp = after.find(' ')?;
+        let role = after[..sp].trim().to_string();
+        let rem = after[sp + 1..].trim();
+        let q_start = rem.find('"')?;
+        let q_rest = &rem[q_start + 1..];
+        let mut label = String::new();
+        let mut esc = false;
+        for ch in q_rest.chars() {
+            if esc { label.push(ch); esc = false; continue; }
+            if ch == '\\' { esc = true; continue; }
+            if ch == '"' { break; }
+            label.push(ch);
+        }
+        if label.is_empty() { return None; }
+        Some((idx, role, label))
+    }
+    fn browser_target_app(&self, a: &Value) -> String {
+        let bid = s(&a["browser"]).trim().to_string();
+        let row = if !bid.is_empty() {
+            self.db.get("select coalesce(nullif(display_name,''), name) as n from nodes where id=?", args!(bid))
+        } else {
+            self.db.get("select coalesce(nullif(display_name,''), name) as n from nodes where kind='browser' order by seen desc limit 1", &[])
+        };
+        let name = row.map(|r| s(&r["n"]).trim().to_string()).unwrap_or_default();
+        if name.is_empty() { "Browser".into() } else { name }
+    }
+    fn classify_one_way_door_with_ctx(&self, name: &str, a: &Value) -> Option<(&'static str, String, String, String, String, String)> {
+        if name == "browser_js" {
+            let tab = a["tab"].as_i64().unwrap_or(0);
+            let cached = if tab > 0 {
+                let g = self.ui_elements.lock().unwrap();
+                let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
+                g.get(&key)
+                    .or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                    .map(|(url, excerpt, _)| (url.clone(), excerpt.clone()))
+            } else {
+                None
+            };
+            let (url, excerpt) = cached.unwrap_or_else(|| (s(&a["target_url"]), String::new()));
+            if let Some(summary) = hive_protocol::rules::classify_browser_js_publish(&s(&a["code"]), &url) {
+                let mut preview = s(&a["preview"]).trim().to_string();
+                let preview_html = s(&a["preview_html"]);
+                if preview.is_empty() {
+                    preview = if excerpt.trim().is_empty() {
+                        if url.is_empty() { short(&s(&a["code"]), 800) } else { format!("Page: {url}\n\n{}", short(&s(&a["code"]), 800)) }
+                    } else {
+                        format!("Page: {url}\n\n{excerpt}")
+                    };
+                }
+                return Some(("publish_action", summary, self.browser_target_app(a), url, preview, preview_html));
+            }
+        }
+        if let Some((act, summary)) = Self::classify_one_way_door(name, a) {
+            let mut summary = summary;
+            let mut preview = s(&a["preview"]).trim().to_string();
+            let preview_html = s(&a["preview_html"]);
+            if name == "rename_session" {
+                let target_tid = a["task"].as_i64().unwrap_or(0);
+                let old = if target_tid > 0 {
+                    self.db.get("select title from tasks where id=?", args!(target_tid)).map(|r| s(&r["title"])).unwrap_or_default()
+                } else { String::new() };
+                let next = hive_protocol::short(s(&a["title"]).trim(), 90);
+                let reason = s(&a["reason"]).trim().to_string();
+                if !old.is_empty() {
+                    summary = format!("Rename session: \"{old}\" → \"{next}\"");
+                }
+                if preview.is_empty() {
+                    let mut lines = Vec::new();
+                    if !old.is_empty() { lines.push(format!("Previous name: {old}")); }
+                    lines.push(format!("New name: {next}"));
+                    if !reason.is_empty() { lines.push(format!("Reason: {reason}")); }
+                    preview = lines.join("\n");
+                }
+            }
+            if preview.is_empty() && matches!(act, "outbound_message" | "publish_action") {
+                let parts: Vec<String> = [
+                    ("To", s(&a["to"])),
+                    ("Cc", s(&a["cc"])),
+                    ("Subject", s(&a["subject"])),
+                    ("Body", { let b = s(&a["body"]); if b.is_empty() { s(&a["text"]) } else { b } }),
+                ].into_iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("{k}: {}", v.trim())).collect();
+                if !parts.is_empty() { preview = short(&parts.join("\n"), 6000); }
+            }
+            return Some((act, summary, s(&a["target_app"]), s(&a["target_url"]), preview, preview_html));
+        }
+        if name == "browser_click" {
+            let tab = a["tab"].as_i64().unwrap_or(0);
+            let el_i = a["i"].as_i64().unwrap_or(0);
+            if tab > 0 && el_i > 0 {
+                let g = self.ui_elements.lock().unwrap();
+                let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
+                let entry = g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v));
+                if let Some((url, excerpt, els)) = entry {
+                    if let Some((role, label)) = els.get(&el_i) {
+                        if let Some(summary) = hive_protocol::rules::classify_ui_publish_action(label, role, url) {
+                            let detail = if !s(&a["preview"]).trim().is_empty() {
+                                s(&a["preview"])
+                            } else if excerpt.trim().is_empty() {
+                                url.clone()
+                            } else {
+                                format!("Page: {url}\n\n{excerpt}")
+                            };
+                            return Some(("publish_action", summary, self.browser_target_app(a), url.clone(), detail, s(&a["preview_html"])));
+                        }
+                    }
+                }
+            }
+        }
+        if name == "mac_input" && s(&a["action"]).trim() == "press" {
+            let app = s(&a["app"]).trim().to_string();
+            let el_i = a["index"].as_i64().or_else(|| a["i"].as_i64()).unwrap_or(-1);
+            if !app.is_empty() && el_i >= 0 {
+                let g = self.ui_elements.lock().unwrap();
+                if let Some((ctx, excerpt, els)) = g.get(&format!("mac:{}", app.to_ascii_lowercase())) {
+                    if let Some((role, label)) = els.get(&el_i) {
+                        if let Some(summary) = hive_protocol::rules::classify_ui_publish_action(label, role, ctx) {
+                            let detail = if !s(&a["preview"]).trim().is_empty() {
+                                s(&a["preview"])
+                            } else if excerpt.trim().is_empty() {
+                                ctx.clone()
+                            } else {
+                                excerpt.clone()
+                            };
+                            return Some(("publish_action", summary, app, String::new(), detail, s(&a["preview_html"])));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub(crate) fn is_direct_exec_tool(tool: &str) -> bool {
+        matches!(
+            tool,
+            "mac_shell"
+                | "windows_shell"
+                | "mac_apple"
+                | "mac_input"
+                | "browser_click"
+                | "browser_js"
+                | "ui"
+                | "rename_session"
+                | "send_email"
+                | "reply_or_forward_email"
+                | "schedule_email"
+                | "phone_send_sms"
+        ) || tool.ends_with("_send_message")
+    }
+    pub(crate) fn clean_one_way_args(a: &Value) -> Value {
         let mut clean = a.clone();
         if let Some(m) = clean.as_object_mut() {
             m.remove("approval_id");
             m.remove("confirmed");
         }
+        clean
+    }
+    pub(crate) fn one_way_hash(name: &str, a: &Value) -> String {
+        let clean = Self::clean_one_way_args(a);
         crate::api::hash(&format!("{name}:{clean}"))
     }
-
+    pub(crate) fn exec_direct_approval(self: &Arc<Self>, id: &str, task: i64, agent: i64, tool: &str, args: &Value, summary: &str, silent: bool, comment: &str) {
+        let (ok, output) = match self.tool_dispatch(tool, args, agent, task, false) {
+            Ok(v) if !v["error"].is_null() => (false, s(&v["error"])),
+            Ok(v) => (true, if v.is_string() { s(&v) } else if !s(&v["text"]).is_empty() { s(&v["text"]) } else { v.to_string() }),
+            Err(e) => (false, e),
+        };
+        let snippet = short(output.trim(), 1200);
+        let line = if ok {
+            if snippet.is_empty() { format!("Direct approval completed [{id}]: {summary}") } else { format!("Direct approval completed [{id}]: {summary}\n{snippet}") }
+        } else { format!("Direct approval failed [{id}]: {summary}\n{snippet}") };
+        self.log(agent, task, 0, "hive", &line);
+        self.bump();
+        if ok && silent && comment.is_empty() { return; }
+        if task > 0 || agent > 0 {
+            let extra = if comment.is_empty() { String::new() } else { format!(" Owner note: {comment}") };
+            let note = if ok { format!("Owner APPROVED approval {id} ({tool}) and Hive already executed it directly: {}.{} Do not re-run this action; verify and continue.", short(&snippet, 600), extra) }
+            else { format!("Owner APPROVED approval {id} ({tool}) and Hive ran it directly, but it failed: {}.{}", short(&snippet, 600), extra) };
+            self.notify_agent_event(agent, task, "approval", &note);
+        }
+    }
     fn check_loop_breaker(&self, agent: i64, sig: &str) -> Result<(), String> {
         if agent <= 0 {
             return Ok(());
@@ -405,7 +598,6 @@ impl Hive {
         }
         Ok(())
     }
-
     fn record_loop_call(&self, agent: i64, sig: String, ok: bool) {
         if agent <= 0 {
             return;
@@ -417,34 +609,173 @@ impl Hive {
             hist.drain(0..hist.len() - 8);
         }
     }
-
     #[cfg(test)]
     pub(crate) fn tool_inner(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
         self.tool_inner_opts(name, a, agent, task, true)
     }
 
+    pub(crate) fn has_recent_outbound_grant(&self, task: i64, target_app: &str, target_url: &str) -> bool {
+        let norm_host = |raw: &str| -> String {
+            let t = raw.trim();
+            if t.is_empty() { return String::new(); }
+            let after = t.split_once("://").map(|(_, r)| r).unwrap_or(t);
+            let auth = after.split(['/', '?', '#']).next().unwrap_or("");
+            let h = auth.rsplit('@').next().unwrap_or(auth).split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+            let h = h.strip_prefix("www.").unwrap_or(&h).to_string();
+            if h.contains('.') || h == "localhost" { h } else { String::new() }
+        };
+        let (req_host, req_app) = (norm_host(target_url), target_app.trim().to_ascii_lowercase());
+        if req_host.is_empty() && req_app.is_empty() { return false; }
+        let since = now() - 900_000;
+        let rows = if task > 0 {
+            self.db.all(
+                "select target_app, target_url, detail from approvals where task_id=? and status in ('approved','used') and action in ('publish_action','outbound_message') and decided_at>=? order by decided_at desc limit 10",
+                args!(task, since),
+            )
+        } else {
+            self.db.all(
+                "select target_app, target_url, detail from approvals where status in ('approved','used') and action in ('publish_action','outbound_message') and decided_at>=? order by decided_at desc limit 10",
+                args!(since),
+            )
+        };
+        rows.iter().any(|r| {
+            let (rh, ra) = (norm_host(&s(&r["target_url"])), s(&r["target_app"]).trim().to_ascii_lowercase());
+            if !req_host.is_empty() {
+                (!rh.is_empty() && rh == req_host) || (rh.is_empty() && s(&r["detail"]).to_ascii_lowercase().contains(&req_host))
+            } else {
+                !ra.is_empty() && ra == req_app
+            }
+        })
+    }
+
     fn tool_inner_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
+        let mut owned_args;
+        let a = if name == "rename_session" && a["task"].as_i64().unwrap_or(0) <= 0 && task > 0 {
+            owned_args = a.clone();
+            if let Some(m) = owned_args.as_object_mut() { m.insert("task".into(), json!(task)); }
+            &owned_args
+        } else {
+            a
+        };
         let loop_sig = crate::api::hash(&format!("{name}:{a}"));
         self.check_loop_breaker(agent, &loop_sig)?;
-        if let Some((action, summary)) = Self::classify_one_way_door(name, a) {
-            if !ops::is_always_allowed(self, name, action) {
+        if matches!(name, "mac_shell" | "windows_shell" | "shell" | "run_command" | "bash") {
+            let cmd = ["command", "cmd"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+            if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(&cmd) {
+                return Err(format!("Blocked command: {why}."));
+            }
+        }
+        if let Some((action, summary, target_app, target_url, preview, preview_html)) = self.classify_one_way_door_with_ctx(name, a) {
+            let covered_by_outbound_grant = matches!(action, "publish_action" | "outbound_message")
+                && self.has_recent_outbound_grant(task, &target_app, &target_url);
+            if !covered_by_outbound_grant && !ops::is_always_allowed(self, name, action) {
                 let ph = Self::one_way_hash(name, a);
                 if !ops::consume_approval(self, &s(&a["approval_id"]), task, &ph) {
-                    let detail = a["command"].as_str().map(str::to_owned).unwrap_or_else(|| a.to_string());
-                    let row = ops::create_approval(self, (task, agent), (name, action), (&summary, &detail, &ph), (&s(&a["target_app"]), &s(&a["target_url"])));
+                    let detail = if !preview.trim().is_empty() {
+                        preview
+                    } else {
+                        a["command"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                            if !target_url.is_empty() { target_url.clone() } else { a.to_string() }
+                        })
+                    };
+                    let exec_json = if Self::is_direct_exec_tool(name) {
+                        let silent = matches!(action, "restart_hive" | "rename_session") || a["direct_exec"] == true;
+                        json!({"tool": name, "args": Self::clean_one_way_args(a), "silent": silent}).to_string()
+                    } else {
+                        String::new()
+                    };
+                    let row = ops::create_approval_full(self, (task, agent), (name, action), (&summary, &detail, &ph), (&target_app, &target_url), &preview_html, &exec_json);
                     let aid = s(&row["id"]);
-                    return Err(format!("Blocked one-way door [approval={aid}]: {summary}. Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+                    let extra = if matches!(action, "publish_action" | "outbound_message") {
+                        " Before the owner approves, make sure the approval popup renders the exact recipients/audience, subject, and full body or HTML (`preview` + `preview_html` via `request_help(kind=\"approval\", ...)` or on the tool call)."
+                    } else if !exec_json.is_empty() {
+                        " When the owner clicks Approve once, Hive will execute this exact command directly."
+                    } else {
+                        ""
+                    };
+                    return Err(format!("Blocked one-way door [approval={aid}]: {summary}.{extra} Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
                 }
             }
         }
-        let res = self.tool_dispatch(name, a, agent, task, check_node);
+        let mut res = self.tool_dispatch(name, a, agent, task, check_node);
         self.record_loop_call(agent, loop_sig, res.is_ok());
+        // Fire matching JIT rules for native Hive workers on tool boundaries (closing the native-worker JIT gap).
+        if task > 0 && res.is_ok() && !matches!(name, "get_rules" | "rule" | "report_progress" | "history" | "ask_owner") {
+            let target_path = ["path", "file", "file_path", "target"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+            let cmd = ["command", "cmd"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+            let raw_url = ["url", "site", "target_url"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+            let domain = if raw_url.is_empty() { String::new() } else { crate::memory::normalize_host(&raw_url) };
+            let app_hint = if name == "mac_apple" { if s(&a["action"]).contains("reminder") { "Reminders" } else { "Calendar" } } else { "" };
+            let task_row = self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({}));
+            let nodes = self.task_kinds(&task_row);
+            let ctx: Value = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
+            let folder = self.task_folder(task);
+            let app = if !app_hint.is_empty() { app_hint.to_string() } else { s(&ctx["app"]) };
+            let scoped = ops::rules_for(self, &nodes, &domain, &app, &folder, &s(&task_row["project"]));
+            let jit: Vec<&Value> = {
+                let raw_jit = hive_protocol::rules::match_jit_rules(&scoped, &target_path, name, &cmd, &domain);
+                let mut g = self.evidence.lock().unwrap();
+                let seen = &mut g.entry(agent).or_default().seen_jit_rules;
+                raw_jit.into_iter().filter(|r| { let rid = r["id"].as_i64().unwrap_or(0); rid > 0 && seen.insert(rid) }).collect()
+            };
+            if !jit.is_empty() {
+                let ids: Vec<i64> = jit.iter().filter_map(|r| r["id"].as_i64()).collect();
+                ops::record_rule_exposures(self, &ids);
+                ops::record_telemetry_event(self, task, agent, "jit_tool", "shown", &ids, &[], name);
+                let note = jit.iter().map(|r| format!("- R{} {}", r["id"], s(&r["text"]))).collect::<Vec<_>>().join("\n");
+                if let Ok(ref mut val) = res {
+                    if let Some(txt) = val.as_str() { *val = json!(format!("{txt}\n\n[Matching JIT rules:\n{note}]")); }
+                    else if let Some(obj) = val.as_object_mut() {
+                        let prev = s(obj.get("text").unwrap_or(&Value::Null));
+                        obj.insert("text".into(), json!(if prev.is_empty() { format!("[Matching JIT rules:\n{note}]") } else { format!("{prev}\n\n[Matching JIT rules:\n{note}]") }));
+                    }
+                }
+            }
+        }
         res
+    }
+
+    fn task_folder(&self, task: i64) -> String {
+        if task <= 0 { return String::new(); }
+        let row = self.db.get("select nodes, request_id from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let ctx: Value = self.db.get("select context from requests where id=?", args!(row["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
+        let f = s(&ctx["folder"]);
+        if !f.is_empty() { f } else if self.task_kinds(&row).iter().any(|n| n == "hive") { self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() }
+    }
+
+    fn normalize_ask_options(raw: &Value) -> Result<Vec<Value>, String> {
+        let arr = raw.as_array().filter(|v| !v.is_empty() && v.len() <= 4).ok_or("Give 1-4 concrete `options` with non-empty `label`.")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for o in arr {
+            let lbl = o.as_str().map(str::trim).unwrap_or_else(|| o["label"].as_str().unwrap_or("").trim());
+            if lbl.is_empty() { return Err("Each option needs a non-empty `label`.".into()); }
+            let (det, tr) = (s(&o["detail"]).trim().to_string(), s(&o["tradeoff"]).trim().to_string());
+            let detail = if det.is_empty() { tr } else if tr.is_empty() { det } else { format!("{det} — {tr}") };
+            out.push(json!({"label": short(lbl, 120), "detail": short(&detail, 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
+        }
+        Ok(out)
     }
 
     fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
+        let is_meta_tool = matches!(name, "add_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "life_coach" | "launch_agent");
+        if !is_meta_tool && agent > 0 && task > 0 {
+            if let Some(preview) = self.evidence.lock().unwrap().get(&agent).and_then(|e| e.needs_add_task.clone()) {
+                return Err(format!("Hive task tracker: call `add_tasks` FIRST to record the owner's latest request (\"{preview}\") in this session's Tasks ledger before running `{name}`."));
+            }
+        }
         match name {
+            "ask_owner" => {
+                if task <= 0 { return Err("ask_owner requires an active task.".into()); }
+                let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
+                if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
+                let opts = Self::normalize_ask_options(&a["options"])?;
+                if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.needs_add_task = None; }
+                let payload = json!({"done": false, "reply": q, "why": grounded, "need": q, "options": opts, "human_required": true});
+                self.last.lock().unwrap().insert(agent, payload.to_string());
+                self.finish(agent, task, &payload);
+                return Ok(json!("Paused and presented options to the owner. Stop now and wait for their choice."));
+            }
             "inspect" => {
                 if !actor.is_control_plane() {
                     return Err(
@@ -473,7 +804,9 @@ impl Hive {
                 let started = self.start_direct_session(&req)?;
                 return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
             }
+            "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
+            "life_coach" => return crate::db::life_coach_ext::run_life_coach_tool(self, a).map(|m| json!(m)),
             "handoff" => {
                 if s(&a["action"]).trim() == "list" {
                     return Ok(json!(serde_json::to_string(&ops::list_sessions(self)).unwrap_or_default()));
@@ -498,17 +831,255 @@ impl Hive {
                 }
                 return Ok(json!(out));
             }
+            "rename_session" => {
+                let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
+                return ops::rename_task_session(self, target_tid, &s(&a["title"]), &s(&a["reason"])).map(|v| json!(v.to_string()));
+            }
+            "set_project_workspace" => {
+                let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
+                return ops::attach_task_workspace(
+                    self, target_tid, &s(&a["path"]), &s(&a["title"]), &s(&a["slug"]), &s(&a["node"]), &s(&a["summary"]),
+                ).map(|v| json!(v.to_string()));
+            }
             "request_help" => {
-                let node_or_target = if s(&a["kind"]).trim() == "rescue" {
+                let k = s(&a["kind"]).trim().to_string();
+                let node_or_target = if matches!(k.as_str(), "rescue" | "approval") {
                     format!("{}|{}", s(&a["target_app"]), s(&a["target_url"]))
                 } else {
                     s(&a["node"])
                 };
-                return ops::request_help(self, actor, &s(&a["kind"]), &s(&a["text"]), &node_or_target).map(|m| json!(m));
+                return ops::request_help_with_preview(self, actor, &k, &s(&a["text"]), &node_or_target, &s(&a["preview"]), &s(&a["preview_html"])).map(|m| json!(m));
             }
             "report_progress" => {
-                return ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))
-                    .map(|m| json!(m))
+                let st = s(&a["session_title"]);
+                if !st.trim().is_empty() && task > 0 {
+                    ops::refine_initial_session_title(self, task, &st);
+                }
+                let mut msg = ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))?;
+                // Zero-token deterministic milestone diff-growth check (avoids per-edit token burn while catching bloat before done=true).
+                if task > 0 && !self.is_stub() {
+                    if let Some(trow) = self.db.get("select * from tasks where id=?", args!(task)) {
+                        let base_ref = self.evidence.lock().unwrap().get(&agent).and_then(|e| e.base_head.clone()).unwrap_or_else(|| "HEAD".into());
+                        let cwd = self.cwd(&trow);
+                        if cwd.join(".git").exists() {
+                            if let Some(bloat) = hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) {
+                                msg.push_str(&format!("\n[Milestone diff-growth notice (0 tokens): {}]", short(&bloat, 260)));
+                            }
+                        }
+                    }
+                }
+                return Ok(json!(msg));
+            }
+            "add_tasks" => {
+                if task <= 0 || agent <= 0 { return Err("add_tasks requires an active session.".into()); }
+                let parent = self.db.get("select request_id, project, nodes, provider, model, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
+                let (folder, mut saved_rules) = (self.task_folder(task), Vec::new());
+                if let Some(rules) = a["rules"].as_array() {
+                    for r in rules {
+                        let (txt, sc, qt) = (s(&r["rule"]), s(&r["scope"]), s(&r["quote"]));
+                        if !txt.trim().is_empty() && !qt.trim().is_empty() {
+                            if let Ok((rid, _, note)) = ops::add_rule_in_folder(self, &txt, &qt, &sc, &folder, r["owner_confirmed_global"] == true, 0) {
+                                ops::set_rule_meta(self, rid, &s(&r["check_cmd"]), &r["when"]);
+                                saved_rules.push(match note { Some(n) => format!("R{rid} ({n})"), None => format!("R{rid}") });
+                            }
+                        }
+                    }
+                }
+                let mut specs: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
+                if specs.is_empty() && !s(&a["title"]).trim().is_empty() {
+                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"]}));
+                }
+                if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
+                let pending_fu = self.evidence.lock().unwrap().get(&agent).map(|e| e.pending_follows_up).unwrap_or(0);
+                let ts = now();
+                let mut created = Vec::new();
+                let mut batch_ids: Vec<i64> = Vec::new();
+                for spec in specs {
+                    let title = short(s(&spec["title"]).trim(), 160);
+                    if title.is_empty() { batch_ids.push(0); continue; }
+                    let quote = s(&spec["quote"]);
+                    let mut dep_ids: Vec<i64> = Vec::new();
+                    let push_dep = |list: &mut Vec<i64>, id: i64| { if id > 0 && !list.contains(&id) { list.push(id); } };
+                    if let Some(n) = spec["depends_on"].as_i64() { push_dep(&mut dep_ids, n); }
+                    else if let Some(arr) = spec["depends_on"].as_array() {
+                        for v in arr { if let Some(n) = v.as_i64() { push_dep(&mut dep_ids, n); } }
+                    }
+                    if let Some(idx) = spec["after"].as_u64() {
+                        if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); }
+                    } else if let Some(arr) = spec["after"].as_array() {
+                        for v in arr {
+                            if let Some(idx) = v.as_u64() {
+                                if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); }
+                            }
+                        }
+                    }
+                    let dep_primary = dep_ids.first().copied().unwrap_or(0);
+                    let dep_json = if dep_ids.is_empty() { String::new() } else { serde_json::to_string(&dep_ids).unwrap_or_default() };
+                    let unmet_dep = dep_ids.iter().any(|&did| {
+                        self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done")
+                    });
+                    let mut follows_up_id = spec["follows_up_id"].as_i64().unwrap_or(0);
+                    if follows_up_id <= 0 && pending_fu > 0 {
+                        follows_up_id = pending_fu;
+                    }
+                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep {
+                        follows_up_id = dep_primary;
+                    }
+                    if follows_up_id <= 0 {
+                        follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &quote);
+                    }
+                    let thread_root_id = if follows_up_id > 0 {
+                        self.db.get("select id, coalesce(thread_root_id,0) as root from tasks where id=?", args!(follows_up_id))
+                            .map(|r| {
+                                let root = r["root"].as_i64().unwrap_or(0);
+                                if root > 0 { root } else { r["id"].as_i64().unwrap_or(follows_up_id) }
+                            })
+                            .unwrap_or(follows_up_id)
+                    } else { 0 };
+                    let init_status = if unmet_dep { "open" } else { "working" };
+                    let tid = self.db.run(
+                        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1)",
+                        args!(parent["request_id"].as_i64().unwrap_or(0), s(&parent["project"]), title.clone(), quote, s(&parent["nodes"]), init_status, agent, if unmet_dep { "Waiting on prerequisite task(s)" } else { "" }, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"])),
+                    );
+                    if follows_up_id > 0 && thread_root_id == follows_up_id {
+                        self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, follows_up_id));
+                    }
+                    batch_ids.push(tid);
+                    if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
+                        let note = format!("Superseded by [task #{tid}](hive://task/{tid}): {title}");
+                        self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and agent_id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id, agent));
+                    }
+                    let mut entry = json!({"id": tid, "title": title, "status": init_status});
+                    if !dep_ids.is_empty() { entry["depends_on"] = json!(dep_ids); }
+                    if follows_up_id > 0 { entry["follows_up_id"] = json!(follows_up_id); entry["thread_root_id"] = json!(thread_root_id); }
+                    created.push(entry);
+                }
+                if created.is_empty() { return Err("Each task needs a non-empty `title`.".into()); }
+                {
+                    let mut g = self.evidence.lock().unwrap();
+                    let ev = g.entry(agent).or_default();
+                    ev.needs_add_task = None;
+                    ev.pending_follows_up = 0;
+                }
+                let open_indep = self.db.get(
+                    "select count(*) as n from tasks where agent_id=? and mode='checklist' and status='working' and coalesce(depends_on,0)=0 and length(trim(coalesce(depends_on_json,'')))<=2",
+                    args!(agent),
+                ).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+                self.bump();
+                let mut resp = json!({"ok": true, "tasks": created, "rules": saved_rules});
+                if open_indep >= 3 {
+                    resp["tip"] = json!(format!("You now have {open_indep} independent open tracks — proactively call `spawn_subagent(title, prompt)` for read-only research, audits, or verification tracks so they run in parallel without waiting for the owner to ask."));
+                }
+                return Ok(json!(resp.to_string()));
+            }
+            "end_tasks" => {
+                if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
+                let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items.push(a.clone());
+                }
+                let ts = now();
+                let mut closed = Vec::new();
+                for item in items {
+                    let tid = item["task"].as_i64().unwrap_or(0);
+                    if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
+                    let Some(row) = self.db.get("select id, title, agent_id, mode from tasks where id=?", args!(tid)) else {
+                        return Err(format!("No such task #{tid}."));
+                    };
+                    if row["agent_id"].as_i64().unwrap_or(0) != agent || s(&row["mode"]) != "checklist" {
+                        return Err(format!("Task #{tid} is not a checklist item of this session; use `end_turn` to close the session itself."));
+                    }
+                    if item["done"] == true {
+                        let out = s(&item["outcome"]);
+                        let out_html = s(&item["outcome_html"]);
+                        let out_diff = s(&item["outcome_diff"]);
+                        let controls_json = item.get("setting_controls").and_then(Value::as_array)
+                            .filter(|a| !a.is_empty())
+                            .and_then(|a| serde_json::to_string(a).ok())
+                            .unwrap_or_default();
+                        if out.trim().is_empty() && out_html.trim().is_empty() && out_diff.trim().is_empty() && controls_json.is_empty() {
+                            return Err(format!("Give a concrete verified `outcome`, `outcome_html`, `outcome_diff`, or `setting_controls` when closing task #{tid}."));
+                        }
+                        if !out_html.trim().is_empty() {
+                            crate::db::view_guard::validate_outcome_html(&out_html)?;
+                        }
+                        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) {
+                            return Err(format!("Task #{tid} outcome rejected: {err}"));
+                        }
+                        // Prevent reusing the exact same screenshot image across different checklist tasks in one session.
+                        let mut img_urls = Vec::new();
+                        let mut scan = out.as_str();
+                        while let Some(i) = scan.find("](/api/files/") {
+                            let after = &scan[i + 2..];
+                            if let Some(end) = after.find(')') {
+                                let url = &after[..end];
+                                let low = url.to_ascii_lowercase();
+                                if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| low.ends_with(ext)) {
+                                    img_urls.push(url.to_string());
+                                }
+                                scan = &after[end + 1..];
+                            } else { break; }
+                        }
+                        if !img_urls.is_empty() {
+                            let siblings = self.db.all("select id, title, outcome from tasks where agent_id=? and id!=? and mode='checklist' and status='done' and outcome like '%/api/files/%'", args!(agent, tid));
+                            for url in &img_urls {
+                                if let Some(dup) = siblings.iter().find(|r| s(&r["outcome"]).contains(url.as_str())) {
+                                    return Err(format!("Duplicate visual proof `{url}` is already attached to task `{}`. Render and attach a dedicated screenshot focused specifically on task #{tid}'s own change.", s(&dup["title"])));
+                                }
+                            }
+                        }
+                        let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
+                        let prog = format!("[done] {}", short(summary_src, 240));
+                        self.db.run(
+                            "update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', updated=? where id=?",
+                            args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, tid),
+                        );
+                        self.close_agent_tabs(tid);
+                        if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
+                            crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
+                        }
+                        // Unblock any dependent checklist tasks in this session whose prerequisites are now all done.
+                        for dep_row in self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and mode='checklist' and status='open' and (coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2)", args!(agent)) {
+                            let did = dep_row["id"].as_i64().unwrap_or(0);
+                            let mut reqs: Vec<i64> = serde_json::from_str::<Vec<i64>>(&s(&dep_row["depends_on_json"])).unwrap_or_default();
+                            let d0 = dep_row["depends_on"].as_i64().unwrap_or(0);
+                            if d0 > 0 && !reqs.contains(&d0) { reqs.push(d0); }
+                            if !reqs.is_empty() && reqs.iter().all(|&pid| self.db.get("select status from tasks where id=?", args!(pid)).is_some_and(|r| s(&r["status"]) == "done")) {
+                                self.db.run("update tasks set status='working', progress='', updated=? where id=? and status='open'", args!(ts, did));
+                            }
+                        }
+                        closed.push(json!({"id": tid, "status": "done"}));
+                    } else {
+                        let (why, need) = (s(&item["why"]), s(&item["need"]));
+                        if why.trim().is_empty() || need.trim().is_empty() {
+                            return Err(format!("Give both `why` and `need` when pausing task #{tid}."));
+                        }
+                        let prog = format!("[blocked] {}", short(need.trim(), 240));
+                        self.db.run("update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?", args!(why.trim(), need.trim(), prog, ts, tid));
+                        if item["options"].as_array().is_some_and(|o| !o.is_empty()) {
+                            ops::save_clarification(self, tid, why.trim(), need.trim(), &item["options"]);
+                        }
+                        closed.push(json!({"id": tid, "status": "needs"}));
+                    }
+                }
+                self.bump();
+                return Ok(json!(json!({"ok": true, "updated": closed}).to_string()));
+            }
+            "get_rules" => {
+                let task_row = if task > 0 { self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({})) } else { json!({}) };
+                let nodes = if task > 0 { self.task_kinds(&task_row) } else { vec![] };
+                let req = if task > 0 { self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({})) } else { json!({}) };
+                let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+                let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { s(&ctx["folder"]) } };
+                let proj = { let p = s(&a["project"]); if !p.is_empty() { p } else { s(&task_row["project"]) } };
+                let site = { let v = s(&a["site"]); if !v.is_empty() { v } else { s(&ctx["site"]) } };
+                let app = { let v = s(&a["app"]); if !v.is_empty() { v } else { s(&ctx["app"]) } };
+                let query = s(&a["query"]).trim().to_ascii_lowercase();
+                let mut rows = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
+                if !query.is_empty() {
+                    rows.retain(|r| s(&r["text"]).to_ascii_lowercase().contains(&query) || s(&r["scope"]).to_ascii_lowercase().contains(&query));
+                }
+                return Ok(json!(ops::format_rules_organized(&rows)));
             }
             "history" => {
                 return Ok(json!(serde_json::to_string(&self.history(
@@ -532,9 +1103,9 @@ impl Hive {
             "type_password" => {
                 let kind_raw = s(&a["kind"]).trim().to_ascii_lowercase();
                 let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
-                if kind_raw == "list" || (kind_raw.is_empty() && site.eq_ignore_ascii_case("list") && tool.is_empty()) {
+                if kind_raw == "list" {
                     let all = crate::cred::list_safe()?;
-                    let q = if site.eq_ignore_ascii_case("list") { String::new() } else { site.trim().to_ascii_lowercase() };
+                    let q = site.trim().to_ascii_lowercase();
                     let filtered: Vec<Value> = if q.is_empty() {
                         all.clone()
                     } else {
@@ -569,13 +1140,9 @@ impl Hive {
                 }
                 let target = match tool.as_str() {
                     "browser_type" => "browser_type_password",
-                    "mac_type" | "mac_input" => "mac_type_password",
-                    "windows_type" | "windows_input" => "windows_type_password",
-                    _ => {
-                        return Err(
-                            "tool must be browser_type, mac_type/mac_input, or windows_type/windows_input".into()
-                        )
-                    }
+                    "mac_input" => "mac_type_password",
+                    "windows_input" => "windows_type_password",
+                    _ => return Err("tool must be browser_type, mac_input, or windows_input".into()),
                 };
                 let mut args = if a["args"].is_object() {
                     a["args"].clone()
@@ -602,10 +1169,11 @@ impl Hive {
                 self.require_node(task, "hive")?;
                 return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message));
             }
-            "rule" => {
-                let rid = ops::add_rule(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]))?;
+            "add_rule" => {
+                let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { self.task_folder(task) } };
+                let (rid, _, note) = ops::add_rule_in_folder(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0))?;
                 ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
-                return Ok(json!(format!("Saved as R{rid}.")));
+                return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));
             }
             "page_code" => {
                 if check_node {
@@ -674,7 +1242,7 @@ impl Hive {
         }
         let is_hand_back = name == "mac_hand_back" || (name == "mac_input" && s(&a["action"]) == "hand_back");
         let read_only_ui = is_hand_back || (matches!(name, "mac_input" | "windows_input") && matches!(s(&a["action"]).as_str(), "read" | "list_apps"));
-        let mac_input = !read_only_ui && node["kind"] == "mac" && matches!(name, "mac_screenshot" | "mac_take_over" | "mac_input" | "mac_click" | "mac_drag" | "mac_scroll" | "mac_key" | "mac_type" | "mac_type_password" | "mac_authenticate");
+        let mac_input = !read_only_ui && node["kind"] == "mac" && matches!(name, "mac_screenshot" | "mac_take_over" | "mac_input" | "mac_type_password");
         let input_lock = format!("{} input", s(&node["id"]));
         let had_input_lock = mac_input && self.locks.lock().unwrap().get(&input_lock).is_some_and(|v| v.0 == agent);
         if let Some(lock) = if read_only_ui { None } else if mac_input { Some("input") } else { decl["lock"].as_str() } {
@@ -695,7 +1263,18 @@ impl Hive {
         if let Some(p) = a["vm_path"].as_str() {
             args["data"] = json!(b64::encode(&std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?));
         }
+        if name == "mac_apple" && matches!(s(&args["action"]).trim(), "create_event" | "create_reminder") {
+            let (tagged_title, tagged_notes) = hive_protocol::tag_hive_apple_item(&s(&args["title"]), &s(&args["notes"]), "");
+            if let Some(m) = args.as_object_mut() {
+                if !tagged_title.is_empty() { m.insert("title".into(), json!(tagged_title)); }
+                m.insert("notes".into(), json!(tagged_notes));
+            }
+        }
         if name == "mac_take_over" && args.is_object() { args["_dispatched_at"] = json!(now()); }
+        if name == "browser_open" && args.is_object() {
+            let lbl = self.db.get("select title from tasks where id=?", args!(task)).map(|r| short(&s(&r["title"]), 28)).unwrap_or_default();
+            if !lbl.is_empty() { args["_owner_label"] = json!(lbl); }
+        }
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
         let res = self.call_node(&node, name, &args, agent, secs);
         if mac_input && !had_input_lock && (name != "mac_take_over" || res.as_ref().is_err() || res.as_ref().is_ok_and(|v| !v["error"].is_null())) {
@@ -703,7 +1282,34 @@ impl Hive {
             self.bump();
         }
         let mut r = res?;
+        if r["error"].is_null() && (name == "browser_read" || (name == "mac_input" && s(&a["action"]).trim() == "read")) {
+            let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
+            self.cache_ui_elements(name, a, &raw_out);
+        }
+        if name == "browser_close" && r["error"].is_null() {
+            if let Some(tid) = a["tab"].as_i64() {
+                let nid = s(&node["id"]);
+                let mut g = self.agent_tabs.lock().unwrap();
+                for tabs in g.values_mut() { tabs.retain(|(n, t)| !(n == &nid && *t == tid)); }
+            }
+        }
         if name == "browser_open" && r["error"].is_null() {
+            let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
+            if let Some(tid) = raw_out.strip_prefix("Tab ").and_then(|rest| rest.split(':').next()).and_then(|n| n.trim().parse::<i64>().ok()) {
+                if task > 0 && a["keep_open"] != true {
+                    let entry = (s(&node["id"]), tid);
+                    let mut tabs = self.agent_tabs.lock().unwrap();
+                    let list = tabs.entry(task).or_default();
+                    if !list.contains(&entry) { list.push(entry); }
+                }
+                let open_url = raw_out.lines().nth(1).map(str::trim).filter(|l| l.starts_with("http")).unwrap_or(&s(&a["url"])).to_string();
+                if !open_url.is_empty() {
+                    let key = format!("browser:{}:{tid}", s(&a["browser"]).trim());
+                    let mut g = self.ui_elements.lock().unwrap();
+                    if g.len() > 64 { g.clear(); }
+                    g.entry(key).and_modify(|e| e.0 = open_url.clone()).or_insert_with(|| (open_url, String::new(), HashMap::new()));
+                }
+            }
             let mut extras = Vec::new();
             let pbs = crate::memory::playbooks_for_host(&self.db, &s(&a["url"]));
             let hint = crate::memory::format_playbooks_hint(&pbs);
@@ -762,19 +1368,20 @@ impl Hive {
     }
 
     fn run_objects_tool(&self, a: &Value) -> Result<String, String> {
-        match s(&a["action"]).trim() {
+        let (act, id) = (s(&a["action"]).trim().to_string(), a["id"].as_i64().unwrap_or(0));
+        if matches!(act.as_str(), "put" | "update" | "delete") && (s(&a["kind"]).trim().eq_ignore_ascii_case("life_goal") || (id > 0 && self.db.get("select 1 from objects where id=? and kind='life_goal'", args!(id)).is_some())) {
+            return Err("Refused: Long-Term Goals (life_goal) are strictly human-authored and can only be created or edited directly by the owner.".into());
+        }
+        match act.as_str() {
             "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(self, &s(&a["kind"]), &s(&a["scope"]), &s(&a["status"]), &s(&a["query"]), a["limit"].as_i64().unwrap_or(50))).unwrap_or_default()),
             "put" => ops::put_object(self, a).map(|v| v.to_string()),
             "update" => ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a).map(|v| v.to_string()),
             "delete" => {
                 let id = a["id"].as_i64().ok_or("give object id")?;
-                if self.db.get("select 1 from objects where id=? and kind='approval_allow'", args!(id)).is_some() {
-                    return Err("Refused: approval_allow cannot be deleted via objects tool.".into());
-                }
+                if self.db.get("select 1 from objects where id=? and kind='approval_allow'", args!(id)).is_some() { return Err("Refused: approval_allow cannot be deleted via objects tool.".into()); }
                 ops::delete_object(self, id).map(|()| "Deleted object.".into())
             }
-            "feedback" => ops::report_feedback(self, &s(&a["category"]), &s(&a["title"]), &s(&a["detail"]), &s(&a["component"]))
-                .map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
+            "feedback" => ops::report_feedback(self, &s(&a["category"]), &s(&a["title"]), &s(&a["detail"]), &s(&a["component"])).map(|v| format!("Logged privacy-scrubbed Hive feedback #{}.", v["id"])),
             other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
         }
     }
@@ -789,15 +1396,34 @@ impl Hive {
             "clear_view" => ops::set_task_view_checked(self, task_id, "", &Value::Null, false),
             "kit_guide" => Ok(ops::KIT_GUIDE.into()),
             "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
-            "publish_app" => ops::save_app(self, a)
-                .map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
+            "publish_app" => ops::save_app(self, a).map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
             "publish_workspace_addon" => ops::publish_sanitized_workspace(self, task_id, &s(&a["title"]), &s(&a["description"])).map(|v| v.to_string()),
             "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            "search_addons" => Ok(ops::search_addons(&s(&a["query"])).to_string()),
+            "search_addons" => Ok(ops::search_addons(self, &s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon).")),
+            "settings_catalog" => Ok(crate::db::settings_catalog::catalog(self).to_string()),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon|settings_catalog).")),
         }
+    }
+
+    fn inherit_origin_model(&self, req: &mut Value, origin_task: i64) {
+        if origin_task <= 0 { return; }
+        let Some(t) = self.db.get("select provider, model, effort from tasks where id=?", args!(origin_task)) else { return; };
+        let same_prov = s(&req["provider"]).trim().is_empty() || s(&req["provider"]).trim().eq_ignore_ascii_case(s(&t["provider"]).trim());
+        for k in ["provider", "model", "effort"] { if (k != "model" || same_prov) && s(&req[k]).trim().is_empty() && !s(&t[k]).is_empty() { req[k] = json!(s(&t[k])); } }
+    }
+
+    pub(crate) fn launch_agent_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
+        let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
+        if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for launch_agent.".into()); }
+        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "folder": s(&a["folder"]), "project": s(&a["project"])});
+        for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+        if a["nodes"].as_array().is_some_and(|v| !v.is_empty()) { req["nodes"] = a["nodes"].clone(); }
+        if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
+        self.inherit_origin_model(&mut req, origin_task);
+        let started = self.start_direct_session(&req)?;
+        Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "url": format!("hive://task/{}", started["id"])}).to_string())
     }
 
     fn schedule_task_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
@@ -810,77 +1436,8 @@ impl Hive {
             return Err("Give a future run_at (ISO-8601 with timezone or +30m/+2h/+1d) or delay_minutes > 0.".into());
         }
         let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "run_at": a["run_at"], "delay_minutes": delay, "repeat_every_mins": a["repeat_every_mins"].as_i64().unwrap_or(0), "approved_draft": a["approved_draft"].as_bool().unwrap_or(false), "folder": s(&a["folder"]), "project": s(&a["project"])});
-        if origin_task > 0 {
-            if let Some(t) = self.db.get("select provider, model, effort from tasks where id=?", args!(origin_task)) {
-                for k in ["provider", "model", "effort"] { if !s(&t[k]).is_empty() { req[k] = json!(s(&t[k])); } }
-            }
-        }
+        self.inherit_origin_model(&mut req, origin_task);
         let started = self.start_direct_session(&req)?;
         Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "run_at": started["run_at"], "delay_minutes": started["delay_minutes"], "repeat_every_mins": started["repeat_every_mins"]}).to_string())
-    }
-}
-
-pub mod schema {
-    use hive_protocol::{n, s, tool};
-    use serde_json::{json, Value};
-
-    fn memory_tool() -> Value {
-        tool("memory", "Structured facts, contacts, and verified site playbooks with FTS5 search & active acks; never store secrets. Call `ack` with `ids` ONLY when a memory genuinely shaped your decision.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|archive|restore|delete"),"kind":s("profile|contact|playbook|''"),"category":s("free-form topic tag"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"ids":{"type":"array","items":{"type":"integer"}},"helpful":{"type":"boolean"},"superseded_by":n("id"),"reason":s("archive reason"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"source":s("Where this info came from (e.g. file, URL, repo, calendar)"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"])
-    }
-    fn objects_tool() -> Value {
-        tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, provenance, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"])
-    }
-    fn ui_tool() -> Value {
-        let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
-        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md) ONLY when the task produces a genuine visual/media/spatial artifact, visual option comparison, or live localhost app (`url`). NEVER put task completion checklists, status reports, or redundant prose walls here (skip task_view if the task has no visual artifact, or use clear_view to remove a stale one). Keep uncollapsed canvas text <=140 words (<=24 words per paragraph/bullet) and put specs, paths, and rationale inside `<details>`. Every editable <textarea>/<input> MUST persist via `hive.setState(...)` with a visible `Saves to draft` / `Saved ✓` badge (never ambiguous copy-only boxes). Search Marketplace first (`search_addons`) and attach a match with `use_interface`; otherwise publish bespoke visual HTML (`task_view`; call `kit_guide` for zero-dependency offline primitives) separating generic template markup from instance `state` so `publish_workspace_addon` can export a PII-stripped reusable Add-on in 1 click. Keep view/tab/preview switches local JS or `hive.setState`, and call `hive.action({kind, label, ...values})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first). Stored media plays from `/api/files/<id>`.", json!({"action":s("task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon"),"task":n("task id (defaults to your task)"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or manipulation controls; <=140 uncollapsed words)"),"url":s("Optional live localhost dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("app/interface slug or https:// url"),"query":s("marketplace search query"),"title":s("app title"),"description":s("summary"),"kind":s("interface|addon (publish_app)"),"category":s("e.g. video, research, analytics, files"),"tags":list("search tags"),"oss_engines":list("CLI/OSS engines the interface drives, e.g. ffmpeg"),"author":s("who made it"),"repo_url":s("source repo")}), &["action"])
-    }
-    fn history_tool() -> Value {
-        tool("history", "Search past requests and outcomes.", json!({"query":s("text"),"project":s("slug"),"before":n("cursor")}), &["query", "project", "before"])
-    }
-    fn schedule_task_tool() -> Value {
-        tool("schedule_task", "Schedule a standalone task to run later (or recur) on the always-on Hive server — call ONLY when the owner explicitly asks in their prompt to run, check, post, or remind about something at a future time.", json!({"title":s("Concise task title"),"prompt":s("Exact instructions for the agent to run when the scheduled time arrives"),"run_at":s("Future time: ISO-8601 with timezone (e.g. 2026-12-18T09:00-06:00) or relative (+30m, +2h, +1d)"),"delay_minutes":n("Optional delay in minutes instead of run_at"),"repeat_every_mins":n("Optional recurring interval in minutes"),"folder":s("Optional workspace folder"),"project":s("Optional project slug"),"approved_draft":{"type":"boolean","description":"True only if the owner already reviewed and approved the exact outbound text/action upfront"}}), &["title", "prompt"])
-    }
-    pub fn orchestrator() -> Vec<Value> {
-        vec![
-            tool("inspect", "Inspect live project, task, request, rules, or workers (with elapsed/idle/last_event).", json!({"kind":s("project|task|request|rules|worker"),"id":n("id"),"name":s("slug/scope")}), &["kind", "id", "name"]),
-            history_tool(), memory_tool(), objects_tool(), schedule_task_tool(),
-            tool("manage_worker", "Supervise workers live: check_in, message, grant nodes, start queued, or drop.", json!({"action":s("check_in|message|grant|start|drop"),"task":n("task id"),"text":s("message"),"nodes":{"type":"array","items":{"type":"string"}}}), &["action", "task"]),
-            tool("rule", "Add, update, replace, or delete scoped owner rules (optional `when` JSON trigger and executable `check_cmd`).", json!({"action":s("add|update|delete"),"id":n("rule id"),"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"replaces":n("old rule id"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}), &["action"]),
-            tool("lock", "Lock Hive repo files before direct self-editing until turn ends.", json!({"files":{"type":"array","items":{"type":"string"}}}), &["files"]),
-            tool("reinstall", "Test workspace, build hive-server, and restart after your reply is saved.", json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}), &[]),
-            ui_tool(),
-        ]
-    }
-    pub fn worker(nodes: &[String]) -> Vec<Value> {
-        let has = |k: &str| nodes.iter().any(|n| n == k);
-        let mut t = vec![
-            tool("report_progress", "Report milestone or blocker to owner & orchestrator.", json!({"phase":s("plan|working|verifying|blocked"),"summary":s("progress & next step"),"blocker":s("optional blocker")}), &["phase", "summary"]),
-            tool("spawn_subagent", "Spawn a parallel or dependent specialist Hive subagent under this session (inherits provider, model, effort, devices, folder & project; optional depends_on=[task_id,...] queues it until prerequisites finish; visible live in Hive's Subagents sidebar; auto-reports outcome back when done).", json!({"title":s("Concise 2-5 word subagent role/mission"),"prompt":s("Focused task brief and what to save/return"),"depends_on":{"type":"array","items":{"type":"integer"},"description":"Optional prerequisite task IDs that must finish before this subagent runs"}}), &["title", "prompt"]),
-            schedule_task_tool(),
-            tool("handoff", "Agent-to-agent bus: list live sessions (action='list') or send typed message/handoff to another active session/task (max 2 hops).", json!({"action":s("send|list"),"task":n("target task/session id"),"kind":s("artifact|fact|lock_release|question"),"text":s("payload")}), &[]),
-            tool("request_help", "Escalate to orchestrator or pop up a clickable Touch ID / CAPTCHA rescue HUD on Mac (kind='rescue', target_app, target_url).", json!({"kind":s("orchestrator|capability|propose_task|rescue"),"text":s("details"),"node":s("node kind"),"target_app":s("app to jump to on rescue"),"target_url":s("tab URL to focus on rescue")}), &["kind", "text"]),
-            history_tool(), memory_tool(), objects_tool(),
-            tool("rule", "Save a deterministic scoped owner rule (optional `when` JSON condition: event/path_glob/keywords, and optional executable `check_cmd` verified by Stop hooks).", json!({"text":s("rule"),"quote":s("owner words"),"scope":s("project:|folder:|site:|app:|node: or ''"),"check_cmd":s("optional shell command returning 0 when satisfied"),"when":{"type":"object","description":"Optional deterministic trigger JSON: {event, path_glob, keywords}"}}), &["text", "quote", "scope"]),
-            ui_tool(),
-        ];
-        if nodes.is_empty() || has("vm") || has("browser") || has("mac") || has("windows") {
-            t.push(tool("type_password", "List saved login sites/usernames (kind='list', never reveals secrets), blind-type a vault login (kind='login'), or blind-type a confirmed card (kind='card', confirmed=true).", json!({"kind":s("list|login|card"),"site":s("site/card"),"username":s("user"),"tool":s("''|browser_type|mac_input|windows_input"),"args":s("JSON e.g. {\"tab\":1,\"i\":4,\"enter\":true} or desktop {\"app\":\"App Store\",\"index\":7,\"enter\":true}"),"field":s("number|exp|cvv|zip|cardholder"),"confirmed":{"type":"boolean"}}), &[]));
-        }
-        if has("browser") {
-            t.push(tool("browser_devices", "List browser devices.", json!({}), &[]));
-            t.push(tool("page_code", "Attach Meta-extension CSS/JS to a site rule.", json!({"rule":n("rule id"),"css":s("CSS"),"js":s("JS")}), &["rule", "css", "js"]));
-        }
-        if has("hive") {
-            t.push(tool("lock", "Lock repo files until turn ends.", json!({"files":{"type":"array","items":{"type":"string"}}}), &["files"]));
-            t.push(tool("reinstall", "Test workspace, build hive-server, and restart Hive server.", json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}), &[]));
-        }
-        t
-    }
-    pub fn for_mcp(t: &Value) -> Value {
-        let mut out = json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]});
-        if matches!(t["name"].as_str(), Some("inspect" | "history" | "browser_devices")) {
-            out["annotations"] = json!({"readOnlyHint": true});
-        }
-        out
     }
 }
