@@ -809,6 +809,16 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
             if let Some(one) = a["id"].as_i64().filter(|&x| x > 0) { if !ids.contains(&one) { ids.push(one); } }
             if ids.is_empty() { return Err("Give id or ids to acknowledge.".into()); }
             let helpful = a["helpful"].as_bool().or_else(|| a["ok"].as_bool()).unwrap_or(true);
+            if is_indexing_task(db, a) {
+                for &id in &ids {
+                    if let Some(row) = (id > 0).then(|| db.get("select meta from memory where id=?", args!(id))).flatten() {
+                        let mut m = meta_obj(&row); if !m.is_object() { m = json!({}); }
+                        m["_self_acks"] = json!(m["_self_acks"].as_i64().unwrap_or(0) + 1);
+                        db.run("update memory set meta=? where id=?", args!(m.to_string(), id));
+                    }
+                }
+                return Ok(json!({"ok": true, "acknowledged": 0, "self_ack_ignored": true, "helpful": helpful}));
+            }
             Ok(json!({"ok": true, "acknowledged": record_acks(db, &ids, helpful), "helpful": helpful}))
         }
         "archive" => archive_row(db, a["id"].as_i64().unwrap_or(0), a["superseded_by"].as_i64().unwrap_or(0), &s(&a["reason"])),
@@ -818,29 +828,13 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
             match tier.as_str() {
                 "profile" => {
                     let k = s(&a["key"]).trim().to_string();
-                    if k.is_empty() {
-                        return Err("Give key.".into());
-                    }
+                    if k.is_empty() { return Err("Give key.".into()); }
                     db.run("delete from memory where tier='profile' and key=?", args!(k));
                     db.run("delete from memory_fts where tier='profile' and ref_id=?", args!(k));
                     Ok(json!({"ok":true,"deleted":k}))
                 }
                 "contact" | "playbook" => {
-                    let id = a["id"]
-                        .as_i64()
-                        .filter(|i| *i > 0)
-                        .or_else(|| {
-                            (tier == "contact")
-                                .then(|| {
-                                    db.get(
-                                        "select id from memory where tier='contact' and lower(key)=lower(?)",
-                                        args!(s(&a["name"]).trim()),
-                                    )
-                                    .and_then(|r| r["id"].as_i64())
-                                })
-                                .flatten()
-                        })
-                        .ok_or("Give id or name.")?;
+                    let id = a["id"].as_i64().filter(|i| *i > 0).or_else(|| (tier == "contact").then(|| db.get("select id from memory where tier='contact' and lower(key)=lower(?)", args!(s(&a["name"]).trim())).and_then(|r| r["id"].as_i64())).flatten()).ok_or("Give id or name.")?;
                     db.run("delete from memory where id=? and tier=?", args!(id, tier));
                     db.run("delete from memory_fts where tier=? and ref_id=?", args!(tier, id.to_string()));
                     Ok(json!({"ok":true,"deleted":id}))
@@ -850,6 +844,18 @@ pub fn exec(db: &Db, a: &Value) -> Result<Value, String> {
         }
         other => Err(format!("Unknown memory action '{other}'.")),
     }
+}
+
+fn is_indexing_task(db: &Db, a: &Value) -> bool {
+    let mut tid = a["_origin_task_id"].as_i64().or_else(|| a["task_id"].as_i64()).unwrap_or(0);
+    if tid <= 0 {
+        let sess = s(&a["_origin_session"]);
+        if !sess.trim().is_empty() { tid = db.get("select t.id from tasks t join agents a on a.id=t.agent_id where a.name=? order by t.updated desc, t.id desc limit 1", args!(sess.trim())).and_then(|r| r["id"].as_i64()).unwrap_or(0); }
+    }
+    tid > 0 && db.get("select t.title, coalesce(a.role,'') as role, coalesce(json_extract(r.context,'$.personal_audit_mode'),'') as pam, coalesce(json_extract(r.context,'$.personal_audit_depth'),'') as pad from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where t.id=?", args!(tid)).is_some_and(|r| {
+        let tl = s(&r["title"]).trim().to_ascii_lowercase();
+        !s(&r["pam"]).trim().is_empty() || !s(&r["pad"]).trim().is_empty() || (s(&r["role"]) != "external" && (tl.starts_with("index my life") || tl.starts_with("learn about me")))
+    })
 }
 
 fn get(db: &Db, tier: &str, key: &str, host: &str, id: i64) -> Result<Value, String> {
@@ -884,59 +890,47 @@ mod tests {
     use super::*;
     #[test]
     fn blocks_secrets_and_payment_cards() {
-        assert!(
-            looks_like_secret("password", "x")
-                && looks_like_secret("wifi_passcode", "1234")
-                && looks_like_secret("token", "sk-abcdefghijklmnopqrstuvwxyz1234")
-                && looks_like_secret("note", "my card is 4111 1111 1111 1111")
-                && looks_like_secret("note", "amex 3782-822463-10005")
-                && looks_like_secret("note", "mc 5555-5555-5555-4444")
-        );
-        assert!(
-            !looks_like_secret("phone", "608-555-0199")
-                && !looks_like_secret("home_address", "123 Main St, Madison WI 53703")
-                && !looks_like_secret("meta", r#"{"recorded_at":1797346375009}"#)
-                && !looks_like_secret("note", "https://www.linkedin.com/feed/update/urn:li:activity:7402540729006551040/")
-        );
+        assert!(looks_like_secret("password", "x") && looks_like_secret("wifi_passcode", "1234") && looks_like_secret("token", "sk-abcdefghijklmnopqrstuvwxyz1234") && looks_like_secret("note", "my card is 4111 1111 1111 1111") && looks_like_secret("note", "amex 3782-822463-10005") && looks_like_secret("note", "mc 5555-5555-5555-4444"));
+        assert!(!looks_like_secret("phone", "555-0199") && !looks_like_secret("home_address", "123 Main St, Example City ST 10001") && !looks_like_secret("meta", r#"{"recorded_at":1797346375009}"#) && !looks_like_secret("note", "https://www.linkedin.com/feed/update/urn:li:activity:1000000000000000001/"));
     }
     #[test]
     fn fts_search_across_all_kinds_and_stale_playbook_suppression() {
         let db = Db::open(":memory:");
-        save_profile(&db, "home_address", "123 State St, Madison WI").unwrap();
+        save_profile(&db, "home_address", "123 Oak St, Example City").unwrap();
         assert!(save_profile(&db, "api_key", "sk-abcdefghijklmnopqrstuvwxyz1234").is_err());
         assert_eq!(
             save_contact(
                 &db,
-                &json!({"name":"Alex Chen","relation":"advisor","email":"alex@example.edu","org":"UW Madison"})
+                &json!({"name":"Alex Chen","relation":"advisor","email":"alex@example.edu","org":"Example University"})
             )
             .unwrap()["relation"],
             "advisor"
         );
         assert!(save_playbook(
             &db,
-            &json!({"host":"canvas.wisc.edu","title":"Submit","steps":"click [data-hive=4]"})
+            &json!({"host":"lms.example.edu","title":"Submit","steps":"click [data-hive=4]"})
         )
         .is_err());
-        let p = save_playbook(&db, &json!({"host":"https://www.canvas.wisc.edu/courses","title":"Check assignments","steps":"Open /courses then Upcoming","selectors":"a[href*='/assignments']"})).unwrap();
+        let p = save_playbook(&db, &json!({"host":"https://www.lms.example.edu/courses","title":"Check assignments","steps":"Open /courses then Upcoming","selectors":"a[href*='/assignments']"})).unwrap();
         let pid = p["id"].as_i64().unwrap();
-        assert_eq!(p["host"], "canvas.wisc.edu");
-        let hits = search(&db, "Madison", "", 10);
+        assert_eq!(p["host"], "lms.example.edu");
+        let hits = search(&db, "Example", "", 10);
         assert!(
             hits.iter().any(|h| h["tier"] == "profile" && h["key"] == "home_address")
                 && hits.iter().any(|h| h["tier"] == "contact" && h["name"] == "Alex Chen")
         );
-        assert_eq!(search(&db, "assignments canvas", "playbook", 10).len(), 1);
-        assert_eq!(playbooks_for_host(&db, "https://sub.canvas.wisc.edu/x").len(), 1);
+        assert_eq!(search(&db, "assignments lms", "playbook", 10).len(), 1);
+        assert_eq!(playbooks_for_host(&db, "https://sub.lms.example.edu/x").len(), 1);
         report_playbook(&db, pid, false).unwrap();
-        assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 1);
+        assert_eq!(playbooks_for_host(&db, "lms.example.edu").len(), 1);
         report_playbook(&db, pid, false).unwrap();
-        assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 0);
-        assert_eq!(search(&db, "assignments canvas", "playbook", 10).len(), 0);
+        assert_eq!(playbooks_for_host(&db, "lms.example.edu").len(), 0);
+        assert_eq!(search(&db, "assignments lms", "playbook", 10).len(), 0);
         report_playbook(&db, pid, true).unwrap();
-        assert_eq!(playbooks_for_host(&db, "canvas.wisc.edu").len(), 1);
-        assert_eq!(search(&db, "assignments canvas", "playbook", 10).len(), 1);
+        assert_eq!(playbooks_for_host(&db, "lms.example.edu").len(), 1);
+        assert_eq!(search(&db, "assignments lms", "playbook", 10).len(), 1);
         // Count-preserving drift in memory_fts must be detected and repaired by sync_fts.
-        db.run("update memory set value='999 Oak Rd, Madison WI' where tier='profile' and key='home_address'", &[]);
+        db.run("update memory set value='999 Oak Rd, Example City' where tier='profile' and key='home_address'", &[]);
         sync_fts(&db);
         assert!(search(&db, "999 Oak", "profile", 5).iter().any(|h| h["key"] == "home_address"));
     }
@@ -945,17 +939,17 @@ mod tests {
     fn captures_and_backfills_data_provenance_origins() {
         let db = Db::open(":memory:");
         let ts = now();
-        let tid = db.run("insert into tasks(request_id,project,title,quote,nodes,status,at,updated) values(0,'omni','Learn About Me — Personal Audit','Inspect ~/omni_codec and contacts','[\"vm\"]','working',?,?)", args!(ts, ts));
-        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,0,'agent','Checked ~/omni_codec README and saved profile')", args!(ts, tid));
-        exec(&db, &json!({"action":"save_profile","key":"codec_goal","value":"High quality compression","source":"Mac ~/omni_codec README","context":"Verified from README","_origin_task_id":tid})).unwrap();
-        let got = exec(&db, &json!({"action":"get","tier":"profile","key":"codec_goal"})).unwrap();
-        assert_eq!((got["profile"][0]["origin"]["task_id"].as_i64(), got["profile"][0]["origin"]["source"].as_str(), got["profile"][0]["origin"]["session_title"].as_str()), (Some(tid), Some("Mac ~/omni_codec README"), Some("Learn About Me — Personal Audit")));
-        db.run("insert into memory(tier,key,value,meta,updated) values('profile','legacy_note','Works on codec. Source: Mac ~/omni_codec README.','{}',?)", args!(ts));
+        let tid = db.run("insert into tasks(request_id,project,title,quote,nodes,status,at,updated) values(0,'demo','Learn About Me — Personal Audit','Inspect ~/demo_app and contacts','[\"vm\"]','working',?,?)", args!(ts, ts));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,0,'agent','Checked ~/demo_app README and saved profile')", args!(ts, tid));
+        exec(&db, &json!({"action":"save_profile","key":"app_goal","value":"High quality compression","source":"Mac ~/demo_app README","context":"Verified from README","_origin_task_id":tid})).unwrap();
+        let got = exec(&db, &json!({"action":"get","tier":"profile","key":"app_goal"})).unwrap();
+        assert_eq!((got["profile"][0]["origin"]["task_id"].as_i64(), got["profile"][0]["origin"]["source"].as_str(), got["profile"][0]["origin"]["session_title"].as_str()), (Some(tid), Some("Mac ~/demo_app README"), Some("Learn About Me — Personal Audit")));
+        db.run("insert into memory(tier,key,value,meta,updated) values('profile','legacy_note','Works on app. Source: Mac ~/demo_app README.','{}',?)", args!(ts));
         db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('calendar_sync','apple','open','Apple Calendar','{}',?,?)", args!(ts, ts));
         let res = backfill_origins(&db);
         assert!(res["memory_updated"].as_i64().unwrap_or(0) >= 1 && res["objects_updated"].as_i64().unwrap_or(0) >= 1);
         let leg = exec(&db, &json!({"action":"get","tier":"profile","key":"legacy_note"})).unwrap();
-        assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Project: omni")));
+        assert_eq!((leg["profile"][0]["origin"]["task_id"].as_i64(), leg["profile"][0]["origin"]["source"].as_str()), (Some(tid), Some("Project: demo")));
         let obj_d: Value = serde_json::from_str(&s(&db.get("select data_json from objects where kind='calendar_sync'", &[]).unwrap()["data_json"])).unwrap();
         assert_eq!(obj_d["_origin"]["source"].as_str(), Some("Apple Calendar & Reminders"));
     }
@@ -973,7 +967,12 @@ mod tests {
         record_exposures(&db, &[mid, mid, mid]);
         let after_exp = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();
         assert_eq!((after_exp["exposures"].as_i64(), after_exp["acks"].as_i64()), (Some(3), Some(0)));
-        exec(&db, &json!({"action":"ack","ids":[mid],"helpful":true})).unwrap();
+        let idx_req = db.run("insert into requests(at,node,agent,text,context,status) values(1,'continuous','','sync','{\"personal_audit_mode\":\"sync\"}','direct')", &[]);
+        let idx_tid = db.run("insert into tasks(request_id,title,status,at,updated) values(?,'Index My Life (Incremental Sync)','working',1,1)", args!(idx_req));
+        let wrk_tid = db.run("insert into tasks(request_id,title,status,at,updated) values(0,'Book flight','working',1,1)", &[]);
+        let sa = exec(&db, &json!({"action":"ack","ids":[mid],"helpful":true,"_origin_task_id":idx_tid})).unwrap();
+        assert_eq!((&sa["ok"], &sa["acknowledged"], &sa["self_ack_ignored"], exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0]["acks"].as_i64()), (&json!(true), &json!(0), &json!(true), Some(0)));
+        assert_eq!(exec(&db, &json!({"action":"ack","ids":[mid],"helpful":true,"_origin_task_id":wrk_tid})).unwrap()["acknowledged"], json!(1));
         let after_ack = exec(&db, &json!({"action":"get","tier":"profile","key":"approval_style"})).unwrap()["profile"][0].clone();
         assert_eq!((after_ack["exposures"].as_i64(), after_ack["acks"].as_i64()), (Some(3), Some(1)));
         assert!(after_ack["utility"].as_f64().unwrap() > after_exp["utility"].as_f64().unwrap());

@@ -1,40 +1,21 @@
 // Browser node worker: registers browser_* tools, executes agent tool calls, and applies site rules on page load.
-import { api, conf, isP2p, joinLocal, joinTicket, p2p, reconnectLocal, startP2p, p2pStorage as storage } from './hive.js';
+import { api, conf, joinLocal, joinTicket, reconnectLocal } from './hive.js';
 
 const str = (d) => ({ type: 'string', description: d }), num = (d) => ({ type: 'number', description: d });
 const tool = (name, description, properties, required, extra) => ({ name, description, inputSchema: { type: 'object', properties, required }, ...extra });
 const TAB = num('The tab id (from browser_tabs or browser_open).'), EL = num('The element number from browser_read.');
 const TOOLS = [
   tool('browser_tabs', "The open tabs in the owner's browser: id, title, address, and which are in front.", {}, []),
-  tool('browser_open', 'Load an address in a new background tab, or in tab, and wait for it; returns the tab id.', { url: str('The address.'), tab: num('A tab to load it in; 0 for a new background tab.') }, ['url', 'tab']),
+  tool('browser_open', 'Load an address in a new background tab, or reuse a background tab you opened; never navigates the owner\'s active or existing tabs. Automatically marked as Hive-owned and auto-closed when your task finishes unless keep_open=true.', { url: str('The address.'), tab: num('Optional background tab id you previously opened; 0 for a new background tab.'), keep_open: { type: 'boolean', description: 'Set true ONLY when the owner explicitly asked to keep the page open for them to view.' } }, ['url', 'tab']),
   tool('browser_read', "A tab's title, text, and its numbered links, buttons and fields (for browser_click and browser_type).", { tab: TAB }, ['tab']),
   tool('browser_click', 'Click element i of a tab.', { tab: TAB, i: EL }, ['tab', 'i']),
   tool('browser_type', 'Type into field i of a tab, replacing what it held; enter presses Enter after.', { tab: TAB, i: EL, text: str('What to type.'), enter: { type: 'boolean', description: 'Press Enter after.' } }, ['tab', 'i', 'text', 'enter']),
   tool('browser_js', "Run JavaScript in a tab's page and get the value of its last expression (a promise is awaited).", { tab: TAB, code: str('JavaScript.') }, ['tab', 'code']),
   tool('browser_screenshot', 'See an already visible tab without switching tabs. For background tabs, use browser_read or browser_js.', { tab: TAB }, ['tab'], { lock: 'screen' }),
-  tool(
-    'browser_verify',
-    'Verify a tab in one shot: attaches/reads runtime error & failed fetch hooks, evaluates DOM checks, and captures a screenshot.',
-    {
-      tab: num('Optional tab id; defaults to the active tab.'),
-      checks: {
-        type: 'array',
-        description: 'Optional DOM assertions to evaluate.',
-        items: {
-          type: 'object',
-          properties: {
-            selector: str('CSS selector to query.'),
-            text: str('Optional substring expected in matched element text.'),
-            exists: { type: 'boolean', description: 'Set false to assert the selector matches nothing (default true).' },
-          },
-          required: ['selector'],
-        },
-      },
-      wait_ms: num('Optional milliseconds to wait before reading errors and evaluating checks.'),
-    },
-    [],
-    { lock: 'screen' },
-  ),
+  tool('browser_verify', 'Verify a tab in one shot: attaches/reads runtime error & failed fetch hooks, evaluates DOM checks, and captures a screenshot.', {
+    tab: num('Optional tab id; defaults to the active tab.'), wait_ms: num('Optional milliseconds to wait before reading errors and evaluating checks.'),
+    checks: { type: 'array', description: 'Optional DOM assertions to evaluate.', items: { type: 'object', properties: { selector: str('CSS selector to query.'), text: str('Optional substring expected in matched element text.'), exists: { type: 'boolean', description: 'Set false to assert the selector matches nothing (default true).' } }, required: ['selector'] } },
+  }, [], { lock: 'screen' }),
   tool('browser_close', 'Close a tab.', { tab: TAB }, ['tab']),
 ];
 const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Tabs stay in the background; never call window.focus(), location.reload() on pages with unsaved state, or native OS dialogs/file pickers, and close tabs you open when done.";
@@ -69,8 +50,10 @@ async function runJs(tab, code) {
     finally { for (const [w, wf, ef, a, cf, p] of saved) try { w.focus = wf; w.HTMLElement.prototype.focus = ef; w.alert = a; w.confirm = cf; w.prompt = p; } catch {} }
   };
   try { await chrome.userScripts.getScripts(); } catch {
+    const isSafari = /Safari/i.test(navigator.userAgent || '') && !/Chrome|Chromium|Edg/i.test(navigator.userAgent || '');
+    const hint = isSafari ? 'Allow Hive in Safari Settings → Extensions' : 'Turn on "Allow user scripts" for Hive in chrome://extensions';
     const [r] = await chrome.scripting.executeScript({ target: { tabId: tab }, world: 'ISOLATED', func: runGuarded, args: [code] })
-      .catch((e) => { throw new Error(`${e.message}. Turning on "Allow user scripts" for Hive in chrome://extensions lets it run here.`); });
+      .catch((e) => { throw new Error(`${e.message}. ${hint} to let it run here.`); });
     if (r?.error || r?.result?.error) throw new Error(String(r.error || r.result.error));
     if (!r?.result) throw new Error('The browser returned no JavaScript execution result.');
     return r.result.value;
@@ -81,43 +64,25 @@ async function runJs(tab, code) {
 }
 
 async function verifyInPage(checks, waitMs) {
-  const KEY = Symbol.for('hive.verify');
-  const push = (arr, item) => { if (arr.length >= 50) arr.shift(); arr.push(item); };
+  const KEY = Symbol.for('hive.verify'), push = (arr, item) => { if (arr.length >= 50) arr.shift(); arr.push(item); };
   let state = globalThis[KEY];
   if (!state) {
     state = { console_errors: [], failed_requests: [] };
-    try { Object.defineProperty(globalThis, KEY, { value: state, configurable: true }); }
-    catch { globalThis[KEY] = state; }
+    try { Object.defineProperty(globalThis, KEY, { value: state, configurable: true }); } catch { globalThis[KEY] = state; }
     window.addEventListener('error', (e) => {
-      if (e?.target && e.target !== window) {
-        const url = e.target.src || e.target.href;
-        if (url) push(state.failed_requests, { url: String(url).slice(0, 300), status: 0, error: `${(e.target.tagName || 'resource').toLowerCase()} load error` });
-        return;
-      }
+      if (e?.target && e.target !== window) { const url = e.target.src || e.target.href; if (url) push(state.failed_requests, { url: String(url).slice(0, 300), status: 0, error: `${(e.target.tagName || 'resource').toLowerCase()} load error` }); return; }
       push(state.console_errors, { type: 'error', message: String(e?.message || e?.error?.message || 'Script error').slice(0, 500), ...(e?.filename ? { source: `${e.filename}:${e.lineno || 0}` } : {}) });
     }, true);
-    window.addEventListener('unhandledrejection', (e) => {
-      const r = e?.reason;
-      push(state.console_errors, { type: 'unhandledrejection', message: String(r?.message || r || 'Unhandled promise rejection').slice(0, 500) });
-    });
+    window.addEventListener('unhandledrejection', (e) => { const r = e?.reason; push(state.console_errors, { type: 'unhandledrejection', message: String(r?.message || r || 'Unhandled promise rejection').slice(0, 500) }); });
     if (typeof console !== 'undefined' && typeof console.error === 'function') {
       const origErr = console.error;
-      try {
-        console.error = function (...args) {
-          try {
-            const msg = args.map((a) => (a instanceof Error ? a.message || String(a) : typeof a === 'string' ? a : (() => { try { return JSON.stringify(a) ?? String(a); } catch { return String(a); } })())).join(' ').slice(0, 500);
-            push(state.console_errors, { type: 'console.error', message: msg });
-          } catch {}
-          return Reflect.apply(origErr, this, args);
-        };
-      } catch {}
+      try { console.error = function (...args) { try { push(state.console_errors, { type: 'console.error', message: args.map((a) => (a instanceof Error ? a.message || String(a) : typeof a === 'string' ? a : (() => { try { return JSON.stringify(a) ?? String(a); } catch { return String(a); } })())).join(' ').slice(0, 500) }); } catch {} return Reflect.apply(origErr, this, args); }; } catch {}
     }
     if (typeof globalThis.fetch === 'function') {
       const origFetch = globalThis.fetch;
       try {
         globalThis.fetch = function (...args) {
-          const req = args[0];
-          const url = typeof req === 'string' ? req : (req && typeof req === 'object' && 'url' in req ? String(req.url) : String(req || ''));
+          const req = args[0], url = typeof req === 'string' ? req : (req && typeof req === 'object' && 'url' in req ? String(req.url) : String(req || ''));
           const method = String((args[1]?.method) || (req && typeof req === 'object' && req.method) || 'GET').toUpperCase();
           return Reflect.apply(origFetch, this, args).then(
             (res) => { try { if (res && !res.ok && res.status >= 400) push(state.failed_requests, { url: String(res.url || url).slice(0, 300), method, status: res.status, statusText: String(res.statusText || '') }); } catch {} return res; },
@@ -130,174 +95,448 @@ async function verifyInPage(checks, waitMs) {
   if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
   const txt = (el) => String((el.innerText ?? el.textContent ?? '') || ('value' in el && el.type !== 'password' ? el.value || '' : '')).trim().replace(/\s+/g, ' ');
   const dom_checks = (Array.isArray(checks) ? checks : []).map((chk) => {
-    const selector = String(chk?.selector || '');
-    if (!selector) return { selector, ok: false, detail: 'missing selector' };
-    let matches;
-    try { matches = Array.from(document.querySelectorAll(selector)); }
-    catch (e) { return { selector, ok: false, detail: `invalid selector: ${e?.message || e}` }; }
-    const wantExists = chk.exists !== false;
-    const wantText = chk.text !== undefined && chk.text !== null ? String(chk.text) : null;
+    const selector = String(chk?.selector || ''); if (!selector) return { selector, ok: false, detail: 'missing selector' };
+    let matches; try { matches = Array.from(document.querySelectorAll(selector)); } catch (e) { return { selector, ok: false, detail: `invalid selector: ${e?.message || e}` }; }
+    const wantExists = chk.exists !== false, wantText = chk.text !== undefined && chk.text !== null ? String(chk.text) : null;
     if (!wantExists) {
-      if (wantText !== null && wantText !== '') {
-        const hit = matches.find((el) => txt(el).includes(wantText));
-        return hit ? { selector, ok: false, detail: `expected absent with text ${JSON.stringify(wantText)}` } : { selector, ok: true, detail: 'absent' };
-      }
+      if (wantText !== null && wantText !== '') return matches.find((el) => txt(el).includes(wantText)) ? { selector, ok: false, detail: `expected absent with text ${JSON.stringify(wantText)}` } : { selector, ok: true, detail: 'absent' };
       return matches.length === 0 ? { selector, ok: true, detail: 'absent (0 matches)' } : { selector, ok: false, detail: `expected absent, found ${matches.length}` };
     }
     if (!matches.length) return { selector, ok: false, detail: 'not found' };
-    if (wantText !== null) {
-      const hit = matches.find((el) => txt(el).includes(wantText));
-      const sample = txt(hit || matches[0]).slice(0, 120);
-      return hit ? { selector, ok: true, detail: `matched (${sample})` } : { selector, ok: false, detail: `found ${matches.length}, text mismatch (got ${JSON.stringify(sample)})` };
-    }
+    if (wantText !== null) { const hit = matches.find((el) => txt(el).includes(wantText)), sample = txt(hit || matches[0]).slice(0, 120); return hit ? { selector, ok: true, detail: `matched (${sample})` } : { selector, ok: false, detail: `found ${matches.length}, text mismatch (got ${JSON.stringify(sample)})` }; }
     const sample = txt(matches[0]).slice(0, 120);
     return { selector, ok: true, detail: sample ? `found ${matches.length} (${sample})` : `found ${matches.length}` };
   });
   return { url: String(location.href || ''), title: String(document.title || ''), console_errors: state.console_errors.slice(), failed_requests: state.failed_requests.slice(), dom_checks };
 }
-
 async function captureVisible(t, required) {
-  if (!t.active) {
-    if (required) throw new Error('This tab is in the background. Use browser_read or browser_js; screenshots never switch the owner’s tabs.');
-    return null;
-  }
+  if (!t.active) { if (required) throw new Error('This tab is in the background. Use browser_read or browser_js; screenshots never switch the owner’s tabs.'); return null; }
   const w = await chrome.windows?.get?.(t.windowId).catch(() => null);
-  if (w && w.state === 'fullscreen' && !w.focused) {
-    if (required) throw new Error('This window is fullscreen in another Space. Use browser_read or browser_js so screenshots never switch the owner’s screen.');
-    return null;
-  }
-  return required
-    ? chrome.tabs.captureVisibleTab(t.windowId, { format: 'jpeg', quality: 80 })
-    : (chrome.tabs.captureVisibleTab?.(t.windowId, { format: 'jpeg', quality: 80 }).catch(() => null) ?? null);
+  if (w && w.state === 'fullscreen' && !w.focused) { if (required) throw new Error('This window is fullscreen in another Space. Use browser_read or browser_js so screenshots never switch the owner’s screen.'); return null; }
+  return required ? chrome.tabs.captureVisibleTab(t.windowId, { format: 'jpeg', quality: 80 }) : (chrome.tabs.captureVisibleTab?.(t.windowId, { format: 'jpeg', quality: 80 }).catch(() => null) ?? null);
 }
 
+const agentTabs = new Map();
+const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set();
+const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, MAX_TABS_PER_TASK = 4;
+let agentTabsLoaded = false, lastReapPoll = 0, reaping = false, agentWindowId = null, agentWinInit = null;
+const hasNativeTabGroups = () => typeof chrome.tabs?.group === 'function' && typeof chrome.tabGroups?.update === 'function';
+const cleanLabel = (v) => String(v || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent';
+const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)/i)?.[1]?.toLowerCase() || '';
+const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
+const taskMatchesLabel = (t, lbl) => { const p = labelPrefix(lbl), ttl = String(t?.title || '').trim().toLowerCase(); return Boolean(p && ttl && (ttl.startsWith(p) || p.startsWith(ttl))); };
+const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
+  ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, createdAt: Number(v.createdAt) || now, lastUsedAt: Number(v.lastUsedAt) || Number(v.createdAt) || now, keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped) }
+  : { label: cleanLabel(v), taskId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
+const isActiveAgentTab = (id) => { const m = agentTabs.get(id); return Boolean(m && !m.takenOver); };
+const isOwnerActiveTab = (cur) => Boolean(cur?.active && (agentWindowId == null || cur.windowId !== agentWindowId));
+const dropAgentTab = (id) => { if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
+const syncAgentBadge = () => {
+  let n = 0; for (const m of agentTabs.values()) if (!m.takenOver) n++;
+  chrome.action?.setBadgeText?.({ text: n ? String(n) : '' })?.catch?.(() => {});
+  if (n) chrome.action?.setBadgeBackgroundColor?.({ color: '#5b9bf8' })?.catch?.(() => {});
+};
+const syncAgentTabs = () => {
+  syncAgentBadge();
+  const payload = { hiveAgentTabs: [...agentTabs.entries()], hiveAgentWindowId: agentWindowId };
+  chrome.storage?.session?.set?.(payload)?.catch?.(() => {});
+  chrome.storage?.local?.set?.(payload)?.catch?.(() => {});
+};
+const readStoreKey = async (key) => {
+  const sv = (await chrome.storage?.session?.get?.(key)?.catch?.(() => null))?.[key];
+  return sv !== undefined && (!Array.isArray(sv) || sv.length) ? sv : (await chrome.storage?.local?.get?.(key)?.catch?.(() => null))?.[key];
+};
+const loadAgentTabs = async () => {
+  if (agentTabsLoaded && agentTabs.size) return;
+  agentTabsLoaded = true;
+  const savedWin = await readStoreKey('hiveAgentWindowId');
+  if (agentWindowId == null && Number.isInteger(savedWin)) agentWindowId = savedWin;
+  for (const item of (await readStoreKey('hiveAgentTabs')) || []) {
+    if (Array.isArray(item) && item[0] && !agentTabs.has(Number(item[0]))) agentTabs.set(Number(item[0]), normAgentTab(item[1]));
+    else if (typeof item === 'number' && !agentTabs.has(item)) agentTabs.set(item, normAgentTab('Hive Agent'));
+  }
+  syncAgentBadge();
+};
+const trackAgentTab = (tabId, patch = {}) => {
+  if (!tabId) return null;
+  const now = Date.now(), prev = agentTabs.get(tabId);
+  const meta = { label: patch.label ? cleanLabel(patch.label) : (prev?.label || 'Hive Agent'), taskId: Number(patch.taskId) || prev?.taskId || 0, createdAt: prev?.createdAt || now, lastUsedAt: now, keepOpen: patch.keepOpen !== undefined ? Boolean(patch.keepOpen) : Boolean(prev?.keepOpen), takenOver: patch.takenOver !== undefined ? Boolean(patch.takenOver) : Boolean(prev?.takenOver), grouped: patch.grouped !== undefined ? Boolean(patch.grouped) : Boolean(prev?.grouped) };
+  agentTabs.set(tabId, meta); syncAgentTabs(); return meta;
+};
+const touchAgentTab = (tabId, taskId = 0) => {
+  const m = agentTabs.get(Number(tabId)); if (!m || m.takenOver) return;
+  m.lastUsedAt = Date.now(); if (Number(taskId) > 0 && !m.taskId) m.taskId = Number(taskId); syncAgentTabs();
+};
+async function cleanupAgentWindowIfEmpty() {
+  if (agentWindowId == null || typeof chrome.tabs?.query !== 'function') return;
+  const wid = agentWindowId, q = await chrome.tabs.query({ windowId: wid }).catch(() => null);
+  const remaining = Array.isArray(q) ? q.filter((t) => t.windowId === wid) : null;
+  if (!remaining || !remaining.length) { agentWindowId = null; await chrome.windows?.remove?.(wid).catch(() => {}); syncAgentTabs(); }
+  else if (!remaining.some((t) => isActiveAgentTab(t.id))) { agentWindowId = null; syncAgentTabs(); }
+}
+async function ensureHiveTabGroup(tabId, windowId) {
+  if (!tabId || !hasNativeTabGroups()) return null;
+  const tab = windowId == null ? await chrome.tabs?.get?.(tabId)?.catch?.(() => null) : null;
+  const wid = windowId ?? tab?.windowId, key = wid ?? 'default';
+  const task = (groupLocks.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
+    try {
+      const existing = typeof chrome.tabGroups.query === 'function' ? (await chrome.tabGroups.query(wid != null ? { windowId: wid, title: 'Hive' } : { title: 'Hive' }).catch(() => []))?.[0] : null;
+      const cand = existing?.id ?? (wid != null ? hiveGroupIds.get(wid) : undefined);
+      if (cand != null) {
+        if (tab?.groupId === cand) { if (wid != null) hiveGroupIds.set(wid, cand); return cand; }
+        try {
+          const gid = (await chrome.tabs.group({ groupId: cand, tabIds: [tabId] })) ?? cand;
+          if (wid != null) hiveGroupIds.set(wid, gid);
+          if (!existing || existing.color !== 'blue' || existing.title !== 'Hive') await chrome.tabGroups.update(gid, { title: 'Hive', color: 'blue', collapsed: false }).catch(() => {});
+          return gid;
+        } catch { if (wid != null && hiveGroupIds.get(wid) === cand) hiveGroupIds.delete(wid); }
+      }
+      const gid = await chrome.tabs.group({ tabIds: [tabId] }); if (gid == null) return null;
+      if (wid != null) hiveGroupIds.set(wid, gid);
+      await chrome.tabGroups.update(gid, { title: 'Hive', color: 'blue', collapsed: false }).catch(() => {});
+      return gid;
+    } catch { return null; }
+  });
+  groupLocks.set(key, task); task.finally(() => { if (groupLocks.get(key) === task) groupLocks.delete(key); });
+  return task;
+}
+async function createSafariAgentTab(url) {
+  if (agentWinInit) await agentWinInit.catch(() => {});
+  if (agentWindowId != null) {
+    const win = typeof chrome.windows?.get === 'function' ? await chrome.windows.get(agentWindowId).catch(() => null) : (await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null))?.find((w) => w.id === agentWindowId);
+    if (win) {
+      try { const tab = await chrome.tabs.create({ windowId: agentWindowId, url, active: false }); return { tab, isolated: true, windowId: tab?.windowId ?? agentWindowId }; } catch {}
+    }
+    agentWindowId = null; syncAgentTabs();
+  }
+  if (typeof chrome.windows?.create === 'function') {
+    let created = null;
+    agentWinInit = (async () => {
+      const w = await chrome.windows.create({ url, focused: false }); if (w?.id == null) throw new Error('no agent window');
+      agentWindowId = w.id; syncAgentTabs();
+      const tab = w.tabs?.[0] || (await chrome.tabs?.query?.({ windowId: w.id }).catch(() => []))?.[0];
+      if (!tab?.id) throw new Error('no agent tab');
+      created = { tab, isolated: true, windowId: tab.windowId ?? w.id };
+    })();
+    try { await agentWinInit; if (created) return created; } catch { agentWindowId = null; syncAgentTabs(); } finally { agentWinInit = null; }
+  }
+  const normal = (await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null))?.find((w) => w.state !== 'fullscreen');
+  const tab = await chrome.tabs.create(normal ? { url, active: false, windowId: normal.id } : { url, active: false });
+  if (tab?.id != null) await chrome.tabs?.move?.(tab.id, { index: -1 })?.catch?.(() => {});
+  return { tab, isolated: false, windowId: tab?.windowId ?? normal?.id };
+}
+async function ensureControlGroup(tabId, taskId = 0) {
+  const id = Number(tabId); if (!id || takenOverTabs.has(id)) return;
+  await loadAgentTabs();
+  const m = agentTabs.get(id);
+  if (m) {
+    if (m.takenOver) return;
+    touchAgentTab(id, taskId);
+    if (hasNativeTabGroups()) { const gid = await ensureHiveTabGroup(id); if (gid != null && !m.grouped) { m.grouped = true; syncAgentTabs(); } }
+    return;
+  }
+  if (!hasNativeTabGroups()) return;
+  const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null); if (!cur || cur.active) return;
+  const gid = await ensureHiveTabGroup(id, cur.windowId);
+  if (gid != null) await markAgentTab(id, 'Hive Agent', { windowId: cur.windowId, grouped: true, skipGroup: true }).catch(() => {});
+}
+chrome.tabs?.onRemoved?.addListener?.((id) => {
+  takenOverTabs.delete(id);
+  if (dropAgentTab(id)) { syncAgentTabs(); cleanupAgentWindowIfEmpty().catch(() => {}); }
+});
+chrome.windows?.onRemoved?.addListener?.((wid) => { hiveGroupIds.delete(wid); if (wid === agentWindowId) { agentWindowId = null; syncAgentTabs(); } });
+chrome.tabGroups?.onRemoved?.addListener?.((g) => { for (const [wid, gid] of [...hiveGroupIds.entries()]) if (gid === g?.id) hiveGroupIds.delete(wid); });
+chrome.tabs?.onCreated?.addListener?.(async (t) => {
+  if (!t?.id || !t.openerTabId) return;
+  await loadAgentTabs(); const p = agentTabs.get(t.openerTabId); if (!p || p.takenOver) return;
+  let winId = t.windowId;
+  if (!hasNativeTabGroups()) {
+    if (agentWindowId != null && winId !== agentWindowId) { await chrome.tabs?.move?.(t.id, { windowId: agentWindowId, index: -1 })?.catch?.(() => {}); winId = agentWindowId; }
+    else if (agentWindowId == null) await chrome.tabs?.move?.(t.id, { index: -1 })?.catch?.(() => {});
+  }
+  const grouped = Boolean(hasNativeTabGroups() || (agentWindowId != null && winId === agentWindowId));
+  trackAgentTab(t.id, { label: p.label, taskId: p.taskId, keepOpen: p.keepOpen, grouped });
+  markAgentTab(t.id, p.label, { windowId: winId, grouped }).catch(() => {});
+});
+chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
+  await loadAgentTabs(); const m = agentTabs.get(id); if (!m || m.takenOver) return;
+  const needTitle = !m.grouped && typeof ch?.title === 'string' && !ch.title.startsWith('● ');
+  if (ch?.status === 'loading' || ch?.status === 'complete' || needTitle) markAgentTab(id, m.label).catch(() => {});
+});
+function badgeAgentPage(label, tabId, grouped = false) {
+  if (window.__hiveAgentTakenOver) return;
+  const clean = String(label || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent', dotTag = '● ', legacyTag = '[Hive] ';
+  const stripTag = (t) => (t?.startsWith(dotTag) ? t.slice(dotTag.length) : t?.startsWith(legacyTag) ? t.slice(legacyTag.length) : t);
+  const favHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
+  const restoreHead = () => {
+    window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+    document.getElementById?.('__hive_agent_favicon')?.remove?.();
+    for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
+    if (document.title && (document.title.startsWith(dotTag) || document.title.startsWith(legacyTag))) document.title = stripTag(document.title);
+  };
+  let busy = false;
+  const ensureTitle = () => { if (!window.__hiveAgentTakenOver) { const base = stripTag(document.title); if (base) { if (document.title !== dotTag + base) document.title = dotTag + base; } else document.title = `${dotTag}${clean}`; } };
+  const ensureFavicon = () => {
+    if (window.__hiveAgentTakenOver || !document.head) return;
+    let mine = document.getElementById?.('__hive_agent_favicon') || null;
+    for (const l of document.querySelectorAll?.('link[rel~="icon"],link[rel="shortcut icon"],link[rel="mask-icon"]') || []) {
+      if (l === mine) continue;
+      if (!l.getAttribute('data-hive-orig-rel')) l.setAttribute('data-hive-orig-rel', l.getAttribute('rel') || 'icon');
+      l.setAttribute('rel', 'hive-orig-icon');
+    }
+    if (!mine) { mine = document.createElement('link'); mine.id = '__hive_agent_favicon'; mine.setAttribute('rel', 'icon'); mine.setAttribute('type', 'image/svg+xml'); mine.setAttribute('href', favHref); document.head.append(mine); }
+    else if (mine.getAttribute('href') !== favHref || mine.getAttribute('rel') !== 'icon') { mine.setAttribute('rel', 'icon'); mine.setAttribute('href', favHref); }
+  };
+  const apply = () => { if (busy || window.__hiveAgentTakenOver) return; busy = true; try { ensureTitle(); ensureFavicon(); } finally { busy = false; } };
+  const cleanup = () => { window.__hiveAgentTakenOver = true; restoreHead(); for (const id of ['__hive_agent_tab_badge', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.(); };
+  window.__hiveAgentCleanup = cleanup;
+  if (grouped) { restoreHead(); } else {
+    apply();
+    const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
+    if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
+      window.__hiveTabTitleObs?.disconnect?.(); window.__hiveTabTitleObs = new MutationObserver(apply); window.__hiveTabObsTarget = obsTarget;
+      window.__hiveTabTitleObs.observe(obsTarget, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
+    }
+  }
+  const root = document.documentElement; if (!root) return;
+  if (!document.getElementById?.('__hive_agent_style')) { const st = document.createElement('style'); st.id = '__hive_agent_style'; st.textContent = '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}'; (document.head || root).append(st); }
+  if (!document.getElementById?.('__hive_agent_top_bar')) { const bar = document.createElement('div'); bar.id = '__hive_agent_top_bar'; bar.setAttribute('style', 'position:fixed;top:0;left:0;right:0;height:2px;z-index:2147483647;pointer-events:none;background:linear-gradient(90deg,#3b82f6,#5b9bf8,#7ab0ff);box-shadow:0 0 10px rgba(91,155,248,.65),0 1px 4px rgba(91,155,248,.45)'); root.append(bar); }
+  let el = document.getElementById?.('__hive_agent_tab_badge');
+  if (!el) {
+    el = document.createElement('div'); el.id = '__hive_agent_tab_badge';
+    el.setAttribute('style', 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;padding:5px 8px 5px 11px;border-radius:999px;background:rgba(17,19,23,.94);color:#f4f4f6;border:1px solid rgba(91,155,248,.42);box-shadow:0 8px 24px rgba(0,0,0,.5);font:500 12px/1 Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)');
+    const dot = document.createElement('span'); dot.setAttribute('style', 'width:7px;height:7px;border-radius:50%;background:#5b9bf8;flex:none;animation:__hivePulse 1.8s ease-in-out infinite');
+    const txt = document.createElement('span'); txt.className = '__hive_lbl'; txt.setAttribute('style', 'max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap');
+    const take = document.createElement('button'); take.type = 'button'; take.className = '__hive_takeover'; take.textContent = 'Take over';
+    take.setAttribute('title', 'Keep this tab and stop Hive from controlling or auto-closing it');
+    take.setAttribute('style', 'border:1px solid rgba(91,155,248,.4);background:rgba(91,155,248,.14);color:#7ab0ff;border-radius:999px;padding:3px 9px;font:600 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
+    take.onclick = () => { cleanup(); chrome.runtime?.sendMessage?.({ hiveAgentTab: 'takeover', tabId })?.catch?.(() => {}); };
+    const close = document.createElement('button'); close.type = 'button'; close.className = '__hive_close'; close.textContent = 'Close';
+    close.setAttribute('aria-label', 'Close agent tab');
+    close.setAttribute('style', 'border:0;background:transparent;color:#a1a1aa;border-radius:999px;padding:3px 6px;font:500 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
+    close.onclick = () => { chrome.runtime?.sendMessage?.({ hiveAgentTab: 'close', tabId })?.catch?.(() => {}); };
+    el.append(dot, txt, take, close); root.append(el);
+  }
+  const lbl = el.querySelector?.('.__hive_lbl'); if (lbl) lbl.textContent = clean && clean !== 'Hive Agent' ? `Hive: ${clean}` : 'Hive Agent';
+}
+function unbadgeAgentPage() {
+  if (typeof window.__hiveAgentCleanup === 'function') { window.__hiveAgentCleanup(); return; }
+  window.__hiveAgentTakenOver = true; window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+  for (const id of ['__hive_agent_tab_badge', '__hive_agent_top_bar', '__hive_agent_style', '__hive_agent_favicon']) document.getElementById?.(id)?.remove?.();
+  for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
+  if (document.title?.startsWith('● ')) document.title = document.title.slice(2);
+  else if (document.title?.startsWith('[Hive] ')) document.title = document.title.slice(7);
+}
+async function markAgentTab(tabId, label, opts = {}) {
+  if (!tabId) return;
+  const meta = agentTabs.get(tabId); if (meta?.takenOver) return;
+  const lbl = cleanLabel(label || meta?.label);
+  let grouped = Boolean(opts.grouped);
+  if (hasNativeTabGroups() && !opts.skipGroup) grouped = (await ensureHiveTabGroup(tabId, opts.windowId)) != null;
+  else if (!grouped && agentWindowId != null) grouped = (opts.windowId ?? (await chrome.tabs?.get?.(tabId)?.catch?.(() => null))?.windowId) === agentWindowId;
+  if (meta && meta.grouped !== grouped) { meta.grouped = grouped; syncAgentTabs(); }
+  if (chrome.scripting?.insertCSS) Promise.resolve(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' })).catch(() => {});
+  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped] })).catch(() => {});
+}
+async function takeoverAgentTab(tabId) {
+  await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
+  takenOverTabs.add(id);
+  const m = agentTabs.get(id); if (m) { m.takenOver = true; syncAgentTabs(); }
+  await chrome.tabs?.ungroup?.([id])?.catch?.(() => {});
+  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId: id }, func: unbadgeAgentPage })).catch(() => {});
+  await cleanupAgentWindowIfEmpty();
+  return Boolean(m);
+}
+async function closeAgentTabByUser(tabId) {
+  await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
+  await chrome.tabs.remove(id).catch(() => {});
+  if (dropAgentTab(id)) syncAgentTabs();
+  await cleanupAgentWindowIfEmpty();
+  return true;
+}
+async function closeAllAgentTabs({ taskId = 0, includeKeepOpen = false } = {}) {
+  await loadAgentTabs();
+  const closed = []; let dirty = false;
+  for (const [id, meta] of [...agentTabs.entries()]) {
+    if (meta.takenOver || (!includeKeepOpen && meta.keepOpen) || (taskId > 0 && meta.taskId !== taskId)) continue;
+    await chrome.tabs?.remove?.(id).catch(() => {});
+    if (dropAgentTab(id)) { closed.push(id); dirty = true; }
+  }
+  if (dirty) syncAgentTabs();
+  await cleanupAgentWindowIfEmpty();
+  return closed;
+}
+async function findReusableTab(url, label, taskId) {
+  const sameOwner = (m) => !m.takenOver && !m.keepOpen && (taskId > 0 ? m.taskId === taskId : (label !== 'Hive Agent' && m.label === label));
+  const wantOrigin = urlOrigin(url), owned = [];
+  for (const [id, meta] of [...agentTabs.entries()]) {
+    if (!sameOwner(meta)) continue;
+    const cur = await chrome.tabs.get(id).catch(() => null);
+    if (!cur) { dropAgentTab(id); syncAgentTabs(); continue; }
+    if (isOwnerActiveTab(cur)) continue;
+    if (wantOrigin && urlOrigin(cur.url) === wantOrigin) return id;
+    owned.push([id, meta.lastUsedAt || meta.createdAt || 0]);
+  }
+  if (owned.length >= MAX_TABS_PER_TASK) { owned.sort((a, b) => a[1] - b[1]); return owned[0][0]; }
+  return 0;
+}
+async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking } = {}) {
+  if (reaping) return []; reaping = true;
+  try {
+    await loadAgentTabs();
+    const entries = [...agentTabs.entries()].filter(([, m]) => !m.takenOver && !m.keepOpen);
+    if (!entries.length) { if (!agentTabs.size && agentWindowId != null) await cleanupAgentWindowIfEmpty(); return []; }
+    let working = null;
+    if ((c || fetchWorking) && (force || now - lastReapPoll >= REAP_INTERVAL_MS)) {
+      lastReapPoll = now;
+      const raw = await (fetchWorking ? fetchWorking() : api(c, '/api/tasks?status=working')).catch(() => null);
+      const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : null;
+      working = list ? list.filter((t) => !t?.status || t.status === 'working') : null;
+    }
+    const closed = []; let dirty = false;
+    for (const [id, meta] of entries) {
+      let shouldClose = now - (meta.lastUsedAt || meta.createdAt || 0) > IDLE_TAB_TTL_MS;
+      if (!shouldClose && working) {
+        if (meta.taskId > 0) { if (!working.some((t) => Number(t?.id) === meta.taskId)) shouldClose = true; }
+        else if (meta.label && meta.label !== 'Hive Agent') { const hit = working.find((t) => taskMatchesLabel(t, meta.label)); if (hit?.id) { meta.taskId = Number(hit.id); dirty = true; } else shouldClose = true; }
+      }
+      if (!shouldClose) { if (typeof chrome.tabs?.get === 'function' && !(await chrome.tabs.get(id).catch(() => null))) { dropAgentTab(id); dirty = true; } continue; }
+      await chrome.tabs.remove(id).catch(() => {}); if (dropAgentTab(id)) { closed.push(id); dirty = true; }
+    }
+    if (dirty) syncAgentTabs();
+    if (closed.length || !agentTabs.size) await cleanupAgentWindowIfEmpty();
+    return closed;
+  } finally { reaping = false; }
+}
 const RUN = {
-  browser_tabs: async () => (await chrome.tabs.query({})).map((t) => `${t.id}${t.active ? ' (front)' : ''}: ${t.title} — ${t.url}`).join('\n'),
-  browser_open: async ({ url, tab }) => {
+  browser_tabs: async () => {
+    await loadAgentTabs();
+    return (await chrome.tabs.query({})).map((t) => { const m = agentTabs.get(t.id), tag = m && !m.takenOver ? ` [Hive agent: ${m.label}]` : ''; return `${t.id}${t.active ? ' (front)' : ''}${tag}: ${t.title} — ${t.url}`; }).join('\n');
+  },
+  browser_open: async ({ url, tab, keep_open, _owner_label, _task_id, task_id, taskId }) => {
+    await loadAgentTabs();
+    const label = cleanLabel(_owner_label), tid = Number(_task_id || task_id || taskId || 0) || 0, keepOpen = Boolean(keep_open);
+    let openWinId, openGrouped = false;
     const bgCreate = async () => {
+      if (!hasNativeTabGroups()) {
+        const res = await createSafariAgentTab(url);
+        openWinId = res.windowId; openGrouped = res.isolated;
+        if (res.tab?.id) trackAgentTab(res.tab.id, { label, taskId: tid, keepOpen, grouped: res.isolated });
+        return res.tab;
+      }
       const wins = await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null);
       const normal = wins?.find((w) => w.state !== 'fullscreen');
-      return chrome.tabs.create(normal ? { url, active: false, windowId: normal.id } : { url, active: false });
+      const created = await chrome.tabs.create(normal ? { url, active: false, windowId: normal.id } : { url, active: false });
+      openWinId = created?.windowId ?? normal?.id; openGrouped = true;
+      if (created?.id) trackAgentTab(created.id, { label, taskId: tid, keepOpen, grouped: true });
+      return created;
     };
     let t;
     if (tab) {
       try {
         const cur = await chrome.tabs.get(tab).catch(() => null);
-        t = await chrome.tabs.update(tab, cur?.active ? { url } : { url, active: false });
+        // Never navigate the owner's active tab, taken-over tab, or unowned tab; open a fresh background tab instead.
+        if (cur && !isOwnerActiveTab(cur) && isActiveAgentTab(tab)) {
+          t = await chrome.tabs.update(tab, { url, active: false });
+          openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(tab)?.grouped);
+          trackAgentTab(tab, { label, taskId: tid, keepOpen: keepOpen || agentTabs.get(tab)?.keepOpen });
+        } else t = await bgCreate();
       } catch { t = await bgCreate(); }
-    } else t = await bgCreate();
+    } else {
+      const reuse = keepOpen ? 0 : await findReusableTab(url, label, tid);
+      if (reuse) {
+        t = await chrome.tabs.update(reuse, { url, active: false });
+        openWinId = t?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
+        trackAgentTab(reuse, { label, taskId: tid });
+      } else t = await bgCreate();
+    }
     const x = await loaded(t.id);
     if (chrome.scripting?.executeScript) Promise.resolve(chrome.scripting.executeScript({ target: { tabId: x.id }, world: 'MAIN', func: verifyInPage, args: [[], 0] })).catch(() => {});
+    await markAgentTab(x.id, label, { windowId: x.windowId ?? openWinId, grouped: openGrouped });
     return `Tab ${x.id}: ${x.title}\n${x.url}`;
   },
-  browser_read: ({ tab }) => inTab(tab, () => {
+  browser_read: ({ tab }) => { touchAgentTab(tab); return inTab(tab, () => {
     const sel = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=checkbox],[role=radio],[role=switch],[role=combobox],[role=option],[role=treeitem],[contenteditable=""],[contenteditable=true]';
     for (const el of document.querySelectorAll('[data-hive]')) delete el.dataset.hive;
     const els = [];
     for (const el of document.querySelectorAll(sel)) {
-      const r = el.getBoundingClientRect();
-      if (!r.width || !r.height || getComputedStyle(el).visibility === 'hidden' || el.type === 'hidden') continue;
+      const r = el.getBoundingClientRect(); if (!r.width || !r.height || getComputedStyle(el).visibility === 'hidden' || el.type === 'hidden') continue;
       el.dataset.hive = els.length + 1;
       const label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-      const what = el.tagName === 'A' ? ` → ${el.href.slice(0, 150)}` : el.type ? ` (${el.type})` : '';
-      els.push(`[${els.length + 1}] ${el.tagName.toLowerCase()} ${JSON.stringify(label)}${what}`);
+      els.push(`[${els.length + 1}] ${el.tagName.toLowerCase()} ${JSON.stringify(label)}${el.tagName === 'A' ? ` → ${el.href.slice(0, 150)}` : el.type ? ` (${el.type})` : ''}`);
     }
-    const text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 30000);
-    return `${document.title}\n${location.href}\n\n${text}\n\nElements:\n${els.join('\n')}`.slice(0, 60000);
-  }),
-  browser_click: ({ tab, i }) => inTab(tab, (i) => {
-    const el = document.querySelector(`[data-hive="${i}"]`);
-    if (!el) return `There's no element ${i} now: read the page again.`;
+    return `${document.title}\n${location.href}\n\n${(document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 30000)}\n\nElements:\n${els.join('\n')}`.slice(0, 60000);
+  }); },
+  browser_click: async ({ tab, i }) => { await ensureControlGroup(tab); return inTab(tab, (i) => {
+    const el = document.querySelector(`[data-hive="${i}"]`); if (!el) return `There's no element ${i} now: read the page again.`;
     if (document.hasFocus()) el.scrollIntoView({ block: 'center' });
     for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
     el.click(); return 'Clicked.';
-  }, [i]),
-  browser_type: ({ tab, i, text, enter }) => inTab(tab, (i, text, enter) => {
-    const field = 'input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]';
-    const hit = document.querySelector(`[data-hive="${i}"]`);
+  }, [i]); },
+  browser_type: async ({ tab, i, text, enter }) => { await ensureControlGroup(tab); return inTab(tab, (i, text, enter) => {
+    const field = 'input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]', hit = document.querySelector(`[data-hive="${i}"]`);
     if (!hit) return `There's no element ${i} now: read the page again.`;
-    const el = hit.matches(field) ? hit : hit.querySelector(field);
-    if (!el) return `Element ${i} isn't a text field.`;
+    const el = hit.matches(field) ? hit : hit.querySelector(field); if (!el) return `Element ${i} isn't a text field.`;
     const shown = () => (el.isContentEditable ? el.innerText : el.value);
-    if (el.isContentEditable) {
-      el.focus({ preventScroll: true });
-      document.execCommand('selectAll');
-      document.execCommand(text ? 'insertText' : 'delete', false, text);
-    } else {
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, text);
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    if (enter) {
-      const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; };
-      const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit();
-    }
+    if (el.isContentEditable) { el.focus({ preventScroll: true }); document.execCommand('selectAll'); document.execCommand(text ? 'insertText' : 'delete', false, text); }
+    else { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, text); el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+    if (enter) { const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; }; const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit(); }
     return `Typed. The field now shows ${JSON.stringify(shown().slice(0, 200))}.`;
-  }, [i, text, !!enter]),
+  }, [i, text, !!enter]); },
   browser_type_password: async ({ tab, i, site, password, enter, credential_error }) => {
-    if (credential_error) throw new Error(credential_error);
-    if (typeof password !== 'string') throw new Error('No saved password was delivered.');
+    await ensureControlGroup(tab); if (credential_error) throw new Error(credential_error); if (typeof password !== 'string') throw new Error('No saved password was delivered.');
     return inTab(tab, (i, site, password, enter) => {
       const psl2 = new Set(['co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.jp', 'ne.jp', 'or.jp', 'com.au', 'net.au', 'org.au', 'com.cn', 'com.br', 'co.in', 'co.nz', 'com.tw', 'com.hk', 'com.sg', 'co.kr', 'com.mx', 'com.za', 'co.za']);
       const norm = (h) => h.toLowerCase().replace(/^www\./, '');
       let exp; try { exp = norm(new URL(site.includes('://') ? site : `https://${site}`).hostname); } catch { throw new Error('Invalid login site.'); }
-      const cur = norm(location.hostname);
-      const okHost = cur === exp || (exp.split('.').length === 2 && !psl2.has(exp) && cur.endsWith(`.${exp}`));
+      const cur = norm(location.hostname), okHost = cur === exp || (exp.split('.').length === 2 && !psl2.has(exp) && cur.endsWith(`.${exp}`));
       if (!['https:', 'http:'].includes(location.protocol) || !okHost) throw new Error(`The tab (${cur}) is not on the requested login site (${exp}).`);
-      const el = document.querySelector(`[data-hive="${i}"]`);
-      if (!(el instanceof HTMLInputElement) || el.type !== 'password') throw new Error('Read the page again and select a password field.');
+      const el = document.querySelector(`[data-hive="${i}"]`); if (!(el instanceof HTMLInputElement) || el.type !== 'password') throw new Error('Read the page again and select a password field.');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, password);
       el.dispatchEvent(typeof InputEvent === 'function' ? new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }) : new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      if (enter) {
-        const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; };
-        const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit();
-      }
+      if (enter) { const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; }; const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit(); }
       return 'Filled the saved password.';
     }, [i, site, password, !!enter]);
   },
-  browser_js: async ({ tab, code }) => { const v = await runJs(tab, code); return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1); },
-  browser_screenshot: async ({ tab }) => {
-    const t = await chrome.tabs.get(tab);
-    return { text: `${t.title}\n${t.url}`, images: [await captureVisible(t, true)] };
-  },
+  browser_js: async ({ tab, code }) => { await ensureControlGroup(tab); const v = await runJs(tab, code); return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1); },
+  browser_screenshot: async ({ tab }) => { touchAgentTab(tab); const t = await chrome.tabs.get(tab); return { text: `${t.title}\n${t.url}`, images: [await captureVisible(t, true)] }; },
   browser_verify: async ({ tab, checks, wait_ms } = {}) => {
-    const t = tab
-      ? await chrome.tabs.get(tab)
-      : ((await chrome.tabs.query({ active: true, currentWindow: true })) || [])[0] || ((await chrome.tabs.query({ active: true })) || [])[0];
+    if (tab) touchAgentTab(tab);
+    const t = tab ? await chrome.tabs.get(tab) : ((await chrome.tabs.query({ active: true, currentWindow: true })) || [])[0] || ((await chrome.tabs.query({ active: true })) || [])[0];
     if (!t) throw new Error('No active tab to verify.');
-    const waitMs = Math.min(Math.max(0, Number(wait_ms) || 0), 30_000);
-    const list = Array.isArray(checks) ? checks : [];
+    const waitMs = Math.min(Math.max(0, Number(wait_ms) || 0), 30_000), list = Array.isArray(checks) ? checks : [];
     const [res] = (await chrome.scripting.executeScript({ target: { tabId: t.id }, world: 'MAIN', func: verifyInPage, args: [list, waitMs] })) || [];
     const page = res?.result || { url: t.url || '', title: t.title || '', console_errors: [], failed_requests: [], dom_checks: [] };
     const screenshot = await captureVisible(t, false);
-    const summary = {
-      url: page.url || t.url || '',
-      title: page.title || t.title || '',
-      console_errors: page.console_errors || [],
-      failed_requests: page.failed_requests || [],
-      dom_checks: page.dom_checks || [],
-      screenshot: screenshot ? 'attached' : null,
-    };
+    const summary = { url: page.url || t.url || '', title: page.title || t.title || '', console_errors: page.console_errors || [], failed_requests: page.failed_requests || [], dom_checks: page.dom_checks || [], screenshot: screenshot ? 'attached' : null };
     return { ...summary, screenshot, text: JSON.stringify(summary), ...(screenshot ? { images: [screenshot] } : {}) };
   },
-  browser_close: async ({ tab }) => { await chrome.tabs.remove(tab); return 'Closed.'; },
+  browser_close: async ({ tab }) => {
+    await loadAgentTabs();
+    const cur = await chrome.tabs.get(tab).catch(() => null);
+    if (cur && (isOwnerActiveTab(cur) || !isActiveAgentTab(tab))) throw new Error(`Refused to close owner tab ${tab}; agents may only close background tabs they opened.`);
+    await chrome.tabs.remove(tab); if (dropAgentTab(tab)) syncAgentTabs();
+    await cleanupAgentWindowIfEmpty();
+    return 'Closed.';
+  },
 };
 
 async function run(c, call) {
   let result;
   try {
     const f = RUN[call.tool]; if (!f) throw new Error(`This browser has no tool called ${call.tool}.`);
-    result = await withTimeout(Promise.resolve(f(call.args || {})), 45_000, call.tool);
+    const args = call.task && !call.args?._task_id ? { ...(call.args || {}), _task_id: call.task } : (call.args || {});
+    if (args.tab) touchAgentTab(args.tab, args._task_id || args.task_id || 0);
+    result = await withTimeout(Promise.resolve(f(args)), 45_000, call.tool);
     if (typeof result !== 'object' || result === null) result = { text: String(result) };
   } catch (e) { result = { error: String(e?.message || e) }; }
   await api(c, '/api/node/result', { id: call.id, result }).catch(() => {});
+  reapAgentTabs(c).catch(() => {});
 }
-
 let running = false, offline = false;
 async function loop() {
-  if (running) return; running = true;
-  let retry = false;
+  if (running) return; running = true; let retry = false;
   try {
     let hello = 0;
     for (let c = await conf(); c; c = await conf()) {
@@ -310,70 +549,54 @@ async function loop() {
       offline = false;
       const call = await api(c, `/api/node/next?id=${encodeURIComponent(c.id)}`);
       if (call) run(c, call);
+      reapAgentTabs(c).catch(() => {});
     }
   } catch (e) {
-    console.warn('Hive:', e.message);
-    offline = true;
-    const c = await conf();
-    if (c && await reconnectLocal(c).catch(() => null)) { offline = false; retry = true; }
+    console.warn('Hive:', e.message); offline = true;
+    const c = await conf(); if (c && await reconnectLocal(c).catch(() => null)) { offline = false; retry = true; }
   } finally { running = false; }
   if (retry) loop();
 }
+const reapNow = (force = false) => conf().then((c) => reapAgentTabs(c, { force })).catch(() => {});
 chrome.alarms.create('hive', { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); });
-chrome.runtime.onStartup?.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); });
+chrome.alarms.onAlarm.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); reapNow(true); });
+chrome.runtime.onStartup?.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); reapNow(true); });
 chrome.storage.onChanged.addListener((ch) => { if (ch.hive?.newValue) { loop(); flushIdeaQueue(); } if (ch.joining?.newValue) pending(); });
+setInterval(() => { if (agentTabs.size) reapNow(false); }, REAP_INTERVAL_MS);
 loop();
-
 async function here() {
-  const c = await conf();
-  if (!c) { await joinLocal().catch(() => {}); return; }
-  if ((offline || isP2p(c.server)) && await reconnectLocal(c).catch(() => null)) { offline = false; loop(); }
+  const c = await conf(); if (!c) { await joinLocal().catch(() => {}); return; }
+  if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; loop(); }
 }
 here();
-
-if (!chrome.offscreen) {
-  let node;
-  p2p.call = (op, ...args) => (node ||= startP2p(storage)).then((n) => n[op](...args)).catch((e) => ({ error: String(e?.message || e) }));
-}
-chrome.runtime.onMessage.addListener((m, _, reply) => {
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (m.hiveAgentTab === 'takeover') { takeoverAgentTab(sender?.tab?.id || m.tabId).then(reply); return true; }
+  if (m.hiveAgentTab === 'close') { closeAgentTabByUser(sender?.tab?.id || m.tabId).then(reply); return true; }
+  if (m.hiveAgentTab === 'closeAll') { closeAllAgentTabs({ taskId: Number(m.taskId) || 0, includeKeepOpen: Boolean(m.includeKeepOpen) }).then(reply); return true; }
   if (m.hiveJoin) { pending().then(() => reply(true)); return true; }
   if (m.saveIdea) { saveIdeaClip(m.tabId, m.linkUrl).then(reply, (e) => reply({ error: String(e?.message || e) })); return true; }
-  if (m.p2p === 'load') { storage.load().then(reply); return true; }
-  if (m.p2p === 'save') storage.save(m.key, m.value);
-  if (m.p2p === 'status') storage.status(m.status);
-  if (m.p2p === 'call' && !chrome.offscreen) { p2p.call(m.op, ...m.args).then(reply); return true; }
 });
-
 // Generalized Web-Standards Idea Space clipper (selection, semantic post/article, video timestamp, or URL; zero site-specific selectors).
 function clipPage(linkUrl) {
   const cleanUrl = (raw) => {
     try {
-      const u = new URL(raw || location.href, location.href);
-      if (!/^https?:$/.test(u.protocol)) return '';
+      const u = new URL(raw || location.href, location.href); if (!/^https?:$/.test(u.protocol)) return '';
       for (const k of [...u.searchParams.keys()]) if (/^(utm_.*|fbclid|gclid|igshid|igsh|si|mc_cid|mc_eid|ref_src|ref_url)$/i.test(k)) u.searchParams.delete(k);
       if (u.hash && !u.hash.startsWith('#t=')) u.hash = '';
       return u.href;
     } catch { return ''; }
   };
   const meta = (s) => document.querySelector(s)?.getAttribute('content')?.trim() || '';
-  const ld = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).flatMap((el) => {
-    try { const v = JSON.parse(el.textContent || ''); return Array.isArray(v) ? v : v?.['@graph'] || [v]; } catch { return []; }
-  });
+  const ld = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).flatMap((el) => { try { const v = JSON.parse(el.textContent || ''); return Array.isArray(v) ? v : v?.['@graph'] || [v]; } catch { return []; } });
   const sel = String(window.getSelection?.() || '').trim();
   const hovered = Array.from(document.querySelectorAll?.(':hover') || []).reverse().find((n) => n.closest?.('article,[role="article"],[role="listitem"],figure'));
-  const focus = (window.getSelection?.()?.anchorNode?.nodeType === 1 ? window.getSelection().anchorNode : window.getSelection?.()?.anchorNode?.parentElement)
-    || document.activeElement?.closest?.('article,[role="article"],[role="listitem"],figure')
-    || hovered
-    || document.querySelector('article,[role="article"],main');
+  const focus = (window.getSelection?.()?.anchorNode?.nodeType === 1 ? window.getSelection().anchorNode : window.getSelection?.()?.anchorNode?.parentElement) || document.activeElement?.closest?.('article,[role="article"],[role="listitem"],figure') || hovered || document.querySelector('article,[role="article"],main');
   const item = focus?.closest?.('article,[role="article"],[role="listitem"],figure') || (focus?.matches?.('main') ? focus : null);
   const timeLink = item?.querySelector?.('time')?.closest?.('a[href]')?.href || item?.querySelector?.('a[rel~="bookmark"][href],a[itemprop="url"][href]')?.href;
-  const canonical = document.querySelector('link[rel="canonical"][href]')?.href || meta('meta[property="og:url"]');
-  const url = cleanUrl(linkUrl || timeLink || canonical || location.href);
+  const url = cleanUrl(linkUrl || timeLink || document.querySelector('link[rel="canonical"][href]')?.href || meta('meta[property="og:url"]') || location.href);
   const ldAuthor = ld.find((x) => x?.author)?.author;
   const author = (item?.querySelector?.('a[rel~="author"],[itemprop="author"]')?.textContent || (typeof ldAuthor === 'string' ? ldAuthor : ldAuthor?.name) || meta('meta[name="author"],meta[property="article:author"]') || '').trim();
-  const media = document.querySelector('video,audio');
-  const sec = media && Number.isFinite(media.currentTime) && media.currentTime >= 1 ? Math.floor(media.currentTime) : 0;
+  const media = document.querySelector('video,audio'), sec = media && Number.isFinite(media.currentTime) && media.currentTime >= 1 ? Math.floor(media.currentTime) : 0;
   const media_time = sec ? (sec >= 3600 ? `${Math.floor(sec / 3600)}:${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}` : `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`) : '';
   const itemText = (() => {
     if (!item || sel) return '';
@@ -390,53 +613,40 @@ function clipPage(linkUrl) {
   const lines = [body.slice(0, 800), [author && `— ${author}`, media_time && `@ ${media_time}`].filter(Boolean).join(' '), url].filter(Boolean);
   return { title: (sel || pageTitle || itemText || url).replace(/\s+/g, ' ').slice(0, 120), text: lines.join('\n'), url, author, quote: quote.slice(0, 800), clip_kind, media_time };
 }
-
 async function saveIdeaClip(tabId, linkUrl = '') {
-  const tid = tabId || (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
-  if (!tid) throw new Error('No active tab to save.');
+  const tid = tabId || (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id; if (!tid) throw new Error('No active tab to save.');
   const tab = await chrome.tabs.get(tid);
   const clip = (await inTab(tid, clipPage, [linkUrl]).catch(() => null)) || { title: (tab.title || tab.url || '').slice(0, 120), text: [tab.title, tab.url].filter(Boolean).join('\n'), url: tab.url || '', author: '', quote: '', clip_kind: 'url', media_time: '' };
   if (!clip.url && !clip.text) throw new Error('Nothing saveable on this tab.');
-  const payload = { kind: 'note', status: 'open', title: clip.title, data: { ...clip, saved_at: Date.now() } };
-  const c = await conf();
+  const payload = { kind: 'note', status: 'open', title: clip.title, data: { ...clip, saved_at: Date.now() } }, c = await conf();
   if (c) try { return { ok: true, ...(await api(c, '/api/objects', payload)) }; } catch {}
   const { ideaClipQueue = [] } = await chrome.storage.local.get('ideaClipQueue');
   await chrome.storage.local.set({ ideaClipQueue: [...ideaClipQueue.slice(-49), payload] });
   return { ok: true, queued: true };
 }
-
 async function flushIdeaQueue() {
   const c = await conf(); if (!c) return;
-  const { ideaClipQueue = [] } = await chrome.storage.local.get('ideaClipQueue');
-  if (!ideaClipQueue.length) return;
-  const rest = [];
-  for (const item of ideaClipQueue) try { await api(c, '/api/objects', item); } catch { rest.push(item); }
+  const { ideaClipQueue = [] } = await chrome.storage.local.get('ideaClipQueue'); if (!ideaClipQueue.length) return;
+  const rest = []; for (const item of ideaClipQueue) try { await api(c, '/api/objects', item); } catch { rest.push(item); }
   await chrome.storage.local.set({ ideaClipQueue: rest });
 }
-try { chrome.contextMenus?.removeAll?.(() => chrome.contextMenus.create({ id: 'hive-save-idea', title: 'Save to Hive Ideas', contexts: ['page', 'selection', 'link'] })); } catch {}
+try { chrome.contextMenus?.removeAll?.(() => chrome.contextMenus.create({ id: 'hive-save-idea', title: 'Save Note to Hive', contexts: ['page', 'selection', 'link'] })); } catch {}
 chrome.contextMenus?.onClicked?.addListener((info, tab) => { if (info.menuItemId === 'hive-save-idea' && tab?.id) saveIdeaClip(tab.id, info.linkUrl || '').catch(() => {}); });
 chrome.commands?.onCommand?.addListener((cmd) => { if (cmd === 'save-to-ideas') saveIdeaClip().catch(() => {}); });
-
 let busy = false;
 async function pending() {
-  const { joining } = await chrome.storage.local.get('joining');
-  if (!joining || typeof joining !== 'string' || busy) return;
+  const { joining } = await chrome.storage.local.get('joining'); if (!joining || typeof joining !== 'string' || busy) return;
   busy = true;
-  try {
-    await joinTicket(joining);
-    await chrome.storage.local.remove(['joining', 'pairNote']);
-  } catch (e) {
-    await chrome.storage.local.set({ pairNote: e.message });
-    await chrome.storage.local.remove('joining');
-  } finally { busy = false; }
+  try { await joinTicket(joining); await chrome.storage.local.remove(['joining', 'pairNote']); }
+  catch (e) { await chrome.storage.local.set({ pairNote: e.message }); await chrome.storage.local.remove('joining'); }
+  finally { busy = false; }
 }
 pending();
-
 const cache = new Map();
 async function pageCode(url) {
   let u; try { u = new URL(url); } catch { return []; }
   const c = await conf();
-  if (!c || !/^https?:$/.test(u.protocol) || (!isP2p(c.server) && u.origin === new URL(c.server).origin)) return [];
+  if (!c || !/^https?:$/.test(u.protocol) || u.origin === new URL(c.server).origin) return [];
   const key = `${c.server}/${u.hostname}`, hit = cache.get(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.code;
   const rules = await api(c, `/api/rules?site=${encodeURIComponent(u.hostname)}&node=browser`).catch(() => []);
@@ -454,6 +664,11 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => 
     if (css) chrome.scripting.insertCSS({ target: { tabId }, css }).catch(() => {});
   }
 });
-const pageJs = async ({ tabId, frameId, url }) => { if (frameId) return; for (const { js } of await pageCode(url)) if (js) runJs(tabId, js).catch((e) => console.warn('Hive rule:', e.message)); };
+const pageJs = async ({ tabId, frameId, url }) => {
+  if (frameId) return;
+  await loadAgentTabs();
+  const m = agentTabs.get(tabId); if (m && !m.takenOver) markAgentTab(tabId, m.label).catch(() => {});
+  for (const { js } of await pageCode(url)) if (js) runJs(tabId, js).catch((e) => console.warn('Hive rule:', e.message));
+};
 chrome.webNavigation.onCompleted.addListener(pageJs);
 chrome.webNavigation.onHistoryStateUpdated?.addListener(pageJs);

@@ -8,9 +8,9 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, every integer default 0, depends_on integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', view_rev integer default 0);
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0);
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
-create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
+create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', preview_html text default '', exec_json text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
@@ -23,6 +23,10 @@ create virtual table if not exists memory_fts using fts5(tier unindexed, ref_id 
 create table if not exists objects(id integer primary key, kind text not null, scope text not null default '', status text not null default 'open', title text not null default '', when_json text not null default '', check_cmd text not null default '', data_json text not null default '{}', view_html text not null default '', created integer not null, updated integer not null);
 create virtual table if not exists objects_fts using fts5(kind unindexed, ref_id unindexed, scope, title, body, tokenize='porter unicode61');
 create table if not exists files(id integer primary key, name text, size integer, node text, at integer);
+create table if not exists mdm_devices(udid text primary key, name text default '', platform text default '', os_version text default '', push_magic text default '', topic text default '', token_b64 text default '', enrolled integer default 1, last_seen integer default 0);
+create table if not exists mdm_commands(id integer primary key, uuid text unique, udid text not null, command_type text not null, payload_json text default '{}', status text default 'queued', result text default '', created integer default 0, updated integer default 0);
+create table if not exists santa_rules(id integer primary key, identifier text not null, rule_type text not null, policy text not null, cel_expr text default '', custom_msg text default '', expires_at integer default 0, created integer default 0, unique(identifier, rule_type));
+create table if not exists santa_events(id integer primary key, machine_id text default '', kind text default '', detail text default '', at integer default 0);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
 create index if not exists log_task_who on log(task_id, who, id);
@@ -89,61 +93,51 @@ impl Db {
             std::fs::create_dir_all(p).ok();
         }
         let c = Connection::open(path).expect("open database");
-        c.execute_batch("pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
+        c.execute_batch("pragma auto_vacuum=INCREMENTAL; pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
         for sql in [
-            "alter table approvals add column detail text default ''",
-            "alter table tasks add column external_ref text default ''",
-            "alter table tasks add column progress text default ''",
-            "alter table tasks add column provider text default ''",
-            "alter table tasks add column model text default ''",
-            "alter table tasks add column effort text default ''",
-            "alter table tasks add column mode text default 'worker'",
-            "alter table tasks add column view_html text default ''",
-            "alter table tasks add column view_state text default '{}'",
-            "alter table tasks add column view_rev integer default 0",
-            "alter table apps add column meta text default '{}'",
-            "alter table projects add column path text default ''",
-            "alter table projects add column node text default ''",
-            "alter table nodes add column display_name text",
-            "alter table tokens add column node_id text default ''",
-            "alter table rules add column check_cmd text default ''",
-            "alter table rules add column when_json text default ''",
-            "alter table rules add column hits integer default 0",
-            "alter table rules add column fails integer default 0",
-            "alter table rules add column last_hit integer default 0",
-            "alter table rules add column overrides integer default 0",
-            "alter table rules add column exposures integer default 0",
-            "alter table rules add column acks integer default 0",
-            "alter table rules add column last_ack integer default 0",
-            "alter table rules add column enforcement_mode text default ''",
-            "alter table rules add column archived_at integer default 0",
-            "alter table rules add column superseded_by integer default 0",
-            "alter table memory add column exposures integer default 0",
-            "alter table memory add column acks integer default 0",
-            "alter table memory add column last_exposed integer default 0",
-            "alter table memory add column last_ack integer default 0",
-            "alter table memory add column archived_at integer default 0",
-            "alter table memory add column superseded_by integer default 0",
-            "alter table tasks add column depends_on_json text default ''",
-            "alter table tasks add column needs_is_error integer default 0",
-            "alter table tasks add column resume_at integer default 0",
-            "alter table tasks add column checked_at integer default 0",
-            "alter table tasks add column checked_log_id integer default 0",
+            "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''",
+            "alter table tasks add column external_ref text default ''", "alter table tasks add column progress text default ''", "alter table tasks add column provider text default ''",
+            "alter table tasks add column model text default ''", "alter table tasks add column effort text default ''", "alter table tasks add column mode text default 'worker'",
+            "alter table tasks add column view_html text default ''", "alter table tasks add column view_state text default '{}'", "alter table tasks add column owner_view_state text default '{}'",
+            "alter table tasks add column view_rev integer default 0", "alter table apps add column meta text default '{}'", "alter table projects add column path text default ''",
+            "alter table projects add column node text default ''", "alter table nodes add column display_name text", "alter table tokens add column node_id text default ''",
+            "alter table rules add column check_cmd text default ''", "alter table rules add column when_json text default ''", "alter table rules add column hits integer default 0",
+            "alter table rules add column fails integer default 0", "alter table rules add column last_hit integer default 0", "alter table rules add column overrides integer default 0",
+            "alter table rules add column exposures integer default 0", "alter table rules add column acks integer default 0", "alter table rules add column last_ack integer default 0",
+            "alter table rules add column enforcement_mode text default ''", "alter table rules add column verifier_kind text default ''", "alter table rules add column verifier_config text default ''",
+            "create table if not exists rule_exemptions (id integer primary key, rule_id text not null, scope text default '', reason text not null, approved_by text default 'owner', created_at integer not null, expires_at integer default 0)",
+            "alter table rules add column archived_at integer default 0", "alter table rules add column superseded_by integer default 0", "alter table memory add column exposures integer default 0",
+            "alter table memory add column acks integer default 0", "alter table memory add column last_exposed integer default 0", "alter table memory add column last_ack integer default 0",
+            "alter table memory add column archived_at integer default 0", "alter table memory add column superseded_by integer default 0", "alter table tasks add column depends_on_json text default ''",
+            "alter table tasks add column needs_is_error integer default 0", "alter table tasks add column resume_at integer default 0", "alter table tasks add column reviewed_at integer default 0",
+            "alter table tasks add column checked_at integer default 0", "alter table tasks add column checked_log_id integer default 0", "alter table tasks add column pinned integer default 0",
+            "alter table tasks add column title_refined integer default 0", "alter table tasks add column outcome_html text default ''", "alter table tasks add column outcome_diff text default ''",
+            "alter table tasks add column controls_json text default ''", "alter table tasks add column follows_up_id integer default 0", "alter table tasks add column thread_root_id integer default 0",
             "alter table nodes add column meta text default '{}'",
-        ] {
-            c.execute_batch(sql).ok();
-        }
-        if c.execute_batch("alter table tasks add column reviewed_at integer default 0").is_ok() {
-            let cut = now() - 6 * 3_600_000;
-            c.execute("update tasks set reviewed_at=updated where status='done' and updated<?1", [cut]).ok();
-        }
+        ] { c.execute_batch(sql).ok(); }
         // Migrate legacy passive injection counts from rules.hits into rules.exposures
         // so historical auto-injections never masquerade as active agent acknowledgments.
         c.execute_batch(
             "update rules set exposures=hits where coalesce(exposures,0)=0 and coalesce(hits,0)>0;",
         )
         .ok();
+        // Backfill negative_guardrail enforcement_mode on existing rules with unset mode.
+        if let Ok(mut stmt) = c.prepare("select id, text from rules where active=1 and coalesce(enforcement_mode,'')=''") {
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (id, text) in rows {
+                let mode = hive_protocol::rules::infer_enforcement_mode(&text, "");
+                if mode == "negative_guardrail" {
+                    let _ = c.execute("update rules set enforcement_mode=? where id=?", rusqlite::params![mode, id]);
+                }
+            }
+        }
         // Only planner-dispatched worker messages carried a request ID. Direct owner
         // replies use request_id=0. Repair their historical attribution as well.
         c.execute_batch(
@@ -208,6 +202,26 @@ impl Db {
         Some(json!({ "total": sum("total"), "input": sum("input"), "output": sum("output"), "cached": sum("cached") }))
     }
 
+    fn uncached_entry_tokens(v: &Value) -> i64 {
+        let inp = v["input"].as_i64().unwrap_or(0);
+        let out = v["output"].as_i64().unwrap_or(0);
+        let cached = v["cached"].as_i64().unwrap_or(0);
+        let total = v["total"].as_i64().unwrap_or(0);
+        if cached > 0 && inp >= cached { (inp - cached) + out } else { total }
+    }
+
+    /// Uncached tokens spent in the agent's current active thread (never sums dead/prior threads or cached prompt tokens).
+    pub fn active_thread_tokens(&self, agent: i64) -> i64 {
+        let Some(row) = self.get("select thread, usage from agents where id=?", args!(agent)) else { return 0 };
+        let Ok(map) = serde_json::from_str::<Map<String, Value>>(row["usage"].as_str().unwrap_or("")) else { return 0 };
+        if map.is_empty() { return 0; }
+        let thread = row["thread"].as_str().unwrap_or("");
+        if !thread.is_empty() {
+            return map.get(thread).map(Self::uncached_entry_tokens).unwrap_or(0);
+        }
+        if map.len() == 1 { map.values().next().map(Self::uncached_entry_tokens).unwrap_or(0) } else { 0 }
+    }
+
     pub fn tokens_rev(&self) -> u64 {
         self.tokens_rev.load(Ordering::Acquire)
     }
@@ -260,11 +274,17 @@ impl Db {
     }
 
     pub fn vacuum_into(&self, path: &std::path::Path) -> Result<(), String> {
-        self.write
-            .lock()
-            .unwrap()
-            .execute_batch(&format!("VACUUM INTO '{}'", path.to_string_lossy().replace('\'', "''")))
-            .map_err(|e| e.to_string())
+        self.write.lock().unwrap().execute_batch(&format!("VACUUM INTO '{}'", path.to_string_lossy().replace('\'', "''"))).map_err(|e| e.to_string())
+    }
+
+    pub fn prune_ephemeral(&self) -> (usize, usize) {
+        let c = self.write.lock().unwrap();
+        let ts = now();
+        let calls_del = c.execute("delete from calls where status not in ('queued','running') and at<?", rusqlite::params![ts - 86_400_000]).unwrap_or(0);
+        let _ = c.execute("update calls set result=substr(result,1,1024)||'...[pruned]' where status not in ('queued','sent','running') and at<? and length(coalesce(result,''))>65536", rusqlite::params![ts - 3_600_000]);
+        let logs_del = c.execute("delete from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input') and at<?", rusqlite::params![ts - 14 * 86_400_000]).unwrap_or(0);
+        let _ = c.execute_batch("pragma wal_checkpoint(TRUNCATE); pragma incremental_vacuum(2000);");
+        (calls_del, logs_del)
     }
 }
 
@@ -360,16 +380,46 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
             kept.push(r);
         }
     }
-    if rescoped + deduped + projects_cleaned > 0 { hive.bump(); }
+    if rescoped + deduped + projects_cleaned > 0 { if deduped > 0 { manager::prune_stale_decisions(hive); } hive.bump(); }
     json!({"ok": true, "rescoped": rescoped, "deduped": deduped, "projects_cleaned": projects_cleaned})
 }
 
+pub mod approvals;
 pub mod brief;
+pub mod builtin_apps;
 pub mod catchup_view;
 pub mod kb_view;
+pub mod life_coach_ext;
 pub mod life_os;
 pub mod manager;
 pub mod memory;
 pub mod ops;
 pub mod planner_view;
+pub mod rules_ops;
+pub mod settings_catalog;
+pub mod setup;
 pub mod view_guard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prune_ephemeral_drops_old_calls_and_raw_dumps_while_preserving_active_and_semantic_history() {
+        let (db, ts, big) = (Db::open(":memory:"), now(), "x".repeat(80_000));
+        let (h25, h2, m10, d15, d2, d30) = (ts - 25 * 3_600_000, ts - 2 * 3_600_000, ts - 600_000, ts - 15 * 86_400_000, ts - 2 * 86_400_000, ts - 30 * 86_400_000);
+        let c_done = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(h25));
+        let c_err = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','error','e',1,?)", args!(h25));
+        let c_q = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','queued','',1,?)", args!(d2));
+        let c_big = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done',?,1,?)", args!(big.clone(), h2));
+        let c_fresh = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done',?,1,?)", args!(big, m10));
+        for (who, at) in [("tool-item", d15), ("orchestrator input", d15), ("tool-item", d2), ("owner", d30), ("done", d30)] {
+            db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,?,'msg')", args!(at, who));
+        }
+        assert_eq!(db.prune_ephemeral(), (2, 2));
+        assert!(db.get("select 1 from calls where id in (?,?)", args!(c_done, c_err)).is_none() && db.get("select 1 from calls where id=?", args!(c_q)).is_some());
+        assert!(db.get("select length(result) as n from calls where id=?", args!(c_big)).unwrap()["n"].as_i64().unwrap() < 2048);
+        assert_eq!(db.get("select length(result) as n from calls where id=?", args!(c_fresh)).unwrap()["n"].as_i64(), Some(80_000));
+        let kept: Vec<String> = db.all("select who from log order by id", &[]).into_iter().map(|r| r["who"].as_str().unwrap().into()).collect();
+        assert_eq!(kept, vec!["tool-item", "owner", "done"]);
+    }
+}

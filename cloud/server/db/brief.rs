@@ -6,8 +6,8 @@ use crate::{db::now, hive::Hive, memory, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 
-const DEFAULT_PERSONAL_TOKENS: usize = 3500;
-const DEFAULT_WORKSPACE_TOKENS: usize = 900;
+const DEFAULT_PERSONAL_TOKENS: usize = 1500;
+const DEFAULT_WORKSPACE_TOKENS: usize = 600;
 const CPT: usize = 4;
 const BRIEF_KINDS: &str = "'action_default','life_goal','life_signal','knowledge_node','opportunity','person_profile','behavioral_model','relationships','life_timeline'";
 
@@ -83,7 +83,11 @@ fn visible(m: &Value, ts: i64) -> bool {
 
 fn ws_clean(t: &str) -> String { t.split_whitespace().collect::<Vec<_>>().join(" ") }
 fn pretty(k: &str) -> String { if k.contains('_') && !k.contains(' ') { k.replace('_', " ") } else { k.into() } }
-fn hit_terms(blob: &str, terms: &[String]) -> bool { !terms.is_empty() && { let l = blob.to_ascii_lowercase(); terms.iter().any(|t| l.contains(t.as_str())) } }
+fn hit_terms(blob: &str, terms: &[String]) -> bool {
+    if terms.is_empty() { return false; }
+    let words = toks(blob);
+    terms.iter().any(|t| words.iter().any(|w| w == t))
+}
 
 fn score(blob: &str, acks: i64, exps: i64, pin: bool, gterms: &[String], ws_hit: bool) -> i64 {
     let low = blob.to_ascii_lowercase();
@@ -128,15 +132,17 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
         let (id, acks, exps, upd, pin) = (r["id"].as_i64().unwrap_or(0), r["acks"].as_i64().unwrap_or(0), r["exposures"].as_i64().unwrap_or(0), r["updated"].as_i64().unwrap_or(0), meta["pinned"] == true);
         let (key, title, val) = (s(&r["key"]), s(&r["title"]), ws_clean(&s(&r["value"])));
         let org = s(&meta["org"]);
-        let blob = format!("{key} {title} {} {org} {val}", s(&meta["category"]));
-        let ws_hit = in_ws && hit_terms(&blob, &wterms);
+        // Match workspace terms against title/key/org/category (not buried substrings inside 500-word biographical notes).
+        let ws_head = format!("{key} {title} {} {org}", s(&meta["category"]));
+        let blob = format!("{ws_head} {val}");
+        let ws_hit = in_ws && (hit_terms(&ws_head, &wterms) || (pin && hit_terms(&blob, &wterms)));
         let sc = score(&blob, acks, exps, pin, &gterms, ws_hit);
         if tier == "contact" {
             let meta_s = [title.trim(), org.trim()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
             let chan = [s(&meta["email"]), s(&meta["phone"]), short(&val, 100)].into_iter().filter(|x| !x.trim().is_empty()).take(2).collect::<Vec<_>>().join(" · ");
             let line = format!("- [M{id}] {key}{}{}", if meta_s.is_empty() { String::new() } else { format!(" ({meta_s})") }, if chan.is_empty() { String::new() } else { format!(" — {chan}") });
             if !in_ws || ws_hit { contacts.push((id, sc, upd, line)); }
-        } else if !in_ws || ws_hit || pin || acks > 0 {
+        } else if !in_ws || ws_hit {
             profiles.push((id, sc, upd, format!("- [M{id}] {}: {}", pretty(&key), short(&val, if in_ws { 200 } else { 240 }))));
         }
     }
@@ -148,11 +154,12 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
         let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
         if !visible(&d, ts) { continue; }
         let (title, scope, upd) = (s(&r["title"]), s(&r["scope"]), r["updated"].as_i64().unwrap_or(0));
-        let ws_hit = in_ws && hit_terms(&format!("{title} {scope} {}", s(&r["data_json"])), &wterms);
+        let sum = short(&ws_clean(&memory::action_default_summary(&d)), 160);
+        // Never match workspace terms against raw data_json (_origin paths/debug metadata leak unrelated life goals into coding sessions).
+        let ws_hit = in_ws && hit_terms(&format!("{title} {scope}"), &wterms);
         if in_ws && !ws_hit { continue; }
         let h = s(&d["horizon"]);
         let tag = [h.as_str(), scope.as_str()].into_iter().filter(|x| !x.trim().is_empty()).collect::<Vec<_>>().join(" · ");
-        let sum = short(&ws_clean(&memory::action_default_summary(&d)), 160);
         goals.push((0, score(&format!("{title} {scope}"), 1, 0, d["_pinned"] == true, &gterms, ws_hit), upd, format!("- {}{}{}", if tag.is_empty() { String::new() } else { format!("[{tag}] ") }, title, if sum.is_empty() { String::new() } else { format!(": {sum}") })));
     }
     let opp_rows = hive.db.all("select id, scope, title, data_json, updated from objects where kind='opportunity' and status not in ('deleted','archived','done','dismissed') order by updated desc, id desc limit 40", &[]);
@@ -175,7 +182,7 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
         if !scope.trim().is_empty() && !domains.contains(&scope) { domains.push(scope.clone()); }
         let sum = short(&ws_clean(&memory::action_default_summary(&d)), 170);
         let ws_hit = in_ws && hit_terms(&format!("{title} {scope} {sum}"), &wterms);
-        if in_ws && !ws_hit && d["_pinned"] != true { continue; }
+        if in_ws && !ws_hit { continue; }
         defaults.push((0, score(&format!("{title} {scope} {sum}"), d["evidence_count"].as_i64().unwrap_or(0).min(8), 0, d["_pinned"] == true, &gterms, ws_hit), upd, format!("- [{}] {title}: {sum}", if scope.is_empty() { "general" } else { scope.as_str() })));
     }
     domains.sort();
@@ -256,6 +263,10 @@ mod tests {
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"home_city","value":"Lives in Madison, Wisconsin","category":"biography"})).unwrap();
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"hive_deploy_vm","value":"Deploys hive-server on Oracle ARM VM","category":"environment"})).unwrap();
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"space_camp_essay","value":"2022 high school essay about space camp","category":"biography"})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_profile","key":"podcast_login_note","value":"Unrelated podcast show note","category":"media"})).unwrap();
+        hive.db.run("update memory set acks=5 where key='podcast_login_note'", &[]);
+        memory::exec(&hive.db, &json!({"action":"save_profile","key":"pinned_personal_note","value":"Personal pinned morning routine","category":"health","meta":{"pinned":true}})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_contact","name":"Aryan Peer","relation":"Friend","notes":"Shared iCloud Photos archive last November"})).unwrap();
         memory::exec(&hive.db, &json!({"action":"save_contact","name":"Sarah Chen","relation":"Grant Lead","email":"sarah@grants.org","org":"Campus Grants"})).unwrap();
         ops::put_object(&hive, &json!({"kind":"action_default","scope":"dining","title":"Chipotle Usual","data":{"entity":"Chipotle","items_or_params":"Chicken bowl, guac","evidence_count":8}})).unwrap();
         ops::put_object(&hive, &json!({"kind":"action_default","scope":"commerce","title":"Amazon Prime","data":{"entity":"Amazon","items_or_params":{"snow_pants":"Small","pad":"x".repeat(4000)}}})).unwrap();
@@ -267,7 +278,7 @@ mod tests {
         let w = compile_context_brief(&hive, "/Users/you/hive", "hive", None);
         let wt = s(&w["brief_text"]);
         assert_eq!(w["mode"], "workspace");
-        assert!((wt.contains("hive deploy vm") || wt.contains("hive_deploy_vm")) && wt.contains("Ship Memory Compiler") && !wt.contains("space camp") && !wt.contains("Chipotle Usual"));
+        assert!((wt.contains("hive deploy vm") || wt.contains("hive_deploy_vm")) && wt.contains("Ship Memory Compiler") && !wt.contains("space camp") && !wt.contains("Chipotle Usual") && !wt.contains("Unrelated podcast show note") && !wt.contains("Aryan Peer") && !wt.contains("morning routine"));
         save_compiled_brief(&hive, "personal", "Synthesized crisp brief.", &s(&p1["rev"]), &[1], false).unwrap();
         assert_eq!(compile_context_brief(&hive, "", "", None)["source"], "synthesized");
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"new_fact","value":"Fresh fact"})).unwrap();

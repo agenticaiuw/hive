@@ -62,11 +62,39 @@ pub fn analyze_html(html: &str) -> ViewMetrics {
     m
 }
 
+pub fn is_clarify_only_view(html: &str) -> bool {
+    let trimmed = html.trim();
+    if trimmed.is_empty() { return false; }
+    let low = trimmed.to_ascii_lowercase();
+    let has_clarify = low.contains("hive.action")
+        && (low.contains("kind:'clarify'") || low.contains("kind:\"clarify\"") || low.contains("kind: 'clarify'") || low.contains("kind: \"clarify\""));
+    if !has_clarify { return false; }
+    let m = analyze_html(trimmed);
+    !(m.editable_textareas > 0 || low.contains("<iframe") || low.contains("<audio") || low.contains("<video") || low.contains("<canvas"))
+}
+
+pub fn validate_outcome_html(html: &str) -> Result<(), String> {
+    if html.trim().is_empty() { return Ok(()); }
+    let low = html.to_ascii_lowercase();
+    if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
+        return Err("Outcome HTML rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS.".into());
+    }
+    let errs = hive_protocol::rules::verifiers::check_html_surface(html);
+    if !errs.is_empty() {
+        return Err(format!("Outcome HTML rejected: {}", errs.join(" ")));
+    }
+    Ok(())
+}
+
 pub fn validate_task_view(html: &str) -> Result<(), String> {
     if html.trim().is_empty() { return Ok(()); }
     let low = html.to_ascii_lowercase();
     if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
         return Err("Workspace rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS, inline <svg>/<canvas>, or `hive.viz.{graph,timeline,chart}`.".into());
+    }
+    let errs = hive_protocol::rules::verifiers::check_html_surface(html);
+    if !errs.is_empty() {
+        return Err(format!("Workspace rejected: {}", errs.join(" ")));
     }
     for tag in ["script", "style", "svg"] {
         let (o, c) = (low.matches(&format!("<{tag}")).count(), low.matches(&format!("</{tag}>")).count());
@@ -74,7 +102,7 @@ pub fn validate_task_view(html: &str) -> Result<(), String> {
     }
     let m = analyze_html(html);
     if m.primitives == 0 {
-        return Err("Workspace rejected: 0 visual, media, or direct-manipulation primitives (looks like a static text report). Workspaces are for visual artifacts (images/audio/video, interactive SVG/Canvas/hive.viz diagrams, manipulation controls, or a localhost embed) — put task status in `end_task`, or omit `task_view` when this task has no visual artifact.".into());
+        return Err("Workspace rejected: 0 visual, media, or direct-manipulation primitives (looks like a static text report). Workspaces are for visual artifacts (images/audio/video, interactive SVG/Canvas/hive.viz diagrams, manipulation controls, or a localhost embed) — put task status in `end_tasks`, or omit `task_view` when this task has no visual artifact.".into());
     }
     if m.prose_words > MAX_WORDS {
         return Err(format!("Workspace rejected: too text-heavy ({} uncollapsed words, limit {MAX_WORDS}). Keep the canvas visual and move explanations/specs into `<details>` or Tasks `outcome`.", m.prose_words));
@@ -107,5 +135,8 @@ mod tests {
         assert!(validate_task_view(&wall).unwrap_err().contains("too text-heavy"));
         assert!(validate_task_view(r#"<img src="/api/files/1"><textarea>Draft text</textarea>"#).unwrap_err().contains("hive.setState"));
         assert!(validate_task_view(r#"<img src="/api/files/1"><textarea id="d">Draft text</textarea><script>d.oninput=()=>hive.setState({desc:d.value});</script>"#).is_ok());
+        assert!(is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><button onclick="hive.action({ kind: 'clarify', choice: 'A' })">Choose A</button>"#));
+        assert!(!is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><textarea id="d"></textarea><button onclick="hive.action({ kind: 'clarify', choice: 'A' })">Choose A</button>"#));
+        assert!(!is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><button onclick="hive.action({ kind: 'save' })">Save</button>"#));
     }
 }
