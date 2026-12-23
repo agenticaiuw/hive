@@ -188,12 +188,16 @@ pub fn git_commit_target(cmd: &str, default_folder: &str) -> Option<(String, boo
     }
     found
 }
+pub fn git_merge_in_progress(folder: &str) -> bool {
+    let f = folder.trim();
+    !f.is_empty() && Command::new("git").args(["-C", f, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).output().is_ok_and(|o| o.status.success())
+}
 pub fn bloat_report_staged(folder: &str) -> Option<String> {
     if folder.trim().is_empty() { return None; }
     if let Some((file, kind)) = diff_suppression_file(folder, &["--cached"], None) { return Some(format!("Anti-bloat guard: staged diff in `{file}` introduces a {kind}. Fix or delete unused items instead of suppressing warnings.")); }
     if let Some((file, loc)) = oversized_growing_file(folder, &["diff", "--cached", "--numstat"], None) { return Some(format!("Anti-bloat guard: `{file}` grew to {loc} lines (limit 1,500). Split along a natural module seam or delete dead code before committing.")); }
     let Some((added, deleted)) = git_numstat_source(folder, &["diff", "--cached", "--numstat"], None) else { return Some("Anti-bloat guard: cannot read the Git index. Check git status before committing.".into()); };
-    if is_over_budget(added, deleted, is_established_repo(folder)) { return Some(format!("Anti-bloat guard: +{added} / -{deleted} staged source lines. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests before committing.")); }
+    if !git_merge_in_progress(folder) && is_over_budget(added, deleted, is_established_repo(folder)) { return Some(format!("Anti-bloat guard: +{added} / -{deleted} staged source lines. Consolidate repeated logic, reuse existing helpers, delete dead/legacy code, and re-verify tests before committing.")); }
     None
 }
 pub fn bloat_report_scoped(folder: &str, base_ref: &str, edits: &[(String, isize)], scoped: &[String]) -> Option<String> {
@@ -230,6 +234,7 @@ pub fn bloat_report_scoped(folder: &str, base_ref: &str, edits: &[(String, isize
     let diff_args: &[&str] = if has_head.is_some() { &["diff", "HEAD", "--numstat"] } else { &["diff", "--cached", "--numstat"] };
     if let Some((file, loc)) = oversized_growing_file(folder, diff_args, sc) { return Some(format!("Anti-bloat guard: `{file}` grew to {loc} lines (limit 1,500). Split along a natural module seam or delete dead code first.")); }
     if let Some((ref f, n)) = biggest { if n > 1500 { return Some(format!("Anti-bloat guard: new file `{f}` is {n} lines (limit 1,500). Split along a natural module seam.")); } }
+    if git_merge_in_progress(folder) { return None; }
     let established = is_established_repo(folder);
     let mut whole_untracked_cache: Option<usize> = None;
     let mut whole_over = |args: &[&str]| -> bool {
@@ -318,6 +323,49 @@ mod scoped_tests {
         }
         assert_eq!((git_commit_target("git commit -m \"feat: -a\"", "/r"), git_commit_target("git commit -ma", "/r"), git_commit_target("git commit -m ok -- -a", "/r")), (Some(("/r".into(), false)), Some(("/r".into(), false)), Some(("/r".into(), false))));
         assert_eq!((git_commit_target("git commit -a -m x", "/r"), git_commit_target("git commit -am x", "/r"), git_commit_target("git -C /o commit --all", "/r"), git_commit_target("echo 'git commit -a'", "/r")), (Some(("/r".into(), true)), Some(("/r".into(), true)), Some(("/o".into(), true)), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn merge_in_progress_exempts_line_budget_but_enforces_size_and_suppressions() {
+        let (dir, ds) = mk_repo("merge-bloat", &[("src/base.rs", "pub fn a() {}\n")]);
+        let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success());
+        let commit = |msg: &str| git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg]);
+        assert!(!git_merge_in_progress("") && !git_merge_in_progress(&ds));
+        for i in 1..=2 {
+            std::fs::write(dir.join(format!("src/c{i}.rs")), format!("pub fn c{i}() {{}}\n")).unwrap();
+            git(&["add", "."]); commit(&format!("c{i}"));
+        }
+        let main_branch = String::from_utf8_lossy(&Command::new("git").args(["-C", &ds, "rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout).trim().to_string();
+        let base_sha = String::from_utf8_lossy(&Command::new("git").args(["-C", &ds, "rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
+        // Normal (non-merge) commits in an established repo still block > 250 net staged lines.
+        std::fs::write(dir.join("src/normal.rs"), "pub fn n() {}\n".repeat(260)).unwrap();
+        git(&["add", "src/normal.rs"]);
+        assert!(bloat_report_staged(&ds).unwrap().contains("staged source lines"));
+        git(&["reset", "-q", "HEAD", "src/normal.rs"]); std::fs::remove_file(dir.join("src/normal.rs")).unwrap();
+        // Create an upstream branch with > 300 lines and diverge main so merging creates an active MERGE_HEAD.
+        git(&["checkout", "-qb", "upstream-pr"]);
+        std::fs::write(dir.join("src/upstream.rs"), "pub fn up() {}\n".repeat(380)).unwrap();
+        git(&["add", "src/upstream.rs"]); commit("upstream pr");
+        git(&["checkout", "-q", &main_branch]);
+        std::fs::write(dir.join("src/local.rs"), "pub fn loc() {}\n").unwrap();
+        git(&["add", "src/local.rs"]); commit("local commit");
+        git(&["merge", "--no-commit", "--no-ff", "upstream-pr"]);
+        assert!(git_merge_in_progress(&ds));
+        // Active merge with > 300 staged lines passes both bloat_report_staged and bloat_report_scoped.
+        assert!(bloat_report_staged(&ds).is_none());
+        assert!(bloat_report_scoped(&ds, &base_sha, &[], &[]).is_none());
+        assert!(bloat_report_scoped(&ds, &base_sha, &[("src/local.rs".into(), 10)], &["src/local.rs".into()]).is_none());
+        assert!(bloat_report_scoped(&ds, &base_sha, &[("src/local.rs".into(), 260)], &[]).unwrap().contains("250"));
+        // Active merge still blocks dead-code suppressions.
+        std::fs::write(dir.join("src/local.rs"), format!("{}\npub fn loc() {{}}\n", concat!("#[allow(", "dead_", "code)]"))).unwrap();
+        git(&["add", "src/local.rs"]);
+        assert!(bloat_report_staged(&ds).unwrap().contains("dead-code suppression"));
+        assert!(bloat_report_scoped(&ds, &base_sha, &[], &[]).unwrap().contains("dead-code suppression"));
+        git(&["checkout", "HEAD", "--", "src/local.rs"]);
+        // Active merge still blocks files growing over 1,500 LOC.
+        std::fs::write(dir.join("src/local.rs"), "pub fn loc() {}\n".repeat(1510)).unwrap();
+        git(&["add", "src/local.rs"]);
+        assert!(bloat_report_staged(&ds).unwrap().contains("1,500"));
+        assert!(bloat_report_scoped(&ds, &base_sha, &[], &[]).unwrap().contains("1,500"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
