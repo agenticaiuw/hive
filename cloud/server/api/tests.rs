@@ -1129,3 +1129,126 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     assert!(st_slim["life_planner"].get("prefs").is_none() && st_slim["life_planner"]["plan"].get("existing_events").is_none() && call_j("GET", "/api/life/view", &[("tab", "plan"), ("raw", "1")], b"")["lp"]["plan"]["existing_events"].as_array().unwrap().len() == 1);
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn state_marks_incremental_index_checklist_subtasks_as_system_service() {
+    let (hive, state) = test_hive("sys-service-checklist", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get_j = |q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", "/api/state", q, &[("authorization", &auth)], b"", "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let ts = crate::db::now();
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'continuous','','sync','{}','direct','')", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Index My Life (Incremental Sync)','done',?,?)", args!(ts, ts));
+    let root_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'','Index My Life (Incremental Sync)','sync','[\"vm\"]','normal','done',?,'[done] synced',?,?,'direct')", args!(rid, aid, ts - 2000, ts - 1000));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_tid, aid));
+    let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'','Render and verify updated Life Index Workspace','sync','[\"vm\"]','normal','done',?,'[done] verified',?,?,'checklist')", args!(rid, aid, ts - 500, ts));
+    // Active incremental sync session also propagates agent_name + is_system_service in popup view.
+    let active_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Index My Life (Incremental Sync)','working',?,?)", args!(ts, ts));
+    let active_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'','Refresh workspace index','sync','[\"vm\"]','normal','working',?,'Running',?,?,'direct')", args!(rid, active_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(active_tid, active_aid));
+    let normal_tid = hive.add_task(0, &json!({"title":"Audit demo workspace","status":"working"}));
+    hive.db.run("update tasks set status='working', updated=? where id=?", args!(ts, normal_tid));
+
+    let st = get_j(&[]);
+    let tasks = st["tasks"].as_array().unwrap();
+    let ck_row = tasks.iter().find(|t| t["id"] == ck_tid).unwrap();
+    let root_row = tasks.iter().find(|t| t["id"] == root_tid).unwrap();
+    let norm_row = tasks.iter().find(|t| t["id"] == normal_tid).unwrap();
+    assert_eq!(root_row["is_system_service"], json!(true));
+    assert_eq!(ck_row["is_system_service"], json!(true), "checklist subtask under incremental index must inherit is_system_service: {ck_row}");
+    assert_eq!(norm_row["is_system_service"], json!(false));
+
+    let pop = get_j(&[("view", "popup")]);
+    let pop_row = pop["tasks"].as_array().unwrap().iter().find(|t| t["id"] == active_tid).unwrap();
+    assert_eq!(pop_row["agent_name"], json!("Index My Life (Incremental Sync)"));
+    assert_eq!(pop_row["is_system_service"], json!(true), "popup must mark incremental index tasks as system service: {pop_row}");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn state_nests_monitor_tasks_under_parent_via_monitor_task_context() {
+    let (hive, state) = test_hive("monitor-nesting", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get_j = |path: &str, q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], b"", "127.0.0.1"));
+        assert_eq!(r.status, 200);
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let ts = crate::db::now();
+    let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Build demo app','{}','direct','')", args!(ts));
+    let parent_tid = hive.add_task(p_req, &json!({"title":"Demo worker session","project":"demo-app","status":"needs"}));
+    hive.db.run("update tasks set status='needs', why='Paused', need='Confirm next step', updated=? where id=?", args!(ts, parent_tid));
+    let mon_req = hive.db.run(
+        "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'','Watchdog check-in',?,'planned','')",
+        args!(ts, format!("monitor:#{parent_tid}"), json!({"monitor_task": parent_tid, "reason": "needs"}).to_string()),
+    );
+    let mon_tid = hive.add_task(mon_req, &json!({"title":"Demo worker session","project":"demo-app","status":"working"}));
+    hive.db.run("update tasks set status='working', updated=? where id=?", args!(ts, mon_tid));
+
+    let st = get_j("/api/state", &[]);
+    let tasks = st["tasks"].as_array().unwrap();
+    assert_eq!(tasks.iter().find(|t| t["id"] == parent_tid).unwrap()["parent_task_id"], json!(0));
+    assert_eq!(tasks.iter().find(|t| t["id"] == mon_tid).unwrap()["parent_task_id"], json!(parent_tid));
+
+    let pop = get_j("/api/state", &[("view", "popup")]);
+    let pop_tasks = pop["tasks"].as_array().unwrap();
+    assert!(pop_tasks.iter().any(|t| t["id"] == parent_tid), "parent should appear in popup");
+    assert!(!pop_tasks.iter().any(|t| t["id"] == mon_tid), "monitor helper must not duplicate as top-level popup session: {pop_tasks:?}");
+
+    let detail = get_j(&format!("/api/tasks/{parent_tid}"), &[]);
+    assert!(detail["subagents"].as_array().unwrap().iter().any(|x| x["kind"] == "child_task" && x["task_id"] == mon_tid));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn orphaned_working_worker_and_null_thread_resume_reconcile_cleanly() {
+    let state = std::env::temp_dir().join(format!("hive-orphan-worker-recovery-{}", std::process::id()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), state.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new());
+    let stale = crate::db::now() - 180_000;
+    let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Run demo job','{}','direct','')", args!(stale));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(0,'antigravity','worker','Demo worker','working',NULL,?,?)", args!(stale, stale));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Demo worker','Run demo job','[\"vm\"]','normal','working',?,'Running',?,?,'direct')", args!(req_id, aid, stale, stale));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Verify demo step','step','[\"vm\"]','normal','working',?,'Running',?,?,'checklist')", args!(req_id, aid, stale, crate::db::now()));
+    // External session with NULL thread must not be spawned by resume_working or paused as an orphaned managed worker.
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(0,'claude','external','claude:ext-1','working',NULL,?,?)", args!(stale, stale));
+    let ext_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(0,'demo-app','External CLI','cli','[\"mac\"]','normal','working',?,'Active',?,?,'external')", args!(ext_aid, stale, stale));
+    hive.db.run("update agents set task_id=? where id=?", args!(ext_tid, ext_aid));
+
+    // 1. Startup resume_working recovers working managed workers even when thread IS NULL.
+    hive.resume_working();
+    let resumed_logs = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid));
+    assert!(resumed_logs.iter().any(|r| s(&r["text"]).contains("Hive restarted while you were working")), "thread=NULL worker must be resumed on startup: {resumed_logs:?}");
+    assert!(hive.db.all("select text from log where agent_id=? and who='model input'", args!(ext_aid)).is_empty(), "external session must not be resumed by resume_working");
+
+    // 2. First orphan tick auto-resumes once via spawn_turn when worker is stale (>2m) and absent from hive.running.
+    hive.db.run("update tasks set updated=? where id=?", args!(stale, tid));
+    hive.tick();
+    let rec_logs = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid));
+    assert!(rec_logs.iter().any(|r| s(&r["text"]).contains("Hive recovered this session after an unexpected worker interruption")), "first orphan tick must auto-resume once: {rec_logs:?}");
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"], "working");
+
+    // 3. Second orphan tick pauses cleanly (needs + agent idle + checklist subtasks idle) instead of looping forever.
+    hive.db.run("update tasks set updated=? where id=?", args!(stale, tid));
+    hive.tick();
+    let t_after = hive.db.get("select status, needs_is_error, why, need from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!(t_after["status"], "needs");
+    assert_eq!(t_after["needs_is_error"], 1);
+    assert_eq!(t_after["why"], "Worker stopped unexpectedly and is no longer running.");
+    assert_eq!(t_after["need"], "Reply to resume or drop this session.");
+    assert_eq!(hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"], "idle");
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(ck_tid)).unwrap()["status"], "idle", "working checklist subtasks must be idled when orphaned worker pauses");
+
+    // 4. Orphaned checklist subtasks whose agent's primary task is already terminal/paused reconcile to idle.
+    let done_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Finished worker','done',?,?)", args!(stale, stale));
+    let done_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Finished root','done','[\"vm\"]','normal','done',?,?,?,'direct')", args!(done_aid, stale, stale));
+    hive.db.run("update agents set task_id=? where id=?", args!(done_tid, done_aid));
+    let orphan_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Stray checklist','step','[\"vm\"]','normal','working',?,?,?,'checklist')", args!(done_aid, stale, crate::db::now()));
+    hive.reconcile_statuses();
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(orphan_ck)).unwrap()["status"], "idle");
+    std::fs::remove_dir_all(state).ok();
+}

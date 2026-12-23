@@ -135,6 +135,10 @@ impl Hive {
             "update agents set status=case when (select status from tasks where id=agents.task_id)='done' then 'done' else 'idle' end where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs','waiting_on'))",
             &[],
         );
+        self.db.run(
+            "update tasks set status='idle' where status='working' and coalesce(mode,'worker')='checklist' and agent_id in (select a.id from agents a left join tasks pt on pt.id=a.task_id where a.status='done' or pt.status in ('done','needs','dropped','idle'))",
+            &[],
+        );
         self.db.run("update tasks set status='done' where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]);
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
         for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.task_id=t.id and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
@@ -211,7 +215,23 @@ impl Hive {
         false
     }
 
-    pub(super) fn tick(self: &Arc<Self>) {
+    fn pause_orphaned_worker(&self, agent: i64, task: i64, why: &str, need: &str) {
+        let ts = now();
+        self.db.run(
+            "update tasks set status='needs', needs_is_error=1, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            args!(why, need, format!("[needs] {}", short(why, 220)), ts, task),
+        );
+        self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
+        self.db.run(
+            "update tasks set status='idle' where agent_id=? and coalesce(mode,'worker')='checklist' and status='working'",
+            args!(agent),
+        );
+        self.nudges.lock().unwrap().remove(&agent);
+        self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+        self.bump();
+    }
+
+    pub(crate) fn tick(self: &Arc<Self>) {
         self.reconcile_statuses();
         self.db.run("update tasks set status='idle', updated=? where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where kind='claude')", args!(now(), now() - 300_000));
         self.db.run(
@@ -280,13 +300,38 @@ impl Hive {
                 self.db.run("update tasks set updated=? where id=?", args!(now(), id));
             }
         }
-        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.task_id=t.id and a.kind!='claude' and coalesce(t.updated,t.at,0)<=?", args!(now() - STALL_MS)) {
-            let aid = t["agent_id"].as_i64().unwrap_or(0);
-            if !self.running.lock().unwrap().contains_key(&aid) {
+        const ORPHAN_MS: i64 = 120_000;
+        let t_now = now();
+        for t in self.db.all(
+            "select t.id, t.agent_id, t.title, coalesce(t.updated,t.at,0) as last_act from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker') not in ('checklist','external') and a.task_id=t.id and a.kind!='claude' and coalesce(a.role,'')!='external' and coalesce(t.updated,t.at,0)<=?",
+            args!(t_now - ORPHAN_MS),
+        ) {
+            let (id, aid, last_act) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), t["last_act"].as_i64().unwrap_or(0));
+            if self.running.lock().unwrap().contains_key(&aid) {
+                if t_now - last_act >= STALL_MS {
+                    let (title, mins) = (s(&t["title"]), ((t_now - last_act).max(0) / 60_000).max(1));
+                    self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+                }
                 continue;
             }
-            let (id, title, mins) = (t["id"].as_i64().unwrap_or(0), s(&t["title"]), ((now() - t["last_act"].as_i64().unwrap_or(0)).max(0) / 60_000).max(1));
-            self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+            let attempts = {
+                let mut m = self.nudges.lock().unwrap();
+                let c = m.entry(aid).or_insert(0);
+                *c += 1;
+                *c
+            };
+            if attempts == 1 {
+                self.db.run("update tasks set updated=? where id=?", args!(t_now, id));
+                self.log(aid, id, 0, "hive", "Recovered orphaned worker after unexpected interruption.");
+                self.spawn_turn(aid, "Hive recovered this session after an unexpected worker interruption. Check saved state and continue.".into());
+            } else {
+                self.pause_orphaned_worker(
+                    aid,
+                    id,
+                    "Worker stopped unexpectedly and is no longer running.",
+                    "Reply to resume or drop this session.",
+                );
+            }
         }
         self.tick_object_triggers();
     }
@@ -323,12 +368,20 @@ impl Hive {
         }
     }
 
-    fn resume_working(self: &Arc<Self>) {
-        for a in
-            self.db.all("select id from agents where kind!='claude' and status='working' and thread is not null", &[])
-        {
+    pub(crate) fn resume_working(self: &Arc<Self>) {
+        for a in self.db.all(
+            "select id, task_id from agents where kind!='claude' and coalesce(role,'')!='external' and status='working' and exists (select 1 from tasks t where t.id=agents.task_id and t.status='working' and coalesce(t.mode,'worker')!='external')",
+            &[],
+        ) {
+            let (aid, tid) = (a["id"].as_i64().unwrap_or(0), a["task_id"].as_i64().unwrap_or(0));
+            if aid <= 0 || self.running.lock().unwrap().contains_key(&aid) {
+                continue;
+            }
+            if tid > 0 {
+                self.db.run("update tasks set updated=? where id=?", args!(now(), tid));
+            }
             self.spawn_turn(
-                a["id"].as_i64().unwrap_or(0),
+                aid,
                 "Hive restarted while you were working. Carry on with your task.".into(),
             );
         }
