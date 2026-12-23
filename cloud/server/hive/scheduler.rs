@@ -852,7 +852,7 @@ impl Hive {
                     if prefer_needs && s(&r["status"]) != "needs" { continue; }
                     let hay = format!("{}\n{}\n{}\n{}", s(&r["title"]), s(&r["why"]), s(&r["need"]), s(&r["outcome"])).to_ascii_lowercase();
                     if quoted_lines.iter().any(|q| {
-                        let needle = if q.len() > 80 { &q[..80] } else { q.as_str() };
+                        let needle = match q.char_indices().nth(80) { Some((i, _)) => &q[..i], None => q.as_str() };
                         hay.contains(needle)
                     }) {
                         return r["id"].as_i64().unwrap_or(0);

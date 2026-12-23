@@ -141,6 +141,17 @@ fn negative_guardrails_never_starve_and_rank_by_prompt_relevance() {
     assert!(ids.contains(&284) && ids.contains(&275), "negative guardrails must never starve behind 14 high-utility rules: {ids:?}");
     assert_eq!(ids[0], 284, "prompt-matching communication guardrail must rank first on email announcement prompt: {ids:?}");
     assert!(out.contains("Never compose or rewrite even one sentence"));
+
+    // Multibyte UTF-8 / CJK prompts must never panic on byte-index slicing and must score matching rules first.
+    let cjk_rules = vec![
+        json!({"id": 1, "scope": "", "text": "General baseline guidance"}),
+        json!({"id": 2, "scope": "", "text": "白雲 整理白雲筆記與台灣旅遊計畫 café 優先確認行程"}),
+    ];
+    let (cjk_out, cjk_ids) = select_context_rules(
+        &cjk_rules, "session_start", "", "白雲 整理白雲筆記與台灣旅遊計畫 café ☁️", true, 900,
+    );
+    assert_eq!(cjk_ids.first().copied(), Some(2), "CJK prompt-matching rule must rank first: {cjk_ids:?}");
+    assert!(cjk_out.contains("整理白雲筆記與台灣旅遊計畫"));
 }
 
 #[test]

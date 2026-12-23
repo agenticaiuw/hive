@@ -407,7 +407,7 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
     } else {
         let n = (standing.len().max(4)) as f64;
         let has_word = |hay: &str, sc: &str, pw: &str| -> bool {
-            let stem = if pw.len() >= 4 { &pw[..4] } else { pw };
+            let stem = match pw.char_indices().nth(4) { Some((i, _)) => &pw[..i], None => pw };
             if !hay.contains(stem) && !sc.contains(stem) { return false; }
             hay.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
                 .chain(sc.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
