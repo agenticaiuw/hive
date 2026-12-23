@@ -463,12 +463,13 @@ impl Hive {
         let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
         let ctx_folder = s(&ctx["folder"]);
-        let cwd = if !ctx_folder.trim().is_empty() && Path::new(ctx_folder.trim()).is_dir() { Path::new(ctx_folder.trim()).to_path_buf() } else { self.cwd(&task_row) };
+        let is_external = s(&task_row["mode"]) == "external";
+        let remote_external_folder = is_external && !ctx_folder.trim().is_empty() && !Path::new(ctx_folder.trim()).is_dir();
+        let cwd = if remote_external_folder || (!ctx_folder.trim().is_empty() && Path::new(ctx_folder.trim()).is_dir()) { Path::new(ctx_folder.trim()).to_path_buf() } else { self.cwd(&task_row) };
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let is_git = Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output()
+        let is_git = !remote_external_folder && Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output()
             .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
         let diff_files = if is_git { hive_protocol::rules::diff_files_from(&cwd_str, base_ref) } else { vec![] };
-        let is_external = s(&task_row["mode"]) == "external";
         if !is_external {
             let violated = diff_files.iter().find(|f| {
                 if !hive_protocol::rules::is_protected_path(f) { return false; }
@@ -481,31 +482,33 @@ impl Hive {
                 return Err(("protected path modified", format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again.")));
             }
         }
-        let (nodes, site, app, folder, proj) = (self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]));
-        let prompt_low = format!("{} {} {}", s(&task_row["title"]), s(&task_row["quote"]), proj).to_lowercase();
-        for r in ops::rules_for(self, &nodes, &site, &app, &folder, &proj) {
-            let cmd = s(&r["check_cmd"]);
-            if cmd.trim().is_empty() { continue; }
-            if !hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low)) { continue; }
-            let rid = r["id"].as_i64().unwrap_or(0);
-            match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
-                Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
-                Err(err) => {
-                    self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
-                    ops::record_rule_acks(self, &[rid], false);
-                    ops::record_telemetry_event(self, task, agent, "check_cmd", "fail", &[rid], &[], cmd.trim());
-                    return Err(("check_cmd failed", format!("Rule R{rid} check_cmd (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(cmd.trim(), 80))));
+        if !remote_external_folder {
+            let (nodes, site, app, folder, proj) = (self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]));
+            let prompt_low = format!("{} {} {}", s(&task_row["title"]), s(&task_row["quote"]), proj).to_lowercase();
+            for r in ops::rules_for(self, &nodes, &site, &app, &folder, &proj) {
+                let cmd = s(&r["check_cmd"]);
+                if cmd.trim().is_empty() { continue; }
+                if !hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low)) { continue; }
+                let rid = r["id"].as_i64().unwrap_or(0);
+                match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
+                    Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
+                    Err(err) => {
+                        self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
+                        ops::record_rule_acks(self, &[rid], false);
+                        ops::record_telemetry_event(self, task, agent, "check_cmd", "fail", &[rid], &[], cmd.trim());
+                        return Err(("check_cmd failed", format!("Rule R{rid} check_cmd (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(cmd.trim(), 80))));
+                    }
                 }
             }
         }
         let (mut diff_stat, mut needs_review) = (String::new(), false);
-        let head_changed = base_head.as_deref().is_some_and(|b| {
+        let head_changed = is_git && base_head.as_deref().is_some_and(|b| {
             Command::new("git").args(["-C", &cwd_str, "rev-parse", "HEAD"]).output().ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .is_some_and(|cur| !cur.is_empty() && cur != b)
         });
         // Skip bloat/diff/verifier checks for read-only tasks that started on a pre-existing dirty git tree and made zero edits/commits.
-        let run_diff_gates = is_git && (ever_edited || edited || head_changed || !had_baseline_diff);
+        let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || head_changed || !had_baseline_diff);
         if run_diff_gates {
             if !is_external {
                 let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref);

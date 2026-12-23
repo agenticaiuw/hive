@@ -86,3 +86,30 @@ fn conditional_prompt_composer_and_always_on_roi_guards() {
     let (r, t1, t2) = (hive_loc.db.run("insert into requests(at,node,agent,text,status) values(1,'mac','','two','planned')", &[]), hive_loc.add_task(1, &json!({"title":"A"})), hive_loc.add_task(1, &json!({"title":"B"})));
     assert!(r == 1 && hive_loc.finish(1, t1, &json!({"done":true,"outcome":"ok"})) && hive_loc.finish(2, t2, &json!({"done":true,"outcome":"ok"})) && hive_loc.db.get("select 1 from requests where node like 'monitor:#%'", &[]).is_none());
 }
+#[test]
+fn external_task_with_remote_folder_skips_local_vm_bloat_and_check_cmd_gates() {
+    let root = std::env::temp_dir().join(format!("hive-remote-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("opt_hive");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    // Server host's local project directory has > 300 uncommitted source lines (exceeding anti-bloat threshold).
+    std::fs::write(repo.join("src/bloated.rs"), "pub fn b() {}\n".repeat(400)).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), root.join("state"), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    // Also register a failing Stop check_cmd rule to verify remote external folders skip host check_cmd too.
+    hive.db.run("insert into rules(scope, text, quote, active, check_cmd, at) values('','Always pass','q',1,'exit 1',?)", args!(now()));
+    // Local external task (whose folder exists locally) is still gated by the host repo.
+    let loc_req = hive.db.run("insert into requests(text, node, context, status, at) values('Local work','mac',?,'done',?)", args!(json!({"folder": repo.to_string_lossy()}).to_string(), now()));
+    let loc_tid = hive.add_task(loc_req, &json!({"title":"Local ext","quote":"Local work","nodes":["hive"],"project":"hive","mode":"external","agent":"claude:local-1"}));
+    assert!(hive.end_task(loc_tid, &json!({"done": true, "outcome": "Done locally"})).is_err());
+    // External task whose ctx["folder"] does not exist on the server host skips VM disk bloat + check_cmd gates and succeeds!
+    let rem_req = hive.db.run("insert into requests(text, node, context, status, at) values('Remote work','mac',?,'done',?)", args!(json!({"folder":"/nonexistent/remote/mac/hive"}).to_string(), now()));
+    let rem_tid = hive.add_task(rem_req, &json!({"title":"Remote ext","quote":"Remote work","nodes":["hive"],"project":"hive","mode":"external","agent":"antigravity:remote-1"}));
+    hive.end_task(rem_tid, &json!({"done": true, "outcome": "Verified on remote Mac"})).unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(rem_tid)).unwrap()["status"]), "done");
+    let _ = std::fs::remove_dir_all(&root);
+}
