@@ -1,0 +1,1056 @@
+import AppKit
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+// MARK: - Inline Composer Chips & Composer
+
+final class InlinePillAttachmentCell: NSTextAttachmentCell {
+    enum Style { case quote, element, image, folder, file }
+    let style: Style
+    var prefix: String
+    var body: String
+    let maxWidth: CGFloat
+
+    private static let honey = NSColor(srgbRed: 0.357, green: 0.608, blue: 0.973, alpha: 1)
+    private static let bodyColor = NSColor(srgbRed: 0.95, green: 0.96, blue: 0.97, alpha: 0.95)
+    private static let quoteBody = NSColor(srgbRed: 0.78, green: 0.82, blue: 0.88, alpha: 0.92)
+    private static let fileFill = NSColor(srgbRed: 0.12, green: 0.14, blue: 0.17, alpha: 0.95)
+    private static let fileStroke = NSColor(srgbRed: 0.23, green: 0.26, blue: 0.32, alpha: 0.9)
+
+    init(style: Style, prefix: String = "", body: String, maxWidth: CGFloat = 260) {
+        self.style = style; self.prefix = prefix; self.body = body; self.maxWidth = maxWidth
+        super.init(textCell: "")
+    }
+    required init(coder: NSCoder) { self.style = .file; self.prefix = ""; self.body = ""; self.maxWidth = 260; super.init(coder: coder) }
+
+    var displayText: String {
+        if prefix.isEmpty { return body }
+        if body.isEmpty { return prefix }
+        return "\(prefix) \(body)"
+    }
+
+    private var label: NSAttributedString {
+        if style == .image {
+            return NSAttributedString(string: body, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Self.honey])
+        }
+        let out = NSMutableAttributedString()
+        if !prefix.isEmpty {
+            let pf = NSFont.systemFont(ofSize: style == .folder ? 11.5 : 12, weight: .semibold)
+            out.append(NSAttributedString(string: prefix, attributes: [.font: pf, .foregroundColor: Self.honey]))
+            if !body.isEmpty {
+                out.append(NSAttributedString(string: " ", attributes: [.font: pf, .foregroundColor: Self.bodyColor]))
+            }
+        }
+        if !body.isEmpty {
+            let bf = NSFont.systemFont(ofSize: 12, weight: (style == .file || style == .folder) ? .medium : .regular)
+            out.append(NSAttributedString(string: body, attributes: [.font: bf, .foregroundColor: style == .quote ? Self.quoteBody : Self.bodyColor]))
+        }
+        return out
+    }
+
+    override func cellSize() -> NSSize { NSSize(width: min(maxWidth, ceil(label.size().width) + 16), height: 20) }
+    override func cellBaselineOffset() -> NSPoint { NSPoint(x: 0, y: -4.5) }
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let box = cellFrame.insetBy(dx: 1, dy: 0.5), path = NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6)
+        let fill: NSColor = style == .file ? Self.fileFill : Self.honey.withAlphaComponent(style == .element ? 0.18 : 0.14)
+        let stroke: NSColor = style == .file ? Self.fileStroke : Self.honey.withAlphaComponent(style == .element ? 0.52 : 0.42)
+        fill.setFill(); path.fill(); stroke.setStroke(); path.lineWidth = 1; path.stroke()
+        label.draw(with: box.insetBy(dx: 7, dy: 2.5), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+final class QuoteAttachment: NSTextAttachment {
+    let quotedText: String
+    init(quotedText: String) {
+        self.quotedText = quotedText
+        super.init(data: nil, ofType: nil)
+        let preview = QuotePreviewFormat.middleEllipsis(quotedText, maxChars: 28)
+        attachmentCell = InlinePillAttachmentCell(style: .quote, body: preview.isEmpty ? "Quote" : preview, maxWidth: 230)
+    }
+    required init?(coder: NSCoder) { self.quotedText = ""; super.init(coder: coder) }
+}
+
+final class ElementAttachment: NSTextAttachment {
+    let ref: WorkspaceElementRef
+    init(ref: WorkspaceElementRef) {
+        self.ref = ref
+        super.init(data: nil, ofType: nil)
+        attachmentCell = InlinePillAttachmentCell(style: .element, prefix: "⌖", body: ref.displayLabel, maxWidth: 250)
+    }
+    required init?(coder: NSCoder) { self.ref = WorkspaceElementRef(label: "", selector: "", tag: "", text: "", frameHref: "", cropPath: ""); super.init(coder: coder) }
+}
+
+final class InlineImageAttachment: NSTextAttachment {
+    let path: String
+    var index: Int {
+        didSet { (attachmentCell as? InlinePillAttachmentCell)?.body = "Image \(index)" }
+    }
+    init(path: String, index: Int = 1) {
+        self.path = path; self.index = max(1, index)
+        super.init(data: nil, ofType: nil)
+        attachmentCell = InlinePillAttachmentCell(style: .image, body: "Image \(self.index)", maxWidth: 140)
+    }
+    required init?(coder: NSCoder) { self.path = ""; self.index = 1; super.init(coder: coder) }
+}
+
+final class InlineFileAttachment: NSTextAttachment {
+    let path: String; let isFolder: Bool
+    init(path: String, isFolder: Bool) {
+        self.path = path; self.isFolder = isFolder
+        super.init(data: nil, ofType: nil)
+        let shown = isFolder ? (path as NSString).abbreviatingWithTildeInPath : (path as NSString).lastPathComponent
+        let preview = shown.count > 32 ? "\(shown.prefix(16))…\(shown.suffix(13))" : shown
+        attachmentCell = InlinePillAttachmentCell(style: isFolder ? .folder : .file, prefix: isFolder ? "Folder" : "", body: preview.isEmpty ? (isFolder ? "" : "File") : preview, maxWidth: 260)
+    }
+    required init?(coder: NSCoder) { self.path = ""; self.isFolder = false; super.init(coder: coder) }
+}
+
+final class ChatTextView: NSTextView {
+    static let quoteStart: Character = "\u{E000}", quoteEnd: Character = "\u{E001}"
+    static let elemStart: Character = "\u{E002}", elemEnd: Character = "\u{E003}"
+    static let imgStart: Character = "\u{E004}", imgEnd: Character = "\u{E005}"
+    static let fileStart: Character = "\u{E006}", fileEnd: Character = "\u{E007}"
+    static let folderStart: Character = "\u{E008}", folderEnd: Character = "\u{E009}"
+    var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
+    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
+    private var lastReportedVisualContent = false
+    var baseFontSize: CGFloat = 15; var lockReadOnlyWrap = false
+    var hasVisualText: Bool { hasMarkedText() || (textStorage?.length ?? 0) > 0 }
+    func reportMarkedState(deferCallback: Bool = false) {
+        let active = hasVisualText; guard active != lastReportedVisualContent else { return }
+        lastReportedVisualContent = active; guard let cb = onMarkedChange else { return }
+        if deferCallback { DispatchQueue.main.async { cb(active) } } else { cb(active) }
+    }
+    static let lightTextColor = NSColor(Ink.text)
+    private func syncReadOnlyWrapWidth(_ width: CGFloat) {
+        guard lockReadOnlyWrap, let tc = textContainer, width > 1 else { return }
+        if abs(tc.containerSize.width - width) > 0.5 {
+            tc.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: tc)
+        }
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncReadOnlyWrapWidth(newSize.width)
+    }
+    override func layout() {
+        super.layout()
+        syncReadOnlyWrapWidth(bounds.width)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        syncReadOnlyWrapWidth(bounds.width)
+        super.draw(dirtyRect)
+    }
+    var baseAttributes: [NSAttributedString.Key: Any] { [.font: NSFont.systemFont(ofSize: baseFontSize), .foregroundColor: Self.lightTextColor] }
+    private func enforceDarkModeTextStyle() {
+        typingAttributes = baseAttributes
+        guard let ts = textStorage, ts.length > 0 else { return }
+        let full = NSRange(location: 0, length: ts.length)
+        var fixes: [NSRange] = []
+        ts.enumerateAttributes(in: full, options: []) { attrs, range, _ in
+            if attrs[.attachment] != nil { return }
+            let col = (attrs[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
+            let tooDark = col == nil || (col!.redComponent * 0.299 + col!.greenComponent * 0.587 + col!.blueComponent * 0.114) < 0.65
+            if tooDark { fixes.append(range) }
+        }
+        if !fixes.isEmpty {
+            ts.beginEditing()
+            for r in fixes { ts.addAttributes(baseAttributes, range: r) }
+            ts.endEditing()
+        }
+    }
+    static let hiveChipPasteboardType = NSPasteboard.PasteboardType("app.hive.composer.encoded")
+    private func encodedSubtext(in range: NSRange) -> String {
+        guard let ts = textStorage, range.length > 0, range.location >= 0, range.location + range.length <= ts.length else { return "" }
+        var out = ""
+        ts.enumerateAttributes(in: range, options: []) { attrs, sub, _ in
+            if let att = attrs[.attachment] as? QuoteAttachment { out += "\(Self.quoteStart)\(att.quotedText)\(Self.quoteEnd)" }
+            else if let el = attrs[.attachment] as? ElementAttachment { out += "\(Self.elemStart)\(el.ref.encodedPayload)\(Self.elemEnd)" }
+            else if let im = attrs[.attachment] as? InlineImageAttachment { out += "\(Self.imgStart)\(im.path)\(Self.imgEnd)" }
+            else if let fi = attrs[.attachment] as? InlineFileAttachment { out += fi.isFolder ? "\(Self.folderStart)\(fi.path)\(Self.folderEnd)" : "\(Self.fileStart)\(fi.path)\(Self.fileEnd)" }
+            else { out += (ts.string as NSString).substring(with: sub).replacingOccurrences(of: "\u{FFFC}", with: "") }
+        }
+        return out
+    }
+    func plainSubtext(in range: NSRange) -> String {
+        guard let ts = textStorage, range.length > 0, range.location >= 0, range.location + range.length <= ts.length else { return "" }
+        var out = ""
+        ts.enumerateAttributes(in: range, options: []) { attrs, sub, _ in
+            if let att = attrs[.attachment] as? QuoteAttachment {
+                out += att.quotedText.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
+            } else if let el = attrs[.attachment] as? ElementAttachment {
+                out += el.ref.markdownQuote
+            } else if let im = attrs[.attachment] as? InlineImageAttachment {
+                out += "[Image \(im.index): \((im.path as NSString).lastPathComponent)]"
+            } else if let fi = attrs[.attachment] as? InlineFileAttachment {
+                out += fi.path
+            } else {
+                out += (ts.string as NSString).substring(with: sub).replacingOccurrences(of: "\u{FFFC}", with: "")
+            }
+        }
+        return out
+    }
+    var encodedText: String {
+        guard let ts = textStorage else { return string }
+        return encodedSubtext(in: NSRange(location: 0, length: ts.length))
+    }
+    static let tokenPairs: [Character: Character] = [quoteStart: quoteEnd, elemStart: elemEnd, imgStart: imgEnd, fileStart: fileEnd, folderStart: folderEnd]
+    static func scanEncoded(_ encoded: String, onToken: (Character, String) -> Void, onText: (String) -> Void) {
+        var i = encoded.startIndex
+        while i < encoded.endIndex {
+            let ch = encoded[i]
+            if let endCh = tokenPairs[ch], let end = encoded[encoded.index(after: i)...].firstIndex(of: endCh) {
+                onToken(ch, String(encoded[encoded.index(after: i)..<end])); i = encoded.index(after: end)
+            } else {
+                var next = encoded.index(after: i)
+                while next < encoded.endIndex && tokenPairs[encoded[next]] == nil { next = encoded.index(after: next) }
+                onText(String(encoded[i..<next])); i = next
+            }
+        }
+    }
+    private func attributedFromEncoded(_ encoded: String) -> NSMutableAttributedString {
+        let attr = NSMutableAttributedString()
+        Self.scanEncoded(encoded, onToken: { ch, val in
+            switch ch {
+            case Self.quoteStart where !val.isEmpty: attr.append(Self.quoteAttributed(val, base: baseAttributes))
+            case Self.elemStart: if let ref = WorkspaceElementRef.decode(val) { attr.append(Self.elementAttributed(ref, base: baseAttributes)) }
+            case Self.imgStart where !val.isEmpty: attr.append(Self.imageAttributed(val, base: baseAttributes))
+            case Self.fileStart where !val.isEmpty: attr.append(Self.fileAttributed(val, isFolder: false, base: baseAttributes))
+            case Self.folderStart where !val.isEmpty: attr.append(Self.fileAttributed(val, isFolder: true, base: baseAttributes))
+            default: break
+            }
+        }, onText: { attr.append(NSAttributedString(string: $0, attributes: baseAttributes)) })
+        return attr
+    }
+    func setEncodedText(_ encoded: String) {
+        textStorage?.setAttributedString(attributedFromEncoded(encoded)); typingAttributes = baseAttributes
+        renumberInlineImages(); reportMarkedState(deferCallback: true)
+    }
+    func copySelectionToPasteboard(_ board: NSPasteboard) -> Bool {
+        let range = selectedRange()
+        guard let ts = textStorage, range.length > 0, range.location + range.length <= ts.length else { return false }
+        let encoded = encodedSubtext(in: range)
+        let plain = plainSubtext(in: range)
+        board.clearContents()
+        var singleImage: InlineImageAttachment? = nil
+        var chipCount = 0
+        ts.enumerateAttributes(in: range, options: []) { attrs, _, _ in
+            if let im = attrs[.attachment] as? InlineImageAttachment { singleImage = im; chipCount += 1 }
+            else if attrs[.attachment] != nil { chipCount += 1 }
+        }
+        let item = NSPasteboardItem()
+        item.setString(encoded, forType: Self.hiveChipPasteboardType)
+        item.setString(plain, forType: .string)
+        if chipCount == 1, range.length == 1, let im = singleImage,
+           let img = NSImage(contentsOfFile: im.path), let tiff = img.tiffRepresentation,
+           let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+            item.setData(png, forType: .png)
+        }
+        board.writeObjects([item])
+        return true
+    }
+    @discardableResult func pasteEncodedFromPasteboard(_ board: NSPasteboard) -> Bool {
+        guard let encoded = board.string(forType: Self.hiveChipPasteboardType), !encoded.isEmpty, let ts = textStorage else { return false }
+        let sel = selectedRange()
+        let loc = min(max(0, sel.location), ts.length)
+        let replaceRange = NSRange(location: loc, length: min(sel.length, ts.length - loc))
+        let insert = attributedFromEncoded(encoded)
+        guard shouldChangeText(in: replaceRange, replacementString: nil) else { return true }
+        ts.replaceCharacters(in: replaceRange, with: insert)
+        didChangeText()
+        typingAttributes = baseAttributes
+        let next = NSRange(location: loc + insert.length, length: 0)
+        setSelectedRange(next)
+        scrollRangeToVisible(next)
+        return true
+    }
+    override func copy(_ sender: Any?) {
+        if !copySelectionToPasteboard(.general) { super.copy(sender) }
+    }
+    override func cut(_ sender: Any?) {
+        let range = selectedRange()
+        guard range.length > 0, copySelectionToPasteboard(.general), let ts = textStorage else { super.cut(sender); return }
+        if shouldChangeText(in: range, replacementString: "") {
+            ts.replaceCharacters(in: range, with: "")
+            didChangeText()
+            setSelectedRange(NSRange(location: range.location, length: 0))
+        }
+    }
+    func renumberInlineImages() {
+        guard let ts = textStorage, ts.length > 0 else { return }
+        var n = 0, changed = false
+        var tipUpdates: [(NSRange, String)] = []
+        ts.enumerateAttribute(.attachment, in: NSRange(location: 0, length: ts.length), options: []) { val, range, _ in
+            guard let im = val as? InlineImageAttachment else { return }
+            n += 1
+            if im.index != n {
+                im.index = n
+                changed = true
+            }
+            let tip = "Image \(n) — \((im.path as NSString).lastPathComponent) (Click to view)"
+            if (ts.attribute(.toolTip, at: range.location, effectiveRange: nil) as? String) != tip {
+                tipUpdates.append((range, tip))
+            }
+        }
+        if !tipUpdates.isEmpty {
+            ts.beginEditing()
+            for (range, tip) in tipUpdates { ts.addAttribute(.toolTip, value: tip, range: range) }
+            ts.endEditing()
+        }
+        if changed {
+            layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: ts.length), actualCharacterRange: nil)
+            needsDisplay = true
+        }
+    }
+    var inlineImageLabels: [String] {
+        guard let ts = textStorage, ts.length > 0 else { return [] }
+        var out: [String] = []
+        ts.enumerateAttribute(.attachment, in: NSRange(location: 0, length: ts.length), options: []) { val, _, _ in
+            if let im = val as? InlineImageAttachment, let cell = im.attachmentCell as? InlinePillAttachmentCell {
+                out.append(cell.displayText)
+            }
+        }
+        return out
+    }
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange); reportMarkedState() }
+    override func unmarkText() { super.unmarkText(); reportMarkedState() }
+    override func insertText(_ string: Any, replacementRange: NSRange) { super.insertText(string, replacementRange: replacementRange); reportMarkedState() }
+    override func didChangeText() { renumberInlineImages(); enforceDarkModeTextStyle(); super.didChangeText(); reportMarkedState() }
+    override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+        typingAttributes = baseAttributes
+    }
+    private static func chipAttributed(_ att: NSTextAttachment, tip: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let s = NSMutableAttributedString(attachment: att)
+        s.addAttributes([.toolTip: tip, .font: base[.font] ?? NSFont.systemFont(ofSize: 15), .foregroundColor: Self.lightTextColor], range: NSRange(location: 0, length: s.length))
+        return s
+    }
+    private static func quoteAttributed(_ text: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(QuoteAttachment(quotedText: text), tip: "Click to view full quote", base: base) }
+    private static func elementAttributed(_ ref: WorkspaceElementRef, base: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let tip = [ref.selector, ref.text].filter { !$0.isEmpty }.joined(separator: " — ")
+        return chipAttributed(ElementAttachment(ref: ref), tip: tip.isEmpty ? ref.displayLabel : tip, base: base)
+    }
+    private static func imageAttributed(_ path: String, index: Int = 1, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineImageAttachment(path: path, index: index), tip: "Image \(index) — \((path as NSString).lastPathComponent) (Click to view)", base: base) }
+    private static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineFileAttachment(path: path, isFolder: isFolder), tip: path, base: base) }
+    private func attachmentAt(_ windowPoint: NSPoint) -> NSTextAttachment? {
+        guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return nil }
+        let pt = convert(windowPoint, from: nil)
+        let local = NSPoint(x: pt.x - textContainerOrigin.x, y: pt.y - textContainerOrigin.y)
+        var frac: CGFloat = 0
+        let idx = lm.characterIndex(for: local, in: tc, fractionOfDistanceBetweenInsertionPoints: &frac)
+        guard idx < ts.length else { return nil }
+        let glyphRect = lm.boundingRect(forGlyphRange: NSRange(location: idx, length: 1), in: tc)
+        guard glyphRect.insetBy(dx: -2, dy: -2).contains(local) else { return nil }
+        return ts.attribute(.attachment, at: idx, effectiveRange: nil) as? NSTextAttachment
+    }
+    override func mouseMoved(with event: NSEvent) {
+        if attachmentAt(event.locationInWindow) != nil {
+            NSCursor.pointingHand.set()
+            return
+        }
+        super.mouseMoved(with: event)
+    }
+    private func insertInlineAttachment(_ attachment: NSAttributedString, atEnd: Bool = false) {
+        guard let ts = textStorage else { return }
+        let sel = selectedRange()
+        let loc = atEnd ? ts.length : min(max(0, sel.location), ts.length)
+        let replaceRange = atEnd ? NSRange(location: loc, length: 0) : NSRange(location: loc, length: min(sel.length, ts.length - loc))
+        let insert = NSMutableAttributedString()
+        if loc > 0, (ts.string as NSString).substring(with: NSRange(location: loc - 1, length: 1)).rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
+            insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
+        }
+        insert.append(attachment); insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
+        if shouldChangeText(in: replaceRange, replacementString: nil) {
+            ts.replaceCharacters(in: replaceRange, with: insert); didChangeText(); typingAttributes = baseAttributes
+            let nextRange = NSRange(location: loc + insert.length, length: 0)
+            setSelectedRange(nextRange)
+            scrollRangeToVisible(nextRange)
+            if atEnd { scrollToEndOfDocument(nil) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scrollRangeToVisible(nextRange)
+                if atEnd { self.scrollToEndOfDocument(nil) }
+            }
+        }
+    }
+    func insertQuote(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        insertInlineAttachment(Self.quoteAttributed(trimmed, base: baseAttributes), atEnd: false)
+    }
+    func insertElement(_ ref: WorkspaceElementRef) {
+        insertInlineAttachment(Self.elementAttributed(ref, base: baseAttributes))
+    }
+    func insertAttachmentURL(_ url: URL, atEnd: Bool = false) {
+        var isDir: ObjCBool = false
+        let isFolder = url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue)
+        if isFolder {
+            insertInlineAttachment(Self.fileAttributed(url.path, isFolder: true, base: baseAttributes), atEnd: atEnd)
+            return
+        }
+        let isImage = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+        if isImage {
+            insertInlineAttachment(Self.imageAttributed(url.path, base: baseAttributes), atEnd: atEnd)
+        } else {
+            insertInlineAttachment(Self.fileAttributed(url.path, isFolder: false, base: baseAttributes), atEnd: atEnd)
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        if let att = attachmentAt(event.locationInWindow) {
+            if let im = att as? InlineImageAttachment {
+                let title = "Image \(im.index) — \((im.path as NSString).lastPathComponent)"
+                if let img = NSImage(contentsOfFile: im.path) {
+                    ImageLightboxPanel.shared.show(image: img, title: title, localURL: URL(fileURLWithPath: im.path))
+                } else {
+                    let p = im.path
+                    Task { @MainActor in
+                        let apiPath: String? = p.hasPrefix("/api/files/") ? p : (p.hasPrefix("api/files/") ? "/\(p)" : {
+                            let u = URL(fileURLWithPath: p)
+                            guard u.deletingLastPathComponent().lastPathComponent == "files",
+                                  let fid = u.lastPathComponent.split(separator: "-", maxSplits: 1).first.flatMap({ Int($0) }) else { return nil }
+                            return "/api/files/\(fid)"
+                        }())
+                        if let apiPath, let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data) {
+                            ImageLightboxPanel.shared.show(image: img, title: title, localURL: nil)
+                        }
+                    }
+                }
+                return
+            }
+            if let q = att as? QuoteAttachment {
+                QuotePreviewPanel.shared.show(title: "Quoted text", text: q.quotedText)
+                return
+            }
+            if let el = att as? ElementAttachment {
+                if !el.ref.cropPath.isEmpty, let img = NSImage(contentsOfFile: el.ref.cropPath) {
+                    ImageLightboxPanel.shared.show(image: img, title: el.ref.displayLabel, localURL: URL(fileURLWithPath: el.ref.cropPath))
+                } else {
+                    let details = [el.ref.selector, el.ref.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    QuotePreviewPanel.shared.show(title: el.ref.displayLabel, text: details.isEmpty ? el.ref.displayLabel : details)
+                }
+                return
+            }
+            if let fi = att as? InlineFileAttachment {
+                if FileManager.default.fileExists(atPath: fi.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: fi.path)])
+                } else {
+                    QuotePreviewPanel.shared.show(title: fi.isFolder ? "Folder" : "File", text: fi.path)
+                }
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+    private static let imagePasteTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")]
+    static func shouldAttachImage(from board: NSPasteboard, forPaste: Bool) -> Bool {
+        guard board.availableType(from: imagePasteTypes) != nil || board.canReadObject(forClasses: [NSImage.self], options: nil) else { return false }
+        guard forPaste else { return true }
+        let text = (board.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return true }
+        if board.availableType(from: [.rtf, .rtfd, .tabularText]) != nil { return false }
+        return text.hasPrefix("http://") || text.hasPrefix("https://")
+    }
+    func accepts(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.availableType(from: Self.imagePasteTypes) != nil || pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSImage.self], options: nil) || pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    }
+    @discardableResult func attachFromPasteboard(_ board: NSPasteboard, forPaste: Bool) -> Bool {
+        let appendAtEnd = !forPaste
+        do {
+            if let urls = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]), !urls.isEmpty {
+                for url in urls {
+                    var isDir: ObjCBool = false
+                    if url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) {
+                        insertAttachmentURL(url, atEnd: appendAtEnd); attach(url)
+                    } else {
+                        let copied = try ChatAttachments.copy(url)
+                        insertAttachmentURL(copied, atEnd: appendAtEnd); attach(copied)
+                    }
+                }
+                return true
+            }
+            if ChatAttachments.receivePromises(board, attach: { [weak self] u in self?.insertAttachmentURL(u, atEnd: appendAtEnd); self?.attach(u) }, failed: { [weak self] in self?.attachmentError() }) { return true }
+            guard Self.shouldAttachImage(from: board, forPaste: forPaste) else { return false }
+            if let png = board.data(forType: .png), !png.isEmpty { let u = try ChatAttachments.save(png, extension: "png"); insertAttachmentURL(u, atEnd: appendAtEnd); attach(u); return true }
+            if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty { let u = try ChatAttachments.save(jpg, extension: "jpg"); insertAttachmentURL(u, atEnd: appendAtEnd); attach(u); return true }
+            if let heic = board.data(forType: NSPasteboard.PasteboardType("public.heic")), !heic.isEmpty { let u = try ChatAttachments.save(heic, extension: "heic"); insertAttachmentURL(u, atEnd: appendAtEnd); attach(u); return true }
+            if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                let u = try ChatAttachments.save(png, extension: "png"); insertAttachmentURL(u, atEnd: appendAtEnd); attach(u); return true
+            }
+        } catch { attachmentError(); return true }
+        return false
+    }
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), (NSPasteboard.general.string(forType: Self.hiveChipPasteboardType) != nil || accepts(.general)) { return true }
+        return super.validateUserInterfaceItem(item)
+    }
+    override func paste(_ sender: Any?) {
+        if pasteEncodedFromPasteboard(.general) { return }
+        if !attachFromPasteboard(.general, forPaste: true) { pasteAsPlainText(sender) }
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender) }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender) }
+    override func becomeFirstResponder() -> Bool { ReplyTextView.active?.clearSelection(); return super.becomeFirstResponder() }
+    @discardableResult func triggerSubmit(queue: Bool = false) -> Bool {
+        let live = encodedText
+        let ok = queue ? (queueSubmit?(live) ?? submit(live)) : submit(live)
+        guard ok else { return false }
+        inputContext?.discardMarkedText(); textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
+        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); return true
+    }
+    override func cancelOperation(_ sender: Any?) {
+        if let onEscape { onEscape(); return }
+        super.cancelOperation(sender)
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 && !hasMarkedText(), let onEscape { onEscape(); return }
+        if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
+            if event.modifierFlags.contains(.shift) { insertNewline(nil) }
+            else if event.modifierFlags.contains(.option), queueSubmit != nil { _ = triggerSubmit(queue: true) }
+            else { _ = triggerSubmit() }
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+struct ChatEditor: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var pendingQuote: (id: Int, text: String)?
+    @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
+    @Binding var pendingAttachments: [PendingAttachmentItem]
+    var focusToken = 0, fontSize: CGFloat = 15
+    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onBind: ((ChatTextView) -> Void)? = nil
+    var onMarkedChange: ((Bool) -> Void)? = nil; var queueSubmit: ((String) -> Bool)? = nil
+    let submit: (String) -> Bool, attach: (URL) -> Void, attachmentError: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView(); let view = ChatTextView()
+        view.appearance = NSAppearance(named: .darkAqua)
+        view.baseFontSize = fontSize; view.isRichText = true; view.importsGraphics = false; view.allowsImageEditing = false; view.usesFontPanel = false
+        view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = ChatTextView.lightTextColor; view.insertionPointColor = ChatTextView.lightTextColor; view.typingAttributes = view.baseAttributes
+        view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+        view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        view.setAccessibilityLabel("Message"); view.delegate = context.coordinator; view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
+        view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
+        scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.documentView = view
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self; guard let view = scroll.documentView as? ChatTextView else { return }
+        view.baseFontSize = fontSize; view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
+        if !context.coordinator.syncingFromTextView && !view.hasMarkedText() && view.encodedText != text {
+            view.setEncodedText(text)
+            view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
+        }
+        if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id { context.coordinator.lastQuoteId = pq.id; view.insertQuote(pq.text); DispatchQueue.main.async { pendingQuote = nil } }
+        if let pe = pendingElement, context.coordinator.lastElementId != pe.id { context.coordinator.lastElementId = pe.id; view.insertElement(pe.ref); DispatchQueue.main.async { pendingElement = nil } }
+        let freshAttachments = pendingAttachments.filter { $0.id > context.coordinator.lastAttachId }
+        if !freshAttachments.isEmpty {
+            for pa in freshAttachments {
+                context.coordinator.lastAttachId = max(context.coordinator.lastAttachId, pa.id)
+                view.insertAttachmentURL(pa.url, atEnd: true)
+            }
+            let consumedMax = context.coordinator.lastAttachId
+            DispatchQueue.main.async { pendingAttachments.removeAll { $0.id <= consumedMax } }
+        }
+        if context.coordinator.lastFocusToken != focusToken { context.coordinator.lastFocusToken = focusToken; DispatchQueue.main.async { view.window?.makeFirstResponder(view) } }
+        view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
+    }
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ChatEditor; var lastFocusToken = 0, lastQuoteId = 0, lastElementId = 0, lastAttachId = 0; var syncingFromTextView = false
+        init(_ parent: ChatEditor) { self.parent = parent }
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? ChatTextView else { return }
+            syncingFromTextView = true; defer { syncingFromTextView = false }
+            let next = view.encodedText
+            if next != parent.text { view.onUserEdit?() }
+            parent.text = next
+        }
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cv = textView as? ChatTextView, let onEscape = cv.onEscape {
+                onEscape(); return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)), let cv = textView as? ChatTextView, !cv.hasMarkedText(), !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) {
+                syncingFromTextView = true; parent.text = cv.encodedText; syncingFromTextView = false
+                _ = cv.triggerSubmit(); return true
+            }
+            return false
+        }
+    }
+}
+
+/// Full-width stacked clarification card with zero ellipsis truncation (R323) and clean auto-sizing/scroll for 4+ options.
+struct ComposerDecisionCard: View {
+    let task: TaskItem; @Binding var selection: ClarifyOption?; @State private var expanded = false
+    private var distinctWhy: String {
+        let w = task.why.trimmingCharacters(in: .whitespacesAndNewlines), p = task.decisionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : ""
+    }
+    private var hasExtra: Bool { !distinctWhy.isEmpty || task.decisionPrompt.count > 92 }
+    var body: some View {
+        if task.clarifyOptions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5).padding(.top, 5)
+                    Text(task.decisionPrompt).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if hasExtra {
+                        Button { expanded.toggle() } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(expanded ? 90 : 0)).frame(width: 22, height: 22).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
+                    }
+                }
+                if expanded && !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.leading, 14) }
+            }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38))).onChange(of: task.id) { _, _ in expanded = false }
+        } else {
+            ViewThatFits(in: .vertical) {
+                optionsContent.fixedSize(horizontal: false, vertical: true)
+                ScrollView(.vertical, showsIndicators: true) { optionsContent.fixedSize(horizontal: false, vertical: true) }.frame(height: 280)
+            }.frame(maxHeight: 280).padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.honey.opacity(0.42)))
+        }
+    }
+    private var optionsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(task.decisionPrompt).font(inter(13.5, .semibold)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(task.clarifyOptions) { option in
+                    let on = selection == option
+                    Button { selection = on ? nil : option } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 13)).foregroundStyle(on ? Ink.honey : Ink.muted).padding(.top, 1.5)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(option.label).font(inter(13, .semibold)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
+                                if !option.detail.isEmpty { Text(option.detail).font(inter(12)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true) }
+                                if option.recommended { Text("Recommended").font(inter(11.5, .semibold)).foregroundStyle(Ink.honey).fixedSize(horizontal: false, vertical: true) }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8).background(on ? Ink.honeyBg : Ink.hover, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Ink.honey : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(HandPlain()).handCursor().accessibilityValue(on ? "Selected" : "Unselected")
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct Composer: View {
+    @ObservedObject var s: IdeStore
+    @Binding var files: [URL]
+    @Binding var pendingQuote: (id: Int, text: String)?
+    @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
+    @Binding var pendingAttachments: [PendingAttachmentItem]
+    var focusToken = 0
+    var fullWidth = false
+    @State private var localAttachSeq = 0
+    @State private var showModelPopover = false; @State private var showEffortPopover = false
+    @State private var sentPulse = false; @State private var imeMarked = false
+    @FocusState private var focus: Bool
+
+    private var isCoach: Bool { s.page == .coach }
+    private var home: Bool { !isCoach && s.selectedChat == nil && s.runTarget == "all" && !s.direct }
+    @State private var selectedOption: ClarifyOption?
+    @State private var answeredClarifyKey: String? = nil
+    static func clarifyKey(for t: TaskItem) -> String { "\(t.id)|\(t.decisionPrompt)|\(t.clarifyOptions.map(\.label).joined(separator: "\u{1F}"))" }
+    static func activeDecision(dashboard: Bool, sessionTask: TaskItem?, selectedOutcomeTask: TaskItem?, allTasks: [TaskItem], answeredKey: String?) -> TaskItem? {
+        guard dashboard, let t = selectedOutcomeTask ?? sessionTask, t.status == "needs", t.workspaceDecision, !t.effectiveNeedsIsError else { return nil }
+        if t.clarifyTaskId > 0 && t.clarifyTaskId != t.id, allTasks.first(where: { $0.id == t.clarifyTaskId })?.status != "needs" { return nil }
+        return answeredKey == clarifyKey(for: t) ? nil : t
+    }
+    private var focusedTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } ?? s.task }
+    private var decision: TaskItem? { Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: answeredClarifyKey) }
+    private var choice: ClarifyOption? {
+        guard let selectedOption, decision?.clarifyOptions.contains(selectedOption) == true else { return nil }
+        return selectedOption
+    }
+    private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
+    private var prompt: String {
+        if isCoach { return "Message Life Coach — attach images, add tasks, or move any block…" }
+        if let decision {
+            if choice != nil { return "Add optional details or send your choice…" }
+            return decision.clarifyOptions.isEmpty ? "Type your reply…" : "Choose above or type your own answer…"
+        }
+        return s.selectedChat != nil ? "Steer or reply…" : (s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…") }
+    private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
+    private var editingTask: Bool { (s.selectedChat ?? 0) > 0 && s.task != nil }
+    static func normalizeProvider(_ raw: String) -> String {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return p == "agy" ? "antigravity" : (p == "claude-agent" ? "claude" : p)
+    }
+    static func inferredProvider(for t: TaskItem) -> String {
+        let explicit = normalizeProvider(t.provider); if !explicit.isEmpty { return explicit }
+        let name = t.agentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let hit = [("antigravity:", "antigravity"), ("agy:", "antigravity"), ("codex:", "codex"), ("claude:", "claude"), ("cursor:", "cursor"), ("gemini:", "gemini")].first(where: { name.hasPrefix($0.0) }) { return hit.1 }
+        return normalizeProvider(t.agentKind)
+    }
+    static func shownModel(for t: TaskItem?, editingTask: Bool, defaultModel: String, activeModel: String) -> String {
+        if let t { let m = t.agentModel.trimmingCharacters(in: .whitespacesAndNewlines); if !m.isEmpty { return m }; if t.isExternalSession { return "" }; if editingTask { return defaultModel } }
+        return activeModel
+    }
+    static func shownEffort(for t: TaskItem?, editingTask: Bool, defaultEffort: String, activeEffort: String) -> String {
+        if let t { let e = t.agentEffort.trimmingCharacters(in: .whitespacesAndNewlines); if !e.isEmpty && e != "default" { return e }; if t.isExternalSession { return "" } }
+        return editingTask ? defaultEffort : activeEffort
+    }
+    private var shownProviderId: String { if let t = s.task { let p = Self.inferredProvider(for: t); if !p.isEmpty { return p } }; return s.provider }
+    private var shownProviderInfo: ProviderInfo? { s.providers.first { $0.id == shownProviderId } }
+    private var shownDefaultModel: String { shownProviderInfo?.defaultModel ?? s.defaultModel }
+    private var shownDefaultEffort: String { shownProviderInfo?.defaultEffort ?? s.defaultEffort }
+    private var shownModel: String { Self.shownModel(for: s.task, editingTask: editingTask, defaultModel: shownDefaultModel, activeModel: s.activeModel) }
+    private var shownEffort: String { Self.shownEffort(for: s.task, editingTask: editingTask, defaultEffort: shownDefaultEffort, activeEffort: s.activeEffort) }
+    private var shownModelChoices: [String] {
+        var list = s.models[shownProviderId] ?? []
+        if !shownDefaultModel.isEmpty && !list.contains(shownDefaultModel) { list.insert(shownDefaultModel, at: 0) }
+        if !shownModel.isEmpty && !list.contains(shownModel) { list.append(shownModel) }
+        return list
+    }
+    private var modelSummary: String { [shownProviderInfo?.label ?? (shownProviderId.isEmpty ? nil : shownProviderId.capitalized), shownModel.isEmpty ? nil : shownModel, s.mode == "plan" ? "Plan" : nil].compactMap { $0 }.joined(separator: " ") }
+    static func effortLabel(_ id: String) -> String { id == "" || id == "default" ? "Effort" : (id == "xhigh" ? "Extra high" : id.prefix(1).uppercased() + id.dropFirst()) }
+    static func modelOptionLabel(_ model: String, defaultModel: String) -> String { model == defaultModel && !defaultModel.isEmpty ? "\(model) (default)" : model }
+    static func effortOptionLabel(_ id: String, defaultEffort: String) -> String { let l = effortLabel(id); return id == defaultEffort && !defaultEffort.isEmpty ? "\(l) (default)" : l }
+    private var effortSummary: String { Self.effortLabel(shownEffort) }
+    static func mergeRestoredDraft(_ failed: String, current: String) -> String { failed.isEmpty ? current : (current.isEmpty ? failed : "\(failed)\n\(current)") }
+    static func extractInlineAttachments(_ encoded: String) -> (text: String, files: [URL], folder: String?) {
+        var sections: [String] = [], urls: [URL] = [], folder: String? = nil, imgCount = 0
+        let addURL: (String) -> Void = { path in
+            let p = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty, FileManager.default.fileExists(atPath: p) else { return }
+            let u = URL(fileURLWithPath: p); if !urls.contains(u) { urls.append(u) }
+        }
+        ChatTextView.scanEncoded(encoded, onToken: { ch, raw in
+            let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch ch {
+            case ChatTextView.quoteStart where !v.isEmpty: sections.append(v.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n"))
+            case ChatTextView.elemStart: if let ref = WorkspaceElementRef.decode(raw) { sections.append(ref.markdownQuote); addURL(ref.cropPath) }
+            case ChatTextView.imgStart: addURL(v); imgCount += 1; sections.append("[Image \(imgCount): \((v as NSString).lastPathComponent)]")
+            case ChatTextView.fileStart: addURL(v); sections.append("[File: \((v as NSString).lastPathComponent)]")
+            case ChatTextView.folderStart where !v.isEmpty: folder = v
+            default: break
+            }
+        }, onText: { let body = $0.trimmingCharacters(in: .whitespacesAndNewlines); if !body.isEmpty { sections.append(body) } })
+        return (sections.joined(separator: "\n\n"), urls, folder)
+    }
+    static func formatInlineMessage(_ encoded: String) -> String { extractInlineAttachments(encoded).text }
+    static func formatMessage(draft: String, quotes: [String]) -> String {
+        let prefix = quotes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { "\(ChatTextView.quoteStart)\($0)\(ChatTextView.quoteEnd)" }.joined(separator: " ")
+        return formatInlineMessage(prefix.isEmpty ? draft : "\(prefix) \(draft)")
+    }
+    static func extractQuote(_ part: String) -> String? {
+        let lines = part.components(separatedBy: "\n")
+        guard !lines.isEmpty, lines.allSatisfy({ $0 == ">" || $0.hasPrefix("> ") }) else { return nil }
+        return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
+    }
+    @discardableResult private func send(_ overrideText: String? = nil, queue: Bool = false) -> Bool {
+        let raw = overrideText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
+        let uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
+        var composed = parsed.text
+        if let dir = parsed.folder, !dir.isEmpty {
+            if s.selectedChat == nil {
+                let slug = s.projects.first { $0.path == dir }?.slug ?? (dir as NSString).lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")
+                s.selectedProject = slug; s.attachedPath = dir; s.runTarget = "local"
+            } else { composed = composed.isEmpty ? "Folder: \(dir)" : "\(composed)\n\nFolder: \(dir)" }
+        }
+        guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil else { return false }
+        let prevAnswered = answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
+        if let submittedKey { answeredClarifyKey = submittedKey }
+        s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
+        s.clearDraftNow(dk); selectedOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
+        sentPulse = true
+        Task {
+            let ok: Bool
+            if let option, let activeDec, activeDec.id > 0 && activeDec.id != target {
+                ok = await s.api("POST", "/api/tasks/\(activeDec.id)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": composed, "client_msg_id": UUID().uuidString], timeout: 30, idempotent: true) != nil
+                if ok { s.clearDraftNow(dk); s.refreshState(); s.refreshChat() }
+            } else { ok = await s.send(composed, files: uploadFiles, option: option, queue: queue) }
+            if !ok {
+                sentPulse = false; if answeredClarifyKey == submittedKey { answeredClarifyKey = prevAnswered }
+                s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk)
+                if target == s.selectedChat && selectedOption == nil { selectedOption = option }
+            } else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
+        }
+        return true
+    }
+    private var canQueueMessage: Bool { !isCoach && s.selectedChat != nil && s.task?.status == "working" && choice == nil }
+    private var queuedBanner: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Queued for next turn (\(s.queuedMessages.count))").font(inter(11, .semibold)).foregroundStyle(Ink.honey)
+            ForEach(s.queuedMessages) { item in
+                HStack(spacing: 8) {
+                    Text(item.text.replacingOccurrences(of: "\n", with: " ")).font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(1).help(item.text)
+                    Spacer(minLength: 6)
+                    Button("Send now") { s.sendQueuedMessageNow(item.id) }.font(inter(11.5, .medium)).foregroundStyle(Ink.text).padding(.horizontal, 8).frame(height: 22).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).buttonStyle(HandPlain()).handCursor()
+                    Button { s.cancelQueuedMessage(item.id) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 18, height: 18) }.buttonStyle(HandPlain()).handCursor().help("Remove queued message")
+                }
+            }
+        }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+    }
+    private func queueInlineURL(_ url: URL) { localAttachSeq += 1; pendingAttachments.append(PendingAttachmentItem(id: 100_000 + localAttachSeq, url: url)) }
+    private var followUpBanner: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey)
+                Text("Following up").font(inter(11.5)).foregroundStyle(Ink.muted)
+                ForEach(s.replyTargets) { target in
+                    HStack(spacing: 5) {
+                        Text(target.title.isEmpty ? "Task #\(target.id)" : target.title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                        Button { s.removeFollowUp(id: target.id) } label: { Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 16, height: 16) }.buttonStyle(HandPlain()).handCursor().help("Remove from follow-up")
+                    }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
+                }
+                if s.replyTargets.count > 1 { Button("Clear all") { s.clearFollowUp() }.font(inter(11.5)).foregroundStyle(Ink.muted).buttonStyle(HandPlain()).handCursor().padding(.leading, 4) }
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
+    }
+    private func chooseFiles() {
+        let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true; panel.prompt = "Attach"
+        panel.begin { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue { queueInlineURL(url) }
+                else if let copied = try? ChatAttachments.copy(url) { queueInlineURL(copied) }
+                else { queueInlineURL(url) }
+            }
+        }
+    }
+
+    var body: some View {
+        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
+            Button("Reply in Workspace") { s.sessionTab = .workspace }.buttonStyle(Pill(primary: true))
+                .padding(.vertical, 16).frame(maxWidth: .infinity)
+        } else {
+            replyBody
+        }
+    }
+
+    private var replyBody: some View {
+        VStack(spacing: 8) {
+            // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
+            if home && !s.dashboard {
+                ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" }.prefix(2)) { t in
+                    let isErr = t.effectiveNeedsIsError
+                    Button { s.open(task: t.id) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack { Tag(text: t.harness); Text(t.title).font(inter(13.5, .semibold)).lineLimit(1).textSelection(.enabled) }
+                            Text(t.needsSummary.isEmpty ? "Waiting for your choice" : t.needsSummary).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.42))).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain())
+                }
+            } else if let t = decision {
+                ComposerDecisionCard(task: t, selection: $selectedOption)
+            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && t.need.isEmpty && !t.effectiveNeedsIsError) {
+                let isErr = t.effectiveNeedsIsError
+                VStack(alignment: .leading, spacing: 6) {
+                    if isErr {
+                        if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
+                        if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
+                            Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
+                        }
+                        if t.agentRole != "external" {
+                            if t.isProviderError {
+                                let alts = s.providers.filter { $0.signedIn }.sorted { $0.id == shownProviderId && $1.id != shownProviderId }
+                                if !alts.isEmpty {
+                                    HStack(spacing: 6) {
+                                        ForEach(alts) { alt in
+                                            Button(alt.id == shownProviderId ? "Retry with \(alt.label)" : "Switch to \(alt.label) & retry") { s.updateTaskConfig(provider: alt.id, resume: true) }
+                                                .buttonStyle(Pill(primary: alt.id == shownProviderId))
+                                        }
+                                    }.padding(.top, 2)
+                                }
+                            } else {
+                                HStack(spacing: 6) {
+                                    Button("Continue") { s.updateTaskConfig(provider: shownProviderId, resume: true) }.buttonStyle(Pill(primary: true))
+                                }.padding(.top, 2)
+                            }
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 8) {
+                            Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5).padding(.top, 5)
+                            Text(t.decisionPrompt).font(inter(13, .medium)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.38)))
+            }
+            VoiceStatus(target: .composer)
+            if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }
+            if !s.replyTargets.isEmpty { followUpBanner }
+            VStack(spacing: 4) {
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(files, id: \.self) { url in
+                                ComposerAttachmentTile(url: url) { files.removeAll { $0 == url } }
+                            }
+                        }
+                    }
+                }
+                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                HStack(spacing: 10) {
+                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
+                    VoiceMic(target: .composer)
+                    if !isCoach { folderPill }
+                    if s.developerMode && !isCoach { modelMenu; effortMenu }
+                    Spacer()
+                    if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
+                    else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }
+                    if canQueueMessage {
+                        Button { _ = send(queue: true) } label: {
+                            HStack(spacing: 4) { Text("Queue").font(inter(12, .medium)); Text("⌥↵").font(mono(9.5)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4)) }
+                                .foregroundStyle(blank ? Ink.faint : Ink.text).padding(.horizontal, 10).frame(height: 30).background(Ink.hover.opacity(0.6), in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                        }.buttonStyle(HandPlain()).handCursor().disabled(blank).help("Queue for after this turn finishes (⌥↵)")
+                    }
+                    Button { _ = send() } label: {
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
+                    }.buttonStyle(HandPlain()).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
+            .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
+        }
+        .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.bottom, 16).frame(maxWidth: .infinity)
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; selectedOption = nil; answeredClarifyKey = nil; imeMarked = false }
+        .onChange(of: focusedTask?.id) { _, _ in selectedOption = nil }
+        .onChange(of: focusedTask?.status) { _, st in if st != "needs" { answeredClarifyKey = nil } }
+        .onChange(of: focusedTask?.decisionPrompt) { _, _ in selectedOption = nil }
+    }
+
+    // Optional folder attachment right on the unified Home composer (defaults to no folder; attaching one runs directly in that repo).
+    @ViewBuilder private var folderPill: some View {
+        let starting = s.selectedChat == nil, canRebind = !starting && (s.task?.id ?? 0) > 0
+        let rawFolder = s.inFolder ? s.activeCwd : s.task.flatMap { t in s.projects.first { $0.slug == t.project }?.path } ?? ""
+        let slug = s.task?.project ?? s.selectedProject
+        let folder = IdeStore.resolveLocalPath(rawFolder, slug: slug), path = IdeStore.displayFolderPath(rawFolder, slug: slug)
+        let shown = !path.isEmpty ? path : slug
+        if starting || !shown.isEmpty {
+            HStack(spacing: 6) {
+                Button { if starting { s.addProjectFolder() } else if let t = s.task, t.id > 0 { s.rebindSessionFolder(t) } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: shown.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold))
+                        Text(shown.isEmpty ? "Folder" : shown.count > 38 ? "\(shown.prefix(12))…\(shown.suffix(24))" : shown).font(inter(12.5)).lineLimit(1)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).disabled(!starting && !canRebind).handCursor()
+                .help(starting ? "Attach a folder for direct coding" : "Change session folder (\(folder.isEmpty ? slug : folder))")
+                if starting && !folder.isEmpty {
+                    Button { s.newAgent() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
+                }
+            }
+            .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26).background(Ink.hover, in: Capsule())
+        }
+    }
+
+    private var modelMenu: some View {
+        Button { showModelPopover.toggle() } label: {
+            HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium)); if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)) } }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).fixedSize().handCursor().help("AI and model")
+        .popover(isPresented: $showModelPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("AI").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
+                ForEach(choices) { p in
+                    DarkPopoverRow(title: p.label, selected: p.id == shownProviderId, disabled: (s.selectedChat ?? 0) < 0) {
+                        if editingTask { s.updateTaskConfig(provider: p.id) } else { s.provider = p.id; if p.id != "codex" && s.effort == "ultra" { s.effort = "max" } }
+                        showModelPopover = false
+                    }
+                }
+                Hair().padding(.vertical, 4)
+                Text("Model").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
+                if shownModelChoices.isEmpty { Text("Loading models…").font(inter(12)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.vertical, 6) }
+                else {
+                    ForEach(shownModelChoices, id: \.self) { m in
+                        DarkPopoverRow(title: Self.modelOptionLabel(m, defaultModel: shownDefaultModel), selected: m == shownModel) {
+                            if editingTask { s.updateTaskConfig(model: m) } else { s.model = (m == s.defaultModel ? "" : m) }; showModelPopover = false
+                        }
+                    }
+                }
+            }.padding(8).frame(minWidth: 230).background(Ink.card).preferredColorScheme(.dark)
+        }
+    }
+    private var effortMenu: some View {
+        let opts = s.efforts(for: shownProviderId, model: shownModel), cur = shownEffort.isEmpty ? "default" : shownEffort
+        return Button { showEffortPopover.toggle() } label: {
+            HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 12, weight: .medium)); Text(effortSummary).font(inter(12.5)) }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).fixedSize().handCursor().help("Reasoning effort")
+        .popover(isPresented: $showEffortPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Effort").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
+                if shownDefaultEffort.isEmpty {
+                    DarkPopoverRow(title: "Default", selected: cur == "default") {
+                        if editingTask { s.updateTaskConfig(effort: "default", resume: s.task?.status == "needs" || s.task?.status == "queued") } else { s.effort = "default" }; showEffortPopover = false
+                    }
+                }
+                ForEach(opts, id: \.self) { id in
+                    DarkPopoverRow(title: Self.effortOptionLabel(id, defaultEffort: shownDefaultEffort), selected: cur == id) {
+                        if editingTask { s.updateTaskConfig(effort: id, resume: s.task?.status == "needs" || s.task?.status == "queued") } else { s.effort = (id == s.defaultEffort ? "default" : id) }; showEffortPopover = false
+                    }
+                }
+            }.padding(8).frame(minWidth: 170).background(Ink.card).preferredColorScheme(.dark)
+        }
+    }
+}
+// MARK: - Folder Audit Plan & Terminal
+
+struct CodebaseAuditView: View {
+    let plan: CodebaseAuditPlan
+    @ObservedObject var s: IdeStore
+    private func kpi(_ label: String, _ value: String, warn: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(inter(11)).foregroundStyle(Ink.faint)
+            Text(value).font(inter(14, .semibold)).foregroundStyle(warn ? Ink.honey : Ink.text).lineLimit(1)
+        }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+    }
+    var body: some View {
+        PageColumn(maxWidth: 780) {
+            Card {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 8) {
+                        Text("Codebase Audit Plan — \(plan.name)").font(inter(15.5, .semibold))
+                        Spacer()
+                        IconButton(icon: "xmark", help: "Close audit plan") { s.dismissAuditPlan() }
+                    }
+                    HStack(spacing: 8) {
+                        kpi("Codebase", "\(plan.codeFiles) files, \(plan.totalLoc >= 1000 ? String(format: "%.1fk", Double(plan.totalLoc) / 1000) : "\(plan.totalLoc)") LOC")
+                        kpi("Git history", "\(plan.gitCommits) commits")
+                        kpi("Tests", "\(plan.testFiles) files (\(plan.hasPropertyTests ? "property" : "0 property"))", warn: !plan.hasPropertyTests)
+                        kpi("Hotspots", "\(plan.hotspots.count) large, \(plan.findingsTotal) flags", warn: plan.findingsTotal > 0 || !plan.hotspots.isEmpty)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(plan.steps) { step in
+                            Button { s.toggleAuditStep(step.id) } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: step.enabled ? "checkmark.circle.fill" : "circle").font(.system(size: 16))
+                                        .foregroundStyle(step.enabled ? Ink.honey : Ink.faint).padding(.top, 1)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(step.title).font(inter(13.5, .semibold)).foregroundStyle(step.enabled ? Ink.text : Ink.muted)
+                                        Text(step.detail).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
+                                    }
+                                    Spacer(minLength: 0)
+                                }.padding(10).background(step.enabled ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain())
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("Start audit") { s.startCodebaseAudit() }.buttonStyle(Pill(primary: true)).disabled(!plan.steps.contains(where: \.enabled))
+                        Button("Close") { s.dismissAuditPlan() }.buttonStyle(Pill())
+                        Spacer()
+                        Text("Runs via your active agent and opens an interactive Audit Workspace.").font(inter(11.5)).foregroundStyle(Ink.faint)
+                    }
+                }.padding(18)
+            }
+        }
+    }
+}
+
+struct TerminalPane: View {
+    @ObservedObject var s: IdeStore
+    @FocusState private var focus: Bool
+    var body: some View {
+        VStack(spacing: 0) {
+            Hair()
+            ScrollView { Text(s.termLog).font(mono()).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.top, 12) }
+                .defaultScrollAnchor(.bottom).frame(height: 150)
+            HStack(spacing: 8) {
+                Text("$").font(mono(12.5)).foregroundStyle(Ink.honey)
+                TextField("", text: $s.termInput).textFieldStyle(.plain).font(mono(12.5)).focused($focus).onSubmit { s.runTerminalCommand() }
+            }.padding(.horizontal, 18).padding(.vertical, 11)
+        }.background(Ink.side).onAppear { focus = true }
+    }
+}

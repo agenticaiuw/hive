@@ -2,15 +2,23 @@ import AppKit
 import SwiftUI
 // MARK: - Look
 
-// Hive's look, shared with the dashboard: warm ink, cream text, honey for the one main action, Inter throughout. Dark only.
+// Hive's look, shared with the dashboard: obsidian surfaces, crisp neutral text, calm blue accent, Inter throughout. Dark only.
 extension Color { init(hex: UInt32) { self.init(.sRGB, red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255) } }
 enum Ink {
-    static let bg = Color(hex: 0x14110F), side = Color(hex: 0x181512), card = Color(hex: 0x1C1916), hover = Color(hex: 0x25211D), on = Color(hex: 0x2F2A25)
-    static let text = Color(hex: 0xF6F1E6), muted = Color(hex: 0xB5ADA2), faint = Color(hex: 0x8A8277), line = Color(hex: 0x2D2924), strong = Color(hex: 0x48413A)
-    static let honey = Color(hex: 0xF0B43A), onHoney = Color(hex: 0x1D1404), honeyBg = Color(hex: 0x2B2212), link = Color(hex: 0xE8C58C)
+    static let bg = Color(hex: 0x0E0F12), side = Color(hex: 0x121418), card = Color(hex: 0x15171C), hover = Color(hex: 0x1D2027), on = Color(hex: 0x262A34)
+    static let text = Color(hex: 0xF3F4F6), muted = Color(hex: 0x9CA3AF), faint = Color(hex: 0x6B7280), line = Color(hex: 0x23262F), strong = Color(hex: 0x353A47)
+    static let honey = Color(hex: 0x5B9BF8), onHoney = Color(hex: 0x07101E), honeyBg = Color(hex: 0x132036), link = Color(hex: 0x8AB8FF)
     static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B)
 }
-func inter(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .custom("Inter", fixedSize: size).weight(weight) }
+func inter(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+    let name: String = switch weight {
+    case .bold, .heavy, .black: "Inter-Bold"
+    case .semibold: "Inter-SemiBold"
+    case .medium: "Inter-Medium"
+    default: "Inter-Regular"
+    }
+    return .custom(name, fixedSize: size)
+}
 func mono(_ size: CGFloat = 12) -> Font { .system(size: size, design: .monospaced) }
 
 struct Logo: View {
@@ -37,6 +45,24 @@ struct Tag: View {
     let text: String
     var color = Ink.muted, fill = Ink.hover
     var body: some View { Text(text).font(inter(11.5, .semibold)).foregroundStyle(color).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: Capsule()) }
+}
+
+struct SessionBadge: View {
+    let tag: SessionTag?
+    var size: CGFloat = 13.5
+    var body: some View {
+        if let tag {
+            HStack(spacing: 4) {
+                if tag.isFolder { Image(systemName: "folder.fill").font(.system(size: max(11, size - 2))).accessibilityHidden(true) }
+                Text(tag.name).font(inter(size, .semibold)).lineLimit(1).truncationMode(.middle)
+                Text("/").font(inter(size, .regular)).foregroundStyle(Ink.faint)
+            }
+            .foregroundStyle(Ink.link)
+            .fixedSize(horizontal: true, vertical: true)
+            .help(tag.detail).accessibilityElement(children: .ignore)
+            .accessibilityLabel(tag.isFolder ? "Folder \(tag.name)" : tag.name)
+        }
+    }
 }
 
 // The small search box at the top of a list (rules, the Marketplace).
@@ -115,18 +141,6 @@ struct SectionLabel: View {
     }
 }
 
-// Removing takes two clicks: ✕, then a red Delete.
-struct DeleteButton: View {
-    let armed: Bool
-    let tap: () -> Void
-    var body: some View {
-        Button(action: tap) {
-            Text(armed ? "Delete" : "✕").font(inter(11.5, armed ? .semibold : .regular)).foregroundStyle(armed ? Ink.alert : Ink.faint)
-                .padding(.horizontal, 7).padding(.vertical, 2).background(armed ? Ink.alertBg : Color.clear, in: Capsule()).contentShape(Rectangle())
-        }.buttonStyle(HandPlain())
-    }
-}
-
 func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         HStack(spacing: 6) {
@@ -176,7 +190,7 @@ struct TaskStatus: View {
     let t: TaskItem
     var body: some View {
         let isErr = t.status == "needs" && t.effectiveNeedsIsError
-        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.clarifyOptions.isEmpty ? "Needs reply" : "Choose")) : t.status.capitalized,
+        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose")) : t.status.capitalized,
             color: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honey : isErr ? Ink.alert : Ink.muted,
             fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
     }
@@ -186,9 +200,9 @@ struct ModalBackdrop<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
         ZStack {
-            Color.black.opacity(0.48).ignoresSafeArea().contentShape(Rectangle()).onTapGesture(perform: onDismiss)
+            Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.68).ignoresSafeArea().contentShape(Rectangle()).onTapGesture(perform: onDismiss)
             content.clipShape(RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
-                .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
+                .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).onExitCommand(perform: onDismiss)
     }
 }
@@ -201,6 +215,60 @@ struct PageColumn<Content: View>: View {
         }
     }
 }
+struct DarkPopoverRow: View {
+    let title: String
+    var icon: String = "", selected = false, destructive = false, disabled = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if !icon.isEmpty {
+                    Image(systemName: icon).font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(destructive ? Ink.alert : (selected ? Ink.honey : Ink.muted)).frame(width: 14)
+                } else {
+                    Image(systemName: selected ? "checkmark" : "")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey).frame(width: 14)
+                }
+                Text(title).font(inter(12.5, selected ? .semibold : .regular))
+                    .foregroundStyle(disabled ? Ink.faint : (destructive ? Ink.alert : (selected ? Ink.text : Ink.muted))).lineLimit(1)
+                Spacer(minLength: 6)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(selected ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).disabled(disabled).handCursor()
+    }
+}
+
+struct PendingAttachmentItem: Equatable {
+    let id: Int
+    let url: URL
+}
+
+struct OverflowMenuButton<MenuContent: View>: View {
+    var help: String = "More actions"
+    @ViewBuilder let menu: (@escaping () -> Void) -> MenuContent
+    @State private var open = false
+    @State private var hover = false
+    var body: some View {
+        Button { open.toggle() } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(open || hover ? Ink.text : Ink.muted)
+                .frame(width: 28, height: 28)
+                .background(open || hover ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HandPlain()).onHover { hover = $0 }.help(help)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 3) {
+                menu { open = false }
+            }
+            .padding(6).frame(minWidth: 184).background(Ink.card).preferredColorScheme(.dark)
+        }
+    }
+}
+
 final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }   // one click acts, even while another app is in front
 }
