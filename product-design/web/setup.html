@@ -5,7 +5,7 @@
 <style>
 /* Hive's look, as in the dashboard: warm ink, cream text, honey for the one main action, Inter throughout. Dark only. */
 @font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
-:root{color-scheme:dark;--bg:#14110f;--surface:#1c1916;--surface-2:#25211d;--fg:#f6f1e6;--muted:#b5ada2;--faint:#8a8277;--honey:#f0b43a;--honey-hover:#f6c358;--ink:#1d1404;--link:#e8c58c;--alert:#f08a6c;--line:#2d2924;--line-strong:#48413a}
+:root{color-scheme:dark;--bg:#0e0f12;--surface:#15171c;--surface-2:#1d2027;--fg:#f3f4f6;--muted:#9ca3af;--faint:#6b7280;--honey:#5b9bf8;--honey-hover:#78aefa;--ink:#07101e;--link:#8ab8ff;--alert:#f08a6c;--line:#23262f;--line-strong:#353a47}
 *{box-sizing:border-box}html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;display:flex;-webkit-user-select:none;user-select:none;cursor:default}
 main{margin:auto;width:100%;max-width:440px;padding:40px 32px}
@@ -59,25 +59,25 @@ function render(s) {
   else if (s.step === 'starting') v.innerHTML = `${logo}<h1>Starting Hive</h1><div class="bar busy"><i></i></div>`;
   else if (s.step === 'done') {
     lastTicket = s.devices || '';
-    v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It runs right here and starts automatically with your computer. Connect your phone, browser, or another computer peer-to-peer with this pairing link:</p>${lastTicket ? `<div class="ticket">${esc(lastTicket)}</div>` : ''}<div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a>${lastTicket ? '<button class="plain" id="copy-ticket" onclick="copyTicket()">Copy pairing link</button>' : ''}</div>`
+    v.innerHTML = `${logo}<h1>${s.app ? 'Hive is ready' : 'Your Hive Server is running'}</h1><p>It runs right here and starts automatically with your computer. Connect your phone, browser, or another computer with this pairing link:</p>${lastTicket ? `<div class="ticket">${esc(lastTicket)}</div>` : ''}<div class="row"><a class="go" href="${esc(s.dashboard)}" target="_blank">Open your dashboard</a>${lastTicket ? '<button class="plain" id="copy-ticket" onclick="copyTicket()">Copy pairing link</button>' : ''}</div>`
       + `<div class="tip"><span><b>Browser extensions</b>${mac && s.app ? ' Safari’s is already inside Hive.app: turn it on in Safari → Settings → Extensions.' : ''}</span><a class="chip" href="${EXT}">Chrome / Edge</a></div>${TIP}`;
   }
   else if (s.step === 'error') v.innerHTML = `${logo}<h1>Something went wrong</h1><p class="err">${esc(s.message)}</p><div class="row"><button class="go" onclick="retry()">Try again</button></div>`;
 }
 function showJoin() {
   joining = true;
-  document.getElementById('view').innerHTML = `${logo}<h1>Connect to your Hive Server</h1><p>Open <b>Devices</b> on your Hive Server and copy its pairing link (<code>hive://…</code>).</p><div class="paste"><input id="ticket" placeholder="hive://…" onkeydown="if(event.key==='Enter')submitJoin()"><button class="go" onclick="submitJoin()">Connect</button></div><p class="err small" id="join-err" style="margin:12px 0 0"></p><p class="small" style="margin:18px 0 0"><a href="#" onclick="backToChoose();return false">Back</a></p>`;
+  document.getElementById('view').innerHTML = `${logo}<h1>Connect to your Hive Server</h1><p>Open <b>Settings</b> on your Hive Server and copy its pairing link (<code>https://…#code</code>).</p><div class="paste"><input id="ticket" placeholder="https://…#code" onkeydown="if(event.key==='Enter')submitJoin()"><button class="go" onclick="submitJoin()">Connect</button></div><p class="err small" id="join-err" style="margin:12px 0 0"></p><p class="small" style="margin:18px 0 0"><a href="#" onclick="backToChoose();return false">Back</a></p>`;
   setTimeout(() => document.getElementById('ticket')?.focus(), 50);
 }
 function backToChoose() { joining = false; shown = ''; poll(); }
 function submitJoin() {
   const t = (document.getElementById('ticket')?.value || '').trim();
-  if (!t || (!t.startsWith('hive://') && !t.startsWith('iroh://') && !t.startsWith('http://') && !t.startsWith('https://'))) {
-    document.getElementById('join-err').textContent = 'Paste the hive:// pairing link from your Hive Server.';
+  if (!t || (!t.startsWith('http://') && !t.startsWith('https://'))) {
+    document.getElementById('join-err').textContent = 'Paste the https:// pairing link from your Hive Server.';
     return;
   }
   api('/elsewhere', { ticket: t }).then(() => {
-    document.getElementById('view').innerHTML = `${logo}<h1>Connecting peer-to-peer…</h1><p>Hive is pairing with your server over an encrypted P2P link. You can close this tab.</p><div class="bar busy"><i></i></div>`;
+    document.getElementById('view').innerHTML = `${logo}<h1>Connecting…</h1><p>Hive is pairing with your server over HTTPS. You can close this tab.</p><div class="bar busy"><i></i></div>`;
   });
 }
 function copyTicket() {

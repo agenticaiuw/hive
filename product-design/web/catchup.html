@@ -1,11 +1,11 @@
 <style>
-html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;background:#14110F;color:#F6F1E6;font-family:Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
-.cu{--bg:#14110F;--surf:#1C1916;--surf2:#25211D;--line:#2D2924;--line2:#3D3730;--fg:#F6F1E6;--mut:#B5ADA2;--fnt:#8A8277;--honey:#F0B43A;--good:#8FC79A;--alert:#F08A6C;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg)}
+html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;background:#0e0f12;color:#f3f4f6;font-family:Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.cu{--bg:#0e0f12;--surf:#15171c;--surf2:#1d2027;--line:#23262f;--line2:#353a47;--fg:#f3f4f6;--mut:#9ca3af;--fnt:#6b7280;--honey:#5b9bf8;--good:#8fc79a;--alert:#f08a6c;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg)}
 .cu button{cursor:pointer;font-family:inherit;transition:background .12s,border-color .12s,color .12s}.cu button:disabled{cursor:default;opacity:.5}
 .cu-bar{height:44px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--bg)}
 .cu-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--fnt)}
 .cu-dot.working{background:var(--good);box-shadow:0 0 0 3px rgba(143,199,154,.18)}
-.cu-dot.needs{background:var(--honey);box-shadow:0 0 0 3px rgba(240,180,58,.18)}
+.cu-dot.needs{background:var(--honey);box-shadow:0 0 0 3px rgba(91,155,248,.22)}
 .cu-dot.done{background:var(--good)}
 .cu-title{font:600 14px/1.25 inherit;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:440px}
 .cu-meta{font:12px/1.2 inherit;color:var(--fnt);white-space:nowrap}
@@ -14,8 +14,8 @@ html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;bac
 .cu-nav button:hover:not(:disabled){background:var(--surf2);color:var(--fg)}
 .cu-nav span{font:500 11.5px/1 inherit;color:var(--fnt);padding:0 5px;font-variant-numeric:tabular-nums}
 .cu-lnk{height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--mut);font:500 12px/1 inherit;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.cu-lnk:hover{background:var(--surf);color:var(--fg);border-color:var(--line2)}
-.cu-cta{height:28px;padding:0 13px;border-radius:7px;border:0;background:var(--honey);color:#14110F;font:600 12.5px/1 inherit;white-space:nowrap}
+.cu-lnk:hover{background:var(--surf);color:var(--fg);border-color:var(--line2)}.cu-kbd{font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 4px;border-radius:4px;background:var(--surf2);color:var(--fnt)}
+.cu-cta{height:28px;padding:0 13px;border-radius:7px;border:0;background:var(--honey);color:#07101e;font:600 12.5px/1 inherit;white-space:nowrap}
 .cu-cta:hover:not(:disabled){filter:brightness(1.07)}
 .cu-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 .cu-canvas{flex:1;min-height:0;overflow-y:auto;padding:20px 28px 28px}
@@ -40,7 +40,7 @@ html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;bac
 .cu-wait-why{font:12.5px/1.45 inherit;color:var(--mut);margin:6px 0 0;text-wrap:balance}
 .cu-opts{display:flex;flex-direction:column;gap:7px;margin-top:12px}
 .cu-opt{display:block;width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid var(--line2);background:var(--surf);color:var(--fg);font:500 12.5px/1.35 inherit;text-align:left}
-.cu-opt:hover{border-color:var(--honey);background:var(--surf2)}.cu-opt.rec{border-color:rgba(240,180,58,.55);background:rgba(240,180,58,.12)}
+.cu-opt:hover{border-color:var(--honey);background:var(--surf2)}.cu-opt.rec{border-color:rgba(91,155,248,.55);background:rgba(91,155,248,.14)}
 .cu-opt small{display:block;color:var(--mut);font-weight:400;font-size:11.5px;margin-top:3px;line-height:1.4}
 .cu-list{display:flex;flex-direction:column}
 .cu-row{border-bottom:1px solid rgba(255,255,255,.05)}.cu-row:last-child{border-bottom:0}
@@ -66,10 +66,10 @@ html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;bac
 .cu-inf-row b{color:var(--fg);font-weight:560}.cu-inf-row em{font-style:normal;color:var(--honey)}
 .cu-steer{flex:none;border-top:1px solid var(--line);padding:10px 16px;background:var(--bg)}
 .cu-steer-box{display:flex;align-items:flex-end;gap:8px;padding:7px 8px 7px 12px;border-radius:10px;background:var(--surf);border:1px solid var(--line2);transition:border-color .14s,box-shadow .14s}
-.cu-steer-box:focus-within{border-color:var(--honey);box-shadow:0 0 0 2px rgba(240,180,58,.16)}
+.cu-steer-box:focus-within{border-color:var(--honey);box-shadow:0 0 0 2px rgba(91,155,248,.22)}
 .cu-steer-box textarea{flex:1;min-width:0;min-height:22px;max-height:110px;border:0;outline:0;resize:none;background:transparent;color:var(--fg);font:13px/1.45 inherit;padding:3px 0}.cu-steer-box textarea::placeholder{color:var(--fnt)}
 .cu-sbtn{height:28px;padding:0 11px;border-radius:7px;border:1px solid var(--line2);background:var(--surf2);color:var(--fg);font:500 12px/1 inherit;white-space:nowrap}.cu-sbtn:hover:not(:disabled){border-color:var(--honey)}
-.cu-sbtn.hi{background:rgba(240,180,58,.14);color:var(--honey);border-color:rgba(240,180,58,.55);font-weight:600}
+.cu-sbtn.hi{background:rgba(91,155,248,.16);color:var(--honey);border-color:rgba(91,155,248,.55);font-weight:600}
 .cu-quiet{height:28px;padding:0 9px;border-radius:7px;border:0;background:transparent;color:var(--fnt);font:500 12px/1 inherit;white-space:nowrap}.cu-quiet:hover{color:var(--fg);background:var(--surf2)}
 .cu.busy .cu-body{opacity:.6;transition:opacity .15s}.cu-empty{padding:14px 0;font:13px/1.5 inherit;color:var(--fnt)}
 </style>
@@ -79,21 +79,22 @@ html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;bac
   <footer class="cu-steer" id="cu-steer"></footer>
 </div>
 <script>
-let S=/*catchup*/{},busy=false,showUpdatesPop=false,wsKey='';
+let S=/*catchup*/{},busy=false,showUpdatesPop=false,wsKey='',errMsg='';
 const E=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=ms=>{if(!ms)return'';const s=Math.max(1,Math.floor((Date.now()-ms)/1000));return s<60?s+'s ago':s<3600?Math.floor(s/60)+'m ago':s<86400?Math.floor(s/3600)+'h ago':Math.floor(s/86400)+'d ago';};
-const draftKey=()=>'catchup:'+S.task_id;
+const isMac=typeof navigator==='undefined'||/Mac|iPhone|iPad/.test(navigator.platform||''),replyKey=isMac?'⇧⌘R':'Ctrl+Shift+R',openKey=isMac?'⇧⌘O':'Ctrl+Shift+O',draftKey=()=>'catchup:'+S.task_id;
 const loadDraft=()=>window.hive?.draft?.(draftKey())||'';
 async function runAct(payload){
   if(busy)return;
-  busy=true;render();
-  const safety=setTimeout(()=>{if(busy){busy=false;render();}},5000);
+  busy=true;errMsg='';render();
+  const safety=setTimeout(()=>{if(busy){busy=false;errMsg='Request timed out — try again.';render();}},5000);
   try{
     const res=await Promise.resolve(window.hive?.action?.(Object.assign({direct:true,task_id:S.task_id},payload)));
     const j=res&&typeof res.json==='function'?await res.json():res;
+    if(j?.error)errMsg=String(j.error);
     if(j?.snapshot){if(j.snapshot.task_id!==S.task_id)showUpdatesPop=false;S=j.snapshot;}
     if(j?.close)window.hive?.openNative?.('hive://catchup-close');
-  }catch(_){}finally{clearTimeout(safety);busy=false;render();}
+  }catch(e){errMsg=e?.message||'Action failed — check connection.';}finally{clearTimeout(safety);busy=false;render();}
 }
 addEventListener('message',e=>{
   if(e.data?.type==='hive:catchup-snapshot'&&e.data.snapshot){
@@ -111,20 +112,18 @@ addEventListener('message',e=>{
 });
 function renderBar(){
   const Q=S.queue||{pos:1,total:0,prev_id:0,next_id:0};
-  const stLabel=S.status==='needs'?'Needs you':S.status==='done'?'Ready to review':S.status==='paused'?'Paused':S.status==='working'?'Working':'Active';
-  const meta=[S.harness,S.updated?ago(S.updated):''].filter(Boolean).join(' · ');
-  const hasNext=Q.next_id>0&&Q.next_id!==S.task_id;
-  const ctaLabel=S.status==='done'?(hasNext?'Reviewed & Next ✓':'Mark Reviewed ✓'):(hasNext?'Caught up & Next ✓':'Caught up ✓');
+  const isSub=!!S.is_subagent;
+  const stLabel=S.status==='needs'?'Ready for you':S.status==='done'?'Ready to review':S.status==='paused'?'Paused':S.status==='working'?'Working':'Active';
+  const meta=[S.harness,S.updated?ago(S.updated):''].filter(Boolean).join(' — ');
+  const hasNext=!isSub&&Q.next_id>0&&Q.next_id!==S.task_id;
   document.getElementById('cu-bar').innerHTML=
     `<i class="cu-dot ${E(S.status)}" title="${E(stLabel)}"></i><span class="cu-title">${E(S.title)}</span>`
     +(meta?`<span class="cu-meta">${E(meta)}</span>`:'')+`<span style="flex:1"></span>`
-    +(Q.total>1?`<div class="cu-nav"><button type="button" id="b-prev" title="Previous (K)" ${Q.prev_id?'':'disabled'}>‹</button><span>${Q.pos}/${Q.total}</span><button type="button" id="b-next" title="Next (J)" ${hasNext?'':'disabled'}>›</button></div>`:'')
-    +`<button type="button" class="cu-lnk" id="b-open" title="Open full page & chat (O)">Full View ↗</button>`
-    +`<button type="button" class="cu-cta" id="b-done" title="Mark caught up (C)" ${busy?'disabled':''}>${ctaLabel}</button>`;
+    +(!isSub&&Q.total>1?`<div class="cu-nav"><button type="button" id="b-prev" title="Previous (←)" ${Q.prev_id?'':'disabled'}>‹</button><span>${Q.pos}/${Q.total}</span><button type="button" id="b-next" title="Next (→)" ${hasNext?'':'disabled'}>›</button></div>`:'')
+    +`<button type="button" class="cu-lnk" id="b-open" title="Open full page &amp; chat (${openKey})">Full View ↗<span class="cu-kbd">${openKey}</span></button>`;
   const bp=document.getElementById('b-prev');if(bp)bp.onclick=()=>runAct({kind:'switch',target_id:Q.prev_id});
   const bn=document.getElementById('b-next');if(bn)bn.onclick=()=>runAct({kind:'switch',target_id:Q.next_id});
   document.getElementById('b-open').onclick=()=>window.hive?.openNative?.('hive://task/'+S.task_id);
-  document.getElementById('b-done').onclick=()=>runAct({kind:'mark_caught_up',log_id:S.latest_log_id,also_review:S.status==='done',advance:true});
 }
 function rowHtml(t,dim){
   const hasDetail=!!(t.outcome&&t.outcome.trim());
@@ -134,12 +133,13 @@ function rowHtml(t,dim){
 function waitingCard(){
   let h='';
   for(const a of (S.approvals||[])){
-    h+=`<section class="cu-wait"><div class="cu-wait-hd">Approval requested · ${E(a.tool||'Action')}</div><p class="cu-wait-txt">${E(a.summary||a.reason||'Allow this action?')}</p><div class="cu-opts"><button type="button" class="cu-opt rec" data-ap="${E(a.id)}" data-dec="approve">Approve</button><button type="button" class="cu-opt" data-ap="${E(a.id)}" data-dec="deny">Deny</button></div></section>`;
+    h+=`<section class="cu-wait"><div class="cu-wait-hd">Approval requested (${E(a.tool||'Action')})</div><p class="cu-wait-txt">${E(a.summary||a.reason||'Allow this action?')}</p><div class="cu-opts"><button type="button" class="cu-opt rec" data-ap="${E(a.id)}" data-dec="approve">Approve</button><button type="button" class="cu-opt" data-ap="${E(a.id)}" data-dec="deny">Deny</button></div></section>`;
   }
   if(S.waiting){
     const W=S.waiting,opts=W.options||[],prompt=W.need||W.why||'Waiting on your decision.';
-    h+=`<section class="cu-wait${W.is_error?' err':''}"><div class="cu-wait-hd">${W.is_error?'Blocked by an error':'Waiting on you'}</div><p class="cu-wait-txt">${E(prompt)}</p>${W.why?`<p class="cu-wait-why">${E(W.why)}</p>`:''}${opts.length?`<div class="cu-opts">${opts.map((o,i)=>`<button type="button" class="cu-opt${o.recommended?' rec':''}" data-opt="${i}"><span>${E(o.label)}</span>${o.detail?`<small>${E(o.detail)}</small>`:''}</button>`).join('')}</div>`:(W.is_error?`<div class="cu-opts"><button type="button" class="cu-opt rec" id="b-retry">Resume agent</button></div>`:'')}</section>`;
+    h+=`<section class="cu-wait${W.is_error?' err':''}"><div class="cu-wait-hd">${W.is_error?'Paused — action needed':'Waiting on you'}</div><p class="cu-wait-txt">${E(prompt)}</p>${W.why?`<p class="cu-wait-why">${E(W.why)}</p>`:''}${opts.length?`<div class="cu-opts">${opts.map((o,i)=>`<button type="button" class="cu-opt${o.recommended?' rec':''}" data-opt="${i}"><span>${E(o.label)}</span>${o.detail?`<small>${E(o.detail)}</small>`:''}</button>`).join('')}</div>`:(W.is_error?`<div class="cu-opts"><button type="button" class="cu-opt rec" id="b-retry">Resume agent</button></div>`:'')}</section>`;
   }
+  if(errMsg)h+=`<div role="alert" style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(240,104,104,.12);border:1px solid rgba(240,104,104,.35);color:#f06868;font-size:12.5px">${E(errMsg)}</div>`;
   return h;
 }
 function deltaItemsHtml(ds,us){
@@ -189,7 +189,7 @@ function renderBody(){
   }
   const heading=S.baseline_kind==='checked'?'Since you checked':'Latest update';
   const sinceMeta=S.baseline_kind==='checked'?ago(S.checked_at):(S.latest_done_at?ago(S.latest_done_at):ago(S.updated));
-  const countMeta=ds.length>1?` · ${ds.length} completed`:'';
+  const countMeta=ds.length>1?` (${ds.length} completed)`:'';
   const listH=deltaItemsHtml(ds,us);
   const chips=[],fcnt=(P.files_since&&P.files_since.length?P.files_since.length:(P.files_all||[]).length);
   if(fcnt)chips.push(`<span class="cu-chip">${fcnt} file${fcnt===1?'':'s'}</span>`);
@@ -198,7 +198,7 @@ function renderBody(){
   if(P.checks_failed>0)chips.push(`<span class="cu-chip bad">✕ ${P.checks_failed} failed</span>`);
   if(P.stale_after_edit)chips.push(`<span class="cu-chip warn">⚠ Edits after last check</span>`);
   const proofH=chips.length?`<div class="cu-proof">${chips.join('')}</div>`:'';
-  const infH=infs.length?`<details class="cu-inf"><summary>▸ Shaped by ${infs.length} rule/memory delta${infs.length===1?'':'s'}</summary>${infs.slice(0,4).map(x=>`<div class="cu-inf-row"><b>${E(x.title||(x.kind==='memory'?'Memory':'Rule'))}</b> · Would have: ${E(x.default_action||'default')} <em>→</em> ${E(x.changed_to||'')}</div>`).join('')}</details>`:'';
+  const infH=infs.length?`<details class="cu-inf"><summary>Shaped by ${infs.length} rule/memory delta${infs.length===1?'':'s'}</summary>${infs.slice(0,4).map(x=>`<div class="cu-inf-row"><b>${E(x.title||(x.kind==='memory'?'Knowledge Base':'Rule'))}</b> — Would have: ${E(x.default_action||'default')} <em>→</em> ${E(x.changed_to||'')}</div>`).join('')}</details>`:'';
   if(listH||proofH||!waitH){
     parts.push(`<section class="cu-block"><div class="cu-sec"><h2>${heading}</h2><span>${E(sinceMeta+countMeta)}</span></div>${listH||'<div class="cu-empty">All caught up.</div>'}${proofH}${infH}</section>`);
   }
@@ -212,7 +212,7 @@ function renderBody(){
 function renderSteer(){
   const saved=loadDraft(),canPause=S.status==='working'||S.status==='open'||S.status==='queued',isPaused=S.status==='paused';
   document.getElementById('cu-steer').innerHTML=
-    `<div class="cu-steer-box"><textarea id="cu-in" rows="1" data-draft="${E(draftKey())}" placeholder="Reply or steer… (⌘↵ to send)">${E(saved)}</textarea>`
+    `<div class="cu-steer-box"><textarea id="cu-in" rows="1" data-draft="${E(draftKey())}" placeholder="Reply or steer… (${replyKey} to focus, Enter to send)">${E(saved)}</textarea>`
     +(canPause?`<button type="button" class="cu-quiet" id="b-pr">Pause</button>`:isPaused?`<button type="button" class="cu-quiet" id="b-pr">Resume</button>`:'')
     +`<button type="button" class="cu-sbtn${saved.trim()?' hi':''}" id="b-send" ${busy?'disabled':''}>Send</button></div>`;
   const inp=document.getElementById('cu-in'),sendBtn=document.getElementById('b-send');
@@ -221,7 +221,7 @@ function renderSteer(){
   inp.oninput=()=>{window.hive?.saveDraft?.(draftKey(),inp.value);fit();};
   const doSend=()=>{const t=inp.value.trim();if(!t){inp.focus();return;}window.hive?.clearDraft?.(draftKey());runAct({kind:'steer',text:t});};
   sendBtn.onclick=doSend;
-  inp.onkeydown=e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();doSend();}};
+  inp.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();doSend();}};
   const bp=document.getElementById('b-pr');if(bp)bp.onclick=()=>runAct({kind:canPause?'pause':'resume'});
 }
 function render(){
@@ -234,13 +234,11 @@ function render(){
   if(!emb)renderSteer();
 }
 addEventListener('keydown',e=>{
-  const tag=document.activeElement?.tagName;if(tag==='INPUT'||tag==='TEXTAREA')return;
-  const Q=S.queue||{};
-  if((e.key==='j'||e.key==='J'||e.key==='ArrowRight')&&Q.next_id){e.preventDefault();runAct({kind:'switch',target_id:Q.next_id});}
-  else if((e.key==='k'||e.key==='K'||e.key==='ArrowLeft')&&Q.prev_id){e.preventDefault();runAct({kind:'switch',target_id:Q.prev_id});}
-  else if(e.key==='c'||e.key==='C'){e.preventDefault();document.getElementById('b-done')?.click();}
-  else if(e.key==='r'||e.key==='R'){e.preventDefault();document.getElementById('cu-in')?.focus();}
-  else if(e.key==='o'||e.key==='O'){e.preventDefault();window.hive?.openNative?.('hive://task/'+S.task_id);}
+  const k=e.key.toLowerCase(),mod=(e.metaKey||e.ctrlKey)&&!e.altKey;
+  if(mod&&e.shiftKey&&k==='r'){e.preventDefault();document.getElementById('cu-in')?.focus();return;}
+  if(mod&&e.shiftKey&&k==='o'){e.preventDefault();window.hive?.openNative?.('hive://task/'+S.task_id);return;}
+  const el=document.activeElement,tag=el?.tagName;if(tag==='INPUT'||tag==='TEXTAREA'||el?.isContentEditable||e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;
+  const Q=S.queue||{};if(e.key==='ArrowRight'&&Q.next_id){e.preventDefault();runAct({kind:'switch',target_id:Q.next_id});}else if(e.key==='ArrowLeft'&&Q.prev_id){e.preventDefault();runAct({kind:'switch',target_id:Q.prev_id});}
 });
 render();
 </script>
