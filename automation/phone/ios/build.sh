@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds target/Hive.ipa (or `build.sh test` for simulator smoke + icon probe, `build.sh resign <ipa>` for UDID re-sign).
+# Builds target/Hive.ipa (power-user), `build.sh appstore` (clean App Store / TestFlight target/Hive-AppStore.ipa),
+# `build.sh appstore-sim` (simulator verify), `build.sh test` (simulator smoke + icon probe), `build.sh resign <ipa>`.
 set -e
 cd "$(dirname "$0")/../../.."
-lib=target/libhive_p2p.xcframework; out=target/HivePhone
+out=target/HivePhone
 id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
 archive=${CARGO_TARGET_DIR:-target/phone-launcher}/aarch64-apple-ios/release/libhive_phone_launcher.a
 
@@ -27,29 +28,240 @@ EOF
 }
 
 build_safari() {
-  dest=target/HivePhone/HiveSafari.appex; mkdir -p "$dest"
-  if [ ! -f automation/browser/p2p/hive_p2p_bg.wasm ]; then
-    cloud/p2p-wasm/build.sh
-  fi
-  cat > "$dest/Info.plist" <<'EOF'
+  mode=${1:-device}; bid_prefix=${2:-$id}; dest=${3:-target/HivePhone/HiveSafari.appex}; sver=${4:-1.0}; sbld=${5:-1}
+  rm -rf "$dest" && mkdir -p "$dest"
+  cat > "$dest/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>app.hive.xctrunner.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive for Safari</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>18.0</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bid_prefix}.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive</string><key>CFBundleDisplayName</key><string>Hive</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>${sbld}</string><key>CFBundleShortVersionString</key><string>${sver}</string><key>MinimumOSVersion</key><string>18.0</string><key>UIDeviceFamily</key><array><integer>1</integer></array><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
   cp automation/browser/*.js automation/browser/*.html automation/browser/icon.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
-  rm -rf "$dest/p2p" && cp -R automation/browser/p2p "$dest/p2p"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())
 m.pop('minimum_chrome_version', None)
-m['permissions'] = [p for p in m['permissions'] if p not in ('contextMenus', 'offscreen', 'userScripts')]
+m['permissions'] = [p for p in m['permissions'] if p not in ('contextMenus', 'userScripts')]
 m['background'] = {'scripts': ['worker.js'], 'type': 'module', 'persistent': False}
 Path(sys.argv[1], 'manifest.json').write_text(json.dumps(m, indent=2))
 MANIFEST
-  sdk=iphoneos; target=arm64-apple-ios18.0
-  [ "${1:-}" = test ] && { sdk=iphonesimulator; target=arm64-apple-ios18.0-simulator; }
-  xcrun --sdk "$sdk" swiftc -target "$target" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -parse-as-library -emit-executable -module-name HiveSafari -application-extension -Xlinker -e -Xlinker _NSExtensionMain automation/phone/ios/Safari.swift -o "$dest/HiveSafari"
+  sdk=iphoneos; target=arm64-apple-ios18.0; opt=""
+  case "$mode" in
+    test|appstore-sim) sdk=iphonesimulator; target=arm64-apple-ios18.0-simulator ;;
+    appstore) opt="-O" ;;
+  esac
+  xcrun --sdk "$sdk" swiftc $opt -target "$target" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -parse-as-library -emit-executable -module-name HiveSafari -application-extension -Xlinker -e -Xlinker _NSExtensionMain automation/phone/ios/Safari.swift -o "$dest/HiveSafari"
   codesign -f -s - --timestamp=none "$dest"
+}
+
+build_appstore() {
+  sim_mode=0; [ "$1" = appstore-sim ] && sim_mode=1
+  as_id=${HIVE_APPSTORE_BUNDLE_ID:-app.hive.ios}
+  build=${HIVE_APPSTORE_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
+  as_ver=${HIVE_APPSTORE_VERSION:-1.0.$build}
+  version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs 2>/dev/null || echo dev)
+  if [ "$sim_mode" = 1 ]; then
+    as_out=target/HiveAppStore-sim; sdk=iphonesimulator; target=arm64-apple-ios18.0-simulator; safari_mode=appstore-sim
+  else
+    as_out=target/HiveAppStore; sdk=iphoneos; target=arm64-apple-ios18.0; safari_mode=appstore
+  fi
+  app="$as_out/Payload/Hive.app"
+  rm -rf "$as_out" && mkdir -p "$app/PlugIns"
+  sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
+  sdk_ver=$(xcrun --sdk "$sdk" --show-sdk-version)
+  sdk_build=$(xcrun --sdk "$sdk" --show-sdk-build-version)
+  dev_dir=$(xcode-select -p)
+  xcode_plist="$dev_dir/../version.plist"
+  xcode_ver=$(plutil -extract CFBundleShortVersionString raw "$xcode_plist" 2>/dev/null || echo 16.0)
+  xcode_build=$(plutil -extract ProductBuildVersion raw "$xcode_plist" 2>/dev/null || echo 16A242)
+  xcode_num=$(python3 -c 'import sys; p=(sys.argv[1].split(".")+["0"])[:2]; print(f"{int(p[0]):02d}{int(p[1]):02d}")' "$xcode_ver" 2>/dev/null || echo 1600)
+  host_build=$(sw_vers -buildVersion 2>/dev/null || echo 24A335)
+
+  proto_file="$as_out/const_protocols.json"
+  cat > "$proto_file" <<'PROTOS'
+["AppIntent","AppShortcutsProvider","AppEntity","AppEnum","TransientAppEntity","EntityQuery","ForegroundContinuableIntent","OpenIntent","ShowInAppSearchResultsIntent","URLRepresentableIntent","URLRepresentableEntity","URLRepresentableEnum","AssistantIntent","AssistantEntity","AssistantEnum","AppIntentMigration"]
+PROTOS
+  xcrun --sdk "$sdk" swiftc -O -DHIVE_APPSTORE -parse-as-library -module-name Hive \
+    -target "$target" -sdk "$sdk_path" \
+    -Xfrontend -emit-const-values-path -Xfrontend "$as_out/App.swiftconstvalues" \
+    -Xfrontend -const-gather-protocols-file -Xfrontend "$proto_file" \
+    automation/phone/ios/ui/App.swift \
+    -framework UIKit -framework SwiftUI -framework Foundation -framework WebKit \
+    -framework AppIntents -framework AVFoundation -framework Speech -framework AudioToolbox \
+    -framework UserNotifications -framework CoreText \
+    -framework Security -framework CoreFoundation -framework SystemConfiguration \
+    -Xlinker -dead_strip \
+    -o "$app/Hive"
+
+  cp product-design/inter.woff2 "$app/inter.woff2"
+  build_safari "$safari_mode" "$as_id" "$app/PlugIns/HiveSafari.appex" "$as_ver" "$build"
+
+  # Compile AppIcon Assets.car (1024x1024 RGB, zero alpha) so App Store Connect icon validation passes.
+  xcassets="$as_out/Assets.xcassets/AppIcon.appiconset"
+  mkdir -p "$xcassets"
+  sips -z 1024 1024 product-design/icon.png --out "$xcassets/AppIcon-1024.png" >/dev/null
+  cat > "$as_out/Assets.xcassets/Contents.json" <<'EOF'
+{"info":{"author":"xcode","version":1}}
+EOF
+  cat > "$xcassets/Contents.json" <<'EOF'
+{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+EOF
+  actool_plist="$as_out/actool-partial.plist"
+  xcrun actool "$as_out/Assets.xcassets" --compile "$app" --platform "$sdk" --minimum-deployment-target 18.0 --app-icon AppIcon --output-partial-info-plist "$actool_plist" --target-device iphone >/dev/null
+  sips -z 120 120 product-design/icon.png --out "$app/AppIcon60x60@2x.png" >/dev/null
+  cp product-design/icon.png "$app/AppIcon60x60@3x.png"
+
+  python3 - "$app/Info.plist" "$app/PlugIns/HiveSafari.appex/Info.plist" "$actool_plist" "$as_id" "$as_ver" "$build" "$version" "$sdk" "$sdk_ver" "$sdk_build" "$xcode_num" "$xcode_build" "$host_build" <<'PYPLIST'
+import plistlib, sys
+from pathlib import Path
+
+app_p, ext_p, act_p, bid, sver, bld, hver, sdk, sdk_ver, sdk_bld, xnum, xbld, host_bld = sys.argv[1:]
+dt_meta = {
+    "BuildMachineOSBuild": host_bld,
+    "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
+    "DTPlatformBuild": sdk_bld,
+    "DTPlatformName": sdk,
+    "DTPlatformVersion": sdk_ver,
+    "DTSDKBuild": sdk_bld,
+    "DTSDKName": f"{sdk}{sdk_ver}",
+    "DTXcode": xnum,
+    "DTXcodeBuild": xbld,
+}
+info = {
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleDisplayName": "Hive",
+    "CFBundleExecutable": "Hive",
+    "CFBundleIconName": "AppIcon",
+    "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"], "CFBundleIconName": "AppIcon"}},
+    "CFBundleIdentifier": bid,
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundleName": "Hive",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": sver,
+    "CFBundleVersion": str(bld),
+    "CFBundleURLTypes": [{"CFBundleTypeRole": "Editor", "CFBundleURLName": bid, "CFBundleURLSchemes": ["hive"]}],
+    "HiveEdition": "appstore",
+    "HiveVersion": hver,
+    "ITSAppUsesNonExemptEncryption": False,
+    "LSRequiresIPhoneOS": True,
+    "MinimumOSVersion": "18.0",
+    "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+    "NSLocalNetworkUsageDescription": "Hive connects directly to your Hive Server over HTTPS or your local Wi-Fi network.",
+    "NSMicrophoneUsageDescription": "Hive listens for the wake word 'hive' when hands-free voice control is enabled.",
+    "NSSpeechRecognitionUsageDescription": "Hive recognizes the wake word 'hive' and your spoken commands on-device.",
+    "UIDeviceFamily": [1],
+    "UILaunchScreen": {},
+    "UIRequiredDeviceCapabilities": ["arm64"],
+    "UIAppFonts": ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf"],
+    "UISupportedInterfaceOrientations": [
+        "UIInterfaceOrientationPortrait",
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight",
+    ],
+    "UIUserInterfaceStyle": "Dark",
+    **dt_meta,
+}
+if Path(act_p).exists():
+    with open(act_p, "rb") as f:
+        partial = plistlib.load(f)
+    for k, v in partial.items():
+        info[k] = v
+with open(app_p, "wb") as f:
+    plistlib.dump(info, f, fmt=plistlib.FMT_XML)
+
+with open(ext_p, "rb") as f:
+    ext_info = plistlib.load(f)
+ext_info.update(dt_meta)
+with open(ext_p, "wb") as f:
+    plistlib.dump(ext_info, f, fmt=plistlib.FMT_XML)
+PYPLIST
+
+  # Extract AppIntents metadata AFTER Info.plist exists so Ask Hive / Listen with Hive bind to $as_id in Vocal Shortcuts.
+  toolchain="$dev_dir/Toolchains/XcodeDefault.xctoolchain"
+  intents_proc="$toolchain/usr/bin/appintentsmetadataprocessor"
+  if [ -x "$intents_proc" ] && [ -f "$as_out/App.swiftconstvalues" ]; then
+    printf '%s\n' "$PWD/automation/phone/ios/ui/App.swift" > "$as_out/sources.txt"
+    printf '%s\n' "$PWD/$as_out/App.swiftconstvalues" > "$as_out/constvals.txt"
+    "$intents_proc" --output "$app" --toolchain-dir "$toolchain" --module-name Hive \
+      --sdk-root "$sdk_path" --xcode-version "$xcode_build" --platform-family iOS --deployment-target 18.0 \
+      --target-triple "$target" --source-file-list "$as_out/sources.txt" --swift-const-vals-list "$as_out/constvals.txt" \
+      --deployment-aware-processing --no-app-shortcuts-localization --force --quiet-warnings >/dev/null
+    if [ -f "$app/Metadata.appintents/extract.actionsdata" ]; then
+      python3 - "$app/Metadata.appintents/extract.actionsdata" "$as_id" <<'PYACT'
+import json, sys
+from pathlib import Path
+p, bid = Path(sys.argv[1]), sys.argv[2]
+data = json.loads(p.read_text())
+for a in (data.get("actions") or {}).values():
+    eb = a.get("effectiveBundleIdentifiers") or []
+    if bid not in eb:
+        a["effectiveBundleIdentifiers"] = [bid] + [x for x in eb if x != bid]
+p.write_text(json.dumps(data, separators=(",", ":")))
+PYACT
+    fi
+  fi
+
+  # Bundle Inter TTF fonts so CoreText renders Inter natively on iOS.
+  for ff in automation/desktop/windows/fonts/Inter-*.ttf; do
+    [ -f "$ff" ] && cp "$ff" "$app/$(basename "$ff")"
+  done
+  # Hard App Store hygiene checks: zero XCTest, zero DDI/Developer rpaths, zero loopback VPN or launcher.
+  [ ! -e "$app/PlugIns/HiveLoopback.appex" ] || { echo "App Store bundle must not contain HiveLoopback.appex" >&2; exit 1; }
+  [ ! -e "$app/PlugIns/HivePhone.xctest" ] || { echo "App Store bundle must not contain HivePhone.xctest" >&2; exit 1; }
+  for bin in "$app/Hive" "$app/PlugIns/HiveSafari.appex/HiveSafari"; do
+    if otool -L "$bin" | grep -qE 'XCTest|/System/Developer|/Developer/|HiveLoopback|HivePhone|hive_phone_launcher'; then
+      echo "Forbidden linkage in $bin" >&2; otool -L "$bin" >&2; exit 1
+    fi
+    if otool -l "$bin" | grep -qE '/System/Developer|/Developer/'; then
+      echo "Forbidden rpath in $bin" >&2; exit 1
+    fi
+  done
+  plutil -lint "$app/Info.plist" >/dev/null
+  plutil -lint "$app/PlugIns/HiveSafari.appex/Info.plist" >/dev/null
+  [ -f "$app/Assets.car" ] || { echo "Missing compiled Assets.car" >&2; exit 1; }
+
+  # Sign with Apple Distribution + App Store provisioning profiles if supplied; otherwise ad-hoc sign for local verify.
+  prof_dir=${HIVE_APPSTORE_PROFILES_DIR:-$as_out/profiles}
+  if [ "$sim_mode" = 0 ] && [ -f "$prof_dir/$as_id.mobileprovision" ] && [ -f "$prof_dir/$as_id.safari.mobileprovision" ]; then
+    dist_id=${HIVE_IOS_APPSTORE_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Apple Distribution|iPhone Distribution/ { print $2; exit }')}
+    [ -n "$dist_id" ] || { echo "Apple Distribution signing identity required when provisioning profiles are supplied" >&2; exit 1; }
+    for b in "$app/PlugIns/HiveSafari.appex" "$app"; do
+      bid=$(plutil -extract CFBundleIdentifier raw "$b/Info.plist")
+      cp "$prof_dir/$bid.mobileprovision" "$b/embedded.mobileprovision"
+      python3 - "$prof_dir/$bid.mobileprovision" "$as_out/$bid.entitlements" <<'PYENT'
+import plistlib, re, sys
+raw = open(sys.argv[1], "rb").read()
+m = re.search(rb"<\?xml.*?</plist>", raw, re.S)
+assert m, "invalid mobileprovision"
+ent = plistlib.loads(m.group(0))["Entitlements"]
+# Strip wildcard keychain-access-groups so App Store Connect never raises ITMS-90046.
+if "keychain-access-groups" in ent:
+    kept = [g for g in ent["keychain-access-groups"] if not g.endswith(".*") and g != "com.apple.token"]
+    if kept: ent["keychain-access-groups"] = kept
+    else: del ent["keychain-access-groups"]
+with open(sys.argv[2], "wb") as f:
+    plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
+PYENT
+      codesign -f -s "$dist_id" --timestamp --generate-entitlement-der --entitlements "$as_out/$bid.entitlements" "$b"
+    done
+    codesign --verify --deep --strict "$app"
+    signed_mode="Apple Distribution ($dist_id)"
+  else
+    codesign -f -s - --timestamp=none "$app/PlugIns/HiveSafari.appex"
+    codesign -f -s - --timestamp=none "$app"
+    codesign --verify --deep --strict "$app"
+    signed_mode="ad-hoc (supply HIVE_APPSTORE_PROFILES_DIR with $as_id.mobileprovision & $as_id.safari.mobileprovision for App Store Distribution signing)"
+  fi
+
+  if [ "$sim_mode" = 1 ]; then
+    echo "$app (simulator, $signed_mode)"
+    return 0
+  fi
+  (cd "$as_out" && rm -f ../Hive-AppStore.ipa && zip -qry ../Hive-AppStore.ipa Payload)
+  echo "target/Hive-AppStore.ipa ($as_id v$as_ver build $build, $signed_mode)"
+  if [ "${HIVE_APPSTORE_UPLOAD:-0}" = 1 ]; then
+    [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ] || { echo "ASC_KEY_ID and ASC_ISSUER_ID required for HIVE_APPSTORE_UPLOAD=1" >&2; exit 1; }
+    xcrun altool --upload-app -f target/Hive-AppStore.ipa -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+  fi
 }
 
 build_loopback() {
@@ -99,9 +311,13 @@ sign_and_pack() {
     [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa target/pages/ || true
     usize=$(stat -f%z target/Hive-Unsigned.ipa 2>/dev/null || stat -c%s target/Hive-Unsigned.ipa 2>/dev/null || echo 0)
     udate=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over peer-to-peer Iroh QUIC. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#E5A93B","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
+    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over HTTPS via Cloudflare Edge or your local network. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#E5A93B","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
   fi
 }
+
+if [ "$1" = appstore ] || [ "$1" = appstore-sim ]; then
+  build_appstore "$1"; exit 0
+fi
 
 if [ "$1" = resign ]; then
   ipa=${2:?usage: build.sh resign <Hive.ipa>}; [ -n "$HIVE_IOS_IDENTITY" ] || { echo "HIVE_IOS_IDENTITY required" >&2; exit 1; }
@@ -110,24 +326,14 @@ if [ "$1" = resign ]; then
   sign_and_pack "$app" "$(plutil -extract HiveVersion raw "$app/Info.plist" 2>/dev/null || echo dev)" "$(plutil -extract CFBundleVersion raw "$app/Info.plist" 2>/dev/null || echo 1)"; exit 0
 fi
 
-if [ ! -d "$lib" ]; then
-  p2p_target=${CARGO_TARGET_DIR:-target/ios-p2p}
-  for t in aarch64-apple-ios aarch64-apple-ios-sim; do
-    IPHONEOS_DEPLOYMENT_TARGET=18.0 CARGO_TARGET_DIR="$p2p_target" cargo build --release --target "$t" --manifest-path automation/phone/ios/p2p/Cargo.toml
-  done
-  xcodebuild -create-xcframework \
-    -library "$p2p_target/aarch64-apple-ios/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
-    -library "$p2p_target/aarch64-apple-ios-sim/release/libhive_p2p.a" -headers automation/phone/ios/p2p/include \
-    -output "$lib"
-fi
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs cloud/p2p-wasm 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {
   for p in $1/Info.plist $1/PlugIns/*.xctest/Info.plist; do plutil -replace CFBundleIdentifier -string $id $p; done
-  for p in $1/Info.plist $1/PlugIns/*.appex/Info.plist; do [ -f "$p" ] && { plutil -replace CFBundleVersion -string $build $p; plutil -replace CFBundleShortVersionString -string 1.0 $p; }; done
+  for p in $1/Info.plist $1/PlugIns/*.appex/Info.plist; do [ -f "$p" ] && { plutil -replace CFBundleVersion -string $build $p; plutil -replace CFBundleShortVersionString -string "1.0.$build" $p; }; done
   plutil -replace CFBundleDisplayName -string Hive $1/Info.plist; plutil -replace UILaunchScreen -json '{}' $1/Info.plist; plutil -replace HiveVersion -string $version $1/Info.plist
   sips -z 120 120 product-design/icon.png --out $1/AppIcon60x60@2x.png >/dev/null; cp product-design/icon.png $1/AppIcon60x60@3x.png
   plutil -replace CFBundleIcons -json '{"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60x60"]}}' $1/Info.plist
@@ -199,5 +405,29 @@ plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact
 plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
 plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist
 rm -rf $app/Frameworks; ditto $out/derived/Build/Products/Debug-iphoneos/HiveApp.framework $app/Frameworks/HiveApp.framework
+if [ -d "$app/Frameworks/HiveApp.framework/Metadata.appintents" ]; then
+  rm -rf "$app/Metadata.appintents"
+  ditto "$app/Frameworks/HiveApp.framework/Metadata.appintents" "$app/Metadata.appintents"
+  python3 - "$app" "$id" <<'PYINTENTS'
+import json, sys
+from pathlib import Path
+app, bid = Path(sys.argv[1]), sys.argv[2]
+for meta in (app / "Metadata.appintents", app / "Frameworks/HiveApp.framework/Metadata.appintents"):
+    ssu = meta / "root.ssu.yaml"
+    if ssu.exists():
+        txt = ssu.read_text()
+        txt = txt.replace("bundleIdentifier: app.hive.app", f"bundleIdentifier: {bid}")
+        txt = txt.replace("    - HiveApp\n", "    - Hive\n")
+        ssu.write_text(txt)
+    act = meta / "extract.actionsdata"
+    if act.exists():
+        data = json.loads(act.read_text())
+        for a in (data.get("actions") or {}).values():
+            eb = a.get("effectiveBundleIdentifiers") or []
+            if bid not in eb:
+                a["effectiveBundleIdentifiers"] = [bid] + [x for x in eb if x != bid]
+        act.write_text(json.dumps(data, separators=(",", ":")))
+PYINTENTS
+fi
 dress $app; echo "From DDI:" $(missing $app) | tee $out/disk-image.txt
 sign_and_pack "$app" "$version" "$build"
