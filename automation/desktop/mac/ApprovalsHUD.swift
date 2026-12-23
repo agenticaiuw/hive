@@ -1,93 +1,234 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 // MARK: - Approvals (the floating guard, and Needs you)
 
-// One thing waiting on you: a rescue (jump to the app, then Done) or a one-way door (approve once, or deny).
+// Locked-down HTML renderer so outbound email/announcement approvals show the exact message being sent out.
+private struct ApprovalHTMLPreview: NSViewRepresentable {
+    let html: String
+    private static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}a{color:#5b9bf8}</style>"
+    func makeCoordinator() -> NavBlock { NavBlock() }
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 12, *) { wv.underPageBackgroundColor = NSColor(Ink.bg) }
+        return wv
+    }
+    func updateNSView(_ wv: WKWebView, context: Context) {
+        guard context.coordinator.loaded != html else { return }
+        context.coordinator.loaded = html
+        wv.loadHTMLString(Self.csp + html, baseURL: nil)
+    }
+    final class NavBlock: NSObject, WKNavigationDelegate {
+        var loaded = ""
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(action.navigationType == .other ? .allow : .cancel)
+        }
+    }
+}
+
+// One thing waiting on you: flexible consequence-labeled decision overlay with exact rendered outbound preview when sending/publishing.
 struct ApprovalCard: View {
     let a: ApprovalItem
     @ObservedObject var s: IdeStore
     @State private var comment = ""
     @State private var sending = false
-    @State private var expanded = false
+    @State private var showDetails = false
+    @State private var showComment = false
+    @State private var expandPreview = false
+    @State private var editingPreview = false
+    @State private var editedSubject = ""
+    @State private var editedBody = ""
+    @State private var actionError = ""
+
+    private static func editablePlainText(_ preview: OutboundPreview) -> String {
+        if !preview.body.isEmpty { return preview.body }
+        guard preview.hasHtml else { return "" }
+        let spaced = preview.html
+            .replacingOccurrences(of: #"(?i)<\s*br\s*/?\s*>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)</\s*(p|div|li|tr|h[1-6])\s*>"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        return spaced
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasInlineEdits: Bool {
+        guard let p = a.outboundPreview, editingPreview || !editedBody.isEmpty || !editedSubject.isEmpty else { return false }
+        let baseBody = Self.editablePlainText(p)
+        let sChanged = !editedSubject.isEmpty && editedSubject.trimmingCharacters(in: .whitespacesAndNewlines) != p.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bChanged = !editedBody.isEmpty && editedBody.trimmingCharacters(in: .whitespacesAndNewlines) != baseBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sChanged || bChanged
+    }
 
     private func send(_ action: String, alwaysAllow: Bool = false) {
         let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending && (action != "comment" || !note.isEmpty) else { return }
         sending = true
+        let sub = (action == "approve" && hasInlineEdits) ? editedSubject : ""
+        let bod = (action == "approve" && hasInlineEdits) ? editedBody : ""
         Task {
-            if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow) { comment = "" }
+            actionError = ""
+            if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow, editedSubject: sub, editedBody: bod) {
+                comment = ""
+                if action == "comment" { showComment = false }
+            } else {
+                actionError = "Couldn’t reach Hive Server — try again."
+                s.flash("Couldn’t send approval decision — check connection.")
+            }
             sending = false
         }
     }
 
     var body: some View {
-        let task = s.tasks.first { $0.id == a.taskId }
-        let detail = [a.detail ?? "", a.targetUrl, a.targetApp].first { !$0.isEmpty }
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Tag(text: task?.harness ?? "Hive")
-                if let project = task?.project, !project.isEmpty { Tag(text: project) }
+        let detail = a.cleanDetail
+        let preview = a.outboundPreview
+        let ctx = a.contextLabel
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(a.cleanSummary).font(inter(14, .semibold)).foregroundStyle(Ink.text)
+                    .lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                Tag(text: a.rescue ? "Needs you" : "One-way door", color: Ink.honey, fill: Ink.honeyBg)
+                if a.rescue {
+                    Tag(text: "Ready for you", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                }
             }
-            Text(a.taskTitle.isEmpty ? task?.title ?? "Hive" : a.taskTitle).font(inter(14, .semibold)).lineLimit(2)
-            if s.deferredApprovals.contains(a.id) {
-                Button("Review") { s.deferredApprovals.remove(a.id) }.buttonStyle(Pill())
-            } else {
-                Text(a.summary).font(inter(13.5)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-                if let detail {
-                    let multi = detail.contains("\n") || detail.count > 120
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(a.tool.isEmpty ? "Action to run" : "Exact action (\(a.tool))").font(inter(11, .semibold)).foregroundStyle(Ink.faint)
-                            Spacer()
-                            if multi {
-                                Button(expanded ? "Show less" : "Show full") { expanded.toggle() }.buttonStyle(HandPlain()).font(inter(11)).foregroundStyle(Ink.link)
+            if !ctx.isEmpty || detail != nil {
+                HStack(spacing: 8) {
+                    if !ctx.isEmpty {
+                        Text(ctx).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                    }
+                    if detail != nil {
+                        Button(showDetails ? "Hide details" : "Details") { showDetails.toggle() }
+                            .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.link)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            if let preview {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !preview.recipients.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("To").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
+                            Text(preview.recipients).font(inter(12)).foregroundStyle(Ink.text).lineLimit(2).textSelection(.enabled)
+                        }
+                    }
+                    if !preview.subject.isEmpty || editingPreview {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("Subject").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
+                            if editingPreview {
+                                TextField("Subject", text: $editedSubject)
+                                    .textFieldStyle(.plain).font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
+                                    .padding(.horizontal, 6).padding(.vertical, 3)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                            } else {
+                                Text(editedSubject.isEmpty ? preview.subject : editedSubject).font(inter(12.5, .semibold)).foregroundStyle(Ink.text).lineLimit(2).textSelection(.enabled)
                             }
                         }
+                    }
+                    if !preview.recipients.isEmpty || !preview.subject.isEmpty { Hair() }
+                    if preview.hasHtml && !editingPreview {
+                        ApprovalHTMLPreview(html: preview.html)
+                            .frame(height: expandPreview ? 320 : 170)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                        HStack(spacing: 10) {
+                            if hasInlineEdits { Text("Edited").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
+                            Spacer()
+                            Button("Edit") {
+                                if editedSubject.isEmpty { editedSubject = preview.subject }
+                                if editedBody.isEmpty { editedBody = Self.editablePlainText(preview) }
+                                editingPreview = true
+                                ApprovalHUD.shared.focusForTyping()
+                            }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                            Button(expandPreview ? "Compact preview" : "Expand preview") { expandPreview.toggle() }
+                                .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                        }
+                    } else if editingPreview {
+                        TextEditor(text: $editedBody)
+                            .font(inter(12.5)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
+                            .padding(6).frame(height: expandPreview ? 260 : 165)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
+                        HStack(spacing: 10) {
+                            Text(hasInlineEdits ? "Edited — Approve sends your text" : "Editing inline").font(inter(11)).foregroundStyle(hasInlineEdits ? Ink.honey : Ink.faint)
+                            Spacer()
+                            Button("Done editing") { editingPreview = false }
+                                .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                        }
+                    } else if !preview.body.isEmpty {
+                        let shownBody = editedBody.isEmpty ? preview.body : editedBody
                         ScrollView {
-                            Text(detail).font(mono(11.5)).foregroundStyle(Ink.text).textSelection(.enabled)
-                                .lineLimit(expanded ? nil : 4).frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(maxHeight: expanded ? 180 : 72)
-                    }.padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
-                }
-                if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
-                    Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
-                }
-                let primary = Group {
-                    Button(a.rescue ? "Done" : "Approve once") { send("approve") }.buttonStyle(Pill(primary: true)).fixedSize()
-                    if !a.rescue && a.canAlwaysAllow {
-                        Button("Always allow") { send("approve", alwaysAllow: true) }.buttonStyle(Pill()).fixedSize()
+                            Text(shownBody).font(inter(12.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: expandPreview ? 280 : 155)
+                        HStack(spacing: 10) {
+                            if hasInlineEdits { Text("Edited").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
+                            Spacer()
+                            Button("Edit") {
+                                if editedSubject.isEmpty { editedSubject = preview.subject }
+                                if editedBody.isEmpty { editedBody = preview.body }
+                                editingPreview = true
+                                ApprovalHUD.shared.focusForTyping()
+                            }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                            if shownBody.count > 240 {
+                                Button(expandPreview ? "Show less" : "Expand") { expandPreview.toggle() }
+                                    .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                            }
+                        }
                     }
+                }.padding(10).background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+            }
+            if showDetails, let detail {
+                ScrollView {
+                    Text(detail).font(mono(11.5)).foregroundStyle(Ink.text).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 150).padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
+            }
+            if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
+                Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
+            }
+            Text(a.primaryConsequence(hasEdits: hasInlineEdits))
+                .font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(a.primaryActionLabel(hasEdits: hasInlineEdits)) { send("approve") }
+                    .buttonStyle(Pill(primary: true)).fixedSize()
+                    .help(a.primaryConsequence(hasEdits: hasInlineEdits))
+                Button("Comment") {
+                    showComment.toggle()
+                    if showComment { ApprovalHUD.shared.focusForTyping() }
+                }.buttonStyle(Pill()).fixedSize().help("Send feedback to the agent and dismiss this popup")
+                Button("Ignore") { send("ignore") }.buttonStyle(Pill()).fixedSize().help("Decline this action and dismiss this popup")
+                Spacer(minLength: 0)
+            }
+            if showComment {
+                HStack(spacing: 8) {
+                    Field(prompt: "Steer this task…", text: $comment) { send("comment") }
+                    Button("Send") { send("comment") }.buttonStyle(Pill(primary: true))
+                        .disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                let secondary = Group {
-                    Button(a.rescue ? "Dismiss" : "Deny") { send("deny") }.buttonStyle(Pill()).fixedSize()
-                    Button("Later") {
-                        s.deferredApprovals.insert(a.id)
-                        ApprovalHUD.shared.update(s.approvals)
-                    }.buttonStyle(Pill()).fixedSize()
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { primary; secondary }
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) { primary }
-                        HStack(spacing: 8) { secondary }
-                    }
-                }
-                if !a.rescue {
-                    HStack(spacing: 4) {
-                        Text(a.canAlwaysAllow ? "Pick Always allow to skip future prompts ·" : "Always asks (irreversible) ·")
-                            .font(inter(11)).foregroundStyle(Ink.faint)
-                        Button("Manage in Rules ›") { NSApp.activate(); s.openHive(); s.page = .rules }
-                            .buttonStyle(HandPlain()).font(inter(11, .medium)).foregroundStyle(Ink.link)
-                    }
-                }
-                if a.detail != nil {
-                    HStack {
-                        Field(prompt: "Steer this task…", text: $comment) { send("comment") }
-                        Button("Send") { send("comment") }.buttonStyle(Pill()).disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+            }
+            if !actionError.isEmpty {
+                Text(actionError).font(inter(11.5, .medium)).foregroundStyle(Ink.alert)
+            }
+            if !a.rescue && a.canAlwaysAllow {
+                HStack(spacing: 12) {
+                    Button("Always allow") { send("approve", alwaysAllow: true) }
+                        .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                    Button("Manage in Rules") { NSApp.activate(); s.openHive(); s.show(.rules) }
+                        .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
                 }
             }
         }.disabled(sending)
@@ -99,11 +240,12 @@ struct ApprovalCard: View {
 struct ApprovalStack: View {
     let items: [ApprovalItem]
     var body: some View {
+        let wide = items.first?.outboundPreview?.hasHtml == true
         VStack(alignment: .trailing, spacing: 8) {
             ForEach(items.prefix(1)) { ApprovalCard(a: $0, s: IdeStore.shared) }
             if items.count > 1 { Button("\(items.count - 1) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
         }
-        .frame(width: 420).fixedSize(horizontal: false, vertical: true)
+        .frame(width: wide ? 480 : 420).fixedSize(horizontal: false, vertical: true)
         .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
     }
@@ -129,9 +271,97 @@ final class ApprovalHUD {
         resize(host.fittingSize)
         panel.orderFrontRegardless()
     }
+    func focusForTyping() {
+        guard let panel, panel.isVisible else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
     func resize(_ size: CGSize) {
         guard let panel else { return }
         if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
+    }
+}
+// Nonactivating floating Next-Task prompt shown above all apps when the owner completes a scheduled block.
+private struct CoachNextCard: View {
+    let prompt: CoachNextPrompt
+    @State private var busy = false
+    private func act(_ action: String, minutes: Int = 30) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            let store = IdeStore.shared
+            var body: [String: Any] = ["kind": "coach_prompt_action", "action": action, "item_id": prompt.nextId]
+            if action == "delay" { body["minutes"] = minutes }
+            let res = await store.api("POST", "/api/life/action", body: body, timeout: 15) as? [String: Any]
+            store.coachPrompt = nil
+            if action == "start", let tid = (res?["task_id"] as? NSNumber)?.intValue, tid > 0 {
+                store.open(task: tid)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            store.refreshState()
+            busy = false
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good).font(.system(size: 13))
+                Text("Completed \(prompt.completedTitle)").font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                Spacer(minLength: 4)
+                Button { act("dismiss") } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.faint)
+                        .frame(width: 20, height: 20).contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).help("Dismiss")
+            }
+            if !prompt.nextTitle.isEmpty {
+                Text("Start \(prompt.nextTitle) now?").font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(2)
+            }
+            if !prompt.goalNote.isEmpty {
+                Text(prompt.goalNote).font(inter(12)).foregroundStyle(Ink.good).lineLimit(1)
+            }
+            HStack(spacing: 8) {
+                if !prompt.nextTitle.isEmpty {
+                    Button(busy ? "Opening…" : "Start & Open Workspace") { act("start") }
+                        .buttonStyle(HandPlain()).font(inter(12.5, .semibold)).foregroundStyle(Color(hex: 0x14110F))
+                        .padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honey, in: RoundedRectangle(cornerRadius: 8))
+                        .disabled(busy)
+                    Button("Delay +30m") { act("delay", minutes: 30) }
+                        .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.text)
+                        .padding(.horizontal, 10).padding(.vertical, 6).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.strong))
+                        .disabled(busy)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14).frame(width: 390)
+        .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.strong))
+        .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
+        .preferredColorScheme(.dark)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { CoachNextHUD.shared.resize($0) }
+    }
+}
+@MainActor
+final class CoachNextHUD {
+    static let shared = CoachNextHUD()
+    private var panel: NSPanel?
+    private var host: FirstClickHostingView<CoachNextCard>?
+    func update(_ prompt: CoachNextPrompt?) {
+        guard let prompt else { panel?.orderOut(nil); return }
+        if let host { host.rootView = CoachNextCard(prompt: prompt) } else {
+            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 390, height: 132), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
+            let h = FirstClickHostingView(rootView: CoachNextCard(prompt: prompt))
+            p.contentView = h; panel = p; host = h
+        }
+        guard let panel, let host else { return }
+        resize(host.fittingSize)
+        panel.orderFrontRegardless()
+    }
+    func resize(_ size: CGSize) {
+        guard let panel, let f = NSScreen.main?.visibleFrame else { return }
+        panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.minY + 24, width: size.width, height: size.height), display: true)
     }
 }
 // Nonactivating floating bar showing live work/thinking dialogue and a Take Back button + ⌃⌥⎋ hotkey.
@@ -268,9 +498,12 @@ final class MacControlIndicator {
                         Button { [weak self] in
                             self?.takeBackControl()
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 6) {
                                 Image(systemName: "hand.raised.fill").font(.system(size: 11, weight: .semibold))
-                                Text("Take back · ⌃⌥⎋").font(.system(size: 12, weight: .semibold))
+                                Text("Take back").font(.system(size: 12, weight: .semibold))
+                                Text("⌃⌥⎋").font(.system(size: 10.5, weight: .semibold))
+                                    .padding(.horizontal, 4.5).padding(.vertical, 1)
+                                    .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 4))
                             }
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 10).padding(.vertical, 5)
@@ -354,8 +587,8 @@ final class AppUpdateIndicator {
         return (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) ?? ""
     }
 
-    nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool) -> Bool {
-        !appActive && !hasKeyWindow && !voiceBusy
+    nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool, hasOpenWindow: Bool = false) -> Bool {
+        !appActive && !hasKeyWindow && !hasOpenWindow && !voiceBusy
     }
 
     nonisolated static func transition(wasActive: Bool, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
@@ -373,14 +606,16 @@ final class AppUpdateIndicator {
             let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
             if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
                 let hasKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
-                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil) {
+                let hasOpen = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0 !== self.panel && $0.canBecomeMain }
+                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil, hasOpenWindow: hasOpen) {
                     if self.pendingAutoRelaunch == nil {
                         let work = DispatchWorkItem { [weak self] in
                             Task { @MainActor in
                                 guard let self, !self.relaunching else { return }
                                 self.pendingAutoRelaunch = nil
                                 let stillKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
-                                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: stillKey, voiceBusy: VoiceEngine.shared.target != nil) {
+                                let stillOpen = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0 !== self.panel && $0.canBecomeMain }
+                                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: stillKey, voiceBusy: VoiceEngine.shared.target != nil, hasOpenWindow: stillOpen) {
                                     self.relaunch()
                                 }
                             }
@@ -446,7 +681,7 @@ final class AppUpdateIndicator {
                     self?.dismissedVersion = version
                     self?.hide()
                 }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
-                Button("Update & Relaunch") { [weak self] in
+                Button("Restart to Update") { [weak self] in
                     self?.relaunch()
                 }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
                     .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())

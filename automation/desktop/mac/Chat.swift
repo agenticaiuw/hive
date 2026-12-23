@@ -15,10 +15,12 @@ enum ChatAttachments {
     static func copy(_ source: URL) throws -> URL {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let resolved = source.standardizedFileURL
         let folder = try directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = folder.appendingPathComponent(source.lastPathComponent)
-        try FileManager.default.copyItem(at: source, to: target)
+        let name = resolved.lastPathComponent.isEmpty ? source.lastPathComponent : resolved.lastPathComponent
+        let target = folder.appendingPathComponent(name)
+        try FileManager.default.copyItem(at: resolved, to: target)
         return target
     }
 
@@ -41,36 +43,328 @@ enum ChatAttachments {
             return true
         } catch { failed(); return false }
     }
+
+    static func attachFromItemProviders(_ providers: [NSItemProvider], attach: @escaping (URL) -> Void, failed: @escaping () -> Void) -> Bool {
+        var handled = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let resolved: URL? = {
+                        if let u = item as? URL { return u }
+                        if let u = item as? NSURL { return u as URL }
+                        if let d = item as? Data {
+                            if let u = URL(dataRepresentation: d, relativeTo: nil) { return u }
+                            if let s = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) { return URL(string: s) }
+                        }
+                        if let s = item as? String { return URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        return nil
+                    }()
+                    if let url = resolved, url.isFileURL {
+                        var isDir: ObjCBool = false
+                        let dir = url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue)
+                        if dir {
+                            DispatchQueue.main.async { attach(url.standardizedFileURL) }
+                            return
+                        }
+                        if let saved = try? copy(url) {
+                            DispatchQueue.main.async { attach(saved) }
+                            return
+                        }
+                    }
+                    if let imgType = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: { $0.conforms(to: .image) }) {
+                        provider.loadDataRepresentation(forTypeIdentifier: imgType.identifier) { data, _ in
+                            if let data, !data.isEmpty, let saved = try? save(data, extension: imgType.preferredFilenameExtension ?? "png") {
+                                DispatchQueue.main.async { attach(saved) }
+                            } else { DispatchQueue.main.async { failed() } }
+                        }
+                    } else { DispatchQueue.main.async { failed() } }
+                }
+            } else if let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: { $0.conforms(to: .image) }) {
+                handled = true
+                provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                    if let data, !data.isEmpty, let saved = try? save(data, extension: type.preferredFilenameExtension ?? "png") {
+                        DispatchQueue.main.async { attach(saved) }
+                        return
+                    }
+                    provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
+                        if let url, let saved = try? copy(url) { DispatchQueue.main.async { attach(saved) } }
+                        else { DispatchQueue.main.async { failed() } }
+                    }
+                }
+            }
+        }
+        return handled
+    }
+}
+
+@MainActor final class ImageLightboxPanel {
+    static let shared = ImageLightboxPanel()
+    private var panel: LightboxWindow?
+    private var localClickMon: Any?
+    private var globalClickMon: Any?
+
+    private final class LightboxWindow: NSPanel {
+        var onClose: () -> Void = {}
+        override var canBecomeKey: Bool { true }
+        override func cancelOperation(_ sender: Any?) { onClose() }
+        override func resignKey() { super.resignKey(); onClose() }
+        override func keyDown(with event: NSEvent) {
+            if event.keyCode == 53 { onClose(); return }
+            super.keyDown(with: event)
+        }
+    }
+
+    func show(image: NSImage, title: String, localURL: URL?) {
+        close()
+        let screen = NSApp.keyWindow?.screen ?? NSScreen.main
+        let fullBounds = screen?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let visBounds = screen?.visibleFrame ?? fullBounds
+        let maxW = max(360, visBounds.width * 0.84), maxH = max(300, visBounds.height * 0.84)
+        let imgSize = image.size.width > 1 && image.size.height > 1 ? image.size : NSSize(width: 800, height: 600)
+        let scale = min(1.0, min(maxW / imgSize.width, maxH / imgSize.height))
+        let w = min(maxW, max(220, ceil(imgSize.width * scale)))
+        let h = min(maxH, max(160, ceil(imgSize.height * scale)))
+        let p = LightboxWindow(contentRect: fullBounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        p.isFloatingPanel = true; p.level = .floating; p.isOpaque = false; p.backgroundColor = .clear
+        p.hasShadow = false; p.isMovableByWindowBackground = false; p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        p.onClose = { [weak self] in self?.close() }
+        let dismiss: () -> Void = { [weak self] in self?.close() }
+        let view = ZStack {
+            Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.68)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: dismiss)
+            Image(nsImage: image).resizable().scaledToFit()
+                .frame(width: w, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.strong))
+                .shadow(color: .black.opacity(0.68), radius: 34, y: 14)
+                .onTapGesture {}
+        }
+        .frame(width: fullBounds.width, height: fullBounds.height)
+        .preferredColorScheme(.dark)
+        p.contentView = FirstClickHostingView(rootView: view)
+        panel = p
+        p.makeKeyAndOrderFront(nil)
+        localClickMon = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] ev in
+            guard let self, let p, p.isVisible else { return ev }
+            if ev.window !== p {
+                self.close()
+                return nil
+            }
+            return ev
+        }
+        globalClickMon = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] _ in
+            guard let self, let p, p.isVisible else { return }
+            if !p.frame.contains(NSEvent.mouseLocation) { Task { @MainActor in self.close() } }
+        }
+    }
+
+    func close() {
+        if let m = localClickMon { NSEvent.removeMonitor(m); localClickMon = nil }
+        if let m = globalClickMon { NSEvent.removeMonitor(m); globalClickMon = nil }
+        panel?.onClose = {}
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
+@MainActor final class QuotePreviewPanel {
+    static let shared = QuotePreviewPanel()
+    private var panel: PreviewWindow?
+    private var localClickMon: Any?
+    private var globalClickMon: Any?
+
+    private final class PreviewWindow: NSPanel {
+        var onClose: () -> Void = {}
+        override var canBecomeKey: Bool { true }
+        override func cancelOperation(_ sender: Any?) { onClose() }
+        override func resignKey() { super.resignKey(); onClose() }
+        override func keyDown(with event: NSEvent) {
+            if event.keyCode == 53 { onClose(); return }
+            super.keyDown(with: event)
+        }
+    }
+
+    func show(title: String, text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        close()
+        let screen = NSApp.keyWindow?.screen ?? NSScreen.main
+        let fullBounds = screen?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let visBounds = screen?.visibleFrame ?? fullBounds
+        let w: CGFloat = min(560, max(320, visBounds.width * 0.48))
+        let estLines = max(2, clean.components(separatedBy: "\n").reduce(0) { $0 + max(1, Int(ceil(Double($1.count) / 62.0))) })
+        let h: CGFloat = min(440, max(120, CGFloat(estLines) * 21 + 64))
+        let p = PreviewWindow(contentRect: fullBounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        p.isFloatingPanel = true; p.level = .floating; p.isOpaque = false; p.backgroundColor = .clear
+        p.hasShadow = false; p.isMovableByWindowBackground = false; p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        p.onClose = { [weak self] in self?.close() }
+        let dismiss: () -> Void = { [weak self] in self?.close() }
+        let view = ZStack {
+            Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.68)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: dismiss)
+            VStack(alignment: .leading, spacing: 10) {
+                if !title.isEmpty {
+                    Text(title).font(inter(12, .semibold)).foregroundStyle(Ink.honey)
+                }
+                ScrollView {
+                    Text(verbatim: clean)
+                        .font(inter(13.5))
+                        .foregroundStyle(Ink.text)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(18)
+            .frame(width: w, height: h, alignment: .topLeading)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.strong))
+            .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
+            .onTapGesture {}
+        }
+        .frame(width: fullBounds.width, height: fullBounds.height)
+        .preferredColorScheme(.dark)
+        p.contentView = FirstClickHostingView(rootView: view)
+        panel = p
+        p.makeKeyAndOrderFront(nil)
+        localClickMon = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] ev in
+            guard let self, let p, p.isVisible else { return ev }
+            if ev.window !== p {
+                self.close()
+                return nil
+            }
+            return ev
+        }
+        globalClickMon = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] _ in
+            guard let self, let p, p.isVisible else { return }
+            if !p.frame.contains(NSEvent.mouseLocation) { Task { @MainActor in self.close() } }
+        }
+    }
+
+    func close() {
+        if let m = localClickMon { NSEvent.removeMonitor(m); localClickMon = nil }
+        if let m = globalClickMon { NSEvent.removeMonitor(m); globalClickMon = nil }
+        panel?.onClose = {}
+        panel?.orderOut(nil)
+        panel = nil
+    }
 }
 
 struct AttachmentPreview: View {
+    private static let imageCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
     let path: String
     var compact = false
     @State private var picture: NSImage?
 
+    init(path: String, compact: Bool = false) {
+        self.path = path
+        self.compact = compact
+        _picture = State(initialValue: Self.imageCache.object(forKey: path as NSString))
+    }
+
+    private var localURL: URL? {
+        if path.hasPrefix("api/files/") || path.hasPrefix("/api/files/") { return nil }
+        return URL(fileURLWithPath: path)
+    }
+    private var displayName: String {
+        let name = (path as NSString).lastPathComponent
+        return name.isEmpty ? "Photo" : name
+    }
+
+    private func cache(_ img: NSImage) {
+        let cost = max(1, Int(img.size.width * img.size.height * 4))
+        Self.imageCache.setObject(img, forKey: path as NSString, cost: cost)
+        picture = img
+    }
+
     var body: some View {
         Group {
             if let picture {
-                Image(nsImage: picture).resizable().scaledToFit()
-                    .frame(maxWidth: compact ? 140 : 480, maxHeight: compact ? 96 : 320)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .accessibilityLabel("Screenshot: \((path as NSString).lastPathComponent)")
+                Button {
+                    ImageLightboxPanel.shared.show(image: picture, title: displayName, localURL: localURL)
+                } label: {
+                    Image(nsImage: picture).resizable().scaledToFit()
+                        .frame(maxWidth: compact ? 132 : 480, maxHeight: compact ? 84 : 320)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.85)))
+                        .accessibilityLabel("Screenshot: \(displayName)")
+                }
+                .buttonStyle(HandPlain()).handCursor().help("Click to review photo")
             } else {
-                Label((path as NSString).lastPathComponent, systemImage: "paperclip").font(inter(12)).lineLimit(1)
+                Label(displayName, systemImage: "paperclip").font(inter(12)).lineLimit(1)
             }
         }
         .task(id: path) {
+            if let cached = Self.imageCache.object(forKey: path as NSString) {
+                picture = cached
+                return
+            }
             picture = nil
+            if path.hasPrefix("api/files/") || path.hasPrefix("/api/files/") {
+                let apiPath = path.hasPrefix("/") ? path : "/\(path)"
+                if let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data), !Task.isCancelled {
+                    cache(img)
+                }
+                return
+            }
             let url = URL(fileURLWithPath: path)
             let type = UTType(filenameExtension: url.pathExtension)
             guard type?.conforms(to: .image) == true else { return }
-            if let image = NSImage(contentsOf: url) { picture = image; return }
-            // Uploaded paths carry the file ID; fetch through the authenticated node bridge.
-            let id = url.lastPathComponent.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }
-            if url.deletingLastPathComponent().lastPathComponent == "files", let id,
-               let data = await IdeStore.shared.apiData("GET", "/api/files/\(id)"), !Task.isCancelled {
-                picture = NSImage(data: data)
+            if let image = NSImage(contentsOf: url) { cache(image); return }
+            // Uploaded or proof paths under /files/ carry either a numeric ID prefix or a direct filename; fetch via the node bridge.
+            if url.deletingLastPathComponent().lastPathComponent == "files" {
+                let name = url.lastPathComponent
+                let id = name.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }
+                let apiPath = id.map { "/api/files/\($0)" } ?? "/api/files/\(name)"
+                if let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data), !Task.isCancelled {
+                    cache(img)
+                }
             }
+        }
+    }
+}
+
+struct ComposerAttachmentTile: View {
+    let url: URL
+    let onRemove: () -> Void
+    private var isImage: Bool {
+        UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+    }
+
+    var body: some View {
+        if isImage {
+            AttachmentPreview(path: url.path, compact: true)
+                .fixedSize()
+                .overlay(alignment: .topTrailing) {
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Ink.text)
+                            .frame(width: 18, height: 18)
+                            .background(Color.black.opacity(0.74), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
+                    }
+                    .buttonStyle(HandPlain()).handCursor().help("Remove attachment")
+                    .padding(4)
+                }
+        } else {
+            HStack(spacing: 6) {
+                Label(url.lastPathComponent, systemImage: "paperclip").font(inter(12)).foregroundStyle(Ink.text).lineLimit(1)
+                Button(action: onRemove) {
+                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted)
+                }.buttonStyle(HandPlain()).handCursor().help("Remove attachment")
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
         }
     }
 }
@@ -112,8 +406,83 @@ struct ChatHistoryDropHost: NSViewRepresentable {
     }
 }
 
-// Light Markdown: fenced code as blocks, headings and bullets tidied, the rest inline.
+struct ProseTable: Equatable {
+    let headers: [String]
+    let rows: [[String]]
+}
+enum ProseBlock: Equatable {
+    case text(String), code(String), table(ProseTable)
+}
+
+// Light Markdown: fenced code, Markdown tables, headings, bullets, and inline styling.
 enum Prose {
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "h:mm a"; return f
+    }()
+    private static let dateTimeFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "MMM d, h:mm a"; return f
+    }()
+    static func formatTimestamp(_ ms: Int64) -> String {
+        guard ms > 0 else { return "" }
+        let d = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+        return Calendar.current.isDateInToday(d) ? timeFmt.string(from: d) : dateTimeFmt.string(from: d)
+    }
+    private static func isTableRow(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        return t.hasPrefix("|") && t.hasSuffix("|") && t.filter({ $0 == "|" }).count >= 2
+    }
+    private static func isTableSep(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard isTableRow(t) else { return false }
+        let inner = t.trimmingCharacters(in: CharacterSet(charactersIn: "|"))
+        let cells = inner.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        return !cells.isEmpty && cells.allSatisfy { !$0.isEmpty && $0.allSatisfy({ $0 == "-" || $0 == ":" }) }
+    }
+    private static func splitCells(_ line: String) -> [String] {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("|") { t.removeFirst() }
+        if t.hasSuffix("|") { t.removeLast() }
+        return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+    static func parsedBlocks(_ text: String) -> [ProseBlock] {
+        var out: [ProseBlock] = [], cur: [String] = [], code = false
+        let flushProse = {
+            var buf: [String] = []
+            var i = 0
+            let flushBuf = {
+                let s = buf.joined(separator: "\n").trimmingCharacters(in: .newlines)
+                if !s.isEmpty { out.append(.text(s)) }
+                buf.removeAll()
+            }
+            while i < cur.count {
+                if i + 1 < cur.count && isTableRow(cur[i]) && isTableSep(cur[i + 1]) {
+                    flushBuf()
+                    let headers = splitCells(cur[i])
+                    i += 2
+                    var rows: [[String]] = []
+                    while i < cur.count && isTableRow(cur[i]) {
+                        rows.append(splitCells(cur[i]))
+                        i += 1
+                    }
+                    out.append(.table(ProseTable(headers: headers, rows: rows)))
+                    continue
+                }
+                buf.append(cur[i]); i += 1
+            }
+            flushBuf()
+        }
+        for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") + ["```"] {
+            guard line.trimmingCharacters(in: .whitespaces).hasPrefix("```") else { cur.append(line); continue }
+            if code {
+                let t = cur.joined(separator: "\n").trimmingCharacters(in: .newlines)
+                if !t.isEmpty { out.append(.code(t)) }
+            } else {
+                flushProse()
+            }
+            cur = []; code.toggle()
+        }
+        return out
+    }
     static func blocks(_ text: String) -> [(code: Bool, text: String)] {
         var out: [(code: Bool, text: String)] = [], cur: [String] = [], code = false
         for line in text.components(separatedBy: "\n") + ["```"] {
@@ -177,7 +546,6 @@ final class ReplyTextView: NSTextView {
     var isCode = false
     var wraps = true
     var onQuote: (String) -> Void = { _ in }
-    var onSelectionChange: ((String, CGRect)?) -> Void = { _ in }
 
     var selectedSnippet: String {
         let r = selectedRange()
@@ -199,7 +567,7 @@ final class ReplyTextView: NSTextView {
 
     func clearSelection() {
         if selectedRange().length > 0 { setSelectedRange(NSRange(location: 0, length: 0)) }
-        onSelectionChange(nil)
+        QuoteFloatingPanel.shared.hide(ifOwner: self)
         if Self.active === self { Self.active = nil }
     }
 
@@ -210,10 +578,16 @@ final class ReplyTextView: NSTextView {
         clearSelection()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { QuoteFloatingPanel.shared.hide(ifOwner: self) }
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         if !selectedSnippet.isEmpty {
-            let item = NSMenuItem(title: "Reply to selection", action: #selector(replyToSelection), keyEquivalent: "")
+            let item = NSMenuItem(title: "Quote selection", action: #selector(replyToSelection), keyEquivalent: "e")
+            item.keyEquivalentModifierMask = .command
             item.target = self
             menu.insertItem(.separator(), at: 0)
             menu.insertItem(item, at: 0)
@@ -223,8 +597,8 @@ final class ReplyTextView: NSTextView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if window?.firstResponder === self,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .shift],
-           event.charactersIgnoringModifiers?.lowercased() == "r",
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
+           event.charactersIgnoringModifiers?.lowercased() == "e",
            !selectedSnippet.isEmpty {
             replyToSelection()
             return true
@@ -232,11 +606,153 @@ final class ReplyTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
 
+    func syncWrapWidth(_ width: CGFloat) {
+        guard wraps, let tc = textContainer, width > 1 else { return }
+        if abs(tc.containerSize.width - width) > 0.5 {
+            tc.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: tc)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncWrapWidth(newSize.width)
+    }
+
     override func layout() {
         super.layout()
-        if wraps, let tc = textContainer, bounds.width > 0, tc.containerSize.width != bounds.width {
-            tc.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+        if wraps, let tc = textContainer, bounds.width > 1, abs(tc.containerSize.width - bounds.width) > 0.5 {
+            syncWrapWidth(bounds.width)
+            invalidateIntrinsicContentSize()
         }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        syncWrapWidth(bounds.width)
+        super.draw(dirtyRect)
+    }
+}
+
+/// Root-level floating child NSPanel for the Quote ⌘E pill so no Hair() divider, card,
+/// or ScrollView boundary anywhere in Mac can ever cross over or clip it.
+@MainActor final class QuoteFloatingPanel {
+    static let shared = QuoteFloatingPanel()
+    private var panel: FloatingPanel?; private var panelSize = NSSize(width: 124, height: 34)
+    private weak var ownerView: ReplyTextView?
+    private var scrollObs: NSObjectProtocol?
+    private var resignObs: NSObjectProtocol?
+    private var closeObs: NSObjectProtocol?
+    private var resizeObs: NSObjectProtocol?
+
+    private final class FloatingPanel: NSPanel {
+        override var canBecomeKey: Bool { false }
+        override var canBecomeMain: Bool { false }
+    }
+
+    private final class PointerHostingView<Content: View>: NSHostingView<Content> {
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            for ta in trackingAreas { removeTrackingArea(ta) }
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        }
+        override func cursorUpdate(with event: NSEvent) { NSCursor.pointingHand.set() }
+        override func mouseEntered(with event: NSEvent) { NSCursor.pointingHand.set() }
+        override func mouseMoved(with event: NSEvent) { NSCursor.pointingHand.set() }
+    }
+
+    func show(for view: ReplyTextView, snippet: String) {
+        guard !snippet.isEmpty, let parent = view.window, parent.isVisible else { hide(); return }
+        let selRect = view.selectionRect()
+        guard !selRect.isEmpty else { hide(); return }
+        ownerView = view
+        let pill = Button { [weak view] in
+            guard let view else { return }
+            let text = view.selectedSnippet.isEmpty ? snippet : view.selectedSnippet
+            view.onQuote(text)
+            view.clearSelection()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "quote.opening").font(.system(size: 10.5, weight: .bold))
+                Text("Quote").font(inter(12, .semibold)).lineLimit(1).fixedSize()
+                Text("⌘E").font(inter(10.5, .semibold)).lineLimit(1).fixedSize()
+                    .padding(.horizontal, 4.5).padding(.vertical, 1)
+                    .background(Ink.onHoney.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+            }
+            .fixedSize().foregroundStyle(Ink.onHoney)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Ink.honey, in: Capsule()).contentShape(Capsule())
+        }
+        .buttonStyle(HandPlain()).fixedSize().handCursor()
+        .help("Quote selected text (⌘E)").padding(4).fixedSize().preferredColorScheme(.dark)
+
+        let host = PointerHostingView(rootView: pill); host.sizingOptions = [.intrinsicContentSize]; host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize, intr = host.intrinsicContentSize
+        let sz = NSSize(width: max(124, ceil(max(fit.width, intr.width.isFinite ? intr.width : 0)) + 6), height: max(34, ceil(max(fit.height, intr.height.isFinite ? intr.height : 0))))
+        host.frame = NSRect(origin: .zero, size: sz); panelSize = sz
+        let p = panel ?? {
+            let w = FloatingPanel(contentRect: NSRect(origin: .zero, size: sz),
+                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            w.isFloatingPanel = true; w.isOpaque = false; w.backgroundColor = .clear
+            w.hasShadow = true; w.hidesOnDeactivate = true
+            w.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+            return w
+        }()
+        p.contentView = host; panel = p
+        if p.parent !== parent { p.parent?.removeChildWindow(p); parent.addChildWindow(p, ordered: .above) }
+        installObservers(for: view, parent: parent); reposition()
+    }
+
+    func reposition() {
+        guard let view = ownerView, let p = panel, let parent = view.window, parent.isVisible else { hide(); return }
+        let sel = view.selectionRect(), vis = view.visibleRect
+        guard !sel.isEmpty, !vis.isEmpty, vis.intersects(sel) else { p.orderOut(nil); return }
+        let clipped = sel.intersection(vis)
+        let winRect = view.convert(clipped, to: nil), scrRect = parent.convertToScreen(winRect)
+        let sz = panelSize
+        let pf = parent.frame
+        let x = max(pf.minX + 8, min(scrRect.midX - sz.width / 2, pf.maxX - sz.width - 8))
+        let aboveY = scrRect.maxY + 4
+        let belowY = scrRect.minY - sz.height - 4
+        let y = (aboveY + sz.height <= pf.maxY - 36) ? aboveY : max(pf.minY + 8, belowY)
+        p.setFrame(NSRect(x: round(x), y: round(y), width: ceil(sz.width), height: ceil(sz.height)), display: true)
+        p.orderFront(nil)
+    }
+
+    func hide(ifOwner view: ReplyTextView? = nil) {
+        if let view, ownerView !== view { return }
+        removeObservers()
+        ownerView = nil
+        if let p = panel {
+            p.parent?.removeChildWindow(p)
+            p.orderOut(nil)
+        }
+    }
+
+    private func installObservers(for view: ReplyTextView, parent: NSWindow) {
+        removeObservers()
+        let nc = NotificationCenter.default
+        if let clip = view.enclosingScrollView?.contentView {
+            clip.postsBoundsChangedNotifications = true
+            scrollObs = nc.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.reposition() }
+            }
+        }
+        resignObs = nc.addObserver(forName: NSWindow.didResignKeyNotification, object: parent, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.hide() }
+        }
+        closeObs = nc.addObserver(forName: NSWindow.willCloseNotification, object: parent, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.hide() }
+        }
+        resizeObs = nc.addObserver(forName: NSWindow.didResizeNotification, object: parent, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.reposition() }
+        }
+    }
+
+    private func removeObservers() {
+        let nc = NotificationCenter.default
+        for o in [scrollObs, resignObs, closeObs, resizeObs].compactMap({ $0 }) { nc.removeObserver(o) }
+        scrollObs = nil; resignObs = nil; closeObs = nil; resizeObs = nil
     }
 }
 
@@ -245,7 +761,6 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
     let code: Bool
     let wraps: Bool
     let onQuote: (String) -> Void
-    let onSelectionChange: ((String, CGRect)?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -256,8 +771,11 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
         view.drawsBackground = false
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = wraps
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         view.linkTextAttributes = [
             .foregroundColor: NSColor(Ink.link),
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -270,8 +788,8 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: ReplyTextView, context: Context) {
         view.onQuote = onQuote
-        view.onSelectionChange = onSelectionChange
         view.wraps = wraps
+        view.textContainer?.widthTracksTextView = wraps
         if view.sourceText != text || view.isCode != code {
             apply(view)
         }
@@ -286,11 +804,27 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
         guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
-        let targetWidth = wraps ? max(1, proposal.width ?? 680) : CGFloat.greatestFiniteMagnitude
+        if !wraps {
+            tc.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc)
+            return CGSize(width: max(1, ceil(used.width)), height: max(18, ceil(used.height)))
+        }
+        if let pw = proposal.width, pw <= 1 {
+            return CGSize(width: max(0, pw), height: 18)
+        }
+        let fallback: CGFloat = nsView.bounds.width > 1 ? nsView.bounds.width : 560
+        let targetWidth: CGFloat = (proposal.width?.isFinite == true) ? max(40, proposal.width!) : fallback
         tc.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
         lm.ensureLayout(for: tc)
         let used = lm.usedRect(for: tc)
-        return CGSize(width: wraps ? targetWidth : max(1, ceil(used.width)), height: max(18, ceil(used.height)))
+        // Restore live wrap width so SwiftUI's wider probe passes never leave tc wider than bounds.width and clip text mid-word.
+        if nsView.bounds.width > 1 && abs(targetWidth - nsView.bounds.width) > 0.5 {
+            tc.containerSize = NSSize(width: nsView.bounds.width, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+        }
+        let outW = (proposal.width?.isFinite == true) ? targetWidth : min(targetWidth, max(1, ceil(used.width)))
+        return CGSize(width: outW, height: max(18, ceil(used.height)))
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -298,12 +832,12 @@ private struct SelectableTextRepresentable: NSViewRepresentable {
             guard let view = notification.object as? ReplyTextView else { return }
             let snippet = view.selectedSnippet
             if snippet.isEmpty {
-                view.onSelectionChange(nil)
+                QuoteFloatingPanel.shared.hide(ifOwner: view)
                 if ReplyTextView.active === view { ReplyTextView.active = nil }
             } else {
                 if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }
                 ReplyTextView.active = view
-                view.onSelectionChange((snippet, view.selectionRect()))
+                QuoteFloatingPanel.shared.show(for: view, snippet: snippet)
             }
         }
     }
@@ -314,40 +848,136 @@ struct SelectableText: View {
     var code = false
     var wraps = true
     let onQuote: (String) -> Void
-    @State private var selection: (text: String, rect: CGRect)? = nil
-    @State private var width: CGFloat = 0
 
     var body: some View {
-        SelectableTextRepresentable(text: text, code: code, wraps: wraps, onQuote: {
-            selection = nil
-            onQuote($0)
-        }, onSelectionChange: { selection = $0 })
-        .background(GeometryReader { g in
-            Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w }
-        })
-        .overlay(alignment: .topLeading) {
-            if let sel = selection {
-                let x = max(0, min(sel.rect.midX - 38, max(0, width - 78)))
-                let y = sel.rect.minY >= 34 ? sel.rect.minY - 32 : sel.rect.maxY + 6
-                Button {
-                    let snippet = sel.text
-                    selection = nil
-                    ReplyTextView.active?.clearSelection()
-                    onQuote(snippet)
-                } label: {
-                    Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
-                        .font(inter(12, .semibold))
-                        .foregroundStyle(Ink.onHoney)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Ink.honey, in: Capsule())
-                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+        SelectableTextRepresentable(text: text, code: code, wraps: wraps, onQuote: onQuote)
+    }
+}
+
+struct LogInputView: View {
+    let entry: ChatEntry
+    @Binding var open: Bool
+    @State private var fullText: String?
+    @State private var failed = false
+    @State private var attempt = 0
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { open.toggle() } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
+                    Text(entry.inputLabel ?? "Input").font(inter(13, .medium))
+                    Spacer()
+                    Text(open ? "Hide" : "Show").font(inter(12)).foregroundStyle(Ink.faint)
+                }.foregroundStyle(Ink.muted).frame(minHeight: 28).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).accessibilityValue(open ? "Expanded" : "Collapsed")
+            if open {
+                Text("The task, rules and context Hive gave the agent.")
+                    .font(inter(12)).foregroundStyle(Ink.muted)
+                ScrollView {
+                    Text(verbatim: fullText ?? entry.text).font(mono(12)).foregroundStyle(Ink.text)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }.frame(maxHeight: 300).fixedSize(horizontal: false, vertical: true).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                if let path = entry.fullInputPath, fullText == nil {
+                    if failed {
+                        Button("Retry loading full input") { failed = false; attempt += 1 }.buttonStyle(Pill())
+                    } else {
+                        Text("Loading full input…").font(inter(12)).foregroundStyle(Ink.faint)
+                            .task(id: attempt) {
+                                let result = await IdeStore.shared.api("GET", path, timeout: 30) as? [String: Any]
+                                guard !Task.isCancelled else { return }
+                                fullText = result?["text"] as? String
+                                failed = fullText == nil
+                            }
+                    }
                 }
-                .buttonStyle(HandPlain())
-                .help("Reply to selected text (⌘⇧R)")
-                .offset(x: x, y: y)
-                .zIndex(10)
             }
         }
+    }
+}
+
+// Renders owner messages in Logs with the exact same inline chip cells used by the Composer (quotes inline, clickable Image 1 / <filename> pills).
+struct OwnerInlineMessageView: NSViewRepresentable {
+    let raw: String
+    private static func encodedFromLog(_ text: String) -> String {
+        let parts = text.components(separatedBy: "\n\n")
+        var attachedPaths: [String] = []
+        for p in parts where p.hasPrefix("Attachment: ") {
+            attachedPaths.append(String(p.dropFirst("Attachment: ".count)).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let isImg: (String) -> Bool = { path in
+            let ext = (path as NSString).pathExtension.lowercased()
+            return ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "bmp"].contains(ext)
+        }
+        var consumedAttach: Set<Int> = []
+        var pieces: [String] = []
+        for p in parts {
+            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("Attachment: ") { continue }
+            if let quoted = Composer.extractQuote(trimmed) {
+                pieces.append("\(ChatTextView.quoteStart)\(quoted)\(ChatTextView.quoteEnd)")
+            } else if trimmed.hasPrefix("[Image "), trimmed.hasSuffix("]"), let colon = trimmed.firstIndex(of: ":") {
+                let idxStr = trimmed.dropFirst("[Image ".count).prefix { $0.isNumber }
+                let n = Int(idxStr) ?? 0
+                let name = String(trimmed[trimmed.index(after: colon)..<trimmed.index(before: trimmed.endIndex)]).trimmingCharacters(in: .whitespaces)
+                let match = (n > 0 && n <= attachedPaths.count) ? (n - 1) : attachedPaths.firstIndex(where: { ($0 as NSString).lastPathComponent.hasSuffix(name) })
+                let path = match.map { consumedAttach.insert($0); return attachedPaths[$0] } ?? name
+                pieces.append("\(ChatTextView.imgStart)\(path)\(ChatTextView.imgEnd)")
+            } else if trimmed.hasPrefix("[File: "), trimmed.hasSuffix("]") {
+                let name = String(trimmed.dropFirst("[File: ".count).dropLast()).trimmingCharacters(in: .whitespaces)
+                let match = attachedPaths.firstIndex(where: { ($0 as NSString).lastPathComponent.hasSuffix(name) })
+                let path = match.map { consumedAttach.insert($0); return attachedPaths[$0] } ?? name
+                pieces.append("\(ChatTextView.fileStart)\(path)\(ChatTextView.fileEnd)")
+            } else {
+                pieces.append(trimmed)
+            }
+        }
+        for (i, path) in attachedPaths.enumerated() where !consumedAttach.contains(i) {
+            pieces.append(isImg(path) ? "\(ChatTextView.imgStart)\(path)\(ChatTextView.imgEnd)" : "\(ChatTextView.fileStart)\(path)\(ChatTextView.fileEnd)")
+        }
+        return pieces.joined(separator: " ")
+    }
+    func makeNSView(context: Context) -> ChatTextView {
+        let v = ChatTextView(frame: NSRect(x: 0, y: 0, width: 532, height: 22))
+        v.isEditable = false; v.isSelectable = true; v.drawsBackground = false
+        v.baseFontSize = 14.5
+        v.font = NSFont(name: "Inter", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5)
+        v.textContainerInset = .zero; v.textContainer?.lineFragmentPadding = 0
+        v.textContainer?.widthTracksTextView = false
+        v.isVerticallyResizable = false; v.isHorizontallyResizable = false
+        v.lockReadOnlyWrap = true
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        v.setEncodedText(Self.encodedFromLog(raw))
+        return v
+    }
+    func updateNSView(_ v: ChatTextView, context: Context) {
+        let enc = Self.encodedFromLog(raw)
+        if v.encodedText != enc { v.setEncodedText(enc) }
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChatTextView, context: Context) -> CGSize? {
+        guard let tc = nsView.textContainer, let lm = nsView.layoutManager else { return CGSize(width: 240, height: 22) }
+        let maxW: CGFloat
+        if let pw = proposal.width, pw.isFinite {
+            if pw <= 1 { return CGSize(width: max(0, pw), height: 22) }
+            maxW = min(532, max(80, pw))
+        } else {
+            maxW = 532
+        }
+        tc.containerSize = NSSize(width: maxW, height: .greatestFiniteMagnitude)
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        let outW = min(maxW, max(44, ceil(used.width) + 2))
+        if abs(outW - maxW) > 0.5 {
+            tc.containerSize = NSSize(width: outW, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+        }
+        let outH = max(20, ceil(lm.usedRect(for: tc).height) + 2)
+        if nsView.bounds.width > 1 && abs(tc.containerSize.width - nsView.bounds.width) > 0.5 {
+            tc.containerSize = NSSize(width: nsView.bounds.width, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+        }
+        return CGSize(width: outW, height: outH)
     }
 }
 
@@ -356,14 +986,13 @@ struct MessageView: View, Equatable {
     var source = "Orchestrator"   // the task's real source, so an outside harness's lines are never labelled Orchestrator
     let openTask: (Int) -> Void
     let quoteText: (String) -> Void
+    @State private var inputOpen = false
     static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e && a.source == b.source }
     var body: some View {
         if e.who == "influence" {
             InfluenceDisclosureView(raw: e.text)
-        } else if ["session input", "model input"].contains(e.who) {
-            DisclosureGroup(e.who == "session input" ? "Worker instructions · Orchestrator" : "Worker turn input") {
-                Text(e.text).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.font(inter(13)).foregroundStyle(Ink.muted)
+        } else if e.inputLabel != nil {
+            LogInputView(entry: e, open: $inputOpen)
         } else if e.who == "thinking" {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Thinking").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
@@ -371,42 +1000,41 @@ struct MessageView: View, Equatable {
             }.padding(.leading, 10).overlay(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 1).fill(Ink.line).frame(width: 2)
             }.frame(maxWidth: .infinity, alignment: .leading)
+        } else if e.who == "image" {
+            AttachmentPreview(path: e.text).frame(maxWidth: .infinity, alignment: .leading)
         } else if e.who.hasPrefix("owner") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(e.text.components(separatedBy: "\n\n").enumerated()), id: \.offset) { _, part in
-                    if part.hasPrefix("Attachment: ") {
-                        AttachmentPreview(path: String(part.dropFirst("Attachment: ".count)))
-                    } else if let quoted = Composer.extractQuote(part) {
-                        HStack(alignment: .top, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 1.5).fill(Ink.honey).frame(width: 2.5)
-                            Text(quoted).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
-                        }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 2)
-                    } else {
-                        Text(part).font(inter(14.5)).lineSpacing(3).textSelection(.enabled)
-                    }
+            VStack(alignment: .trailing, spacing: 3) {
+                OwnerInlineMessageView(raw: e.text)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18))
+                    .frame(maxWidth: 560, alignment: .trailing)
+                let ts = Prose.formatTimestamp(e.at)
+                if !ts.isEmpty {
+                    Text(ts).font(inter(10.5)).foregroundStyle(Ink.faint).padding(.trailing, 6)
                 }
-            }.padding(.horizontal, 14).padding(.vertical, 9)
-                .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 560, alignment: .trailing).frame(maxWidth: .infinity, alignment: .trailing)
+            }.frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 7) {
                 if e.task > 0 || ["done", "needs you", "hive", "orchestrator"].contains(e.who) {
                     VStack(alignment: .leading, spacing: 4) {   // sender lines sit in their own block, clear of the text below
                         if e.task > 0 {
-                            Button { openTask(e.task) } label: { Text(e.text.hasPrefix("New task #") ? "Open worker #\(e.task) · \(e.tag)" : e.tag).font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle()) }.buttonStyle(HandPlain())
+                            Button { openTask(e.task) } label: {
+                                HStack(spacing: 6) {
+                                    if e.text.hasPrefix("New task #") {
+                                        Text("Open worker #\(e.task)")
+                                    }
+                                    if !e.tag.isEmpty {
+                                        Text(e.tag).foregroundStyle(e.text.hasPrefix("New task #") ? Ink.faint : (e.who == "done" ? Ink.good : Ink.muted))
+                                    }
+                                }.font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain())
                         } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
-                        else if e.who == "needs you" { Text("Needs your input").font(inter(13, .semibold)).foregroundStyle(Ink.honey) }
+                        else if e.who == "needs you" { Text("Waiting for your input").font(inter(13, .semibold)).foregroundStyle(Ink.honey) }
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }
-                ForEach(Array(Prose.blocks(e.text).enumerated()), id: \.offset) { _, b in
-                    if b.code {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            SelectableText(text: b.text, code: true, wraps: false, onQuote: quoteText).padding(12)
-                        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
-                    } else {
-                        SelectableText(text: b.text, onQuote: quoteText)
-                    }
-                }
+                UnifiedMarkdownView(markdown: e.text, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0) })
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -437,7 +1065,7 @@ struct InfluenceDisclosureView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         ForEach(list) { it in
                             HStack(alignment: .top, spacing: 8) {
-                                Tag(text: it.kind == "memory" ? "Memory" : "Rule", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                                Tag(text: it.kind == "memory" ? "Knowledge Base" : "Rule", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
                                 VStack(alignment: .leading, spacing: 2) {
                                     if !it.def.isEmpty { Text("Would have: \(it.def)").font(inter(11.5)).foregroundStyle(Ink.faint) }
                                     if !it.changed.isEmpty { Text("Changed to: \(it.changed)").font(inter(12)).foregroundStyle(Ink.text) }
@@ -458,44 +1086,103 @@ struct StepsView: View {
     let steps: [ChatEntry]
     @Binding var open: Bool
     @State private var openSteps: Set<Int> = []
+    private func icon(for kind: String) -> String {
+        switch kind {
+        case "edit": return "pencil"
+        case "read": return "doc.text"
+        case "cmd": return "terminal"
+        case "agent": return "arrow.turn.up.right"
+        case "subagent": return "person.2"
+        case "task": return "checklist"
+        case "browser": return "globe"
+        default: return "wrench"
+        }
+    }
+    private func hasBody(_ s: ChatEntry) -> Bool {
+        !s.stepInput.isEmpty || !s.stepOutput.isEmpty || !s.detail.isEmpty
+    }
+    @ViewBuilder private func stepHeader(_ step: ChatEntry, expandable: Bool, expanded: Bool) -> some View {
+        HStack(spacing: 6) {
+            if expandable {
+                Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0)).foregroundStyle(Ink.faint)
+            }
+            Image(systemName: icon(for: step.stepKind)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Ink.muted)
+            Text(step.text).font(step.stepKind == "cmd" ? mono(11.5) : inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+            if step.stepAdded > 0 {
+                Text("+\(step.stepAdded)").font(mono(11)).foregroundStyle(Ink.good)
+            }
+            if step.stepRemoved > 0 {
+                Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert)
+            }
+            if !step.stepBadge.isEmpty {
+                let err = step.stepBadge == "failed" || step.stepBadge == "error"
+                Tag(text: step.stepBadge, color: err ? Ink.alert : Ink.honey, fill: err ? Ink.alertBg : Ink.honeyBg).fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+    }
+    @ViewBuilder private func stepBody(_ step: ChatEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !step.stepInput.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(step.stepKind == "agent" ? "Sent input" : (step.stepKind == "subagent" ? "Brief" : (step.stepKind == "task" ? "Tasks" : "Input")))
+                        .font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
+                    Text(step.stepInput).font(step.stepKind == "agent" || step.stepKind == "subagent" || step.stepKind == "task" ? inter(12) : mono(11.5))
+                        .foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if !step.stepOutput.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Output").font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
+                    Text(step.stepOutput).font(mono(11.5)).foregroundStyle(Ink.muted)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if step.stepInput.isEmpty && step.stepOutput.isEmpty && !step.detail.isEmpty {
+                Text(step.detail).font(mono(11.5)).foregroundStyle(Ink.faint)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, 12).padding(.vertical, 3)
+        .overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+    }
     var body: some View {
         let single = steps.count == 1
-        let canOpen = !single || !steps[0].detail.isEmpty
+        let canOpen = !single || hasBody(steps[0])
         VStack(alignment: .leading, spacing: 6) {
             if canOpen {
                 Button { open.toggle() } label: {
-                    HStack(spacing: 5) {
-                        Text(single ? steps[0].text : "\(steps.count) steps").font(single ? mono() : inter(12.5)).lineLimit(1)
-                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
+                    if single {
+                        stepHeader(steps[0], expandable: true, expanded: open).contentShape(Rectangle())
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
+                            Text("\(steps.count) steps").font(inter(12.5, .medium))
+                            Spacer(minLength: 0)
+                        }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                     }
-                    .foregroundStyle(Ink.faint).contentShape(Rectangle())
-                }.buttonStyle(HandPlain())
+                }.buttonStyle(HandPlain()).handCursor()
             } else {
-                Text(steps[0].text).font(mono()).foregroundStyle(Ink.faint).lineLimit(1)
+                stepHeader(steps[0], expandable: false, expanded: false)
             }
             if open {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
                         VStack(alignment: .leading, spacing: 4) {
                             if !single {
-                                if step.detail.isEmpty {
-                                    Text(step.text).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                                } else {
+                                if hasBody(step) {
                                     Button {
                                         if openSteps.contains(index) { openSteps.remove(index) } else { openSteps.insert(index) }
                                     } label: {
-                                        HStack(alignment: .top, spacing: 5) {
-                                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
-                                                .rotationEffect(.degrees(openSteps.contains(index) ? 90 : 0))
-                                            Text(step.text).font(mono(12)).multilineTextAlignment(.leading)
-                                        }.foregroundStyle(Ink.muted).contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain())
+                                        stepHeader(step, expandable: true, expanded: openSteps.contains(index)).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor()
+                                } else {
+                                    stepHeader(step, expandable: false, expanded: false)
                                 }
                             }
-                            if !step.detail.isEmpty && (single || openSteps.contains(index)) {
-                                Text(step.detail).font(mono(11.5)).foregroundStyle(Ink.faint).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                            if hasBody(step) && (single || openSteps.contains(index)) {
+                                stepBody(step)
                             }
                         }
                     }
@@ -511,25 +1198,42 @@ private struct ChatHistoryTop: PreferenceKey {
 }
 
 struct ChatScrollPosition: Equatable {
+    let offset: CGFloat
+    let content: CGFloat
+    let viewport: CGFloat
     let nearTop: Bool
     let nearBottom: Bool
     init(offset: CGFloat, content: CGFloat, viewport: CGFloat) {
+        self.offset = offset
+        self.content = content
+        self.viewport = viewport
         nearTop = offset <= 160
-        nearBottom = offset + viewport >= content - 80
+        nearBottom = content <= viewport + 16 || offset + viewport >= content - 80
+    }
+    static func nextFollowing(wasFollowing: Bool, old: ChatScrollPosition, new: ChatScrollPosition) -> (following: Bool, pinToBottom: Bool) {
+        if new.nearBottom { return (true, false) }
+        // Content grew (e.g., async screenshot decoded or new output arrived) without the user scrolling up: stay pinned at the bottom.
+        if wasFollowing && new.content > old.content + 1 && new.offset >= old.offset - 4 {
+            return (true, true)
+        }
+        return (false, false)
     }
 }
 
 private struct ChatScrollTracking: ViewModifier {
     @Binding var following: Bool
     let loadOlder: () -> Void
+    let pinToBottom: () -> Void
     @ViewBuilder func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
             content.defaultScrollAnchor(.bottom, for: .initialOffset)
                 .onScrollGeometryChange(for: ChatScrollPosition.self) { geometry in
-                    ChatScrollPosition(offset: geometry.contentOffset.y, content: geometry.contentSize.height, viewport: geometry.containerSize.height)
-                } action: { _, position in
-                    following = position.nearBottom
-                    if position.nearTop { loadOlder() }
+                    ChatScrollPosition(offset: geometry.visibleRect.minY, content: geometry.contentSize.height, viewport: geometry.visibleRect.height)
+                } action: { old, position in
+                    let next = ChatScrollPosition.nextFollowing(wasFollowing: following, old: old, new: position)
+                    following = next.following
+                    if next.pinToBottom { pinToBottom() }
+                    if position.nearTop && (!old.nearTop || (position.offset <= 24 && position.content != old.content)) { loadOlder() }
                 }
         } else {
             content
@@ -541,25 +1245,31 @@ struct ChatView: View {
     @ObservedObject var s: IdeStore
     let onQuote: (String) -> Void
     @State private var opened: Set<Int> = []
-    @State private var visibleRow: Int?
     @State private var following = true
+    @State private var showAgentChatReplies = false
 
     private enum Row: Identifiable {
         case message(ChatEntry), steps(Int, [ChatEntry])
         var id: Int { switch self { case .message(let e): return e.id; case .steps(let id, _): return id } }
     }
+    private var hasChecklistTasks: Bool {
+        guard let t = s.task, let sess = s.sessions.first(where: { $0.id == t.groupKey }) else { return false }
+        return sess.tasks.contains { $0.mode == "checklist" }
+    }
     private var rows: [Row] {
         var out: [Row] = []
         var lastMsg = ""
-        for e in s.log {
+        let suppressAgentWalls = hasChecklistTasks && !showAgentChatReplies
+        for e in s.executionLog {
             if e.who == "worker", e.text.hasPrefix("Task #"), (e.text.contains("blocker:") || e.text.contains("needs owner:")) { continue }
+            if suppressAgentWalls && e.who == "agent" { continue }
             if e.who == "tool" || e.who == "progress" {
                 if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
                 else { out.append(.steps(e.id, [e])) }
                 continue
             }
             let norm = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !norm.isEmpty && norm == lastMsg && e.who != "owner" { continue }
+            if !norm.isEmpty && norm == lastMsg && e.who != "owner" && e.inputLabel == nil { continue }
             lastMsg = norm
             out.append(.message(e))
         }
@@ -576,14 +1286,39 @@ struct ChatView: View {
         let list = rows, focusedId = focusTarget(in: list, lid: s.focusLogId)
         ScrollViewReader { proxy in
           ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            // Use eager VStack (bounded to the 120-row tail window) so macOS 15 never hits the blank-screen LazyVStack + defaultScrollAnchor bug.
+            VStack(alignment: .leading, spacing: 16) {
+                if let t = s.task, !t.proofStrip.items.isEmpty {
+                    HStack(spacing: 12) {
+                        ForEach(Array(t.proofStrip.items.enumerated()), id: \.offset) { _, item in
+                            Text(item)
+                        }
+                        Spacer(minLength: 8)
+                        if hasChecklistTasks {
+                            Button(showAgentChatReplies ? "Hide agent prose" : "Show raw replies") { showAgentChatReplies.toggle() }
+                                .buttonStyle(HandPlain()).handCursor()
+                                .font(inter(11.5, .medium)).foregroundStyle(Ink.faint)
+                        }
+                    }
+                    .font(inter(12.5).monospacedDigit())
+                    .foregroundStyle(t.checksFailed > 0 || t.toolErrors > 0 ? Ink.alert : Ink.muted)
+                    .help(t.proofStrip.help)
+                } else if hasChecklistTasks {
+                    HStack {
+                        Text("Agent deliverables live in Tasks & Outcomes.").font(inter(12)).foregroundStyle(Ink.faint)
+                        Spacer()
+                        Button(showAgentChatReplies ? "Hide agent prose" : "Show raw replies") { showAgentChatReplies.toggle() }
+                            .buttonStyle(HandPlain()).handCursor()
+                            .font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                    }
+                }
                 if s.hasOlder {
                     HStack {
                         Spacer()
                         if s.loadingOlder {
-                            HStack(spacing: 6) { Spinner(); Text("Loading earlier activity…").font(inter(12)).foregroundStyle(Ink.faint) }
-                        } else if s.selectedChat != nil {
-                            Button("Load earlier activity") { s.loadOlder() }.buttonStyle(Pill())
+                            HStack(spacing: 6) { Spinner(); Text("Loading earlier logs…").font(inter(12)).foregroundStyle(Ink.faint) }
+                        } else {
+                            Button("Load earlier logs") { s.loadOlder() }.buttonStyle(Pill())
                         }
                         Spacer()
                     }.padding(.bottom, 4)
@@ -591,7 +1326,14 @@ struct ChatView: View {
                 ForEach(list) { row in
                     let isFocused = focusedId == row.id
                     Group { switch row {
-                    case .message(let e): MessageView(e: e, source: s.sourceLabel(e.task), openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
+                    case .message(let e):
+                        if e.inputLabel != nil {
+                            LogInputView(entry: e, open: Binding(get: { opened.contains(e.id) }, set: { isOpen in
+                                if isOpen { opened.insert(e.id); following = false } else { opened.remove(e.id) }
+                            }))
+                        } else {
+                            MessageView(e: e, source: s.sourceLabel(e.task), openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
+                        }
                     case .steps(let id, let steps):
                         StepsView(steps: steps, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                     } }
@@ -603,7 +1345,7 @@ struct ChatView: View {
                 if s.waiting {
                     HStack(spacing: 8) {
                         Spinner()
-                        if !s.activeChatStatus.isEmpty {
+                        if !s.activeChatStatus.isEmpty && !(s.task?.lastLogWho == "agent" && !s.workspaceReplies.isEmpty) {
                             Text(s.activeChatStatus).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2)
                         }
                     }.padding(.vertical, 3)
@@ -611,14 +1353,15 @@ struct ChatView: View {
                 Color.clear.frame(height: 1).id("end")
                     .onAppear { if #unavailable(macOS 15.0) { following = true } }
                     .onDisappear { if #unavailable(macOS 15.0) { following = false } }
-            }.scrollTargetLayout()
+            }
             .background(GeometryReader { geometry in
                 Color.clear.preference(key: ChatHistoryTop.self, value: geometry.frame(in: .named("chatScroll")))
             }).frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
           }
           .coordinateSpace(name: "chatScroll")
-          .scrollPosition(id: $visibleRow, anchor: .top)
-          .modifier(ChatScrollTracking(following: $following, loadOlder: { s.loadOlder() }))
+          .modifier(ChatScrollTracking(following: $following, loadOlder: { s.loadOlder() }, pinToBottom: {
+              if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          }))
           .overlay(alignment: .bottom) {
               if !following && !list.isEmpty {
                   Button {
@@ -641,10 +1384,6 @@ struct ChatView: View {
               guard !frame.isNull else { return }
               if #unavailable(macOS 15.0), frame.minY >= -160 { s.loadOlder() }
           }
-          .onChange(of: visibleRow) { _, id in
-              guard let id, let index = list.firstIndex(where: { $0.id == id }) else { return }
-              if index < 5 { s.loadOlder() }
-          }
           .onChange(of: s.latestRowId) { _, _ in
               if let tid = focusTarget(in: list, lid: s.focusLogId) {
                   following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
@@ -660,6 +1399,7 @@ struct ChatView: View {
               if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           }
           .onAppear {
+              if s.log.isEmpty && !s.loadingChat && s.selectedChat != nil { s.refreshChat() }
               if let tid = focusTarget(in: list, lid: s.focusLogId) {
                   following = false; DispatchQueue.main.async { proxy.scrollTo(tid, anchor: .center) }
               } else if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
@@ -668,13 +1408,14 @@ struct ChatView: View {
         .overlay {
             if list.isEmpty {
                 VStack(spacing: 10) {
-                    if s.loadingChat {
+                    if s.loadingChat || s.waiting {
                         Spinner()
-                        Text("Loading activity…").font(inter(13)).foregroundStyle(Ink.faint)
+                        Text(s.loadingChat ? "Loading logs…" : (s.activeChatStatus.isEmpty ? "Working…" : s.activeChatStatus))
+                            .font(inter(13)).foregroundStyle(Ink.faint).lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 420)
                     } else if !s.chatError.isEmpty {
                         Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                         Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
-                    } else if !s.waiting {
+                    } else {
                         Logo(size: 52)
                         if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
                         else if s.direct {
