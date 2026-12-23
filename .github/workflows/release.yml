@@ -29,10 +29,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           run=true
-          ok=$(gh run list -w check.yml -L 10 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+          branch=$([ "${{ github.ref_type }}" = "branch" ] && echo "${GITHUB_REF_NAME}" || echo "main")
+          ok=$(gh run list -w check.yml -b "$branch" -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
           if [ "$ok" != "success" ]; then
-            echo "::error::Refusing to release $GITHUB_SHA without a green check.yml run."
-            run=false
+            echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
           fi
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$run" = "true" ]; then
             cur=$(gh release download latest -p version -O - 2>/dev/null | tr -d '\r\n' || true)
@@ -52,11 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # the devices' version is the last commit to their code
-      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin wasm32-unknown-unknown && rustup component add llvm-tools
-      - run: clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
-      # The extension's Iroh P2P WASM (cloud/p2p-wasm/ into automation/browser/p2p/), built here and never committed, before
-      # Hive for Safari takes in automation/browser/.
-      - run: cloud/p2p-wasm/build.sh
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - run: |
           cargo build --release -p hive -p hive-server --target aarch64-apple-darwin
           cargo build --release -p hive -p hive-server --target x86_64-apple-darwin
@@ -123,6 +119,31 @@ jobs:
       - run: cargo build --release -p hive -p hive-server
       - shell: bash
         run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out
+      - name: Build Microsoft Store MSIX and WinGet manifest
+        shell: pwsh
+        env:
+          HIVE_MSIX_IDENTITY: ${{ secrets.HIVE_MSIX_IDENTITY }}
+          HIVE_MSIX_PUBLISHER: ${{ secrets.HIVE_MSIX_PUBLISHER }}
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $commits = [int](git rev-list --count HEAD)
+          $msixVer = "1.0.$commits.0"
+          $wgVer = "1.0.$commits"
+          $tag = if ("${{ inputs.canary }}" -eq "true") { "canary" } elseif ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "latest" }
+          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/Hive-Windows.zip"
+          $argsList = @("-OutDir", "out", "-Version", $msixVer, "-WinGetVersion", $wgVer, "-InstallerUrl", $url)
+          $certFile = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX)) {
+            $certFile = Join-Path $env:RUNNER_TEMP "hive-win.pfx"
+            [IO.File]::WriteAllBytes($certFile, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+            $argsList += @("-CertPath", $certFile, "-CertPassword", $env:WINDOWS_CERT_PASSWORD)
+          }
+          try {
+            & automation/desktop/windows/package-msix.ps1 @argsList
+          } finally {
+            if ($certFile -and (Test-Path $certFile)) { Remove-Item $certFile -Force }
+          }
       - uses: actions/upload-artifact@v7
         with: { name: windows, path: out }
   linux:

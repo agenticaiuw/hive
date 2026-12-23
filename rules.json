@@ -1,0 +1,239 @@
+{
+  "$schema": "./rules.schema.json",
+  "version": 1,
+  "defaults": {
+    "command_timeout_secs": 30,
+    "exempt_marker": "@rule-exempt:"
+  },
+  "rules": [
+    {
+      "id": "hive.protected-human-docs",
+      "spec_ref": "SPECS.md#L1",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "SPECS.md and AGENTS.md are human-owned and read-only to agents.",
+      "when": {
+        "events": ["pre_tool"]
+      },
+      "check": {
+        "kind": "path_guard",
+        "deny_write_globs": ["**/SPECS.md", "**/AGENTS.md"]
+      }
+    },
+    {
+      "id": "hive.no-git-worktrees",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Never create or modify git worktrees; work directly in the existing checkout.",
+      "when": {
+        "events": ["pre_tool"],
+        "tool_glob": "Bash|run_command|mac_shell|windows_shell|shell"
+      },
+      "check": {
+        "kind": "cmd_guard",
+        "deny_regex": "\\bgit\\s+(?:-C\\s+\\S+\\s+)?worktree\\s+(?:add|move|repair)\\b"
+      }
+    },
+    {
+      "id": "hive.no-paid-api-keys",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Never inject paid Anthropic or OpenAI API keys into Claude or Codex CLI runs; always use subscription CLI logins.",
+      "when": {
+        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/server/hive/**|automation/desktop/**"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": [
+          "env\\(\"(?:ANTHROPIC_API_KEY|OPENAI_API_KEY)\",\\s*[^\"']"
+        ]
+      }
+    },
+    {
+      "id": "hive.dark-mode-only",
+      "spec_ref": "product-design/SPECS.md#L3",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Maintain one obsidian dark-mode UI from product-design/tokens.json; ban light mode and theme/layout overrides.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/**|automation/desktop/**|automation/phone/**|cloud/server/db/settings_catalog.rs"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["prefers-color-scheme: light", "prefers-color-scheme:light"],
+        "added_regexes": [
+          "prefers-color-scheme\\s*:\\s*light",
+          "\\b(lightModeToggle|themePicker|accentColorPicker|customCssOverride)\\b"
+        ]
+      }
+    },
+    {
+      "id": "hive.no-yellow-accents",
+      "spec_ref": "product-design/tokens.json",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Use obsidian dark + crisp blue (#5B9BF8) and Inter font across Hive UI; never introduce yellow accent hex colors.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "ban_yellow_hex": true
+      }
+    },
+    {
+      "id": "hive.no-native-dropdowns-or-sheets",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never add unstyled <select> dropdowns, NSPopUpButton, or SwiftUI .sheet() modals that ignore outside clicks.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/*.{html,js}|automation/desktop/mac/*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["<select", "NSPopUpButton", ".sheet("],
+        "added_regexes": ["<select\\b", "\\bNSPopUpButton\\b", "\\.sheet\\s*\\("]
+      }
+    },
+    {
+      "id": "hive.no-raw-swift-json-serialization",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never call raw JSONSerialization.data(withJSONObject:) directly in Swift (uncatchable ObjC NSInvalidArgumentException crashes actors); use safeJSONData/safeJSONString.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "automation/desktop/mac/*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["JSONSerialization.data(withJSONObject:"]
+      }
+    },
+    {
+      "id": "hive.no-middle-dot-ui",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never concatenate separate UI labels, stats, or actions with middle-dot (·) separators.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/*.{html,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": [" · "]
+      }
+    },
+    {
+      "id": "hive.no-cli-in-nondev-setup",
+      "spec_ref": "SPECS.md#L8",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Non-developer onboarding UI must be download-and-click, never terminal install commands.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/setup.html"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": [
+          "\\b(curl\\s+-|chmod\\s+\\+x|sudo\\s+|brew\\s+install|npm\\s+install|cargo\\s+install)\\b"
+        ]
+      }
+    },
+    {
+      "id": "hive.no-agenticaiuw-web-domain",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Do not use the agenticaiuw web domain for Hive runtime endpoints or UI.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/**|product-design/**|automation/**"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": ["\\bagenticaiuw\\.(?:org|com|edu|io)\\b"]
+      }
+    },
+    {
+      "id": "hive.confirm-buttons-state-consequence",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "automation/desktop/mac/Approvals*.swift|cloud/server/db/approvals.rs|product-design/web/*.{html,js}"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": [
+          "confirmLabel\\s*[:=]\\s*[\"'`](?:OK|Ok|Confirm|Proceed|Yes|Submit)[\"'`]"
+        ]
+      }
+    },
+    {
+      "id": "hive.file-size-and-suppression-budget",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Keep modules cohesive (<=2,000 LOC, warn >1,000 LOC) and never add lint or dead_code suppressions.",
+      "when": {
+        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "diff_glob": "**/*.{rs,swift,cs,kt,js,mjs,cjs,ts,tsx,py}"
+      },
+      "check": {
+        "kind": "file_budget",
+        "max_file_loc": 2000,
+        "warn_file_loc": 1000,
+        "ban_suppressions": ["#[allow(dead_code)]", "eslint-disable", "@ts-ignore", "@ts-nocheck", "# type: ignore", "# noqa"]
+      }
+    },
+    {
+      "id": "hive.privacy-no-personal-data",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Never commit personal emails, real home paths, workers.dev subdomains, or Apple team IDs.",
+      "when": {
+        "events": ["pre_commit", "ci"]
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node --test .github/privacy.test.mjs"
+      }
+    },
+    {
+      "id": "hive.ui-hig-numeric-assertions",
+      "spec_ref": "SPECS.md#L10",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Verify dark-mode luminance, Inter font, zero yellow accents, zero raw selects/middle-dots, and zero overflow across mobile/tablet/desktop viewports.",
+      "when": {
+        "events": ["stop", "ci"],
+        "diff_glob": "product-design/web/**/*.{html,css,js}|product-design/tokens.json"
+      },
+      "check": {
+        "kind": "ui_dom",
+        "script": "product-design/verify/ui-verify.mjs"
+      }
+    },
+    {
+      "id": "hive.bitter-lesson-general-mechanisms",
+      "severity": "guide",
+      "exempt_tag": false,
+      "summary": "Solve the general underlying problem class with composable primitives rather than hardcoded patches or keyword hacks.",
+      "when": {
+        "events": ["session_start", "before_edit"],
+        "diff_glob": "cloud/**|automation/**"
+      },
+      "check": {
+        "kind": "rubric",
+        "checklist": [
+          "Does this mechanism generalize across new files and domains without per-item special cases?",
+          "Are concepts modeled as composable primitives instead of rigid numbered categories?"
+        ]
+      }
+    }
+  ]
+}

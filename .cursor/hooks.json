@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "node scripts/verify-rules.mjs --hook pre-tool"
+      }
+    ],
+    "stop": [
+      {
+        "command": "node scripts/verify-rules.mjs --hook stop"
+      }
+    ]
+  }
+}

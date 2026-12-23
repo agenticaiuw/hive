@@ -1,6 +1,6 @@
 # Hive
 
-Open-source personal agents across your computer, phone, and browser—local-first by default (`127.0.0.1:8790`), pairing devices directly over encrypted peer-to-peer Iroh QUIC with zero cloud accounts or VPNs.
+Open-source personal agents across your computer, phone, and browser—local-first by default (`127.0.0.1:8790`), connecting devices directly over HTTPS/WSS via Cloudflare Edge or your local network with zero VPNs.
 
 ## Download
 

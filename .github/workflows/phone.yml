@@ -2,51 +2,39 @@
 name: phone
 on:
   push:
-    paths: [automation/browser/**, cloud/p2p.rs, cloud/p2p-wasm/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
+    branches: [main]
+    paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/icon.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   pull_request:
-    paths: [automation/browser/**, cloud/p2p.rs, cloud/p2p-wasm/**, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
+    paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/icon.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
       udid: { description: "iPhone UDID (empty only rebuilds)", required: false }
       name: { description: "Device name", required: false, default: iPhone }
+      upload_testflight: { description: "Upload App Store edition to TestFlight (requires Apple Distribution secrets)", type: boolean, default: false }
 permissions:
   contents: write
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   ipa:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: macos-latest
     env:
-      # The owner's one secret for it (besides the App Store Connect key the Mac release uses): IOS_CERTIFICATE, their
-      # Apple Development certificate (a base64 .p12), and IOS_CERTIFICATE_PASSWORD.
-      SIGN: ${{ github.ref == 'refs/heads/main' && secrets.IOS_CERTIFICATE != '' }}
-      # Registering a new iPhone UDID needs no code rebuild or simulator test: re-sign the latest Hive.ipa in ~1 min.
+      SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.IOS_CERTIFICATE != '' }}
       FAST_RESIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.udid != '' }}
     outputs:
       signed: ${{ env.SIGN }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 0 # HiveVersion is the last commit to phone/ios, and the build number counts commits
+      - uses: actions/checkout@v7
+        with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}", fetch-depth: 0 }
       - if: env.FAST_RESIGN != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,wasm32-unknown-unknown
-          components: llvm-tools
+          targets: aarch64-apple-ios
       - if: env.FAST_RESIGN == 'true'
         uses: dtolnay/rust-toolchain@stable
       - if: env.SIGN != 'true' && inputs.udid != ''
         run: echo "::error::Add the IOS_CERTIFICATE and IOS_CERTIFICATE_PASSWORD secrets, then run this on main again." && exit 1
-      # Cache libhive_p2p.xcframework (Rust Iroh staticlib for iOS + Simulator).
-      - if: env.FAST_RESIGN != 'true'
-        uses: actions/cache@v4
-        with:
-          path: target/libhive_p2p.xcframework
-          key: libhive-p2p-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cloud/Cargo.toml', 'cloud/p2p.rs', 'automation/phone/ios/p2p/**') }}
-      # Cache Rust builds (hive-provision + phone/ios/Launcher) and Xcode iphoneos DerivedData.
       - uses: actions/cache@v4
         with:
           path: |
@@ -55,16 +43,14 @@ jobs:
             ~/.cargo/git/db
             target/provision
             target/phone-launcher
-            target/ios-p2p
-          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'automation/phone/provision.rs', 'automation/phone/lib.rs', 'automation/phone/ios/launcher.rs', 'automation/phone/ios/Cargo.toml', 'automation/phone/ios/p2p/**') }}
+          key: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'automation/phone/provision.rs', 'automation/phone/lib.rs', 'automation/phone/ios/launcher.rs', 'automation/phone/ios/Cargo.toml') }}
           restore-keys: hive-phone-rust-${{ runner.os }}-${{ runner.arch }}-
       - if: env.FAST_RESIGN != 'true'
         uses: actions/cache@v4
         with:
           path: target/HivePhone/derived
-          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/ui/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h', 'automation/phone/ios/module.modulemap') }}
+          key: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/phone/ios/HivePhone.xcodeproj/**', 'automation/phone/ios/*.swift', 'automation/phone/ios/ui/*.swift', 'automation/phone/ios/*.m', 'automation/phone/ios/*.h') }}
           restore-keys: hive-ios-derived-${{ runner.os }}-${{ runner.arch }}-
-      # The certificate into a keychain of its own, then this build's profiles from App Store Connect (hive-provision).
       - if: env.SIGN == 'true'
         env:
           IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
@@ -86,11 +72,9 @@ jobs:
           echo "HIVE_IOS_IDENTITY=$identity" >> $GITHUB_ENV
           export HIVE_IOS_IDENTITY="$identity"
           cargo run --locked --release -q -p hive-phone --bin hive-provision -- target/HivePhone/profiles app.hive.xctrunner app.hive.xctrunner.loopback app.hive.xctrunner.safari
-      # Fast path when adding a new iPhone UDID: re-sign the already-built latest Hive.ipa with the updated profiles.
       - name: Re-sign latest Hive.ipa with updated profiles
         if: env.FAST_RESIGN == 'true' && env.SIGN == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           mkdir -p target
           if gh release download latest -p Hive.ipa -O target/prev-Hive.ipa --clobber; then
@@ -101,16 +85,13 @@ jobs:
           fi
       - name: Check the pre-XCTest mount backend
         if: env.RESIGNED != 'true'
-        env:
-          CARGO_TARGET_DIR: target/phone-launcher
+        env: { CARGO_TARGET_DIR: target/phone-launcher }
         run: |
           cargo test --locked --manifest-path automation/phone/ios/Cargo.toml
           cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
       - if: env.RESIGNED != 'true'
-        run: |
-          clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
-          automation/phone/ios/build.sh
-      - uses: actions/upload-artifact@v4
+        run: automation/phone/ios/build.sh
+      - uses: actions/upload-artifact@v7
         with:
           name: Hive
           path: |
@@ -122,20 +103,67 @@ jobs:
 
   release:
     needs: [ipa]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: Hive, path: target }
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
           [ -f target/Hive-Unsigned.ipa ] && gh release upload latest target/Hive-Unsigned.ipa --clobber --repo "${{ github.repository }}" || true
 
+  # Runs only on manual workflow_dispatch (never competing for a second macOS runner on pushes/PRs).
+  appstore:
+    needs: [ipa]
+    if: github.event_name == 'workflow_dispatch' && inputs.udid == ''
+    runs-on: macos-latest
+    env:
+      DIST_SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && secrets.IOS_DIST_CERTIFICATE != '' && secrets.APPSTORE_PROFILE_APP != '' && secrets.APPSTORE_PROFILE_SAFARI != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - name: Import Apple Distribution certificate and App Store profiles
+        if: env.DIST_SIGN == 'true'
+        env:
+          IOS_DIST_CERTIFICATE: ${{ secrets.IOS_DIST_CERTIFICATE }}
+          IOS_DIST_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DIST_CERTIFICATE_PASSWORD }}
+          APPSTORE_PROFILE_APP: ${{ secrets.APPSTORE_PROFILE_APP }}
+          APPSTORE_PROFILE_SAFARI: ${{ secrets.APPSTORE_PROFILE_SAFARI }}
+        run: |
+          k=$RUNNER_TEMP/hive-dist.keychain
+          security create-keychain -p hive "$k" && security set-keychain-settings "$k" && security unlock-keychain -p hive "$k"
+          echo "$IOS_DIST_CERTIFICATE" | base64 -d > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -k "$k" -P "$IOS_DIST_CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm "$RUNNER_TEMP/dist.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k hive "$k" > /dev/null
+          security list-keychains -d user -s "$k" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$k" | awk '/Apple Distribution|iPhone Distribution/ { print $2; exit }')
+          [ -n "$identity" ] || { echo "::error::IOS_DIST_CERTIFICATE holds no Apple Distribution certificate and key"; exit 1; }
+          mkdir -p target/HiveAppStore/profiles
+          echo "$APPSTORE_PROFILE_APP" | base64 -d > target/HiveAppStore/profiles/app.hive.ios.mobileprovision
+          echo "$APPSTORE_PROFILE_SAFARI" | base64 -d > target/HiveAppStore/profiles/app.hive.ios.safari.mobileprovision
+          echo "HIVE_IOS_APPSTORE_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "HIVE_APPSTORE_PROFILES_DIR=$PWD/target/HiveAppStore/profiles" >> "$GITHUB_ENV"
+      - name: Build clean App Store / TestFlight edition (-DHIVE_APPSTORE)
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          if [ "${{ inputs.upload_testflight }}" = "true" ] && [ "$DIST_SIGN" = "true" ] && [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ]; then
+            mkdir -p ~/.appstoreconnect/private_keys
+            echo "$ASC_KEY_P8" | base64 -d > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+            export HIVE_APPSTORE_UPLOAD=1
+          fi
+          automation/phone/ios/build.sh appstore
+          rm -rf ~/.appstoreconnect/private_keys
+      - uses: actions/upload-artifact@v7
+        with: { name: Hive-AppStore, path: target/Hive-AppStore.ipa }
+
   pages:
     needs: [ipa]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.ipa.outputs.signed == 'true'
+    if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.ipa.outputs.signed == 'true'
     runs-on: ubuntu-latest
     permissions: { pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}manifest.plist" }

@@ -1,59 +1,66 @@
 name: check
-on: [push, pull_request]
+on: { push: { branches: [main] }, pull_request: {}, workflow_dispatch: {} }
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    outputs: { rust: "${{ steps.s.outputs.rust }}", mac: "${{ steps.s.outputs.mac }}", windows: "${{ steps.s.outputs.windows }}" }
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
-      - run: cargo clippy --workspace --all-targets -- -D dead_code
-      - run: cargo test --workspace
-      - run: bash automation/desktop/chat.test.sh
-      - run: swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
-      - run: |
-          node -e '
-            const fs = require("fs"), html = fs.readFileSync("product-design/web/index.html", "utf8");
-            const m = html.match(/<script>([\s\S]*?)<\/script>/);
-            if (!m) throw new Error("missing inline script");
-            new Function(m[1]);
-          '
-      - run: node --test .github/privacy.test.mjs
-      - run: node --test automation/browser/browser.test.cjs
-      - run: node --test automation/browser/chat.test.cjs
-      - name: macOS Hive.app bundle & launch smoke check
+      - id: s
         run: |
-          cargo build -p hive -p hive-server
-          automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server
-          test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive
-          rm -rf target/Hive-ci.app
-      - run: rustup target add wasm32-unknown-unknown && rustup component add llvm-tools
-      - run: clang --target=wasm32-unknown-unknown -c -x c /dev/null -o /dev/null 2>/dev/null || brew install llvm
-      - run: cloud/p2p-wasm/build.sh
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then base=$(git merge-base "$base" HEAD 2>/dev/null || echo "$base"); else base="HEAD~1"; fi
+          rust=false; mac=false; windows=false
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! files=$(git diff --name-only "$base" HEAD 2>/dev/null); then rust=true; mac=true; windows=true
+          elif [ -n "$files" ]; then
+            printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs)|\.github/workflows/check\.yml)' && rust=true || true
+            printf '%s\n' "$files" | grep -vE '^automation/desktop/windows/' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|\.github/workflows/check\.yml)' && mac=true || true
+            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
+          fi
+          printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
       - run: |
-          node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            import initWasm, { init } from "./automation/browser/p2p/hive_p2p.js";
-            await initWasm({ module_or_path: readFileSync("./automation/browser/p2p/hive_p2p_bg.wasm") });
-            const key = await init("");
-            if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("invalid p2p key: " + key);
-            process.exit(0);
-          '
+          node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
+          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs
+          node scripts/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
+  linux:
+    needs: [check]
+    if: needs.check.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - run: cargo clippy -p hive-protocol -p hive-server -p hive-phone --all-targets -- -D dead_code && cargo test -p hive-protocol -p hive-server -p hive-phone
+  mac:
+    needs: [check]
+    if: needs.check.outputs.mac == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace
+      - run: bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
+      - run: cargo build -p hive -p hive-server && automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
   windows:
+    needs: [check]
+    if: needs.check.outputs.windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
       - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol -p hive-server
       - run: dotnet build automation/desktop/windows/HiveIDE.csproj -c Release
-      # The window has to open and stay open: a build that compiles but closes at launch fails here.
       - shell: pwsh
         run: |
+          [xml]$m = Get-Content automation/desktop/windows/Package.appxmanifest -Raw; if (-not $m.Package.Identity.Name) { throw "Missing MSIX Identity Name" }
+          foreach ($a in @("StoreLogo.png","Square44x44Logo.png","Square150x150Logo.png","SmallTile.png","LargeTile.png","Wide310x150Logo.png")) { if (-not (Test-Path "automation/desktop/windows/Assets/$a")) { throw "Missing MSIX asset: $a" } }
+          $wg = Get-Content automation/desktop/windows/manifests/hive.yaml -Raw
+          foreach ($r in @("PackageIdentifier:","PackageVersion:","ManifestType: singleton","ManifestVersion: 1.6.0","InstallerType: zip","NestedInstallerType: portable")) { if ($wg -notmatch [regex]::Escape($r)) { throw "WinGet manifest missing $r" } }
           $exe = Get-ChildItem automation/desktop/windows/bin/Release -Recurse -Filter HiveIDE.exe | Select-Object -First 1
-          $app = Start-Process $exe.FullName -PassThru; Start-Sleep 8
-          if ($app.HasExited) { throw "HiveIDE closed at launch (exit code $($app.ExitCode))" }
-          Stop-Process -Id $app.Id -Force
+          $app = Start-Process $exe.FullName -PassThru; Start-Sleep 8; if ($app.HasExited) { throw "HiveIDE closed ($($app.ExitCode))" }; Stop-Process -Id $app.Id -Force
